@@ -162,6 +162,7 @@ test {
     _ = @import("gc_relocation.zig");
     _ = @import("nanbox.zig");
     _ = @import("strcell.zig");
+    _ = @import("date_parse.zig");
     _ = @import("text_codec.zig");
     _ = @import("valuebox.zig");
     _ = @import("value_nb.zig");

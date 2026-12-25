@@ -4461,6 +4461,7 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         }
     }
     gc_relocation.rewriteValueSlot(v, &ctx.private_async_context);
+    gc_relocation.rewriteValueSlot(v, &ctx.host_import);
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.input_owner);
     gc_relocation.rewriteValueSlot(v, &ctx.re_legacy.match_owner);
     inline for (.{ .string, .template }) |kind| {
@@ -4873,6 +4874,7 @@ pub const Binding = struct {
         for (ctx.c_api_builtin_constructors) |constructor| markValue(v, constructor);
         if (ctx.reserved_thread_oom_error) |err| markValue(v, err);
         markValue(v, ctx.private_async_context);
+        markValue(v, ctx.host_import);
         traceEnv(&ctx.env, v); // the global environment is embedded by value (binding_lock)
         vm.traceActivationPool(ctx.vm_activation_pool, v);
 
@@ -5211,7 +5213,7 @@ pub const Binding = struct {
                         ctx.queueExternalOwnerRelease(owner);
                         ab.external_owner = null;
                     } else if (ab.gc_owned and ab.local_data.len > 0) {
-                        ctx.gpa.rawFree(ab.local_data, .@"8", @returnAddress());
+                        value.bufferAllocator(ctx.gpa, ab.local_data.len).rawFree(ab.local_data, .@"8", @returnAddress());
                         _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, ab.local_data.len, .monotonic);
                         ab.local_data = &.{};
                     }

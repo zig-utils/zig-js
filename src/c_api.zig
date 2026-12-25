@@ -18737,6 +18737,37 @@ fn callerOf(function: Value) ?interp.Interpreter.StackCaller {
     return .{ .identity = @intFromPtr(callee), .name = callee.name };
 }
 
+/// zig-js extension: what `import()` does in this realm, for hosts that load
+/// modules themselves. `function` is called from a job with the module that made
+/// the running code (`ZJSFunctionSetModuleReferrer`; empty for other code), the
+/// specifier and the `type` attribute or undefined, and its result settles the
+/// promise of the import. NULL takes it away again.
+export fn ZJSContextSetDynamicImportFunction(ctx: JSContextRef, function: JSObjectRef) callconv(.c) bool {
+    const c = ctxFrom(ctx) orelse return false;
+    if (function == null) {
+        c.host_import = Value.undef();
+        return true;
+    }
+    const callee = valueFromContext(c, function) orelse return false;
+    if (!callee.isCallable()) return false;
+    c.host_import = callee;
+    return true;
+}
+
+/// zig-js extension: say which module a JavaScript function belongs to. What it
+/// runs and every function made meanwhile, those of `eval` and `Function`
+/// included, imports as that module. False when `function` is not one written
+/// in JavaScript.
+export fn ZJSFunctionSetModuleReferrer(ctx: JSContextRef, function: JSObjectRef, referrer: JSStringRef) callconv(.c) bool {
+    const c = ctxFrom(ctx) orelse return false;
+    const callee = valueFromContext(c, function) orelse return false;
+    const name = strFrom(referrer) orelse return false;
+    if (!callee.isObject()) return false;
+    const data = callee.asObj().jsFunction() orelse return false;
+    c.setFunctionModuleReferrer(@ptrCast(@alignCast(data)), name.bytes) catch return false;
+    return true;
+}
+
 /// Relocation-stable non-zero identity token for a JS object handle, or 0 for
 /// non-objects / invalid handles. Used by the Objective-C bridge to key its
 /// per-context JSValue wrapper table in O(1) across moving GC cycles.
@@ -24234,7 +24265,7 @@ fn privateEnsureNativeArrayBufferHandle(
             // External storage was transferred rather than allocated by gpa.
             const handle_bytes = handle.snapshotBytes();
             if (old.ptr != handle_bytes.ptr) {
-                context.gpa.rawFree(old, .@"8", @returnAddress());
+                value.bufferAllocator(context.gpa, old.len).rawFree(old, .@"8", @returnAddress());
                 _ = @atomicRmw(usize, &context.gc_array_buffer_bytes_live, .Sub, old.len, .monotonic);
             }
         }
@@ -39932,6 +39963,54 @@ test "private VM termination is not caught by catch or finally" {
         try std.testing.expectEqualStrings("", (try context.evaluate("seen")).asStr());
         try std.testing.expectEqualStrings("cf", (try context.evaluate("ordinary")).asStr());
     }
+}
+
+test "C-API: import() of code made at run time asks the host, as the module that made it" {
+    const global = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(global);
+    const context = ctxForEvaluation(global).?;
+    const host = try context.evaluate(
+        \\var log = [];
+        \\(function (referrer, specifier, type) {
+        \\  log.push([referrer, specifier, type].join('|'));
+        \\  if (specifier === 'missing') throw new TypeError('no ' + specifier);
+        \\  return Promise.resolve({ from: referrer });
+        \\})
+    );
+    try std.testing.expect(ZJSContextSetDynamicImportFunction(global, @ptrCast(box(context, host).?)));
+    const wrapper = try context.evaluate(
+        \\(function (run) {
+        \\  const late = async s => { await 0; return new Function('s', 'return import(s)')(s); };
+        \\  return [
+        \\    s => import(s),
+        \\    s => new Function('s', 'return import(s)')(s),
+        \\    s => (0, eval)('s => import(s, { with: { type: "json" } })')(s),
+        \\    s => eval('import(s)'),
+        \\    late,
+        \\  ];
+        \\})
+    );
+    const name = JSStringCreateWithUTF8CString("/app/a.js");
+    defer JSStringRelease(name);
+    const handle: JSObjectRef = @ptrCast(box(context, wrapper).?);
+    try std.testing.expect(ZJSFunctionSetModuleReferrer(global, handle, name));
+    try std.testing.expect(!ZJSFunctionSetModuleReferrer(global, @ptrCast(box(context, Value.num(1)).?), name));
+    var exception: JSValueRef = null;
+    const made = JSObjectCallAsFunction(global, handle, null, 0, null, &exception) orelse return error.Threw;
+    try context.global_object.setOwn(context.arena(), context.root_shape, "made", valueFromContext(context, made).?);
+    _ = try context.evaluate(
+        \\var seen = '';
+        \\made.forEach((f, i) => f('m' + i).then(ns => { seen += i + ':' + ns.from + ';'; }));
+        \\import('own').then(ns => { seen += 'own:' + ns.from + ';'; });
+        \\made[0]('missing').catch(error => { seen += error.message + ';'; });
+    );
+    const check = try context.evaluate("log.sort().join() + ' ' + seen.split(';').sort().join(';')");
+    try std.testing.expectEqualStrings(
+        "/app/a.js|m0|,/app/a.js|m1|,/app/a.js|m2|json,/app/a.js|m3|,/app/a.js|m4|,/app/a.js|missing|,|own| ;0:/app/a.js;1:/app/a.js;2:/app/a.js;3:/app/a.js;4:/app/a.js;no missing;own:",
+        check.asStr(),
+    );
+    try std.testing.expect(exception == null);
+    try std.testing.expect(ZJSContextSetDynamicImportFunction(global, null));
 }
 
 test "C-API: an embedder with an event loop settles Atomics.waitAsync itself" {
