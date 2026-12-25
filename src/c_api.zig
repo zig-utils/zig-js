@@ -1462,6 +1462,12 @@ const CContextGroup = struct {
     /// an already-expired shell timer notification. The running interpreter
     /// consumes it once and publishes the ordinary VM termination request.
     need_shell_timeout_check: std.atomic.Value(bool) = .init(false),
+    /// Cross-thread debugger break notification counter (`VMTraps::NeedDebuggerBreak`).
+    /// Incremented atomically only while at least one realm has an enabled debugger
+    /// hook, so `JSC__VM__notifyNeedDebuggerBreak` never touches `contexts` or
+    /// `CInspectorState` across threads.
+    debugger_hook_count: std.atomic.Value(usize) = .init(0),
+    debugger_break_epoch: std.atomic.Value(u64) = .init(0),
 
     fn retain(self: *CContextGroup) bool {
         var current = self.ref_count.load(.monotonic);
@@ -2359,7 +2365,6 @@ const PrivateAbortSignal = struct {
     native: *value.AbortSignalNativeState,
     context: *Context,
     group: *CContextGroup,
-    object: *Object,
     root: Context.PrivateStrongRoot,
     listeners: std.ArrayListUnmanaged(PrivateAbortListener) = .empty,
     external_refs: u32 = 0,
@@ -2368,6 +2373,10 @@ const PrivateAbortSignal = struct {
     common_reason: PrivateCommonAbortReason = .none,
     rooted: bool = false,
     alive: bool = true,
+
+    inline fn liveObject(self: *const PrivateAbortSignal) *Object {
+        return self.root.value.asObj();
+    }
 };
 
 const PrivateMarkedArgumentBuffer = struct {
@@ -2439,6 +2448,8 @@ const CInspectorState = struct {
     next_remote_object_id: u64 = 1,
     callback_depth: usize = 0,
     operation_depth: usize = 0,
+    debugger_hook_active: bool = false,
+    last_debugger_break_epoch: u64 = 0,
     detached_resume_pending: bool = false,
     pause_wait_ctx: ?*anyopaque = null,
     pause_wait_hook: ?WorkerMod.InspectorPauseWaitHook = null,
@@ -3977,8 +3988,9 @@ fn privateCallWithAsyncContext(
         gc_mod.barrierValue(captured.context);
     }
     defer if (frame != null) {
-        context.private_async_context = previous;
-        gc_mod.barrierValue(previous);
+        const restored = machine.tempRoot(async_root_mark.?, previous);
+        context.private_async_context = restored;
+        gc_mod.barrierValue(restored);
         machine.restoreTempRoots(async_root_mark.?);
     };
     return machine.callValueWithThis(target, arguments, this_value);
@@ -8485,42 +8497,6 @@ export fn JSC__JSValue__putRecord(
         return;
     }
 
-    // The pinned boundary converts every native string before allocating the
-    // many-value array.  Besides matching JSC's abrupt-completion point, this
-    // keeps a failed call from publishing a partially initialized aggregate.
-    var stored = Value.undef();
-    if (values_len == 1) {
-        stored = privateRecordString(context, &values_ptr[0]) orelse return;
-    } else {
-        const converted = context.arena().alloc(Value, values_len) catch {
-            privatePublishBunStringError(context, error.OutOfMemory);
-            return;
-        };
-        for (values_ptr[0..values_len], converted) |*string, *slot|
-            slot.* = privateRecordString(context, string) orelse return;
-
-        const gc_saved = gc_mod.setActiveContext(context);
-        defer gc_mod.restoreActiveContext(gc_saved);
-        const sa_saved = strcell.setActiveArena(context.arena());
-        defer _ = strcell.setActiveArena(sa_saved);
-        var array_machine = context.interpreter();
-        context.pushActiveInterpreter(&array_machine) catch |err| {
-            privateSetPendingAbrupt(context, &array_machine, err);
-            return;
-        };
-        defer context.popActiveInterpreter(&array_machine);
-        const array = array_machine.newArrayWithLength(values_len) catch |err| {
-            privateSetPendingAbrupt(context, &array_machine, err);
-            return;
-        };
-        for (converted, 0..) |item, index|
-            array_machine.putArrayDirectIndex(array.asObj(), @intCast(index), item) catch |err| {
-                privateSetPendingAbrupt(context, &array_machine, err);
-                return;
-            };
-        stored = array;
-    }
-
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -8531,10 +8507,53 @@ export fn JSC__JSValue__putRecord(
         return;
     };
     defer context.popActiveInterpreter(&machine);
+    const target_root = machine.pushTempRoot(target) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return;
+    };
+    defer machine.restoreTempRoots(target_root);
+
+    // The pinned boundary converts every native string before allocating the
+    // many-value array.  Besides matching JSC's abrupt-completion point, this
+    // keeps a failed call from publishing a partially initialized aggregate.
+    // Every converted StringCell is rooted in `machine.gc_temp_roots` so moving
+    // GC triggered during subsequent allocations cannot collect or invalidate it.
+    var stored = Value.undef();
+    const stored_root = machine.pushTempRoot(Value.undef()) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return;
+    };
+    if (values_len == 1) {
+        stored = privateRecordString(context, &values_ptr[0]) orelse return;
+        machine.setTempRoot(stored_root, stored);
+    } else {
+        const items_root = machine.gc_temp_roots.items.len;
+        for (values_ptr[0..values_len]) |*string| {
+            const converted_val = privateRecordString(context, string) orelse return;
+            _ = machine.pushTempRoot(converted_val) catch |err| {
+                privateSetPendingAbrupt(context, &machine, err);
+                return;
+            };
+        }
+        const array = machine.newArrayWithLength(values_len) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return;
+        };
+        machine.setTempRoot(stored_root, array);
+        for (0..values_len) |index| {
+            const item = machine.gc_temp_roots.items[items_root + index];
+            machine.putArrayDirectIndex(machine.tempRoot(stored_root, array).asObj(), @intCast(index), item) catch |err| {
+                privateSetPendingAbrupt(context, &machine, err);
+                return;
+            };
+        }
+        stored = machine.tempRoot(stored_root, array);
+    }
+
     // defineOwnProperty(..., { writable, enumerable, configurable: true }) plus
     // putDirect: replace a configurable own accessor and never run a prototype
     // setter.  Default PropAttr is the exact all-true descriptor.
-    switch (target.asObj().deleteAccessorOwnPreserveOrder(machine.arena, property) catch |err| {
+    switch (machine.tempRoot(target_root, target).asObj().deleteAccessorOwnPreserveOrder(machine.arena, property) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     }) {
@@ -8545,11 +8564,15 @@ export fn JSC__JSValue__putRecord(
         },
         else => {},
     }
-    machine.setProp(target.asObj(), property, stored) catch |err| {
+    machine.setProp(
+        machine.tempRoot(target_root, target).asObj(),
+        property,
+        machine.tempRoot(stored_root, stored),
+    ) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
-    target.asObj().setAttr(machine.arena, property, .{}) catch |err|
+    machine.tempRoot(target_root, target).asObj().setAttr(machine.arena, property, .{}) catch |err|
         privateSetPendingAbrupt(context, &machine, err);
 }
 
@@ -8600,15 +8623,25 @@ export fn JSC__JSValue__fromEntries(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
+    const roots = machine.pushTempRootSlice(&.{ result, Value.undef() }) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(roots);
     for (0..count) |index| {
         const property = privateZigStringPropertyKey(context, &keys_ptr[index]) orelse return .empty;
         const stored = privateRecordString(context, &values_ptr[index]) orelse return .empty;
-        machine.setProp(result.asObj(), property, stored) catch |err| {
+        machine.setTempRoot(roots + 1, stored);
+        machine.setProp(
+            machine.tempRoot(roots, result).asObj(),
+            property,
+            machine.tempRoot(roots + 1, stored),
+        ) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
     }
-    return privateEncodeResult(context, &machine, result);
+    return privateEncodeResult(context, &machine, machine.tempRoot(roots, result));
 }
 
 export fn JSC__JSValue__put(
@@ -8712,13 +8745,23 @@ export fn JSC__JSValue__upsertBunStringArray(
         return .empty;
     }
 
-    const existing = machine.getPropertyIfExists(target, property) catch |err| {
+    const roots = machine.pushTempRootSlice(&.{ target, stored, Value.undef(), Value.undef() }) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(roots);
+
+    const existing = machine.getPropertyIfExists(machine.tempRoot(roots, target), property) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
     if (existing) |old| {
+        machine.setTempRoot(roots + 2, old);
         if (old.isObject() and old.asObj().is_array) {
-            machine.pushArrayDirect(old.asObj(), stored) catch |err| {
+            machine.pushArrayDirect(
+                machine.tempRoot(roots + 2, old).asObj(),
+                machine.tempRoot(roots + 1, stored),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
@@ -8727,21 +8770,40 @@ export fn JSC__JSValue__upsertBunStringArray(
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
-            machine.putArrayDirectIndex(array.asObj(), 0, old) catch |err| {
+            machine.setTempRoot(roots + 3, array);
+            machine.putArrayDirectIndex(
+                machine.tempRoot(roots + 3, array).asObj(),
+                0,
+                machine.tempRoot(roots + 2, old),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
-            machine.putArrayDirectIndex(array.asObj(), 1, stored) catch |err| {
+            machine.putArrayDirectIndex(
+                machine.tempRoot(roots + 3, array).asObj(),
+                1,
+                machine.tempRoot(roots + 1, stored),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
-            privatePutDirectData(&machine, target.asObj(), property, array) catch |err| {
+            privatePutDirectData(
+                &machine,
+                machine.tempRoot(roots, target).asObj(),
+                property,
+                machine.tempRoot(roots + 3, array),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return .empty;
             };
         }
     } else {
-        privatePutDirectData(&machine, target.asObj(), property, stored) catch |err| {
+        privatePutDirectData(
+            &machine,
+            machine.tempRoot(roots, target).asObj(),
+            property,
+            machine.tempRoot(roots + 1, stored),
+        ) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
@@ -12400,6 +12462,8 @@ export fn JSC__putDirectOffset(
     const boxed = privateBoxedFrom(encoded_object) orelse return;
     if (boxed.private_kind != .value or boxed.owner.c_api_group != pointer or !boxed.value.isObject()) return;
     const replacement = privateValueFromGroup(group, encoded_value) orelse return;
+    const gc_saved = gc_mod.setActiveContext(boxed.owner);
+    defer gc_mod.restoreActiveContext(gc_saved);
     _ = boxed.value.asObj().putDirectOffset(offset, replacement);
 }
 
@@ -12413,9 +12477,27 @@ export fn JSC__putDirectOffset(
 /// before the object is handed back.
 export fn JSC__JSObject__create(global: JSContextRef, initial_capacity: usize, ctx: ?*anyopaque, initializer: ?*const fn (?*anyopaque, ?*anyopaque, JSContextRef) callconv(.c) void) callconv(.c) EncodedValue {
     _ = initial_capacity;
-    const object = JSObjectMake(global, null, null) orelse return .empty;
-    if (initializer) |init| init(ctx, @ptrCast(object), global);
-    return privateEncodedFromRef(object);
+    const context = ctxForEvaluation(global) orelse return .empty;
+    const gc_saved = gc_mod.setActiveContext(context);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(context.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch return .empty;
+    defer context.popActiveInterpreter(&machine);
+    const created = machine.newObject() catch return .empty;
+    const created_root = machine.pushTempRoot(created) catch return .empty;
+    defer machine.restoreTempRoots(created_root);
+    const encoded = privateEncodedFromValue(context, machine.tempRoot(created_root, created));
+    if (encoded == .empty) return .empty;
+    const boxed = privateBoxedFrom(encoded) orelse return .empty;
+    const raw_ref: JSValueRef = @ptrCast(boxed);
+    const protected = valueProtectInContext(context, boxed, raw_ref);
+    defer if (protected) {
+        _ = valueUnprotectInContext(context, boxed, raw_ref);
+    };
+    if (initializer) |init| init(ctx, @ptrCast(boxed), global);
+    return encoded;
 }
 
 /// `URLSearchParams::create(str, nullptr)` wrapped via `toJSNewlyCreated`
@@ -15641,6 +15723,7 @@ fn privateExecutionWatchdogStartCanceled() void {}
 export fn JSC__VM__setExecutionTimeLimit(vm_ref: ?*anyopaque, timeout: f64) callconv(.c) void {
     const group = privateGroupFromVM(vm_ref) orelse return;
     const now = privateMonotonicNowNs();
+    const max_safe_u64_f64: f64 = 18446744073709549568.0; // largest exact f64 < 2^64 (2^64 - 2048)
     const deadline: u64 = if (std.math.isNan(timeout))
         std.math.maxInt(u64)
     else if (std.math.isPositiveInf(timeout))
@@ -15648,11 +15731,12 @@ export fn JSC__VM__setExecutionTimeLimit(vm_ref: ?*anyopaque, timeout: f64) call
     else if (timeout <= 0)
         now
     else blk: {
-        const ns = timeout * @as(f64, @floatFromInt(std.time.ns_per_s));
-        const headroom: f64 = @floatFromInt(std.math.maxInt(u64) - now);
-        if (ns >= headroom) break :blk std.math.maxInt(u64);
-        break :blk now + @as(u64, @intFromFloat(@ceil(ns)));
+        const ns = @ceil(timeout * @as(f64, @floatFromInt(std.time.ns_per_s)));
+        if (!std.math.isFinite(ns) or ns >= max_safe_u64_f64) break :blk std.math.maxInt(u64);
+        const delta: u64 = @intFromFloat(ns);
+        break :blk std.math.add(u64, now, delta) catch std.math.maxInt(u64);
     };
+    group.watchdog_fired_ns.store(0, .release);
     group.execution_deadline_ns.store(deadline, .release);
     if (deadline != 0 and group.watchdog_thread == null) {
         group.watchdog_thread = runtime_threads.spawnCancelable(
@@ -15711,13 +15795,8 @@ export fn JSC__VM__notifyNeedShellTimeoutCheck(vm_ref: ?*anyopaque) callconv(.c)
 /// debugger the notify is inert, matching a JSC trap with no debugger.
 export fn JSC__VM__notifyNeedDebuggerBreak(vm_ref: ?*anyopaque) callconv(.c) void {
     const group = privateGroupFromVM(vm_ref) orelse return;
-    privateNotifyDebuggerBreak(group.primary);
-    for (group.contexts.items) |context| privateNotifyDebuggerBreak(context);
-}
-
-fn privateNotifyDebuggerBreak(context: *Context) void {
-    const state = inspectorState(context) orelse return;
-    if (inspectorHasDebugger(state)) state.pause_requested.store(true, .release);
+    if (group.debugger_hook_count.load(.acquire) != 0)
+        _ = group.debugger_break_epoch.fetchAdd(1, .acq_rel);
 }
 
 fn privateSaturatingAddAtomic(value_: *std.atomic.Value(usize), amount: usize) void {
@@ -15828,7 +15907,9 @@ fn privateQueueProcessNextTick(
         return;
     }
     const process_value = machine.env.get("process") orelse return;
-    if ((process_value.asObj().getOwn("_exiting") orelse Value.boolVal(false)).toBoolean()) return;
+    if (process_value.isObject()) {
+        if ((process_value.asObj().getOwn("_exiting") orelse Value.boolVal(false)).toBoolean()) return;
+    }
 
     var args: [2]Value = undefined;
     for (encoded_args, 0..) |encoded, i| {
@@ -15935,9 +16016,17 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
     defer context.popActiveInterpreter(&machine);
 
     while (promise.takeUnhandledRejection(&machine)) |notification| {
-        const reason = notification.reason;
+        const roots = machine.pushTempRootSlice(&.{ notification.reason, notification.promise, Value.undef() }) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return;
+        };
+        defer machine.restoreTempRoots(roots);
         if (privateProcessEventCount(&machine, "unhandledRejection") != 0) {
-            _ = interp.emitProcessEvent(&machine, "unhandledRejection", &.{ reason, notification.promise }) catch |err| {
+            const event_args = [_]Value{
+                machine.tempRoot(roots, notification.reason),
+                machine.tempRoot(roots + 1, notification.promise),
+            };
+            _ = interp.emitProcessEvent(&machine, "unhandledRejection", &event_args) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 machine.exception = Value.undef();
                 continue;
@@ -15946,7 +16035,13 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
         }
         const handler = context.global_object.getOwn("onunhandledrejection") orelse Value.undef();
         if (handler.isCallable()) {
-            _ = machine.callValueWithThis(handler, &.{reason}, Value.obj(context.global_object)) catch |err| {
+            machine.setTempRoot(roots + 2, handler);
+            const call_args = [_]Value{machine.tempRoot(roots, notification.reason)};
+            _ = machine.callValueWithThis(
+                machine.tempRoot(roots + 2, handler),
+                &call_args,
+                Value.obj(context.global_object),
+            ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 machine.exception = Value.undef();
                 continue;
@@ -15954,12 +16049,18 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
         } else if (group.pending_exception == null) {
             // With no installed event hook, preserve the first rejection as the
             // host-visible uncaught completion instead of silently dropping it.
-            privateSetPendingValue(context, reason);
+            privateSetPendingValue(context, machine.tempRoot(roots, notification.reason));
         }
     }
     while (promise.takeHandledRejection(&machine)) |handled| {
+        const handled_root = machine.pushTempRoot(handled) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return;
+        };
+        defer machine.restoreTempRoots(handled_root);
         if (privateProcessEventCount(&machine, "rejectionHandled") == 0) continue;
-        _ = interp.emitProcessEvent(&machine, "rejectionHandled", &.{handled}) catch |err| {
+        const handled_args = [_]Value{machine.tempRoot(handled_root, handled)};
+        _ = interp.emitProcessEvent(&machine, "rejectionHandled", &handled_args) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             machine.exception = Value.undef();
             continue;
@@ -16293,20 +16394,21 @@ export fn Bun__StrongRef__delete(ref: ?*PrivateStrongRef) callconv(.c) void {
     if (privateStrongRefRemove(strong)) group.releaseHostReference();
 }
 
-fn privateWeakRefRemove(ref: *PrivateWeakRef) void {
+fn privateWeakRefRemove(ref: *PrivateWeakRef) bool {
     const primary = ref.group.primary;
     primary.realmLock();
     defer primary.realmUnlock();
-    if (!ref.alive) return;
+    if (!ref.alive) return false;
     ref.alive = false;
     ref.root.notify_on_collect.store(false, .release);
     _ = ref.root.target.swap(null, .acq_rel);
     for (primary.private_weak_roots.items, 0..) |root, index| {
         if (root == &ref.root) {
             _ = primary.private_weak_roots.swapRemove(index);
-            return;
+            break;
         }
     }
+    return true;
 }
 
 export fn Bun__WeakRef__new(
@@ -16357,13 +16459,22 @@ export fn Bun__WeakRef__new(
 
 export fn Bun__WeakRef__get(ref: ?*PrivateWeakRef) callconv(.c) EncodedValue {
     const weak = ref orelse return .empty;
-    if (!weak.alive) return .empty;
-    const target = weak.root.target.load(.acquire) orelse return .empty;
-    return privateEncodedFromValue(weak.group.primary, Value.obj(@ptrCast(@alignCast(target))));
+    const primary = weak.group.primary;
+    const target: ?*anyopaque = blk: {
+        primary.realmLock();
+        defer primary.realmUnlock();
+        if (!weak.alive) return .empty;
+        break :blk weak.root.target.load(.acquire);
+    };
+    const raw = target orelse return .empty;
+    return privateEncodedFromValue(primary, Value.obj(@ptrCast(@alignCast(raw))));
 }
 
 export fn Bun__WeakRef__clear(ref: ?*PrivateWeakRef) callconv(.c) void {
     const weak = ref orelse return;
+    const primary = weak.group.primary;
+    primary.realmLock();
+    defer primary.realmUnlock();
     if (!weak.alive) return;
     weak.root.notify_on_collect.store(false, .release);
     _ = weak.root.target.swap(null, .acq_rel);
@@ -16373,8 +16484,7 @@ export fn Bun__WeakRef__delete(ref: ?*PrivateWeakRef) callconv(.c) void {
     const weak = ref orelse return;
     const group = weak.group;
     group.primary.assertOwnerThread();
-    privateWeakRefRemove(weak);
-    group.releaseHostReference();
+    if (privateWeakRefRemove(weak)) group.releaseHostReference();
 }
 
 fn privateRemoveStrongRootLocked(context: *Context, target: *Context.PrivateStrongRoot) void {
@@ -17259,7 +17369,11 @@ fn privateAbortFromObject(context: *Context, object: *Object, initial_refs: u32)
     const native = context.ensureAbortSignalNativeState(object) catch return null;
     if (native.owner) |raw| {
         const signal: *PrivateAbortSignal = @ptrCast(@alignCast(raw));
-        return if (signal.alive) signal else null;
+        if (!signal.alive) return null;
+        // Refresh the root slot from the live object pointer in case the signal
+        // was unrooted across a moving GC compaction.
+        signal.root.value = Value.obj(object);
+        return signal;
     }
     const opaque_group = context.c_api_group orelse return null;
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
@@ -17268,7 +17382,6 @@ fn privateAbortFromObject(context: *Context, object: *Object, initial_refs: u32)
         .native = native,
         .context = context,
         .group = group,
-        .object = object,
         .root = .{ .value = Value.obj(object) },
         .external_refs = initial_refs,
     };
@@ -17358,7 +17471,7 @@ export fn WebCore__AbortSignal__toJS(signal_: ?*PrivateAbortSignal, global: JSCo
     const signal = privateAbortValid(signal_) orelse return .empty;
     const context = ctxForHandleInspection(global) orelse return .empty;
     if (context.c_api_group != @as(?*anyopaque, @ptrCast(signal.group))) return .empty;
-    return privateEncodedFromValue(context, Value.obj(signal.object));
+    return privateEncodedFromValue(context, signal.root.value);
 }
 
 export fn WebCore__AbortSignal__ref(signal_: ?*PrivateAbortSignal) callconv(.c) ?*PrivateAbortSignal {
@@ -17392,13 +17505,14 @@ export fn WebCore__AbortSignal__decrementPendingActivity(signal_: ?*PrivateAbort
 
 export fn WebCore__AbortSignal__aborted(signal_: ?*PrivateAbortSignal) callconv(.c) bool {
     const signal = privateAbortValid(signal_) orelse return false;
-    return interp.abortSignalAborted(signal.object);
+    return interp.abortSignalAborted(signal.liveObject());
 }
 
 export fn WebCore__AbortSignal__abortReason(signal_: ?*PrivateAbortSignal) callconv(.c) EncodedValue {
     const signal = privateAbortValid(signal_) orelse return .null;
-    if (!interp.abortSignalAborted(signal.object)) return .null;
-    return privateEncodedFromValue(signal.context, interp.abortSignalReason(signal.object));
+    const obj = signal.liveObject();
+    if (!interp.abortSignalAborted(obj)) return .null;
+    return privateEncodedFromValue(signal.context, interp.abortSignalReason(obj));
 }
 
 /// Borrow Bun's four-field timeout record while it is active. The pointer is
@@ -17423,12 +17537,13 @@ export fn WebCore__AbortSignal__reasonIfAborted(
     const signal = privateAbortValid(signal_) orelse return .empty;
     const context = ctxForHandleInspection(global) orelse return .empty;
     if (context.c_api_group != @as(?*anyopaque, @ptrCast(signal.group))) return .empty;
-    if (!interp.abortSignalAborted(signal.object)) return .empty;
+    const obj = signal.liveObject();
+    if (!interp.abortSignalAborted(obj)) return .empty;
     if (signal.common_reason != .none) {
         output.* = @backingInt(signal.common_reason);
         return .undefined;
     }
-    return privateEncodedFromValue(context, interp.abortSignalReason(signal.object));
+    return privateEncodedFromValue(context, interp.abortSignalReason(obj));
 }
 
 export fn WebCore__AbortSignal__signal(
@@ -17439,7 +17554,7 @@ export fn WebCore__AbortSignal__signal(
     const signal = privateAbortValid(signal_) orelse return;
     const context = ctxForEvaluation(global) orelse return;
     if (context.c_api_group != @as(?*anyopaque, @ptrCast(signal.group))) return;
-    if (interp.abortSignalAborted(signal.object)) return;
+    if (interp.abortSignalAborted(signal.liveObject())) return;
     const contract = switch (reason) {
         .timeout => .{ "TimeoutError", "The operation timed out." },
         .user_abort => .{ "AbortError", "The operation was aborted." },
@@ -17463,7 +17578,7 @@ export fn WebCore__AbortSignal__signal(
         return;
     };
     signal.common_reason = reason;
-    interp.signalAbort(&machine, signal.object, value_reason) catch |err| {
+    interp.signalAbort(&machine, signal.liveObject(), value_reason) catch |err| {
         signal.common_reason = .none;
         privateSetPendingAbrupt(context, &machine, err);
     };
@@ -17476,7 +17591,7 @@ export fn WebCore__AbortSignal__addListener(
 ) callconv(.c) ?*PrivateAbortSignal {
     const signal = privateAbortValid(signal_) orelse return null;
     const function = callback orelse return signal;
-    if (interp.abortSignalAborted(signal.object)) {
+    if (interp.abortSignalAborted(signal.liveObject())) {
         function(listener_context, WebCore__AbortSignal__abortReason(signal));
         return signal;
     }
@@ -18427,8 +18542,17 @@ fn snapshotPrivateInspectorSessions() ?[]*CInspectorSession {
 fn sendInspectorJson(session: *CInspectorSession, payload: anytype) bool {
     const message = std.json.Stringify.valueAlloc(gpa, payload, .{}) catch return false;
     defer gpa.free(message);
-    session.state.callback_depth += 1;
-    defer session.state.callback_depth -= 1;
+    {
+        lockPrivateInspectorSessions();
+        session.state.callback_depth += 1;
+        private_inspector_sessions_lock.unlock();
+    }
+    defer {
+        lockPrivateInspectorSessions();
+        std.debug.assert(session.state.callback_depth > 0);
+        session.state.callback_depth -= 1;
+        private_inspector_sessions_lock.unlock();
+    }
     session.callback(message.ptr, message.len, session.user_data);
     return true;
 }
@@ -19296,10 +19420,25 @@ fn chooseInspectorPauseOwner(state: *CInspectorState) ?*CInspectorSession {
 fn refreshInspectorDebuggerHook(state: *CInspectorState) void {
     const context = state.context;
     if (inspectorHasDebugger(state)) {
+        if (!state.debugger_hook_active) {
+            state.debugger_hook_active = true;
+            if (context.c_api_group) |raw_group| {
+                const group: *CContextGroup = @ptrCast(@alignCast(raw_group));
+                state.last_debugger_break_epoch = group.debugger_break_epoch.load(.acquire);
+                _ = group.debugger_hook_count.fetchAdd(1, .acq_rel);
+            }
+        }
         context.debug_statement_ctx = state;
         context.debug_statement_hook = inspectorStatementBoundary;
         context.debug_exception_hook = inspectorExceptionBoundary;
     } else {
+        if (state.debugger_hook_active) {
+            state.debugger_hook_active = false;
+            if (context.c_api_group) |raw_group| {
+                const group: *CContextGroup = @ptrCast(@alignCast(raw_group));
+                _ = group.debugger_hook_count.fetchSub(1, .acq_rel);
+            }
+        }
         if (state.paused_machine) |machine| {
             machine.debug_statement_ctx = null;
             machine.debug_statement_hook = null;
@@ -19683,9 +19822,15 @@ fn beginInspectorScript(
     return script;
 }
 
+fn beginInspectorOperation(state: *CInspectorState) void {
+    lockPrivateInspectorSessions();
+    state.operation_depth += 1;
+    private_inspector_sessions_lock.unlock();
+}
+
 fn inspectorScriptRegistered(ctx: *anyopaque, script: Context.DebugScript) bool {
     const state: *CInspectorState = @ptrCast(@alignCast(ctx));
-    state.operation_depth += 1;
+    beginInspectorOperation(state);
     defer finishInspectorOperation(state);
     return beginInspectorScript(state, script) != null;
 }
@@ -19696,7 +19841,7 @@ fn inspectorStatementBoundary(
     location: interp.DebugStatementLocation,
 ) interp.EvalError!void {
     const state: *CInspectorState = @ptrCast(@alignCast(hook_context));
-    state.operation_depth += 1;
+    beginInspectorOperation(state);
     defer finishInspectorOperation(state);
     resolveInspectorBreakpointsForScript(state, location.script_id);
     var hits: std.ArrayListUnmanaged(u64) = .empty;
@@ -19708,7 +19853,16 @@ fn inspectorStatementBoundary(
         .over => machine.depth <= state.step_depth,
         .out => machine.depth < state.step_depth,
     };
-    if (!location.debugger_statement and !state.pause_requested.load(.monotonic) and hits.items.len == 0 and !step_hit) return;
+    var group_break = false;
+    if (state.context.c_api_group) |raw_group| {
+        const group: *CContextGroup = @ptrCast(@alignCast(raw_group));
+        const epoch = group.debugger_break_epoch.load(.acquire);
+        if (epoch != state.last_debugger_break_epoch) {
+            state.last_debugger_break_epoch = epoch;
+            group_break = true;
+        }
+    }
+    if (!location.debugger_statement and !group_break and !state.pause_requested.load(.acquire) and hits.items.len == 0 and !step_hit) return;
     const reason: []const u8 = if (location.debugger_statement)
         "debuggerStatement"
     else if (hits.items.len > 0)
@@ -19808,7 +19962,7 @@ fn inspectorExceptionBoundary(
     uncaught: bool,
 ) interp.EvalError!void {
     const state: *CInspectorState = @ptrCast(@alignCast(hook_context));
-    state.operation_depth += 1;
+    beginInspectorOperation(state);
     defer finishInspectorOperation(state);
     const should_pause = switch (state.exception_mode) {
         .none => false,
@@ -19963,7 +20117,7 @@ export fn JSGlobalContextSetInspectable(ctx: JSContextRef, inspectable: bool) ca
     c.c_api_inspectable = inspectable;
     if (!inspectable) {
         if (inspectorState(c)) |state| {
-            state.operation_depth += 1;
+            beginInspectorOperation(state);
             defer finishInspectorOperation(state);
             for (state.sessions.items) |session| {
                 if (!session.attached) continue;
@@ -20086,17 +20240,23 @@ fn drainDeferredInspectorReleases(state: *CInspectorState) void {
     while (index > 0) {
         index -= 1;
         const session = state.sessions.items[index];
-        if (!session.release_requested) continue;
-        if (session.broadcast_refs != 0) continue;
+        lockPrivateInspectorSessions();
+        const ready = session.release_requested and session.broadcast_refs == 0 and
+            state.operation_depth == 0 and state.callback_depth == 0;
+        private_inspector_sessions_lock.unlock();
+        if (!ready) continue;
         if (releaseInspectorSessionNow(session)) return;
         index = @min(index, state.sessions.items.len);
     }
 }
 
 fn finishInspectorOperation(state: *CInspectorState) void {
+    lockPrivateInspectorSessions();
     std.debug.assert(state.operation_depth > 0);
     state.operation_depth -= 1;
-    if (state.operation_depth == 0 and state.callback_depth == 0) drainDeferredInspectorReleases(state);
+    const should_drain = state.operation_depth == 0 and state.callback_depth == 0;
+    private_inspector_sessions_lock.unlock();
+    if (should_drain) drainDeferredInspectorReleases(state);
 }
 
 export fn ZJSInspectorSessionRelease(session_ref: ZJSInspectorSessionRef) callconv(.c) void {
@@ -20128,9 +20288,9 @@ export fn ZJSInspectorSessionRelease(session_ref: ZJSInspectorSessionRef) callco
     session.lifecycle_preventing_exit = false;
     session.test_reporter_enabled = false;
     session.http_server_enabled = false;
-    const broadcast_refs = session.broadcast_refs;
+    const defer_release = state.operation_depth > 0 or state.callback_depth > 0 or session.broadcast_refs != 0;
     private_inspector_sessions_lock.unlock();
-    if (state.operation_depth > 0 or state.callback_depth > 0 or broadcast_refs != 0) {
+    if (defer_release) {
         session.debugger_enabled = false;
         if (state.next_pause_owner == session) state.next_pause_owner = null;
         if (state.pause_owner == session) {
@@ -20162,7 +20322,7 @@ export fn ZJSInspectorSessionDispatch(
     const state = session.state;
     const ctx: JSContextRef = @ptrCast(state.context);
     if (message == null or message_length == 0) return false;
-    state.operation_depth += 1;
+    beginInspectorOperation(state);
     defer finishInspectorOperation(state);
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, message[0..message_length], .{}) catch {
         return sendInspectorError(session, 0, -32700, "invalid JSON");
