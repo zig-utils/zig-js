@@ -2453,7 +2453,7 @@ pub fn compileWithAllocator(
     native_observability: bool,
     scratch_allocator: std.mem.Allocator,
 ) !jit.CompiledCode {
-    if (!jit.optimizer_supported) return error.UnsupportedTarget;
+    if (!jit.executable_memory_supported) return error.UnsupportedTarget;
     const host_abi = TargetAbi.host() orelse return error.UnsupportedTarget;
     if (host_abi.isa() != .x86_64) return error.UnsupportedTarget;
 

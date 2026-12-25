@@ -128,6 +128,21 @@ fn publish(
     return null;
 }
 
+const LinuxFrameHooks = struct {
+    register: *const fn (*const anyopaque) callconv(.c) void,
+    deregister: *const fn (*const anyopaque) callconv(.c) void,
+};
+
+fn resolveLinuxFrameHooks() ?LinuxFrameHooks {
+    if (comptime builtin.os.tag != .linux or !builtin.link_libc) return null;
+    const raw_reg = std.c.dlsym(null, "__register_frame") orelse return null;
+    const raw_dereg = std.c.dlsym(null, "__deregister_frame") orelse return null;
+    return .{
+        .register = @ptrCast(@alignCast(raw_reg)),
+        .deregister = @ptrCast(@alignCast(raw_dereg)),
+    };
+}
+
 fn publishElf64(
     allocator: std.mem.Allocator,
     artifact: observability.Artifact,
@@ -139,10 +154,13 @@ fn publishElf64(
     errdefer allocator.destroy(registration);
     const symfile = try createElf64ObjectForArch(allocator, builtin.cpu.arch, artifact);
     errdefer allocator.free(symfile);
+    const hooks = resolveLinuxFrameHooks();
+    const unwind = if (hooks != null) try createEhFrameForArch(allocator, builtin.cpu.arch, artifact) else null;
+    errdefer if (unwind) |info| allocator.free(info.bytes);
     registration.* = .{
         .allocator = allocator,
         .symfile = symfile,
-        .unwind = null,
+        .unwind = unwind,
         .entry = .{
             .next_entry = null,
             .prev_entry = null,
@@ -153,6 +171,9 @@ fn publishElf64(
 
     lockProtocol();
     defer protocol_lock.unlock();
+    if (unwind) |info| {
+        if (hooks) |h| h.register(info.fde());
+    }
     const entry = &registration.entry;
     entry.next_entry = __jit_debug_descriptor.first_entry;
     if (entry.next_entry) |next| next.prev_entry = entry;
@@ -161,6 +182,7 @@ fn publishElf64(
     __jit_debug_descriptor.action_flag = .register;
     _ = accounting.live_registrations.fetchAdd(1, .release);
     _ = accounting.live_symfile_bytes.fetchAdd(symfile.len, .release);
+    if (unwind) |info| _ = accounting.live_unwind_bytes.fetchAdd(info.bytes.len, .release);
     _ = accounting.registrations.fetchAdd(1, .release);
     @call(.never_inline, __jit_debug_register_code, .{});
     __jit_debug_descriptor.action_flag = .no_action;
@@ -181,8 +203,6 @@ fn publishMachO(
     errdefer allocator.free(symfile);
     const unwind = try createEhFrame(allocator, artifact);
     errdefer if (unwind) |info| allocator.free(info.bytes);
-    if (unwind) |info| __register_frame(info.fde());
-    errdefer if (unwind) |info| __deregister_frame(info.fde());
     registration.* = .{
         .allocator = allocator,
         .symfile = symfile,
@@ -197,6 +217,7 @@ fn publishMachO(
 
     lockProtocol();
     defer protocol_lock.unlock();
+    if (unwind) |info| __register_frame(info.fde());
     const entry = &registration.entry;
     entry.next_entry = __jit_debug_descriptor.first_entry;
     if (entry.next_entry) |next| next.prev_entry = entry;
@@ -221,6 +242,7 @@ fn unpublish(_: ?*anyopaque, opaque_registration: *anyopaque) void {
 
 fn unpublishElf64(opaque_registration: *anyopaque) void {
     const registration: *Registration = @ptrCast(@alignCast(opaque_registration));
+    const hooks = resolveLinuxFrameHooks();
     lockProtocol();
     const entry = &registration.entry;
     if (entry.prev_entry) |previous| {
@@ -235,12 +257,17 @@ fn unpublishElf64(opaque_registration: *anyopaque) void {
     @call(.never_inline, __jit_debug_register_code, .{});
     __jit_debug_descriptor.action_flag = .no_action;
     __jit_debug_descriptor.relevant_entry = null;
+    if (registration.unwind) |unwind| {
+        if (hooks) |h| h.deregister(unwind.fde());
+        _ = accounting.live_unwind_bytes.fetchSub(unwind.bytes.len, .release);
+    }
     _ = accounting.live_registrations.fetchSub(1, .release);
     _ = accounting.live_symfile_bytes.fetchSub(registration.symfile.len, .release);
     _ = accounting.unregistrations.fetchAdd(1, .release);
     protocol_lock.unlock();
 
     const allocator = registration.allocator;
+    if (registration.unwind) |unwind| allocator.free(unwind.bytes);
     allocator.free(registration.symfile);
     allocator.destroy(registration);
 }
@@ -261,17 +288,17 @@ fn unpublishMachO(opaque_registration: *anyopaque) void {
     @call(.never_inline, __jit_debug_register_code, .{});
     __jit_debug_descriptor.action_flag = .no_action;
     __jit_debug_descriptor.relevant_entry = null;
+    if (registration.unwind) |unwind| {
+        __deregister_frame(unwind.fde());
+        _ = accounting.live_unwind_bytes.fetchSub(unwind.bytes.len, .release);
+    }
     _ = accounting.live_registrations.fetchSub(1, .release);
     _ = accounting.live_symfile_bytes.fetchSub(registration.symfile.len, .release);
-    if (registration.unwind) |unwind| _ = accounting.live_unwind_bytes.fetchSub(unwind.bytes.len, .release);
     _ = accounting.unregistrations.fetchAdd(1, .release);
     protocol_lock.unlock();
 
     const allocator = registration.allocator;
-    if (registration.unwind) |unwind| {
-        __deregister_frame(unwind.fde());
-        allocator.free(unwind.bytes);
-    }
+    if (registration.unwind) |unwind| allocator.free(unwind.bytes);
     allocator.free(registration.symfile);
     allocator.destroy(registration);
 }
@@ -560,6 +587,8 @@ fn createMachOObject(
     allocator: std.mem.Allocator,
     artifact: observability.Artifact,
 ) observability.PublishError![]u8 {
+    if (std.mem.indexOfScalar(u8, artifact.symbol_name, 0) != null)
+        return error.NativeCodePublicationFailed;
     const macho = std.macho;
     var dwarf = try createDwarfSections(allocator, artifact);
     defer if (dwarf) |*sections| sections.deinit();
@@ -720,6 +749,8 @@ fn createElf64ObjectForArch(
     arch: std.Target.Cpu.Arch,
     artifact: observability.Artifact,
 ) observability.PublishError![]u8 {
+    if (std.mem.indexOfScalar(u8, artifact.symbol_name, 0) != null)
+        return error.NativeCodePublicationFailed;
     const elf = std.elf;
     const machine: elf.EM = switch (arch) {
         .aarch64 => .AARCH64,

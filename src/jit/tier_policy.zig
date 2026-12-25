@@ -108,6 +108,9 @@ pub const FunctionProfile = struct {
     bytecode_size: u32,
     current_tier: Tier = .interpreter,
     pinned_max_tier: Tier = .optimizer,
+    /// Permanent upper tier ceiling set only by `.unsupported_feature`;
+    /// preserved across transient failures and `noteEvidenceChange()`.
+    permanent_max_tier: Tier = .optimizer,
     entries: u64 = 0,
     backedges: u64 = 0,
     polymorphic_sites: u16 = 0,
@@ -165,15 +168,14 @@ pub const FunctionProfile = struct {
             return .stay;
         };
 
-        const size_mult = self.sizeMultiplier(cfg);
         if (self.current_tier != .optimizer and self.pinned_max_tier == .optimizer) {
-            const osr_opt_req = @as(u64, cfg.osr_optimizer_backedges) * size_mult * budget_mult;
+            const osr_opt_req = self.effectiveThreshold(cfg.osr_optimizer_backedges, cfg, budget_mult, true);
             if (self.backedges >= osr_opt_req) return .osr_optimizer;
         }
         if ((self.current_tier == .interpreter or self.current_tier == .vm) and
             @intFromEnum(self.pinned_max_tier) >= @intFromEnum(Tier.baseline))
         {
-            const osr_base_req = @as(u64, cfg.osr_baseline_backedges) * size_mult * budget_mult;
+            const osr_base_req = self.effectiveThreshold(cfg.osr_baseline_backedges, cfg, budget_mult, false);
             if (self.backedges >= osr_base_req) return .osr_baseline;
         }
         return .stay;
@@ -226,24 +228,32 @@ pub const FunctionProfile = struct {
         switch (reason) {
             .unsupported_feature => {
                 self.reject_count +|= 1;
-                // Do not retry an unsupported tier repeatedly; cap max tier strictly below it.
+                // Do not retry an unsupported tier repeatedly; permanently cap max tier strictly below it.
                 const cap: Tier = switch (attempted_tier) {
                     .optimizer => .baseline,
                     .baseline => .vm,
                     .vm, .interpreter => .interpreter,
                 };
+                if (@intFromEnum(cap) < @intFromEnum(self.permanent_max_tier)) {
+                    self.permanent_max_tier = cap;
+                }
                 if (@intFromEnum(cap) < @intFromEnum(self.pinned_max_tier)) {
                     self.pinned_max_tier = cap;
                 }
-                return if (@intFromEnum(self.current_tier) > @intFromEnum(cap))
-                    (if (cap == .baseline) .demote_to_baseline else .demote_to_vm)
-                else
-                    .stay;
+                if (@intFromEnum(self.current_tier) > @intFromEnum(cap)) {
+                    self.current_tier = cap;
+                    return if (cap == .baseline) .demote_to_baseline else .demote_to_vm;
+                }
+                return .stay;
             },
             .policy_restricted => {
                 self.reject_count +|= 1;
                 self.cooldown_until_heat = h +| cfg.base_cooldown_heat;
-                return if (self.current_tier.isNative()) .demote_to_vm else .stay;
+                if (self.current_tier.isNative()) {
+                    self.current_tier = .vm;
+                    return .demote_to_vm;
+                }
+                return .stay;
             },
             .code_budget_pressure, .compile_oom => {
                 self.reject_count +|= 1;
@@ -291,12 +301,12 @@ pub const FunctionProfile = struct {
     }
 
     /// Signal that new profiling evidence has arrived (e.g. settled shape feedback
-    /// or type profile stability), reopening optimizer eligibility after a
-    /// deopt/invalidation pin without permanently disabling JIT.
+    /// or type profile stability), reopening eligibility up to `permanent_max_tier`
+    /// without erasing `.unsupported_feature` caps.
     pub fn noteEvidenceChange(self: *FunctionProfile) void {
         self.evidence_epoch +|= 1;
-        if (self.last_reason != .unsupported_feature) {
-            self.pinned_max_tier = .optimizer;
+        self.pinned_max_tier = self.permanent_max_tier;
+        if (self.permanent_max_tier != .interpreter) {
             self.consecutive_failures = 0;
             self.backoff_shift = 0;
             self.cooldown_until_heat = 0;
@@ -313,6 +323,7 @@ pub const SharedFunctionProfile = struct {
     bytecode_size: u32,
     current_tier: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(Tier.interpreter)),
     pinned_max_tier: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(Tier.optimizer)),
+    permanent_max_tier: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(Tier.optimizer)),
     entries: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     backedges: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     polymorphic_sites: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
@@ -344,6 +355,7 @@ pub const SharedFunctionProfile = struct {
             .bytecode_size = self.bytecode_size,
             .current_tier = @enumFromInt(self.current_tier.load(.acquire)),
             .pinned_max_tier = @enumFromInt(self.pinned_max_tier.load(.acquire)),
+            .permanent_max_tier = @enumFromInt(self.permanent_max_tier.load(.acquire)),
             .entries = self.entries.load(.monotonic),
             .backedges = self.backedges.load(.monotonic),
             .polymorphic_sites = self.polymorphic_sites.load(.monotonic),
@@ -407,6 +419,7 @@ pub const SharedFunctionProfile = struct {
         var snap = self.snapshot();
         const decision = snap.recordFailure(attempted_tier, reason, cfg);
         self.pinned_max_tier.store(@intFromEnum(snap.pinned_max_tier), .release);
+        self.permanent_max_tier.store(@intFromEnum(snap.permanent_max_tier), .release);
         self.current_tier.store(@intFromEnum(snap.current_tier), .release);
         self.polymorphic_sites.store(snap.polymorphic_sites, .monotonic);
         self.deopt_count.store(snap.deopt_count, .monotonic);
@@ -418,15 +431,15 @@ pub const SharedFunctionProfile = struct {
         return decision;
     }
 
-    /// Advance evidence epoch and reopen optimizer eligibility unless permanently
-    /// capped by `.unsupported_feature`.
+    /// Advance evidence epoch and reopen eligibility up to `permanent_max_tier`
+    /// without erasing `.unsupported_feature` caps.
     pub fn noteEvidenceChange(self: *SharedFunctionProfile) u32 {
         self.lockTransition();
         defer self.transition_lock.unlock();
         const next_epoch = self.evidence_epoch.fetchAdd(1, .acq_rel) +% 1;
-        const raw_reason = self.last_reason.load(.acquire);
-        if (raw_reason != @intFromEnum(BackoffReason.unsupported_feature)) {
-            self.pinned_max_tier.store(@intFromEnum(Tier.optimizer), .release);
+        const perm = self.permanent_max_tier.load(.acquire);
+        self.pinned_max_tier.store(perm, .release);
+        if (perm != @intFromEnum(Tier.interpreter)) {
             self.consecutive_failures.store(0, .release);
             self.backoff_shift.store(0, .release);
             self.cooldown_until_heat.store(0, .release);

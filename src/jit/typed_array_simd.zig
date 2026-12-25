@@ -1177,11 +1177,13 @@ fn compileX86_64(
                 try asm_.aluImm64(.cmp, .rax, 255);
                 try asm_.cmovcc64(.a, .rax, .rdx);
             } else {
-                // Zero the clamp register BEFORE `sub` because `movImm32(_, 0)`
-                // emits `xor r32, r32` which clears CF needed by `cmovb`.
-                try asm_.movImm32(.r11, 0);
+                // Clamp `a - b` (a, b in 0..255) to 0 without clobbering `.r11`
+                // (`*KernelArgs` base register): `sub` produces a signed value in
+                // [-255, 255], then zero `.rdx` and cmovl when negative.
                 try asm_.aluReg64(.sub, .rax, .rdx);
-                try asm_.cmovcc64(.b, .rax, .r11);
+                try asm_.movImm32(.rdx, 0);
+                try asm_.testReg64(.rax, .rax);
+                try asm_.cmovcc64(.l, .rax, .rdx);
             }
             try asm_.store8(x86_64.Mem.baseDisp(.r8, 0), .rax);
             try asm_.aluImm64(.add, .r9, 1);

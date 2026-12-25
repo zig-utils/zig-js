@@ -2804,6 +2804,28 @@ fn appendPrimitiveLeaves(
             });
             initialized[node.id] = true;
         },
+        .undefined => {
+            types[node.id] = .other;
+            try operations.append(allocator, .{
+                .kind = .constant,
+                .destination = @intCast(node.id),
+                .block = optimizer.Block.none,
+                .immediate = Value.undef().rawBits(),
+                .origin = node.origin,
+            });
+            initialized[node.id] = true;
+        },
+        .null => {
+            types[node.id] = .other;
+            try operations.append(allocator, .{
+                .kind = .constant,
+                .destination = @intCast(node.id),
+                .block = optimizer.Block.none,
+                .immediate = Value.nul().rawBits(),
+                .origin = node.origin,
+            });
+            initialized[node.id] = true;
+        },
         else => {},
     };
 }
@@ -4433,7 +4455,7 @@ fn emitOperation(
                 const is_null = try assembler.branchConditionPlaceholder(.eq);
 
                 try assembler.movImmediate64(1, 0);
-                try assembler.movImmediate64(17, @intFromPtr(&jit.evaluateBranchPredicate));
+                try assembler.load64(17, 19, frameOffset("evaluate_branch_predicate"));
                 try assembler.branchLinkRegister(17);
                 const slow_done = try assembler.branchPlaceholder();
 
@@ -4623,8 +4645,16 @@ fn emitDirectDynamicExternalPropertyValueLoad(
     try direct.addFallback(try assembler.branchZero64Placeholder(10), true);
     try assembler.load64(10, 10, try objectStorageByteOffset("slots"));
     try direct.addFallback(try assembler.branchZero64Placeholder(10), true);
-    try assembler.load64(10, 10, try objectSlotsByteOffset("items"));
     try assembler.load64(11, cache_register, try globalBindingCacheByteOffset("slot_byte_offset"));
+    // Bounds-check `slot_byte_offset < slots.len * @sizeOf(Value)` before indexing `slots.items`.
+    comptime std.debug.assert(@sizeOf(Value) == 8);
+    try assembler.load64(12, 10, try objectSlotsByteOffset("len"));
+    try assembler.addRegister64(12, 12, 12);
+    try assembler.addRegister64(12, 12, 12);
+    try assembler.addRegister64(12, 12, 12);
+    try assembler.compareRegister64(12, 11);
+    try direct.addFallback(try assembler.branchConditionPlaceholder(.ls), false);
+    try assembler.load64(10, 10, try objectSlotsByteOffset("items"));
     try assembler.addRegister64(10, 10, 11);
     try assembler.load64(10, 10, 0);
 }
@@ -4655,7 +4685,7 @@ fn emitDirectPropertyGuards(
     descriptor: jit.NativeOperationDescriptor,
     comptime access: DirectNamedPropertyAccess,
 ) !void {
-    try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try assembler.load64(10, 19, frameOffset("ic_seqlock_enabled"));
     try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
@@ -4711,13 +4741,18 @@ fn emitDirectGlobalBindingRead(
     var direct = DirectRuntimeAccess{};
     // Shared-realm execution never warms this cache and must not consume an
     // isolated observation after the Context changes mode.
-    try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try assembler.load64(10, 19, frameOffset("ic_seqlock_enabled"));
     try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
     try assembler.load64(17, 19, frameOffset("global_binding_caches"));
     try direct.addFallback(try assembler.branchZero64Placeholder(17), true);
-    try assembler.addImmediate64(17, 17, std.math.cast(u12, cache_offset) orelse return error.UnsupportedChunk);
+    if (std.math.cast(u12, cache_offset)) |imm| {
+        try assembler.addImmediate64(17, 17, imm);
+    } else {
+        try assembler.movImmediate64(10, cache_offset);
+        try assembler.addRegister64(17, 17, 10);
+    }
     try assembler.loadAcquire64(11, 17);
     try direct.addFallback(try assembler.branchZero64Placeholder(11), true);
 
@@ -4978,7 +5013,7 @@ fn emitDirectDenseArrayGuards(
     // Shared-realm mutation requires the element lock. The same global gate
     // that selects seqlock IC publication therefore keeps this unlocked native
     // path isolated; shared arrays enter the canonical callback instead.
-    try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try assembler.load64(10, 19, frameOffset("ic_seqlock_enabled"));
     try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
 
@@ -5545,7 +5580,7 @@ fn emitDirectNativeBuiltinCall(
     ) catch return error.UnsupportedChunk;
 
     var direct = DirectRuntimeAccess{};
-    try assembler.movImmediate64(10, @intFromPtr(&bc.ic_seqlock_enabled));
+    try assembler.load64(10, 19, frameOffset("ic_seqlock_enabled"));
     try assembler.loadAcquire8(10, 10);
     try direct.addFallback(try assembler.branchNotZero32Placeholder(10), true);
     try assembler.load64(17, 19, frameOffset("call_links"));

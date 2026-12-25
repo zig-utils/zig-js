@@ -470,22 +470,31 @@ pub const CodeCache = struct {
 
             _ = self.reclaimRetiredLocked(&destroy_head);
 
-            const high_water_bytes = (self.config.max_code_bytes * @as(usize, @min(self.config.high_water_pct, 100))) / 100;
-            const low_water_bytes = (self.config.max_code_bytes * @as(usize, @min(self.config.low_water_pct, 100))) / 100;
+            const high_pct: usize = @min(self.config.high_water_pct, 100);
+            const low_pct: usize = @min(self.config.low_water_pct, 100);
+            const high_water_bytes = (self.config.max_code_bytes / 100) * high_pct +
+                ((self.config.max_code_bytes % 100) * high_pct) / 100;
+            const low_water_bytes = (self.config.max_code_bytes / 100) * low_pct +
+                ((self.config.max_code_bytes % 100) * low_pct) / 100;
 
-            if (self.live_code_bytes + code_bytes > high_water_bytes or self.live.items.len >= self.config.max_entries) {
-                const target_bytes = @min(low_water_bytes, self.config.max_code_bytes - code_bytes);
+            const total_mapped = self.live_code_bytes +| self.retired_code_bytes;
+            if (total_mapped +| code_bytes > high_water_bytes or self.live.items.len >= self.config.max_entries) {
+                const target_total = @min(low_water_bytes, self.config.max_code_bytes - code_bytes);
+                const target_live = target_total -| self.retired_code_bytes;
                 const target_entries = self.config.max_entries - 1;
-                _ = self.evictLocked(target_bytes, target_entries, false, &destroy_head);
+                _ = self.evictLocked(target_live, target_entries, false, &destroy_head);
+                _ = self.reclaimRetiredLocked(&destroy_head);
             }
             // If soft eviction (respecting `min_age_epochs`) could not bring us
             // within the hard ceiling, perform a forced pass over young entries.
-            if (self.live_code_bytes + code_bytes > self.config.max_code_bytes or
+            if ((self.live_code_bytes +| self.retired_code_bytes) +| code_bytes > self.config.max_code_bytes or
                 self.live.items.len >= self.config.max_entries)
             {
-                _ = self.evictLocked(self.config.max_code_bytes - code_bytes, self.config.max_entries - 1, true, &destroy_head);
+                const hard_live_target = (self.config.max_code_bytes - code_bytes) -| self.retired_code_bytes;
+                _ = self.evictLocked(hard_live_target, self.config.max_entries - 1, true, &destroy_head);
+                _ = self.reclaimRetiredLocked(&destroy_head);
             }
-            if (self.live_code_bytes + code_bytes > self.config.max_code_bytes or
+            if ((self.live_code_bytes +| self.retired_code_bytes) +| code_bytes > self.config.max_code_bytes or
                 self.live.items.len >= self.config.max_entries)
             {
                 return error.CodeBudgetExceeded;

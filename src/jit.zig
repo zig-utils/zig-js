@@ -308,7 +308,7 @@ pub const OptimizerTier = struct {
         self.acquirePublicationLock();
         defer self.publication_lock.unlock();
         if (self.state.load(.acquire) != .compiling or self.generation.load(.acquire) != claim.generation) return false;
-        self.artifact.store(@intFromPtr(artifact), .monotonic);
+        self.artifact.store(@intFromPtr(artifact), .release);
         _ = self.installed_compiles.fetchAdd(1, .monotonic);
         self.state.store(.ready, .release);
         return true;
@@ -339,7 +339,7 @@ pub const OptimizerTier = struct {
         const runs = self.native_runs.fetchAdd(1, .monotonic) + 1;
         const exits = if (exited) self.native_exits.fetchAdd(1, .monotonic) + 1 else self.native_exits.load(.monotonic);
         if (!exited or runs < profitability_min_runs) return;
-        if (exits * profitability_exit_divisor < runs) return;
+        if (exits *| profitability_exit_divisor < runs) return;
         self.retireUnprofitable();
     }
 
@@ -350,6 +350,7 @@ pub const OptimizerTier = struct {
         self.unprofitable.store(true, .release);
         if (self.state.load(.acquire) != .ready) return;
         _ = self.generation.fetchAdd(1, .acq_rel);
+        self.artifact.store(0, .release);
         self.state.store(.rejected, .release);
     }
 
@@ -359,7 +360,7 @@ pub const OptimizerTier = struct {
 
     pub fn loadArtifact(self: *const OptimizerTier, comptime T: type) ?*const T {
         if (self.state.load(.acquire) != .ready) return null;
-        const address = self.artifact.load(.monotonic);
+        const address = self.artifact.load(.acquire);
         if (address == 0) return null;
         return @ptrFromInt(address);
     }
@@ -1735,6 +1736,10 @@ pub const Owner = struct {
     /// shape. Publishing a new kind of shape-dependent heap fact (#433's
     /// property IC records) must register it in `watchPublishedShapes` too.
     watched_shape_filter: [4]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Counts threads currently in the release-to-reclaim handoff window so
+    /// `Owner.deinit` cannot destroy `Owner` storage after `epoch.active` drops
+    /// to 0 while a releasing thread is about to call `reclaimRetiredEpochs()`.
+    active_reclaimers: std.atomic.Value(usize) = .init(0),
 
     /// Shape identities are arena-stable pointers whose low bits are alignment
     /// zeros, so fold the whole token before selecting a bit.
@@ -1806,9 +1811,11 @@ pub const Owner = struct {
             const owner = self.owner;
             const epoch = self.epoch;
             self.* = undefined;
-            // Teardown owns reclamation after its idle wait. Entering the
-            // opportunistic reclaimer while invalidation is active can queue
-            // behind teardown's lock, then resume after Owner storage is reset.
+            // Pin `active_reclaimers` BEFORE releasing the epoch count so
+            // `Owner.deinit()` waits for any opportunistic reclaimer to finish
+            // before resetting `Owner` storage.
+            _ = owner.active_reclaimers.fetchAdd(1, .acq_rel);
+            defer _ = owner.active_reclaimers.fetchSub(1, .acq_rel);
             if (epoch.active.fetchSub(1, .acq_rel) == 1 and !owner.invalidating.load(.acquire))
                 owner.reclaimRetiredEpochs();
         }
@@ -1978,6 +1985,8 @@ pub const Owner = struct {
         if (!self.executionPermitted() or
             self.current_execution_epoch.load(.acquire) != @intFromPtr(epoch))
         {
+            _ = self.active_reclaimers.fetchAdd(1, .acq_rel);
+            defer _ = self.active_reclaimers.fetchSub(1, .acq_rel);
             if (epoch.active.fetchSub(1, .acq_rel) == 1 and !self.invalidating.load(.acquire))
                 self.reclaimRetiredEpochs();
             return null;
@@ -2265,7 +2274,9 @@ pub const Owner = struct {
     pub fn deinit(self: *Owner) void {
         const allocator = self.allocator orelse return;
         self.beginInvalidation();
-        while (self.active_compilations.load(.acquire) != 0 or !self.allExecutionEpochsIdle())
+        while (self.active_compilations.load(.acquire) != 0 or
+            !self.allExecutionEpochsIdle() or
+            self.active_reclaimers.load(.acquire) != 0)
             std.Thread.yield() catch {};
         self.acquireLock();
         for (self.tiers.items) |tier| tier.invalidate();

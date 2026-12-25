@@ -467,7 +467,9 @@ pub const Memory = struct {
         std.debug.assert(self.state == .writable);
         // Runtime trap, not a comptime fold - see deinit.
         if (comptime host_profile) |selected| {
-            synchronizeInstructionCache(self.mapping.ptr, used);
+            // Transition to RX BEFORE flushing icache so Darwin W^X leaves
+            // write mode (`pthread_jit_write_protect_np(1)`) and POSIX/Windows
+            // remove write permission before `sys_icache_invalidate`.
             switch (comptime selected.backend) {
                 .darwin_map_jit => leaveDarwinJitWrite(),
                 .posix_mprotect => {
@@ -483,6 +485,7 @@ pub const Memory = struct {
                         return error.AccessDenied;
                 },
             }
+            synchronizeInstructionCache(self.mapping.ptr, used);
             self.used = used;
             self.state = .executable;
             recordPublication(used);
