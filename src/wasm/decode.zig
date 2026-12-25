@@ -224,6 +224,7 @@ const Reader = struct {
     fn readMemArg(self: *Reader) DecodeError!types.Instr.MemArg {
         const flags_off = self.offset();
         const flags = try self.readU32Leb();
+        if (flags >= 0x80) return self.failAt(flags_off, "malformed memop flags", .{});
         const has_memory_index = flags & 0x40 != 0;
         if (has_memory_index and !self.features.multi_memory)
             return self.unsupportedFeature(flags_off, .multi_memory);
@@ -1031,9 +1032,9 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
             return r.unsupportedFeature(instr_off, .tail_calls);
         if ((op == .throw or op == .throw_ref or op == .try_table) and !r.features.exception_handling)
             return r.unsupportedFeature(instr_off, .exception_handling);
-        if ((op == .gc or op == .ref_eq or op == .ref_as_non_null) and !r.features.gc)
+        if ((op == .gc or op == .ref_eq) and !r.features.gc)
             return r.unsupportedFeature(instr_off, .gc);
-        if ((op == .br_on_null or op == .br_on_non_null or op == .call_ref or op == .return_call_ref) and
+        if ((op == .br_on_null or op == .br_on_non_null or op == .call_ref or op == .return_call_ref or op == .ref_as_non_null) and
             !r.features.typed_function_references)
             return r.unsupportedFeature(instr_off, .typed_function_references);
         if ((op == .typed_select or op == .table_get or op == .table_set or
@@ -1145,12 +1146,53 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
             .table_size,
             .table_fill,
             .data_drop,
-            .memory_fill,
             .elem_drop,
             => {
                 instr.imm = .{ .idx = try r.readU32Leb() };
             },
-            .memory_init, .memory_copy, .table_init, .table_copy => {
+            .memory_fill => {
+                const memidx: u32 = if (r.features.multi_memory)
+                    try r.readU32Leb()
+                else blk: {
+                    const z_off = r.offset();
+                    if (try r.readU8() != 0x00)
+                        return r.failAt(z_off, "zero flag expected", .{});
+                    break :blk 0;
+                };
+                instr.imm = .{ .idx = memidx };
+            },
+            .memory_init => {
+                const dataidx = try r.readU32Leb();
+                const memidx: u32 = if (r.features.multi_memory)
+                    try r.readU32Leb()
+                else blk: {
+                    const z_off = r.offset();
+                    if (try r.readU8() != 0x00)
+                        return r.failAt(z_off, "zero flag expected", .{});
+                    break :blk 0;
+                };
+                instr.imm = .{ .indices = .{ .first = dataidx, .second = memidx } };
+            },
+            .memory_copy => {
+                const dst_mem: u32 = if (r.features.multi_memory)
+                    try r.readU32Leb()
+                else blk: {
+                    const z_off = r.offset();
+                    if (try r.readU8() != 0x00)
+                        return r.failAt(z_off, "zero flag expected", .{});
+                    break :blk 0;
+                };
+                const src_mem: u32 = if (r.features.multi_memory)
+                    try r.readU32Leb()
+                else blk: {
+                    const z_off = r.offset();
+                    if (try r.readU8() != 0x00)
+                        return r.failAt(z_off, "zero flag expected", .{});
+                    break :blk 0;
+                };
+                instr.imm = .{ .indices = .{ .first = dst_mem, .second = src_mem } };
+            },
+            .table_init, .table_copy => {
                 instr.imm = .{ .indices = .{
                     .first = try r.readU32Leb(),
                     .second = try r.readU32Leb(),

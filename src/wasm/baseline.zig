@@ -29,7 +29,8 @@ pub const host_has_lse: bool = builtin.cpu.arch == .aarch64 and
     std.Target.aarch64.featureSetHas(builtin.cpu.features, .lse);
 
 pub const max_call_frames: u32 = 1024;
-const max_frame_slots: usize = 3840; // keeps slot byte offsets within AArch64 LDR/STR u12*8 range (32760 B)
+pub const max_frame_slots: usize = 3840; // keeps slot byte offsets within AArch64 LDR/STR u12*8 range (32760 B)
+pub const max_frame_slots_v128: usize = if (builtin.cpu.arch == .aarch64) 1920 else 2040;
 const max_code_bytes: usize = 512 * 1024;
 const checkpoint_interval_default: u32 = 256;
 
@@ -494,13 +495,39 @@ pub const Store = struct {
         self.acquireLock();
         defer self.unlock();
 
-        // Phase 1: pre-flight validation of every slot index and cumulative
+        // Phase 1: pre-flight validation of every slot index, duplicate def_idx,
+        // module signature/locals/frame_slots/v128 compatibility, and cumulative
         // per-instance code budget before mutating any Store state.
+        const seen = try self.gpa.alloc(bool, self.slots.len);
+        defer self.gpa.free(seen);
+        @memset(seen, false);
+
         var pending_bytes: usize = 0;
         var pending_count: usize = 0;
         for (entries) |e| {
-            if (e.def_idx >= self.slots.len) return error.UnsupportedTarget;
+            if (e.def_idx >= self.slots.len or e.def_idx >= mod.funcs.len or e.def_idx >= mod.code.len)
+                return error.UnsupportedTarget;
+            if (seen[e.def_idx]) return error.UnsupportedTarget;
+            seen[e.def_idx] = true;
             if (e.code_slice.len == 0) return error.UnsupportedTarget;
+
+            const fty = mod.funcTypeAt(mod.funcs[e.def_idx]) orelse return error.UnsupportedTarget;
+            const body = &mod.code[e.def_idx];
+            if (e.param_count != fty.params.len or e.result_count != fty.results.len)
+                return error.UnsupportedTarget;
+            const expected_locals = std.math.add(u32, e.param_count, @as(u32, @intCast(body.locals.len))) catch
+                return error.UnsupportedTarget;
+            if (e.total_locals != expected_locals) return error.UnsupportedTarget;
+            const min_slots = @max(e.total_locals, @max(e.param_count, e.result_count));
+            const max_slots: u32 = if (e.has_v128) @intCast(max_frame_slots_v128) else @intCast(max_frame_slots);
+            if (e.frame_slots < min_slots or e.frame_slots > max_slots) return error.UnsupportedTarget;
+            if (!e.has_v128) {
+                for (fty.params) |vt| if (vt == .v128) return error.UnsupportedTarget;
+                for (fty.results) |vt| if (vt == .v128) return error.UnsupportedTarget;
+                for (body.locals) |vt| if (vt == .v128) return error.UnsupportedTarget;
+                for (body.instrs) |instr| if (instr.op == .simd) return error.UnsupportedTarget;
+            }
+
             switch (self.slots[e.def_idx]) {
                 .compiled => continue,
                 else => {

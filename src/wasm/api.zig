@@ -401,6 +401,9 @@ const MemoryOwner = struct {
     fn deinit(self: *MemoryOwner) void {
         if (self.mem.on_grow_ctx == @as(?*anyopaque, @ptrCast(self))) {
             self.mem.on_grow = null;
+            self.mem.on_grow_prepare = null;
+            self.mem.on_grow_commit = null;
+            self.mem.on_grow_finish = null;
             self.mem.on_relocate_lock = null;
             self.mem.on_relocate_unlock = null;
             self.mem.on_grow_stop_begin = null;
@@ -1000,21 +1003,113 @@ fn makeMemoryBuffer(self: *Interpreter, store: *context.Context, mem: *exec.Memo
     return buffer;
 }
 
-fn memoryDidGrow(raw: *anyopaque, mem: *exec.MemoryInst) bool {
+const PreparedMemoryGrow = struct {
+    self: *Interpreter,
+    saved_root_len: usize,
+    root_idx: usize,
+    fresh: *Object,
+    ext_owner: ?*value.ExternalBufferOwner,
+};
+
+fn memoryGrowPrepare(raw: *anyopaque, mem: *exec.MemoryInst) ?*anyopaque {
+    const owner: *MemoryOwner = @ptrCast(@alignCast(raw));
+    if (owner.mem != mem) return null;
+    const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return null));
+    const saved_exc = self.exception;
+    const saved_root_len = self.gc_temp_roots.items.len;
+    var ext_owner: ?*value.ExternalBufferOwner = null;
+    const fresh: *Object = blk: {
+        if (mem.shared_storage) |storage| {
+            const buffer = interpreter.makeSharedArrayBufferWrapper(self, storage.retain()) catch {
+                self.exception = saved_exc;
+                return null;
+            };
+            const data = buffer.arrayBuffer().?;
+            data.shared_fixed_byte_length = mem.bytes().len;
+            data.max_byte_length = null;
+            data.is_wasm_memory = true;
+            buffer.setExtensible(false);
+            break :blk buffer;
+        }
+        const eo = owner.store.createExternalBufferOwner(null, null, null) catch {
+            self.exception = saved_exc;
+            return null;
+        };
+        const buffer = self.makeExternalArrayBuffer(&.{}, eo) catch {
+            self.exception = saved_exc;
+            return null;
+        };
+        buffer.arrayBuffer().?.is_wasm_memory = true;
+        ext_owner = eo;
+        break :blk buffer;
+    };
+    const root_idx = self.pushTempRoot(Value.obj(fresh)) catch {
+        self.exception = saved_exc;
+        return null;
+    };
+    const prep = owner.store.gpa.create(PreparedMemoryGrow) catch {
+        self.restoreTempRoots(saved_root_len);
+        self.exception = saved_exc;
+        return null;
+    };
+    prep.* = .{
+        .self = self,
+        .saved_root_len = saved_root_len,
+        .root_idx = root_idx,
+        .fresh = fresh,
+        .ext_owner = ext_owner,
+    };
+    return @ptrCast(prep);
+}
+
+fn memoryGrowCommit(raw: *anyopaque, mem: *exec.MemoryInst, prepared: *anyopaque, new_bytes: []u8) bool {
     const owner: *MemoryOwner = @ptrCast(@alignCast(raw));
     if (owner.mem != mem) return false;
-    const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return false));
-    const fresh = makeMemoryBuffer(self, owner.store, mem) catch return false;
+    const prep: *PreparedMemoryGrow = @ptrCast(@alignCast(prepared));
+    const fresh = prep.self.tempRoot(prep.root_idx, Value.obj(prep.fresh)).asObj();
+    const data = fresh.arrayBuffer() orelse return false;
     if (mem.isShared()) {
         // Shared memory growth never detaches the historical buffer. The new
         // fixed-length wrapper aliases the same Shared Data Block at the new
         // length, exactly as the Threads JS API requires.
+        data.shared_fixed_byte_length = new_bytes.len;
         if (!owner.wrapper.replaceWasmMemoryBuffer(fresh, false)) return false;
         gc.barrierCellFrom(owner.wrapper, fresh);
         return true;
     }
-    // The replacement is fully allocated before the old view changes, so an
-    // OOM leaves the memory and its buffer identity untouched.
+    // The replacement object is already allocated before `grow_lock`; only
+    // bind its backing pointer and publish it atomically here.
+    data.swapLocalData(new_bytes);
+    if (prep.ext_owner) |eo| {
+        eo.bytes = if (new_bytes.len == 0) null else @ptrCast(new_bytes.ptr);
+    }
+    if (!owner.wrapper.replaceWasmMemoryBuffer(fresh, true)) return false;
+    gc.barrierCellFrom(owner.wrapper, fresh);
+    return true;
+}
+
+fn memoryGrowFinish(raw: *anyopaque, mem: *exec.MemoryInst, prepared: *anyopaque) void {
+    const owner: *MemoryOwner = @ptrCast(@alignCast(raw));
+    std.debug.assert(owner.mem == mem);
+    const prep: *PreparedMemoryGrow = @ptrCast(@alignCast(prepared));
+    prep.self.restoreTempRoots(prep.saved_root_len);
+    owner.store.gpa.destroy(prep);
+}
+
+fn memoryDidGrow(raw: *anyopaque, mem: *exec.MemoryInst) bool {
+    const owner: *MemoryOwner = @ptrCast(@alignCast(raw));
+    if (owner.mem != mem) return false;
+    const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return false));
+    const saved_exc = self.exception;
+    const fresh = makeMemoryBuffer(self, owner.store, mem) catch {
+        self.exception = saved_exc;
+        return false;
+    };
+    if (mem.isShared()) {
+        if (!owner.wrapper.replaceWasmMemoryBuffer(fresh, false)) return false;
+        gc.barrierCellFrom(owner.wrapper, fresh);
+        return true;
+    }
     if (!owner.wrapper.replaceWasmMemoryBuffer(fresh, true)) return false;
     gc.barrierCellFrom(owner.wrapper, fresh);
     return true;
@@ -1098,6 +1193,9 @@ fn memoryConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     state.buffer_obj = buffer;
     state.gc_state = &owner.gc_state;
     mem.on_grow = memoryDidGrow;
+    mem.on_grow_prepare = memoryGrowPrepare;
+    mem.on_grow_commit = memoryGrowCommit;
+    mem.on_grow_finish = memoryGrowFinish;
     mem.on_relocate_lock = memoryRelocationLock;
     mem.on_relocate_unlock = memoryRelocationUnlock;
     mem.on_grow_stop_begin = memoryGrowStopBegin;
@@ -2533,6 +2631,9 @@ fn wrapDefinedMemory(self: *Interpreter, descriptor: *InstanceDescriptor, store:
     state.gc_state = &owner.gc_state;
     try store.appendWasmOwned(.{ .memory = @ptrCast(owner) });
     mem.on_grow = memoryDidGrow;
+    mem.on_grow_prepare = memoryGrowPrepare;
+    mem.on_grow_commit = memoryGrowCommit;
+    mem.on_grow_finish = memoryGrowFinish;
     mem.on_relocate_lock = memoryRelocationLock;
     mem.on_relocate_unlock = memoryRelocationUnlock;
     mem.on_grow_stop_begin = memoryGrowStopBegin;

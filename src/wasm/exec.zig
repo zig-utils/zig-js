@@ -99,6 +99,13 @@ pub const MemoryInst = struct {
     /// copies its bytes; the token is passed back to the unlock hook.
     on_relocate_lock: ?*const fn (ctx: *anyopaque, mem: *MemoryInst) ?*anyopaque = null,
     on_relocate_unlock: ?*const fn (ctx: *anyopaque, mem: *MemoryInst, token: *anyopaque) void = null,
+    /// Optional pre-lock host preparation hook: called BEFORE `on_grow_stop_begin`
+    /// and BEFORE `grow_lock` so host GC allocations (e.g. creating a replacement
+    /// JS ArrayBuffer / SharedArrayBuffer wrapper) never execute under a spinlock
+    /// or mutator-stop handshake.
+    on_grow_prepare: ?*const fn (ctx: *anyopaque, mem: *MemoryInst) ?*anyopaque = null,
+    on_grow_commit: ?*const fn (ctx: *anyopaque, mem: *MemoryInst, prepared: *anyopaque, new_bytes: []u8) bool = null,
+    on_grow_finish: ?*const fn (ctx: *anyopaque, mem: *MemoryInst, prepared: *anyopaque) void = null,
     /// Optional realm-level mutator-stop hooks for unshared memory growth so
     /// Wasm-initiated `memory.grow` coordinates with peer threads before
     /// freeing the old backing slab. Must be invoked outside `grow_lock`.
@@ -357,6 +364,42 @@ fn gcObjectFromRef(reference: *js_value.WasmGcRef) *GcObject {
     return @ptrCast(@alignCast(reference.context));
 }
 
+fn traceExceptionLocked(
+    exception: *js_value.WasmException,
+    visitor: *anyopaque,
+    mark_value: js_value.WasmGcMarkValueFn,
+    worklist: *?*GcObject,
+    epoch: u64,
+) void {
+    if (exception.host_trace_epoch == epoch) return;
+    exception.host_trace_epoch = epoch;
+    if (exception.wrapper.load(.acquire)) |wrapper| mark_value(visitor, js_value.Value.obj(wrapper));
+    if (exception.is_js_exception) mark_value(visitor, exception.js_exception);
+    for (exception.externrefs) |child| mark_value(visitor, child);
+    for (exception.payload) |payload| switch (payload) {
+        .externref, .hostref => |child| mark_value(visitor, child),
+        .exnref => |nested| if (nested) |nex|
+            traceExceptionLocked(nex, visitor, mark_value, worklist, epoch),
+        .gcref => |child_ref| if (child_ref) |child_header| {
+            const child = gcObjectFromRef(child_header);
+            if (child.host_trace_epoch != epoch) {
+                child.host_trace_epoch = epoch;
+                child.host_trace_next = worklist.*;
+                worklist.* = child;
+            }
+        },
+        .externalized_gcref => |child_header| {
+            const child = gcObjectFromRef(child_header);
+            if (child.host_trace_epoch != epoch) {
+                child.host_trace_epoch = epoch;
+                child.host_trace_next = worklist.*;
+                worklist.* = child;
+            }
+        },
+        .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
+    };
+}
+
 /// Walks arbitrary-depth aggregate graphs without allocating or recursing.
 /// A dedicated trace lock protects the intrusive scratch links; field reads
 /// still use each owning instance's mutation lock.
@@ -385,7 +428,7 @@ fn traceGcReference(
         for (object.fields) |slot| switch (slot) {
             .externref, .hostref => |child| mark_value(visitor, child),
             .exnref => |exception| if (exception) |ex|
-                for (ex.externrefs) |child| mark_value(visitor, child),
+                traceExceptionLocked(ex, visitor, mark_value, &worklist, epoch),
             .gcref => |child_ref| if (child_ref) |child_header| {
                 const child = gcObjectFromRef(child_header);
                 if (child.host_trace_epoch != epoch) {
@@ -422,6 +465,40 @@ fn rewriteExceptionValues(
     for (@constCast(exception.externrefs)) |*root| rewrite_value(visitor, root);
 }
 
+fn relocateExceptionLocked(
+    exception: *js_value.WasmException,
+    visitor: *anyopaque,
+    rewrite_value: js_value.WasmGcRewriteValueFn,
+    worklist: *?*GcObject,
+    epoch: u64,
+) void {
+    if (exception.host_trace_epoch == epoch) return;
+    exception.host_trace_epoch = epoch;
+    rewriteExceptionValues(exception, visitor, rewrite_value);
+    for (@constCast(exception.payload)) |*payload| switch (payload.*) {
+        .externref, .hostref => |*child| rewrite_value(visitor, child),
+        .exnref => |nested| if (nested) |nex|
+            relocateExceptionLocked(nex, visitor, rewrite_value, worklist, epoch),
+        .gcref => |child_ref| if (child_ref) |child_header| {
+            const child = gcObjectFromRef(child_header);
+            if (child.host_trace_epoch != epoch) {
+                child.host_trace_epoch = epoch;
+                child.host_trace_next = worklist.*;
+                worklist.* = child;
+            }
+        },
+        .externalized_gcref => |child_header| {
+            const child = gcObjectFromRef(child_header);
+            if (child.host_trace_epoch != epoch) {
+                child.host_trace_epoch = epoch;
+                child.host_trace_next = worklist.*;
+                worklist.* = child;
+            }
+        },
+        .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
+    };
+}
+
 /// Mutating companion to `traceGcReference`. Runtime aggregate identities and
 /// gcref links remain native-stable; only nested JavaScript Values rewrite.
 fn relocateGcReference(
@@ -444,9 +521,11 @@ fn relocateGcReference(
     while (worklist) |object| {
         worklist = object.host_trace_next;
         object.host_trace_next = null;
+        if (object.storage_kind != .slots) continue;
         for (object.fields) |*slot| switch (slot.*) {
             .externref, .hostref => |*child| rewrite_value(visitor, child),
-            .exnref => |exception| if (exception) |ex| rewriteExceptionValues(ex, visitor, rewrite_value),
+            .exnref => |exception| if (exception) |ex|
+                relocateExceptionLocked(ex, visitor, rewrite_value, &worklist, epoch),
             .gcref => |child_ref| if (child_ref) |child_header| {
                 const child = gcObjectFromRef(child_header);
                 if (child.host_trace_epoch != epoch) {
@@ -474,6 +553,8 @@ pub fn traceGcRootSlot(slot: ValueSlot, visitor: *anyopaque, mark_value: js_valu
         .externref, .hostref => |root| mark_value(visitor, root),
         .exnref => |exception| if (exception) |ex| {
             if (ex.wrapper.load(.acquire)) |wrapper| mark_value(visitor, js_value.Value.obj(wrapper));
+            if (ex.is_js_exception) mark_value(visitor, ex.js_exception);
+            for (ex.externrefs) |child| mark_value(visitor, child);
             for (ex.payload) |payload| traceGcRootSlot(payload, visitor, mark_value);
         },
         .externalized_gcref => |root| root.trace(root, visitor, mark_value),
@@ -1134,16 +1215,40 @@ pub fn memoryGrow(mem: *MemoryInst, delta: u32) i32 {
 /// conversion is checked before mutation, and the host callback can still
 /// roll back a published candidate buffer atomically.
 pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
-    // Coordinate unshared memory relocation with peer mutators OUTSIDE
-    // `mem.grow_lock` so a peer blocked on `grow_lock` cannot deadlock the
-    // mutator-stop handshake.
-    const stop_token = if (!mem.isShared() and delta != 0)
-        if (mem.on_grow_stop_begin) |begin| begin(mem.on_grow_ctx orelse @ptrCast(mem), mem) else null
+    const grow_ctx = mem.on_grow_ctx orelse @ptrCast(mem);
+    const host_limit: u64 = if (mem.address == .i64) MAX_HOST_MEMORY64_PAGES else types.MAX_PAGES;
+    const limit = @min(mem.limits.max orelse mem.address.maxMemoryPages(), host_limit);
+
+    // Pre-allocate host JS ArrayBuffer / SharedArrayBuffer wrappers BEFORE
+    // entering MutatorStop or acquiring `mem.grow_lock` so any GC triggered by
+    // host object allocation cannot deadlock with peer threads on `grow_lock`
+    // or the mutator-stop handshake.
+    const needs_host_prepare = !mem.isShared() or delta != 0;
+    const prepared = if (needs_host_prepare) blk: {
+        if (mem.on_grow_prepare) |prepare| {
+            if (delta != 0) {
+                const approx_old: u64 = mem.pages();
+                if (approx_old >= limit or delta > limit - approx_old) return null;
+            }
+            break :blk prepare(grow_ctx, mem) orelse return null;
+        }
+        break :blk null;
+    } else null;
+    defer if (prepared) |p| {
+        const finish = mem.on_grow_finish orelse unreachable;
+        finish(grow_ctx, mem, p);
+    };
+
+    // Coordinate unshared memory relocation AND `grow(0)` ArrayBuffer detach
+    // with peer mutators OUTSIDE `mem.grow_lock` so a peer blocked on
+    // `grow_lock` cannot deadlock the mutator-stop handshake.
+    const stop_token = if (!mem.isShared())
+        if (mem.on_grow_stop_begin) |begin| begin(grow_ctx, mem) else null
     else
         null;
     defer if (stop_token) |tok| {
         const end = mem.on_grow_stop_end orelse unreachable;
-        end(mem.on_grow_ctx orelse @ptrCast(mem), mem, tok);
+        end(grow_ctx, mem, tok);
     };
 
     while (!mem.grow_lock.tryLock()) std.atomic.spinLoopHint();
@@ -1153,14 +1258,15 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
         // Wasm JS API §4.4.4 requires `grow(0)` on an unshared memory to still
         // detach the existing ArrayBuffer and create a fresh one.
         if (mem.shared_storage == null) {
-            if (mem.on_grow) |cb| {
-                if (!cb(mem.on_grow_ctx orelse @ptrCast(mem), mem)) return null;
+            if (prepared) |p| {
+                const commit = mem.on_grow_commit orelse unreachable;
+                if (!commit(grow_ctx, mem, p, mem.local_bytes)) return null;
+            } else if (mem.on_grow) |cb| {
+                if (!cb(grow_ctx, mem)) return null;
             }
         }
         return old_pages;
     }
-    const host_limit: u64 = if (mem.address == .i64) MAX_HOST_MEMORY64_PAGES else types.MAX_PAGES;
-    const limit = @min(mem.limits.max orelse mem.address.maxMemoryPages(), host_limit);
     if (old_pages >= limit or delta > limit - old_pages) return null;
     const new_pages = old_pages + delta;
     const new_len_u64 = std.math.mul(u64, new_pages, types.PAGE_SIZE) catch return null;
@@ -1172,14 +1278,20 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
         const delta_len: usize = @intCast(delta_len_u64);
         const old_len = storage.growBy(delta_len) catch return null;
         const actual_old_pages: u64 = old_len / types.PAGE_SIZE;
-        if (mem.on_grow) |cb| {
+        if (prepared) |p| {
+            const commit = mem.on_grow_commit orelse unreachable;
+            if (!commit(grow_ctx, mem, p, storage.slice()[0 .. old_len + delta_len])) {
+                _ = storage.rollbackGrow(old_len + delta_len, old_len);
+                return null;
+            }
+        } else if (mem.on_grow) |cb| {
             // The shared slab never moves. The hook only installs a new fixed
             // SharedArrayBuffer view; historical views remain valid and keep
             // their old lengths. A concurrent worker sharing the same
             // SharedBufferStorage may already have extended past our growth,
             // so rollback is best-effort and must never panic or shrink a
             // peer's published growth.
-            if (!cb(mem.on_grow_ctx orelse @ptrCast(mem), mem)) {
+            if (!cb(grow_ctx, mem)) {
                 _ = storage.rollbackGrow(old_len + delta_len, old_len);
                 return null;
             }
@@ -1187,13 +1299,13 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
         mem.limits.min = @max(mem.limits.min, actual_old_pages + delta);
         return actual_old_pages;
     }
-    if (mem.on_grow) |cb| {
+    if (prepared != null or mem.on_grow != null) {
         // Host-observed grow: `realloc` may release the old bytes before the
         // hook could observe the grown buffer, so allocate fresh, publish the
         // new bytes, run the hook, and only then free the old slab.
         const fresh = mem.gpa.alloc(u8, new_len) catch return null;
         const relocation_token = if (mem.on_relocate_lock) |lock|
-            lock(mem.on_grow_ctx orelse @ptrCast(mem), mem) orelse {
+            lock(grow_ctx, mem) orelse {
                 mem.gpa.free(fresh);
                 return null;
             }
@@ -1202,12 +1314,16 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
         @memcpy(fresh[0..mem.local_bytes.len], mem.local_bytes);
         if (relocation_token) |token| {
             const unlock = mem.on_relocate_unlock orelse unreachable;
-            unlock(mem.on_grow_ctx orelse @ptrCast(mem), mem, token);
+            unlock(grow_ctx, mem, token);
         }
         @memset(fresh[mem.local_bytes.len..], 0);
         const old = mem.local_bytes;
         mem.local_bytes = fresh;
-        if (!cb(mem.on_grow_ctx orelse @ptrCast(mem), mem)) {
+        const ok = if (prepared) |p|
+            (mem.on_grow_commit orelse unreachable)(grow_ctx, mem, p, fresh)
+        else
+            (mem.on_grow orelse unreachable)(grow_ctx, mem);
+        if (!ok) {
             mem.local_bytes = old;
             mem.gpa.free(fresh);
             return null;
@@ -3143,6 +3259,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 const fields = try inst.gpa.alloc(ValueSlot, count);
                 errdefer inst.gpa.free(fields);
                 @memcpy(fields, elems[range.start..range.end]);
+                for (fields) |slot| publishSlotException(slot);
                 const object = try createGcAggregateOwned(inst, immediate.first, .array, fields);
                 try pushSlot(s, .{ .gcref = gcObjectRef(object) });
             }
@@ -3293,6 +3410,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 const segment = &inst.elem_segments[immediate.second];
                 const elems = if (segment.dropped) &.{} else segment.elems;
                 const source_range = checkedRange(source, count, elems.len) orelse return s.trap("out of bounds array initialization");
+                for (elems[source_range.start..source_range.end]) |slot| publishSlotException(slot);
                 @memcpy(destination.fields[destination_range.start..destination_range.end], elems[source_range.start..source_range.end]);
             }
         },

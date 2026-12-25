@@ -78,6 +78,7 @@ pub const WasmException = struct {
     is_js_exception: bool = false,
     next: ?*WasmException = null,
     published: bool = false,
+    host_trace_epoch: u64 = 0,
 };
 
 pub const WasmGcMarkValueFn = *const fn (*anyopaque, Value) void;

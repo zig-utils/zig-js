@@ -1212,6 +1212,13 @@ const FuncValidator = struct {
         const f = &self.frames[self.fr_len - 1];
         self.op_len = f.height;
         f.unreach = true;
+        // Wasm 3.0 / Typed Function References: unreachable code is polymorphic
+        // over local initialization state; mark all locals provisionally
+        // initialized for the remainder of this frame (popFrame / else resets
+        // back to f.init_height).
+        for (0..self.locals_init.len) |idx| {
+            self.setLocalInitialized(@intCast(idx));
+        }
     }
 
     fn target(self: *FuncValidator, depth: u32) Error!Frame {
