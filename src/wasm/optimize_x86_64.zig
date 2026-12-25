@@ -2022,6 +2022,9 @@ const Compiler = struct {
         try self.asm_.testReg32(.rax, .rax);
         const trap_br = try self.asm_.jccPlaceholder(.ne);
         try self.shared_epilogue_branches.append(self.allocator, trap_br);
+        // Refresh cached mem0_base/len in case a peer thread grew and relocated
+        // unshared linear memory while this thread paused at the checkpoint.
+        if (!self.mem0_shared) try self.emitReloadMem0();
         self.asm_.patchRel32(skip, self.asm_.position()) catch return error.CodeTooLarge;
     }
 

@@ -402,6 +402,8 @@ const MemoryOwner = struct {
             self.mem.on_grow = null;
             self.mem.on_relocate_lock = null;
             self.mem.on_relocate_unlock = null;
+            self.mem.on_grow_stop_begin = null;
+            self.mem.on_grow_stop_end = null;
             self.mem.on_grow_ctx = null;
         }
         if (self.owns_native) exec.destroyMemory(self.store.gpa, self.mem);
@@ -965,6 +967,24 @@ fn memoryRelocationUnlock(raw: *anyopaque, mem: *exec.MemoryInst, token: *anyopa
     buffer.unlockBuffer();
 }
 
+fn memoryGrowStopBegin(raw: *anyopaque, mem: *exec.MemoryInst) ?*anyopaque {
+    const owner: *MemoryOwner = @ptrCast(@alignCast(raw));
+    if (owner.mem != mem or mem.isShared()) return null;
+    const self: *Interpreter = @ptrCast(@alignCast(active_wasm_interp orelse return null));
+    if (self.mutator_stop_request == null) return null;
+    if (self.mutator_stop_owner) |cur| if (cur.load(.acquire) == self) return null;
+    _ = owner.store.beginMutatorStop(self);
+    return @ptrCast(owner.store);
+}
+
+fn memoryGrowStopEnd(raw: *anyopaque, mem: *exec.MemoryInst, token: *anyopaque) void {
+    const owner: *MemoryOwner = @ptrCast(@alignCast(raw));
+    std.debug.assert(owner.mem == mem and !mem.isShared());
+    const store: *context.Context = @ptrCast(@alignCast(token));
+    var stop = context.Context.MutatorStop{ .context = store };
+    stop.end();
+}
+
 fn memoryFromThis(self: *Interpreter, this: Value, operation: []const u8) value.HostError!*MemoryOwner {
     const object = languageObject(this) orelse return self.throwError("TypeError", operation);
     const state = object.wasmMemorySnapshot() orelse return self.throwError("TypeError", operation);
@@ -1002,6 +1022,8 @@ fn memoryConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     mem.on_grow = memoryDidGrow;
     mem.on_relocate_lock = memoryRelocationLock;
     mem.on_relocate_unlock = memoryRelocationUnlock;
+    mem.on_grow_stop_begin = memoryGrowStopBegin;
+    mem.on_grow_stop_end = memoryGrowStopEnd;
     mem.on_grow_ctx = @ptrCast(owner);
     try store.appendWasmOwned(.{ .memory = @ptrCast(owner) });
     return Value.obj(object);
@@ -2267,6 +2289,8 @@ fn wrapDefinedMemory(self: *Interpreter, descriptor: *InstanceDescriptor, store:
     mem.on_grow = memoryDidGrow;
     mem.on_relocate_lock = memoryRelocationLock;
     mem.on_relocate_unlock = memoryRelocationUnlock;
+    mem.on_grow_stop_begin = memoryGrowStopBegin;
+    mem.on_grow_stop_end = memoryGrowStopEnd;
     mem.on_grow_ctx = @ptrCast(owner);
     return Value.obj(object);
 }

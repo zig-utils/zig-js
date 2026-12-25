@@ -215,6 +215,36 @@ pub const ObservabilityRecord = struct {
     publication: ?observability.Publication = null,
 };
 
+/// Value-copied snapshot of a compiled function's immutable dispatch metadata.
+/// Returned by value from `Store.getOrCompile*` under `Store.lock` so an
+/// optimizer tier-up on a peer thread cannot tear a caller's read of
+/// `entry` / `frame_slots` / `has_v128` after the lock is released.
+pub const CompiledEntry = struct {
+    entry: EntryFn,
+    param_count: u32,
+    result_count: u32,
+    total_locals: u32,
+    frame_slots: u32,
+    has_calls: bool,
+    has_loops: bool,
+    has_v128: bool,
+    used_optimizer: bool,
+
+    pub fn fromCompiled(c: *const CompiledFunc) CompiledEntry {
+        return .{
+            .entry = c.entry,
+            .param_count = c.param_count,
+            .result_count = c.result_count,
+            .total_locals = c.total_locals,
+            .frame_slots = c.frame_slots,
+            .has_calls = c.has_calls,
+            .has_loops = c.has_loops,
+            .has_v128 = c.has_v128,
+            .used_optimizer = c.used_optimizer,
+        };
+    }
+};
+
 pub const CompiledFunc = struct {
     memory: executable_memory.Memory,
     entry: EntryFn,
@@ -425,11 +455,11 @@ pub const Store = struct {
         };
         self.slots[def_idx] = .{ .compiled = compiled };
         if (compiled.has_v128) {
-            self.call_entries[def_idx] = 0;
-            self.call_entries_v128[def_idx] = @intFromPtr(compiled.entry);
+            @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], @intFromPtr(compiled.entry), .release);
         } else {
-            self.call_entries[def_idx] = @intFromPtr(compiled.entry);
-            self.call_entries_v128[def_idx] = 0;
+            @atomicStore(usize, &self.call_entries[def_idx], @intFromPtr(compiled.entry), .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
         }
         self.stats.compiled_functions += 1;
         self.stats.aot_loaded_functions += 1;
@@ -498,8 +528,8 @@ pub const Store = struct {
                     else => {},
                 }
                 self.slots[idx] = .uncompiled;
-                self.call_entries[idx] = 0;
-                self.call_entries_v128[idx] = 0;
+                @atomicStore(usize, &self.call_entries[idx], 0, .release);
+                @atomicStore(usize, &self.call_entries_v128[idx], 0, .release);
             }
         }
 
@@ -530,11 +560,11 @@ pub const Store = struct {
             try self.publishObservabilityLocked(mod, e.def_idx, &compiled);
             self.slots[e.def_idx] = .{ .compiled = compiled };
             if (compiled.has_v128) {
-                self.call_entries[e.def_idx] = 0;
-                self.call_entries_v128[e.def_idx] = @intFromPtr(compiled.entry);
+                @atomicStore(usize, &self.call_entries[e.def_idx], 0, .release);
+                @atomicStore(usize, &self.call_entries_v128[e.def_idx], @intFromPtr(compiled.entry), .release);
             } else {
-                self.call_entries[e.def_idx] = @intFromPtr(compiled.entry);
-                self.call_entries_v128[e.def_idx] = 0;
+                @atomicStore(usize, &self.call_entries[e.def_idx], @intFromPtr(compiled.entry), .release);
+                @atomicStore(usize, &self.call_entries_v128[e.def_idx], 0, .release);
             }
             installed_indices[installed_len] = e.def_idx;
             installed_len += 1;
@@ -664,11 +694,12 @@ pub const Store = struct {
         mem0_usable: bool,
         def_idx: u32,
         enable_optimize: bool,
-    ) error{OutOfMemory}!?*const CompiledFunc {
+    ) error{OutOfMemory}!?CompiledEntry {
         if (def_idx >= self.slots.len) return null;
         self.acquireLock();
         defer self.unlock();
-        return self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, enable_optimize);
+        const compiled = (try self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, enable_optimize)) orelse return null;
+        return CompiledEntry.fromCompiled(compiled);
     }
 
     /// Adaptive 3-tier execution entry driven by `src/jit/tier_policy.zig` (#481 / #1175):
@@ -682,7 +713,7 @@ pub const Store = struct {
         def_idx: u32,
         enable_optimize: bool,
         cfg: tier_policy.Config,
-    ) error{OutOfMemory}!?*const CompiledFunc {
+    ) error{OutOfMemory}!?CompiledEntry {
         if (def_idx >= self.slots.len) return null;
         self.acquireLock();
         defer self.unlock();
@@ -719,7 +750,7 @@ pub const Store = struct {
                     .promote_baseline, .promote_optimizer, .osr_baseline, .osr_optimizer => {
                         if (try self.getOrCompileLocked(mod, mem0_usable, def_idx, 0, false)) |compiled| {
                             prof.noteTierPromoted(.baseline);
-                            return compiled;
+                            return CompiledEntry.fromCompiled(compiled);
                         }
                         _ = prof.recordFailure(.baseline, .unsupported_feature, cfg);
                         return null;
@@ -733,10 +764,10 @@ pub const Store = struct {
                     (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64))
                 {
                     if (try self.tryUpgradeToOptimizerLocked(mod, mem0_usable, def_idx, prof, cfg)) |upgraded| {
-                        return upgraded;
+                        return CompiledEntry.fromCompiled(upgraded);
                     }
                 }
-                return &self.slots[def_idx].compiled;
+                return CompiledEntry.fromCompiled(&self.slots[def_idx].compiled);
             },
             .rejected, .compiling => return null,
         }
@@ -803,11 +834,11 @@ pub const Store = struct {
 
         self.slots[def_idx] = .{ .compiled = opt_compiled };
         if (opt_compiled.has_v128) {
-            self.call_entries[def_idx] = 0;
-            self.call_entries_v128[def_idx] = @intFromPtr(opt_compiled.entry);
+            @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], @intFromPtr(opt_compiled.entry), .release);
         } else {
-            self.call_entries[def_idx] = @intFromPtr(opt_compiled.entry);
-            self.call_entries_v128[def_idx] = 0;
+            @atomicStore(usize, &self.call_entries[def_idx], @intFromPtr(opt_compiled.entry), .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
         }
         self.stats.optimized_functions += 1;
         self.stats.tier_upgrades += 1;
@@ -935,11 +966,11 @@ pub const Store = struct {
         };
         self.slots[def_idx] = .{ .compiled = compiled };
         if (compiled.has_v128) {
-            self.call_entries[def_idx] = 0;
-            self.call_entries_v128[def_idx] = @intFromPtr(compiled.entry);
+            @atomicStore(usize, &self.call_entries[def_idx], 0, .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], @intFromPtr(compiled.entry), .release);
         } else {
-            self.call_entries[def_idx] = @intFromPtr(compiled.entry);
-            self.call_entries_v128[def_idx] = 0;
+            @atomicStore(usize, &self.call_entries[def_idx], @intFromPtr(compiled.entry), .release);
+            @atomicStore(usize, &self.call_entries_v128[def_idx], 0, .release);
         }
         self.stats.compiled_functions += 1;
         if (used_optimizer) self.stats.optimized_functions += 1;

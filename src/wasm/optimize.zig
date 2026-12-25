@@ -824,6 +824,12 @@ const OptCompiler = struct {
         if (save_q16_17) try self.emit32(@as(u32, 0xacc1_03e0) | (17 << 10) | 16);
         try self.asm_.compareImmediate32(0, 0);
         try self.emitTrapIfCond(.ne, .interrupted);
+        // Refresh cached mem0_base/len in case a peer thread grew and relocated
+        // unshared linear memory while this thread paused at the checkpoint.
+        if (self.uses_mem0 and !self.mem0_shared) {
+            self.asm_.load64(27, 19, @offsetOf(RuntimeContext, "mem0_base")) catch return error.FrameTooLarge;
+            self.asm_.load64(28, 19, @offsetOf(RuntimeContext, "mem0_len")) catch return error.FrameTooLarge;
+        }
         const done_pos = self.asm_.position();
         self.asm_.patchCompareBranch(skip_call, done_pos) catch return error.CodeTooLarge;
         try self.emit32(0xd61f_0000 | (14 << 5)); // BR X14
