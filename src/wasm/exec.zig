@@ -78,10 +78,13 @@ pub const FuncInst = union(enum) {
     imported: ImportFunc, // by value
 };
 
+var empty_aligned_bytes: [0]u8 align(16) = .{};
+
 pub const MemoryInst = struct {
-    /// Ordinary memories own this allocation. Shared memories leave it empty
-    /// and read their stable, process-wide slab through `shared_storage`.
-    local_bytes: []u8,
+    /// Ordinary memories own this 16-byte-aligned allocation (required for
+    /// `@alignCast` safety on atomic/v128 accesses, #213). Shared memories leave
+    /// it empty and read their stable, process-wide slab through `shared_storage`.
+    local_bytes: []align(16) u8,
     shared_storage: ?*SharedBufferStorage = null,
     address: types.AddressType = .i32,
     limits: types.Limits,
@@ -284,6 +287,21 @@ pub const GlobalInst = struct {
     barrier_ctx: ?*anyopaque = null,
     barrier: ?*const fn (*anyopaque, ValueSlot) void = null,
     owner_instance: ?*Instance = null,
+    lock: std.atomic.Mutex = .unlocked,
+
+    pub fn lockGlobal(self: *GlobalInst) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    pub fn unlockGlobal(self: *GlobalInst) void {
+        self.lock.unlock();
+    }
+
+    pub fn loadValue(self: *GlobalInst) ValueSlot {
+        self.lockGlobal();
+        defer self.unlockGlobal();
+        return self.value;
+    }
 };
 
 /// Runtime tag identity. Imported aliases point at the same TagInst; defined
@@ -364,45 +382,94 @@ fn gcObjectFromRef(reference: *js_value.WasmGcRef) *GcObject {
     return @ptrCast(@alignCast(reference.context));
 }
 
-fn traceExceptionLocked(
+fn pushExceptionWorklist(
     exception: *js_value.WasmException,
-    visitor: *anyopaque,
-    mark_value: js_value.WasmGcMarkValueFn,
-    worklist: *?*GcObject,
+    ex_worklist: *?*js_value.WasmException,
     epoch: u64,
 ) void {
     if (exception.host_trace_epoch == epoch) return;
     exception.host_trace_epoch = epoch;
-    if (exception.wrapper.load(.acquire)) |wrapper| mark_value(visitor, js_value.Value.obj(wrapper));
-    if (exception.is_js_exception) mark_value(visitor, exception.js_exception);
-    for (exception.externrefs) |child| mark_value(visitor, child);
-    for (exception.payload) |payload| switch (payload) {
-        .externref, .hostref => |child| mark_value(visitor, child),
-        .exnref => |nested| if (nested) |nex|
-            traceExceptionLocked(nex, visitor, mark_value, worklist, epoch),
-        .gcref => |child_ref| if (child_ref) |child_header| {
-            const child = gcObjectFromRef(child_header);
-            if (child.host_trace_epoch != epoch) {
-                child.host_trace_epoch = epoch;
-                child.host_trace_next = worklist.*;
-                worklist.* = child;
-            }
-        },
-        .externalized_gcref => |child_header| {
-            const child = gcObjectFromRef(child_header);
-            if (child.host_trace_epoch != epoch) {
-                child.host_trace_epoch = epoch;
-                child.host_trace_next = worklist.*;
-                worklist.* = child;
-            }
-        },
-        .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
-    };
+    exception.host_trace_next = ex_worklist.*;
+    ex_worklist.* = exception;
 }
 
-/// Walks arbitrary-depth aggregate graphs without allocating or recursing.
-/// A dedicated trace lock protects the intrusive scratch links; field reads
-/// still use each owning instance's mutation lock.
+fn drainTraceWorklistsLocked(
+    worklist: *?*GcObject,
+    ex_worklist: *?*js_value.WasmException,
+    visitor: *anyopaque,
+    mark_value: js_value.WasmGcMarkValueFn,
+    epoch: u64,
+) void {
+    while (worklist.* != null or ex_worklist.* != null) {
+        while (ex_worklist.*) |exception| {
+            ex_worklist.* = exception.host_trace_next;
+            exception.host_trace_next = null;
+            if (exception.wrapper.load(.acquire)) |wrapper| mark_value(visitor, js_value.Value.obj(wrapper));
+            if (exception.is_js_exception) mark_value(visitor, exception.js_exception);
+            for (exception.externrefs) |child| mark_value(visitor, child);
+            for (exception.payload) |payload| switch (payload) {
+                .externref, .hostref => |child| mark_value(visitor, child),
+                .exnref => |nested| if (nested) |nex| pushExceptionWorklist(nex, ex_worklist, epoch),
+                .gcref => |child_ref| if (child_ref) |child_header| {
+                    const child = gcObjectFromRef(child_header);
+                    if (child.host_trace_epoch != epoch) {
+                        child.host_trace_epoch = epoch;
+                        child.host_trace_next = worklist.*;
+                        worklist.* = child;
+                    }
+                },
+                .externalized_gcref => |child_header| {
+                    const child = gcObjectFromRef(child_header);
+                    if (child.host_trace_epoch != epoch) {
+                        child.host_trace_epoch = epoch;
+                        child.host_trace_next = worklist.*;
+                        worklist.* = child;
+                    }
+                },
+                .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
+            };
+        }
+        while (worklist.*) |object| {
+            worklist.* = object.host_trace_next;
+            object.host_trace_next = null;
+            if (object.storage_kind != .slots) continue;
+            object.lockFields();
+            for (object.fields) |slot| switch (slot) {
+                .externref, .hostref => |child| mark_value(visitor, child),
+                .exnref => |exception| if (exception) |ex| pushExceptionWorklist(ex, ex_worklist, epoch),
+                .gcref => |child_ref| if (child_ref) |child_header| {
+                    const child = gcObjectFromRef(child_header);
+                    if (child.host_trace_epoch != epoch) {
+                        child.host_trace_epoch = epoch;
+                        child.host_trace_next = worklist.*;
+                        worklist.* = child;
+                    }
+                },
+                .externalized_gcref => |child_header| {
+                    const child = gcObjectFromRef(child_header);
+                    if (child.host_trace_epoch != epoch) {
+                        child.host_trace_epoch = epoch;
+                        child.host_trace_next = worklist.*;
+                        worklist.* = child;
+                    }
+                },
+                .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
+            };
+            object.unlockFields();
+        }
+    }
+}
+
+fn nextHostTraceEpoch() u64 {
+    var epoch = gc_host_trace_epoch.fetchAdd(1, .monotonic) +% 1;
+    if (epoch == 0) {
+        epoch = gc_host_trace_epoch.fetchAdd(1, .monotonic) +% 1;
+        if (epoch == 0) epoch = 1;
+    }
+    return epoch;
+}
+
+/// Walks arbitrary-depth aggregate and exception graphs without allocating or recursing (#212).
 fn traceGcReference(
     reference: *js_value.WasmGcRef,
     visitor: *anyopaque,
@@ -411,44 +478,13 @@ fn traceGcReference(
     while (!gc_host_trace_lock.tryLock()) std.atomic.spinLoopHint();
     defer gc_host_trace_lock.unlock();
 
-    var epoch = gc_host_trace_epoch.fetchAdd(1, .monotonic) +% 1;
-    if (epoch == 0) {
-        epoch = gc_host_trace_epoch.fetchAdd(1, .monotonic) +% 1;
-        if (epoch == 0) epoch = 1;
-    }
+    const epoch = nextHostTraceEpoch();
     const first = gcObjectFromRef(reference);
     first.host_trace_epoch = epoch;
     first.host_trace_next = null;
     var worklist: ?*GcObject = first;
-    while (worklist) |object| {
-        worklist = object.host_trace_next;
-        object.host_trace_next = null;
-        if (object.storage_kind != .slots) continue;
-        object.lockFields();
-        for (object.fields) |slot| switch (slot) {
-            .externref, .hostref => |child| mark_value(visitor, child),
-            .exnref => |exception| if (exception) |ex|
-                traceExceptionLocked(ex, visitor, mark_value, &worklist, epoch),
-            .gcref => |child_ref| if (child_ref) |child_header| {
-                const child = gcObjectFromRef(child_header);
-                if (child.host_trace_epoch != epoch) {
-                    child.host_trace_epoch = epoch;
-                    child.host_trace_next = worklist;
-                    worklist = child;
-                }
-            },
-            .externalized_gcref => |child_header| {
-                const child = gcObjectFromRef(child_header);
-                if (child.host_trace_epoch != epoch) {
-                    child.host_trace_epoch = epoch;
-                    child.host_trace_next = worklist;
-                    worklist = child;
-                }
-            },
-            .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
-        };
-        object.unlockFields();
-    }
+    var ex_worklist: ?*js_value.WasmException = null;
+    drainTraceWorklistsLocked(&worklist, &ex_worklist, visitor, mark_value, epoch);
 }
 
 fn rewriteExceptionValues(
@@ -465,42 +501,78 @@ fn rewriteExceptionValues(
     for (@constCast(exception.externrefs)) |*root| rewrite_value(visitor, root);
 }
 
-fn relocateExceptionLocked(
-    exception: *js_value.WasmException,
+fn drainRelocateWorklistsLocked(
+    worklist: *?*GcObject,
+    ex_worklist: *?*js_value.WasmException,
     visitor: *anyopaque,
     rewrite_value: js_value.WasmGcRewriteValueFn,
-    worklist: *?*GcObject,
     epoch: u64,
 ) void {
-    if (exception.host_trace_epoch == epoch) return;
-    exception.host_trace_epoch = epoch;
-    rewriteExceptionValues(exception, visitor, rewrite_value);
-    for (@constCast(exception.payload)) |*payload| switch (payload.*) {
-        .externref, .hostref => |*child| rewrite_value(visitor, child),
-        .exnref => |nested| if (nested) |nex|
-            relocateExceptionLocked(nex, visitor, rewrite_value, worklist, epoch),
-        .gcref => |child_ref| if (child_ref) |child_header| {
-            const child = gcObjectFromRef(child_header);
-            if (child.host_trace_epoch != epoch) {
-                child.host_trace_epoch = epoch;
-                child.host_trace_next = worklist.*;
-                worklist.* = child;
+    while (worklist.* != null or ex_worklist.* != null) {
+        while (ex_worklist.*) |exception| {
+            ex_worklist.* = exception.host_trace_next;
+            exception.host_trace_next = null;
+            rewriteExceptionValues(exception, visitor, rewrite_value);
+            for (@constCast(exception.payload)) |*payload| switch (payload.*) {
+                .externref, .hostref => |*child| rewrite_value(visitor, child),
+                .exnref => |nested| if (nested) |nex| pushExceptionWorklist(nex, ex_worklist, epoch),
+                .gcref => |child_ref| if (child_ref) |child_header| {
+                    const child = gcObjectFromRef(child_header);
+                    if (child.host_trace_epoch != epoch) {
+                        child.host_trace_epoch = epoch;
+                        child.host_trace_next = worklist.*;
+                        worklist.* = child;
+                    }
+                },
+                .externalized_gcref => |child_header| {
+                    const child = gcObjectFromRef(child_header);
+                    if (child.host_trace_epoch != epoch) {
+                        child.host_trace_epoch = epoch;
+                        child.host_trace_next = worklist.*;
+                        worklist.* = child;
+                    }
+                },
+                .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
+            };
+        }
+        while (worklist.*) |object| {
+            worklist.* = object.host_trace_next;
+            object.host_trace_next = null;
+            // Rewrite weak JS wrapper BEFORE the `.slots` storage filter so packed
+            // arrays (`packed_i8`/`packed_i16`) also update relocated wrappers (#210).
+            if (object.wrapper.load(.acquire)) |wrapper| {
+                var wrapped = js_value.Value.obj(wrapper);
+                rewrite_value(visitor, &wrapped);
+                object.wrapper.store(wrapped.asObj(), .release);
             }
-        },
-        .externalized_gcref => |child_header| {
-            const child = gcObjectFromRef(child_header);
-            if (child.host_trace_epoch != epoch) {
-                child.host_trace_epoch = epoch;
-                child.host_trace_next = worklist.*;
-                worklist.* = child;
-            }
-        },
-        .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
-    };
+            if (object.storage_kind != .slots) continue;
+            for (object.fields) |*slot| switch (slot.*) {
+                .externref, .hostref => |*child| rewrite_value(visitor, child),
+                .exnref => |exception| if (exception) |ex| pushExceptionWorklist(ex, ex_worklist, epoch),
+                .gcref => |child_ref| if (child_ref) |child_header| {
+                    const child = gcObjectFromRef(child_header);
+                    if (child.host_trace_epoch != epoch) {
+                        child.host_trace_epoch = epoch;
+                        child.host_trace_next = worklist.*;
+                        worklist.* = child;
+                    }
+                },
+                .externalized_gcref => |child_header| {
+                    const child = gcObjectFromRef(child_header);
+                    if (child.host_trace_epoch != epoch) {
+                        child.host_trace_epoch = epoch;
+                        child.host_trace_next = worklist.*;
+                        worklist.* = child;
+                    }
+                },
+                .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
+            };
+        }
+    }
 }
 
 /// Mutating companion to `traceGcReference`. Runtime aggregate identities and
-/// gcref links remain native-stable; only nested JavaScript Values rewrite.
+/// gcref links remain native-stable; only nested JavaScript Values and wrappers rewrite.
 fn relocateGcReference(
     reference: *js_value.WasmGcRef,
     visitor: *anyopaque,
@@ -509,42 +581,13 @@ fn relocateGcReference(
     while (!gc_host_trace_lock.tryLock()) std.atomic.spinLoopHint();
     defer gc_host_trace_lock.unlock();
 
-    var epoch = gc_host_trace_epoch.fetchAdd(1, .monotonic) +% 1;
-    if (epoch == 0) {
-        epoch = gc_host_trace_epoch.fetchAdd(1, .monotonic) +% 1;
-        if (epoch == 0) epoch = 1;
-    }
+    const epoch = nextHostTraceEpoch();
     const first = gcObjectFromRef(reference);
     first.host_trace_epoch = epoch;
     first.host_trace_next = null;
     var worklist: ?*GcObject = first;
-    while (worklist) |object| {
-        worklist = object.host_trace_next;
-        object.host_trace_next = null;
-        if (object.storage_kind != .slots) continue;
-        for (object.fields) |*slot| switch (slot.*) {
-            .externref, .hostref => |*child| rewrite_value(visitor, child),
-            .exnref => |exception| if (exception) |ex|
-                relocateExceptionLocked(ex, visitor, rewrite_value, &worklist, epoch),
-            .gcref => |child_ref| if (child_ref) |child_header| {
-                const child = gcObjectFromRef(child_header);
-                if (child.host_trace_epoch != epoch) {
-                    child.host_trace_epoch = epoch;
-                    child.host_trace_next = worklist;
-                    worklist = child;
-                }
-            },
-            .externalized_gcref => |child_header| {
-                const child = gcObjectFromRef(child_header);
-                if (child.host_trace_epoch != epoch) {
-                    child.host_trace_epoch = epoch;
-                    child.host_trace_next = worklist;
-                    worklist = child;
-                }
-            },
-            .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
-        };
-    }
+    var ex_worklist: ?*js_value.WasmException = null;
+    drainRelocateWorklistsLocked(&worklist, &ex_worklist, visitor, rewrite_value, epoch);
 }
 
 pub fn traceGcRootSlot(slot: ValueSlot, visitor: *anyopaque, mark_value: js_value.WasmGcMarkValueFn) void {
@@ -552,10 +595,13 @@ pub fn traceGcRootSlot(slot: ValueSlot, visitor: *anyopaque, mark_value: js_valu
         .gcref => |reference| if (reference) |root| root.trace(root, visitor, mark_value),
         .externref, .hostref => |root| mark_value(visitor, root),
         .exnref => |exception| if (exception) |ex| {
-            if (ex.wrapper.load(.acquire)) |wrapper| mark_value(visitor, js_value.Value.obj(wrapper));
-            if (ex.is_js_exception) mark_value(visitor, ex.js_exception);
-            for (ex.externrefs) |child| mark_value(visitor, child);
-            for (ex.payload) |payload| traceGcRootSlot(payload, visitor, mark_value);
+            while (!gc_host_trace_lock.tryLock()) std.atomic.spinLoopHint();
+            defer gc_host_trace_lock.unlock();
+            const epoch = nextHostTraceEpoch();
+            var worklist: ?*GcObject = null;
+            var ex_worklist: ?*js_value.WasmException = null;
+            pushExceptionWorklist(ex, &ex_worklist, epoch);
+            drainTraceWorklistsLocked(&worklist, &ex_worklist, visitor, mark_value, epoch);
         },
         .externalized_gcref => |root| root.trace(root, visitor, mark_value),
         .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
@@ -567,8 +613,13 @@ pub fn relocateGcRootSlot(slot: *ValueSlot, visitor: *anyopaque, rewrite_value: 
         .gcref => |reference| if (reference) |root| root.relocate(root, visitor, rewrite_value),
         .externref, .hostref => |*root| rewrite_value(visitor, root),
         .exnref => |exception| if (exception) |ex| {
-            rewriteExceptionValues(ex, visitor, rewrite_value);
-            for (@constCast(ex.payload)) |*payload| relocateGcRootSlot(payload, visitor, rewrite_value);
+            while (!gc_host_trace_lock.tryLock()) std.atomic.spinLoopHint();
+            defer gc_host_trace_lock.unlock();
+            const epoch = nextHostTraceEpoch();
+            var worklist: ?*GcObject = null;
+            var ex_worklist: ?*js_value.WasmException = null;
+            pushExceptionWorklist(ex, &ex_worklist, epoch);
+            drainRelocateWorklistsLocked(&worklist, &ex_worklist, visitor, rewrite_value, epoch);
         },
         .externalized_gcref => |root| root.relocate(root, visitor, rewrite_value),
         .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
@@ -581,7 +632,7 @@ pub fn relocateGcRootSlot(slot: *ValueSlot, visitor: *anyopaque, rewrite_value: 
 /// through live exnrefs or their JavaScript wrapper.
 pub fn traceInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, mark_value: js_value.WasmGcMarkValueFn) void {
     const inst: *Instance = @ptrCast(@alignCast(raw));
-    for (inst.globals) |global| traceGcRootSlot(global.value, visitor, mark_value);
+    for (inst.globals) |global| traceGcRootSlot(global.loadValue(), visitor, mark_value);
     for (inst.tables) |table| {
         var index: usize = 0;
         while (true) : (index += 1) {
@@ -603,7 +654,11 @@ pub fn traceInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, mark_value: js
 
 pub fn relocateInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_value: js_value.WasmGcRewriteValueFn) void {
     const inst: *Instance = @ptrCast(@alignCast(raw));
-    for (inst.globals) |global| relocateGcRootSlot(&global.value, visitor, rewrite_value);
+    for (inst.globals) |global| {
+        global.lockGlobal();
+        relocateGcRootSlot(&global.value, visitor, rewrite_value);
+        global.unlockGlobal();
+    }
     for (inst.tables) |table|
         for (table.elems) |*slot| relocateGcRootSlot(slot, visitor, rewrite_value);
     for (inst.elem_segments) |*segment| {
@@ -1020,6 +1075,7 @@ fn markGcSlot(
     slot: ValueSlot,
     epoch: u32,
     worklist: *std.ArrayListUnmanaged(*GcObject),
+    foreign_seen: *std.AutoHashMapUnmanaged(*GcObject, void),
     exception_worklist: *std.ArrayListUnmanaged(*js_value.WasmException),
     exception_seen: *ExceptionSeenSet,
 ) error{OutOfMemory}!void {
@@ -1035,7 +1091,14 @@ fn markGcSlot(
         else => return,
     };
     const object = gcObjectFromRef(reference);
-    if (object.owner != inst or object.mark_epoch == epoch) return;
+    if (object.owner != inst) {
+        // Traverse foreign `GcObject` fields with a local visited set so cross-instance
+        // graphs (`G_A -> B1 -> A1`) keep `A1` alive while sweeping only `inst` (#211).
+        const seen = try foreign_seen.getOrPut(inst.gpa, object);
+        if (!seen.found_existing) try worklist.append(inst.gpa, object);
+        return;
+    }
+    if (object.mark_epoch == epoch) return;
     object.mark_epoch = epoch;
     try worklist.append(inst.gpa, object);
 }
@@ -1043,7 +1106,8 @@ fn markGcSlot(
 /// Quiescent precise collection for one instance-owned aggregate heap. The
 /// caller supplies active/escaping slots; globals, tables, and exception
 /// payloads reachable through live wrappers or native exnrefs are included
-/// automatically. Cross-instance objects are left to their owner. Mark
+/// automatically. Cross-instance objects are traversed without mutating their
+/// owner's mark state, and only `inst`-owned objects are swept. Mark
 /// allocation failure performs no sweep.
 fn collectGcAggregatesQuiescentUsing(
     inst: *Instance,
@@ -1064,26 +1128,28 @@ fn collectGcAggregatesQuiescentUsing(
     const epoch = inst.gc_mark_epoch;
     var worklist: std.ArrayListUnmanaged(*GcObject) = .empty;
     defer worklist.deinit(inst.gpa);
+    var foreign_seen: std.AutoHashMapUnmanaged(*GcObject, void) = .empty;
+    defer foreign_seen.deinit(inst.gpa);
     var exception_worklist: std.ArrayListUnmanaged(*js_value.WasmException) = .empty;
     defer exception_worklist.deinit(inst.gpa);
     var exception_seen = ExceptionSeenSet{ .context_provider = exception_context_provider };
     defer exception_seen.deinit(inst.gpa);
 
-    for (roots) |slot| try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
+    for (roots) |slot| try markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
     var external_root = inst.gc_external_roots;
     while (external_root) |handle| : (external_root = handle.next)
-        try markGcSlot(inst, .{ .gcref = gcObjectRef(handle.object) }, epoch, &worklist, &exception_worklist, &exception_seen);
+        try markGcSlot(inst, .{ .gcref = gcObjectRef(handle.object) }, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
     var registration = inst.gc_active_roots;
     while (registration) |active| : (registration = active.next) {
-        for (active.roots.stack) |slot| try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
-        for (active.roots.locals) |slot| try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
+        for (active.roots.stack) |slot| try markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+        for (active.roots.locals) |slot| try markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
         for (active.roots.exceptions) |exception|
-            try markGcSlot(inst, .{ .exnref = exception }, epoch, &worklist, &exception_worklist, &exception_seen);
+            try markGcSlot(inst, .{ .exnref = exception }, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
     }
-    for (inst.globals) |global| try markGcSlot(inst, global.value, epoch, &worklist, &exception_worklist, &exception_seen);
+    for (inst.globals) |global| try markGcSlot(inst, global.loadValue(), epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
     for (inst.tables) |table| {
         table.lockTable();
-        for (table.elems) |slot| markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen) catch |err| {
+        for (table.elems) |slot| markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen) catch |err| {
             table.unlockTable();
             return err;
         };
@@ -1092,13 +1158,13 @@ fn collectGcAggregatesQuiescentUsing(
     for (inst.elem_segments) |segment| {
         if (segment.dropped) continue;
         for (segment.elems) |slot|
-            try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
+            try markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
     }
     var exception_raw = inst.exception_head.load(.acquire);
     while (exception_raw != 0) {
         const exception: *js_value.WasmException = @ptrFromInt(exception_raw);
         if (exception.wrapper.load(.acquire) != null)
-            try markGcSlot(inst, .{ .exnref = exception }, epoch, &worklist, &exception_worklist, &exception_seen);
+            try markGcSlot(inst, .{ .exnref = exception }, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
         exception_raw = if (exception.next) |next| @intFromPtr(next) else 0;
     }
     var object_cursor: usize = 0;
@@ -1106,10 +1172,22 @@ fn collectGcAggregatesQuiescentUsing(
     while (object_cursor < worklist.items.len or exception_cursor < exception_worklist.items.len) {
         while (exception_cursor < exception_worklist.items.len) : (exception_cursor += 1)
             for (exception_worklist.items[exception_cursor].payload) |slot|
-                try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
-        while (object_cursor < worklist.items.len) : (object_cursor += 1)
-            for (worklist.items[object_cursor].fields) |slot|
-                try markGcSlot(inst, slot, epoch, &worklist, &exception_worklist, &exception_seen);
+                try markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+        while (object_cursor < worklist.items.len) : (object_cursor += 1) {
+            const obj = worklist.items[object_cursor];
+            if (obj.storage_kind != .slots) continue;
+            if (obj.owner != inst) {
+                obj.lockFields();
+                for (obj.fields) |slot| markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen) catch |err| {
+                    obj.unlockFields();
+                    return err;
+                };
+                obj.unlockFields();
+            } else {
+                for (obj.fields) |slot|
+                    try markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+            }
+        }
     }
 
     var reclaimed: usize = 0;
@@ -1180,7 +1258,7 @@ pub fn createMemoryAddressed(gpa: Allocator, address: types.AddressType, min_pag
         if (max_len_u64 > std.math.maxInt(usize)) return error.OutOfMemory;
         const storage = try SharedBufferStorage.create(initial_len, @intCast(max_len_u64));
         m.* = .{
-            .local_bytes = &.{},
+            .local_bytes = &empty_aligned_bytes,
             .shared_storage = storage,
             .address = address,
             .limits = .{ .min = min_pages, .max = max_pages },
@@ -1188,7 +1266,8 @@ pub fn createMemoryAddressed(gpa: Allocator, address: types.AddressType, min_pag
         };
     } else {
         m.* = .{
-            .local_bytes = try gpa.alloc(u8, initial_len),
+            // 16-byte alignment guarantees `@alignCast` safety for 64-bit atomics & v128 (#213).
+            .local_bytes = try gpa.alignedAlloc(u8, .@"16", initial_len),
             .address = address,
             .limits = .{ .min = min_pages, .max = max_pages },
             .gpa = gpa,
@@ -1303,7 +1382,7 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
         // Host-observed grow: `realloc` may release the old bytes before the
         // hook could observe the grown buffer, so allocate fresh, publish the
         // new bytes, run the hook, and only then free the old slab.
-        const fresh = mem.gpa.alloc(u8, new_len) catch return null;
+        const fresh = mem.gpa.alignedAlloc(u8, .@"16", new_len) catch return null;
         const relocation_token = if (mem.on_relocate_lock) |lock|
             lock(grow_ctx, mem) orelse {
                 mem.gpa.free(fresh);
@@ -1466,7 +1545,9 @@ fn publishGlobalValue(global: *GlobalInst, slot: ValueSlot) void {
 
 pub fn setGlobalValue(global: *GlobalInst, slot: ValueSlot) void {
     publishSlotException(slot);
+    global.lockGlobal();
     global.value = slot;
+    global.unlockGlobal();
     publishGlobalValue(global, slot);
 }
 
@@ -1521,7 +1602,7 @@ fn importedValTypeCompatible(owner: ?*Instance, actual: types.ValType, target_mo
 }
 
 fn importedValTypeSubtype(owner: ?*Instance, actual: types.ValType, target_mod: *const types.Module, declared: types.ValType) bool {
-    const actual_mod = if (owner) |inst| inst.module else return actual == declared;
+    const actual_mod = if (owner) |inst| inst.module else return validate.valTypeMatches(target_mod, actual, declared);
     return validate.valTypeMatchesAcross(actual_mod, actual, target_mod, declared);
 }
 
@@ -1917,6 +1998,8 @@ pub fn applyActiveSegments(inst: *Instance, diag: *types.Diagnostic) error{ OutO
             .i32 => @as(u64, @as(u32, @truncate((try evalConstExpr(inst, active.offset)).numericBits()))),
             .i64 => (try evalConstExpr(inst, active.offset)).numericBits(),
         };
+        if (tab.host) |host| host.lock(host.ctx);
+        defer if (tab.host) |host| host.unlock(host.ctx);
         tab.lockTable();
         const table_len: u64 = @intCast(tab.elems.len);
         const available = if (start <= table_len) tab.elems.len - @as(usize, @intCast(start)) else 0;
@@ -1926,6 +2009,7 @@ pub fn applyActiveSegments(inst: *Instance, diag: *types.Diagnostic) error{ OutO
             return error.Trap;
         }
         @memcpy(tab.elems[@intCast(start)..][0..segment.elems.len], segment.elems);
+        if (tab.host) |host| host.sync(host.ctx, tab, @intCast(start), segment.elems.len);
         tab.unlockTable();
     }
 
@@ -2540,6 +2624,13 @@ const NativeExecBridge = struct {
             }
         }
         const expected = inst.module.funcTypeAt(type_idx).?;
+        if (ctx.call_depth + 1 >= baseline.max_call_frames) {
+            self.diag.set(types.Diagnostic.no_offset, "call stack exhausted", .{});
+            self.pending_err = error.Trap;
+            return 0;
+        }
+        ctx.call_depth += 1;
+        defer ctx.call_depth -= 1;
         const rc = self.invokeViaBridge(ctx, callable, expected, slots, is_v128);
         if (rc == @intFromEnum(baseline.TrapCode.ok)) return 1;
         if (rc != @intFromEnum(baseline.TrapCode.external_error)) {
@@ -2630,10 +2721,23 @@ fn tryRunNativeBaseline(
     };
 
     const fty = inst.module.funcTypeAt(inst.module.funcs[def_idx]).?;
+    if (compiled.has_calls and compiled.frame_slots <= 32) {
+        return @call(.never_inline, runNativeWithInlineCallBuf, .{
+            inst,
+            store,
+            compiled,
+            mem0_usable,
+            mem_views,
+            &exec_bridge,
+            if (entered_hooks) &bridge else null,
+            fty,
+            args,
+            results,
+            diag,
+        });
+    }
     const inline_leaf_slots = 64;
-    const inline_call_slots = 4096;
     var leaf_buf: [inline_leaf_slots]u64 align(16) = undefined;
-    var call_buf: [inline_call_slots]u64 align(16) = undefined;
     var heap_buf: ?[]u64 = null;
     defer if (heap_buf) |b| inst.gpa.free(b);
     var heap_buf_v128: ?[]align(16) u128 = null;
@@ -2650,9 +2754,6 @@ fn tryRunNativeBaseline(
             const alloced = try inst.gpa.alignedAlloc(u128, .fromByteUnits(16), compiled.frame_slots);
             heap_buf_v128 = alloced;
             break :blk alloced;
-        } else if (compiled.frame_slots <= 32) blk: {
-            const ptr: [*]align(16) u128 = @ptrCast(&call_buf);
-            break :blk ptr[0 .. inline_call_slots / 2];
         } else blk: {
             const alloced = try inst.gpa.alignedAlloc(u128, .fromByteUnits(16), @max(@as(usize, compiled.frame_slots) * 64, 8192));
             heap_buf_v128 = alloced;
@@ -2670,9 +2771,7 @@ fn tryRunNativeBaseline(
             const alloced = try inst.gpa.alloc(u64, compiled.frame_slots);
             heap_buf = alloced;
             break :blk alloced;
-        } else if (compiled.frame_slots <= 32)
-            call_buf[0..]
-        else blk: {
+        } else blk: {
             const alloced = try inst.gpa.alloc(u64, @max(@as(usize, compiled.frame_slots) * 64, 16384));
             heap_buf = alloced;
             break :blk alloced;
@@ -2682,17 +2781,95 @@ fn tryRunNativeBaseline(
         stack_end_ptr = buf.ptr + buf.len;
     }
 
+    return invokeNativeCompiledEntry(
+        inst,
+        store,
+        compiled,
+        mem0_usable,
+        mem_views,
+        &exec_bridge,
+        if (entered_hooks) &bridge else null,
+        fty,
+        frame_ptr,
+        stack_end_ptr,
+        results,
+        diag,
+    );
+}
+
+fn runNativeWithInlineCallBuf(
+    inst: *Instance,
+    store: *baseline.Store,
+    compiled: baseline.CompiledFunc,
+    mem0_usable: bool,
+    mem_views: []baseline.MemoryView,
+    exec_bridge: *NativeExecBridge,
+    bridge_opt: ?*NativeCheckpointBridge,
+    fty: types.FuncType,
+    args: []const ValueSlot,
+    results: []ValueSlot,
+    diag: *types.Diagnostic,
+) ExecError!bool {
+    // 32 KiB inline call buffer isolated in a non-inlined helper so leaf native
+    // invocations do not bloat the C stack (#218).
+    const inline_call_slots = 4096;
+    var call_buf: [inline_call_slots]u64 align(16) = undefined;
+    var frame_ptr: [*]u64 = undefined;
+    var stack_end_ptr: [*]u64 = undefined;
+    if (compiled.has_v128) {
+        const ptr: [*]align(16) u128 = @ptrCast(&call_buf);
+        const v128_buf = ptr[0 .. inline_call_slots / 2];
+        for (args, fty.params, 0..) |slot, pty, i| {
+            v128_buf[i] = if (pty == .v128) slot.vectorBits() else @as(u128, slot.numericBits());
+        }
+        frame_ptr = @ptrCast(v128_buf.ptr);
+        stack_end_ptr = @ptrCast(v128_buf.ptr + v128_buf.len);
+    } else {
+        for (args, 0..) |slot, i| call_buf[i] = slot.numericBits();
+        frame_ptr = call_buf[0..].ptr;
+        stack_end_ptr = call_buf[0..].ptr + call_buf.len;
+    }
+    return invokeNativeCompiledEntry(
+        inst,
+        store,
+        compiled,
+        mem0_usable,
+        mem_views,
+        exec_bridge,
+        bridge_opt,
+        fty,
+        frame_ptr,
+        stack_end_ptr,
+        results,
+        diag,
+    );
+}
+
+fn invokeNativeCompiledEntry(
+    inst: *Instance,
+    store: *baseline.Store,
+    compiled: baseline.CompiledFunc,
+    mem0_usable: bool,
+    mem_views: []baseline.MemoryView,
+    exec_bridge: *NativeExecBridge,
+    bridge_opt: ?*NativeCheckpointBridge,
+    fty: types.FuncType,
+    frame_ptr: [*]u64,
+    stack_end_ptr: [*]u64,
+    results: []ValueSlot,
+    diag: *types.Diagnostic,
+) ExecError!bool {
     var ctx = baseline.RuntimeContext{
         .mem0_base = if (mem0_usable) inst.mems[0].bytes().ptr else null,
         .mem0_len = if (mem0_usable) inst.mems[0].bytes().len else 0,
         .globals = if (store.global_count > 0) store.global_ptrs else null,
         .call_entries = if (store.call_entries.len > 0) store.call_entries.ptr else null,
         .stack_end = stack_end_ptr,
-        .checkpoint_fn = if (entered_hooks) NativeCheckpointBridge.invoke else null,
-        .checkpoint_ctx = if (entered_hooks) @ptrCast(&bridge) else null,
+        .checkpoint_fn = if (bridge_opt != null) NativeCheckpointBridge.invoke else null,
+        .checkpoint_ctx = if (bridge_opt) |b| @ptrCast(b) else null,
         .call_depth = active_native_call_depth,
         .checkpoint_countdown = if (inst.root_hooks) |h| @max(h.checkpoint_interval, 1) else std.math.maxInt(u32),
-        .exec_bridge = @ptrCast(&exec_bridge),
+        .exec_bridge = @ptrCast(exec_bridge),
         .memory_grow_fn = NativeExecBridge.runtimeMemoryGrow,
         .memory_copy_fn = NativeExecBridge.runtimeMemoryCopy,
         .memory_fill_fn = NativeExecBridge.runtimeMemoryFill,
@@ -2709,9 +2886,9 @@ fn tryRunNativeBaseline(
         .call_indirect_v128_fn = NativeExecBridge.runtimeCallIndirectV128,
         .resolve_indirect_v128_fn = NativeExecBridge.runtimeResolveIndirectV128,
     };
-    if (entered_hooks) {
-        bridge.exec_bridge = &exec_bridge;
-        bridge.ctx = &ctx;
+    if (bridge_opt) |b| {
+        b.exec_bridge = exec_bridge;
+        b.ctx = &ctx;
     }
 
     const raw_trap = compiled.entry(&ctx, frame_ptr);
@@ -2754,10 +2931,14 @@ fn runDefinedSlots(f: *const FuncInst, args: []const ValueSlot, results: []Value
     defer arena.deinit();
     var s: State = .{ .alloc = arena.allocator(), .diag = diag, .root_hooks = def.inst.root_hooks };
     defer unregisterGcRoots(&s);
+    // Lift `hooks.leave` to function scope so Wasm stack/locals stay rooted
+    // throughout `execute()` (#209).
+    var entered_hooks = false;
     if (s.root_hooks) |hooks| {
         try hooks.enter(hooks.ctx, &s.roots);
-        defer hooks.leave(hooks.ctx, &s.roots);
+        entered_hooks = true;
     }
+    defer if (entered_hooks) s.root_hooks.?.leave(s.root_hooks.?.ctx, &s.roots);
     execute(&s, f, args, results) catch |err| {
         finalizeExceptions(&s, false);
         return err;
@@ -5871,7 +6052,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             .local_get => try pushSlot(s, s.locals.items[locals_base + instr.imm.idx]),
             .local_set => s.locals.items[locals_base + instr.imm.idx] = popSlot(s),
             .local_tee => s.locals.items[locals_base + instr.imm.idx] = s.stack.items[s.stack.items.len - 1],
-            .global_get => try pushSlot(s, inst.globals[instr.imm.idx].value),
+            .global_get => try pushSlot(s, inst.globals[instr.imm.idx].loadValue()),
             .global_set => setGlobalValue(inst.globals[instr.imm.idx], popSlot(s)),
             .table_get => {
                 const table = inst.tables[instr.imm.idx];

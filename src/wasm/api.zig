@@ -2519,8 +2519,10 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
                 const function_type = module.funcTypeAt(type_index) orelse
                     return throwWasmWithProto(self, "LinkError", "WebAssembly function import references a non-function type", descriptor.link_error_proto);
                 if (!imported.isCallable()) return throwWasmWithProto(self, "LinkError", "WebAssembly function import is not callable", descriptor.link_error_proto);
-                var nominal_type_owner: ?*const types.Module = null;
-                var nominal_type_index: ?u32 = null;
+                // For host JS functions imported at a concrete function type, bind the
+                // target module's concrete type so Wasm GC `ref.test`/`ref.cast` succeed (#215).
+                var nominal_type_owner: ?*const types.Module = module;
+                var nominal_type_index: ?u32 = type_index;
                 if (imported.isObject()) if (imported.asObj().wasmFunction()) |state| {
                     const owner: *FunctionOwner = @ptrCast(@alignCast(state.func orelse return throwWasmWithProto(self, "LinkError", "WebAssembly function import is unavailable", descriptor.link_error_proto)));
                     if (owner.store != store or !validate_mod.heapTypeMatchesAcross(
