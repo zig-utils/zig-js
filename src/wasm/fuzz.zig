@@ -1028,7 +1028,7 @@ test "wasm 4-tier AOT + x86-64 3-ABI differential fuzz: 40 seeded scalar & multi
 
         const ai = try exec.instantiate(alloc, mod, .{}, &diag);
         defer exec.destroyInstance(alloc, ai);
-        const report = try aot.loadIntoInstance(alloc, ai, host_zjsb, 0, .{});
+        const report = try aot.loadIntoInstance(alloc, ai, host_zjsb, aot.hostCpuFeatures(), .{});
         try std.testing.expectEqual(mod.funcs.len, report.loaded_functions);
 
         for (ii.mems, ai.mems, 0..) |im, am, mem_idx| {
