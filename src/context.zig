@@ -7186,6 +7186,7 @@ pub const Context = struct {
             @panic("parallel collector remained active after every Context thread joined");
         if (self.gil) |g| {
             var property_cleanup = self.interpreter();
+            defer property_cleanup.deinit();
             jsthread.abandonPropAsync(&property_cleanup);
             g.unregisterPark(stack_scan.parkRecord());
             g.park_records.deinit(self.gpa);
@@ -7193,11 +7194,18 @@ pub const Context = struct {
             self.gil = null;
         }
         var waiter_cleanup = self.interpreter();
+        defer waiter_cleanup.deinit();
         waiter_cleanup.abandonAsyncWaiters();
         for (self.js_threads.items) |rec| {
             if (rec.microtasks) |q| q.deinit();
             rec.microtask_transfer.deinit();
             rec.touched_thread_locals.deinit(self.gpa);
+            rec.pending_joins.deinit(self.gpa);
+            rec.settling_joins.deinit(self.gpa);
+            if (rec.entry_args.len > 0) {
+                self.gpa.free(rec.entry_args);
+                rec.entry_args = &.{};
+            }
         }
         self.js_threads.deinit(self.gpa);
         self.microtasks.deinit();
@@ -7320,6 +7328,12 @@ pub const Context = struct {
             if (rec.microtasks) |q| q.deinit();
             rec.microtask_transfer.deinit();
             rec.touched_thread_locals.deinit(self.gpa);
+            rec.pending_joins.deinit(self.gpa);
+            rec.settling_joins.deinit(self.gpa);
+            if (rec.entry_args.len > 0) {
+                self.gpa.free(rec.entry_args);
+                rec.entry_args = &.{};
+            }
         }
         self.js_threads.deinit(self.gpa);
         self.microtasks.deinit();
@@ -7523,7 +7537,11 @@ pub const Context = struct {
             .deallocator_context = deallocator_context,
         };
         spinLockMutex(&self.external_owner_lock);
-        defer self.external_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.external_owner_lock.unlock();
+        }
         owner.owner_list_index = self.external_buffer_owners.items.len;
         try self.external_buffer_owners.append(self.gpa, owner);
         return owner;
@@ -7559,7 +7577,11 @@ pub const Context = struct {
             .deallocator = deallocator,
         };
         spinLockMutex(&self.external_owner_lock);
-        defer self.external_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.external_owner_lock.unlock();
+        }
         owner.owner_list_index = self.external_string_owners.items.len;
         try self.external_string_owners.append(self.gpa, owner);
         return owner;
@@ -7595,7 +7617,11 @@ pub const Context = struct {
 
     fn unlinkExternalBufferOwner(self: *Context, target: *value.ExternalBufferOwner) bool {
         spinLockMutex(&self.external_owner_lock);
-        defer self.external_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.external_owner_lock.unlock();
+        }
         const idx = target.owner_list_index;
         if (idx < self.external_buffer_owners.items.len and self.external_buffer_owners.items[idx] == target) {
             _ = self.external_buffer_owners.swapRemove(idx);
@@ -7609,7 +7635,11 @@ pub const Context = struct {
 
     fn unlinkExternalStringOwner(self: *Context, target: *strcell.ExternalStringOwner) bool {
         spinLockMutex(&self.external_owner_lock);
-        defer self.external_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.external_owner_lock.unlock();
+        }
         const idx = target.owner_list_index;
         if (idx < self.external_string_owners.items.len and self.external_string_owners.items[idx] == target) {
             _ = self.external_string_owners.swapRemove(idx);
@@ -7628,7 +7658,11 @@ pub const Context = struct {
 
     fn unlinkCApiObjectOwner(self: *Context, target: *value.CApiObjectOwner) bool {
         spinLockMutex(&self.c_api_object_owner_lock);
-        defer self.c_api_object_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.c_api_object_owner_lock.unlock();
+        }
         const idx = target.owner_list_index;
         if (idx < self.c_api_object_owners.items.len and self.c_api_object_owners.items[idx] == target) {
             _ = self.c_api_object_owners.swapRemove(idx);
@@ -7726,7 +7760,11 @@ pub const Context = struct {
         errdefer self.gpa.destroy(owner);
         owner.* = .{ .allocator = self.gpa, .class_ref = class_ref, .finish_fn = finish_fn };
         spinLockMutex(&self.c_api_object_owner_lock);
-        defer self.c_api_object_owner_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.c_api_object_owner_lock.unlock();
+        }
         owner.owner_list_index = self.c_api_object_owners.items.len;
         try self.c_api_object_owners.append(self.gpa, owner);
         return owner;
@@ -7783,16 +7821,16 @@ pub const Context = struct {
 
     fn refreshAbortSignalTimeoutRoot(owner: *AbortSignalOwner) bool {
         const self = owner.context;
-        spinLockMutex(&self.abort_signal_timeout_lock);
-        defer self.abort_signal_timeout_lock.unlock();
+        self.lockAbortSignalTimeouts();
+        defer self.unlockAbortSignalTimeouts();
         return refreshAbortSignalTimeoutRootLocked(owner);
     }
 
     fn setAbortSignalJsObserved(native: *value.AbortSignalNativeState, observed: bool) bool {
         const owner = abortSignalOwnerFromNative(native);
         const self = owner.context;
-        spinLockMutex(&self.abort_signal_timeout_lock);
-        defer self.abort_signal_timeout_lock.unlock();
+        self.lockAbortSignalTimeouts();
+        defer self.unlockAbortSignalTimeouts();
         owner.js_observed = observed;
         return refreshAbortSignalTimeoutRootLocked(owner);
     }
@@ -7800,8 +7838,8 @@ pub const Context = struct {
     fn setAbortSignalNativeObserved(native: *value.AbortSignalNativeState, observed: bool) bool {
         const owner = abortSignalOwnerFromNative(native);
         const self = owner.context;
-        spinLockMutex(&self.abort_signal_timeout_lock);
-        defer self.abort_signal_timeout_lock.unlock();
+        self.lockAbortSignalTimeouts();
+        defer self.unlockAbortSignalTimeouts();
         owner.native_observed = observed;
         return refreshAbortSignalTimeoutRootLocked(owner);
     }
@@ -7809,7 +7847,7 @@ pub const Context = struct {
     fn cancelAbortSignalTimeout(owner: *AbortSignalOwner) void {
         const self = owner.context;
         var timeout: ?*AbortSignalTimeout = null;
-        spinLockMutex(&self.abort_signal_timeout_lock);
+        self.lockAbortSignalTimeouts();
         if (owner.timeout) |active| {
             active.event_loop_timer.state = .cancelled;
             timeout = active;
@@ -7817,9 +7855,9 @@ pub const Context = struct {
             owner.deadline_ns = 0;
             owner.native.timeout_handle = null;
             self.removeAbortSignalTimeoutOwnerLocked(owner);
+            _ = refreshAbortSignalTimeoutRootLocked(owner);
         }
-        self.abort_signal_timeout_lock.unlock();
-        _ = refreshAbortSignalTimeoutRoot(owner);
+        self.unlockAbortSignalTimeouts();
         if (timeout) |active| self.gpa.destroy(active);
     }
 
@@ -7874,10 +7912,10 @@ pub const Context = struct {
         if (object.private_data_tag == .abort_signal) {
             const native: *value.AbortSignalNativeState = @ptrCast(@alignCast(object.private_data orelse return error.OutOfMemory));
             const existing = abortSignalOwnerFromNative(native);
-            spinLockMutex(&self.abort_signal_timeout_lock);
+            self.lockAbortSignalTimeouts();
             existing.object = object;
             existing.root.value = value.Value.obj(object);
-            self.abort_signal_timeout_lock.unlock();
+            self.unlockAbortSignalTimeouts();
             return native;
         }
         if (object.private_data_tag != .none or object.private_data != null or object.cApiObjectOwner() != null)
@@ -7919,7 +7957,9 @@ pub const Context = struct {
         const self: *Context = @ptrCast(@alignCast(raw_context orelse return error.OutOfMemory));
         const native = self.ensureAbortSignalNativeState(signal) catch return error.OutOfMemory;
         const owner = abortSignalOwnerFromNative(native);
-        if (owner.timeout != null) cancelAbortSignalTimeout(owner);
+        // Always cancel under `abort_signal_timeout_lock` rather than reading
+        // `owner.timeout` unlocked (#260).
+        cancelAbortSignalTimeout(owner);
 
         const now = abortSignalTimeoutNowNs();
         const delta = std.math.mul(u64, milliseconds, std.time.ns_per_ms) catch std.math.maxInt(u64);
@@ -7938,9 +7978,9 @@ pub const Context = struct {
             .signal = @ptrCast(signal),
             .generation = generation,
         };
-        spinLockMutex(&self.abort_signal_timeout_lock);
+        self.lockAbortSignalTimeouts();
         self.abort_signal_timeout_owners.append(self.gpa, owner) catch {
-            self.abort_signal_timeout_lock.unlock();
+            self.unlockAbortSignalTimeouts();
             self.gpa.destroy(timeout);
             return error.OutOfMemory;
         };
@@ -7951,7 +7991,7 @@ pub const Context = struct {
         // Ensure weak passes run even for unrooted `AbortSignal.timeout()` so
         // `owner.weak_object` clears before relocation if the signal dies (#130).
         if (!owner.rooted) self.gc_weak_work.store(true, .release);
-        self.abort_signal_timeout_lock.unlock();
+        self.unlockAbortSignalTimeouts();
     }
 
     fn pollAbortSignalTimeouts(
@@ -7962,50 +8002,52 @@ pub const Context = struct {
         while (true) {
             const now = abortSignalTimeoutNowNs();
             const generation = self.abort_signal_timeout_generation.load(.acquire);
-            var selected: ?*AbortSignalOwner = null;
+            // Pre-reserve one temp-root slot outside the lock so we can root
+            // `owner.object` AND detach `owner.timeout` atomically inside a
+            // single `abort_signal_timeout_lock` critical section (#260).
+            if (machine.gc != null) {
+                try machine.gc_temp_roots.ensureUnusedCapacity(machine.gcRootAllocator(), 1);
+            }
             var selected_timeout: ?*AbortSignalTimeout = null;
+            var signal_obj: ?*value.Object = null;
             var stale = false;
+            var root_mark: ?usize = null;
 
-            spinLockMutex(&self.abort_signal_timeout_lock);
+            self.lockAbortSignalTimeouts();
             for (self.abort_signal_timeout_owners.items) |owner| {
                 const timeout = owner.timeout orelse continue;
                 const dead_unrooted = !owner.rooted and owner.weak_object.load(.acquire) == null;
                 if (dead_unrooted or timeout.generation != generation or owner.deadline_ns <= now) {
-                    selected = owner;
                     selected_timeout = timeout;
                     stale = dead_unrooted or timeout.generation != generation;
+                    if (!stale) {
+                        signal_obj = owner.object;
+                        if (machine.gc != null) {
+                            root_mark = machine.gc_temp_roots.items.len;
+                            machine.gc_temp_roots.appendAssumeCapacity(value.Value.obj(owner.object));
+                        }
+                    }
+                    timeout.event_loop_timer.state = if (stale) .cancelled else .fired;
+                    owner.timeout = null;
+                    owner.deadline_ns = 0;
+                    owner.native.timeout_handle = null;
+                    self.removeAbortSignalTimeoutOwnerLocked(owner);
+                    _ = refreshAbortSignalTimeoutRootLocked(owner);
                     break;
                 }
             }
-            self.abort_signal_timeout_lock.unlock();
-            const owner = selected orelse return;
-            const timeout = selected_timeout.?;
+            self.unlockAbortSignalTimeouts();
+            const timeout = selected_timeout orelse return;
 
-            // Scope both defers to this timer. Multiple due timers may be
-            // drained by one checkpoint, so their temporary roots and native
-            // records must not accumulate until the outer function returns.
             {
-                var root_mark: ?usize = null;
-                if (!stale) root_mark = try machine.pushTempRoot(value.Value.obj(owner.object));
                 defer if (root_mark) |mark| machine.restoreTempRoots(mark);
-
-                spinLockMutex(&self.abort_signal_timeout_lock);
-                if (owner.timeout != timeout) {
-                    self.abort_signal_timeout_lock.unlock();
-                    continue;
-                }
-                timeout.event_loop_timer.state = if (stale) .cancelled else .fired;
-                owner.timeout = null;
-                owner.deadline_ns = 0;
-                owner.native.timeout_handle = null;
-                self.removeAbortSignalTimeoutOwnerLocked(owner);
-                self.abort_signal_timeout_lock.unlock();
-
-                _ = refreshAbortSignalTimeoutRoot(owner);
                 defer self.gpa.destroy(timeout);
                 if (!stale) {
                     const reason = try machine.makeDOMException("TimeoutError", "The operation timed out.");
-                    const live_signal = machine.tempRoot(root_mark.?, value.Value.obj(owner.object)).asObj();
+                    const live_signal = if (root_mark) |mark|
+                        machine.tempRoot(mark, value.Value.obj(signal_obj.?)).asObj()
+                    else
+                        signal_obj.?;
                     try interp.signalAbort(machine, live_signal, reason);
                     // Each fired timeout is its own task. Finish the microtask
                     // checkpoint it created before selecting another due timer;
@@ -8226,10 +8268,7 @@ pub const Context = struct {
             if (machine.host_checkpoint_error) |err| return err;
             machine.serviceMutatorStopSafepoint();
             machine.serviceGcSafepoint();
-            machine.drainMicrotasks() catch |err| {
-                if (err == error.Throw) return;
-                return err;
-            };
+            try machine.drainMicrotasks();
             const next = self.earliestRefedTimerDeadline(owner) orelse return;
             const now = timerNowNs();
             if (next <= now) continue;
@@ -8271,6 +8310,8 @@ pub const Context = struct {
             self.realmLock();
             for (self.timers.items) |timer| {
                 if (timer.owner != owner) continue;
+                timer.cancelled = true;
+                if (timer.running) continue;
                 _ = self.removeTimerLocked(timer);
                 dead = timer;
                 break;
@@ -8888,18 +8929,22 @@ pub const Context = struct {
     }
     pub fn appendWasmOwned(self: *Context, owned: WasmOwned) std.mem.Allocator.Error!void {
         spinLockMutex(&self.wasm_registry_lock);
-        defer self.wasm_registry_lock.unlock();
+        gc_runtime.enterTraceSensitiveLock();
+        defer {
+            gc_runtime.leaveTraceSensitiveLock();
+            self.wasm_registry_lock.unlock();
+        }
         try self.wasm_registry.append(self.gpa, owned);
     }
     pub fn realmLock(self: *Context) void {
         if (self.parallel_js) {
             spinLockMutex(&self.realm_lock);
-            gc_runtime.enterTraceSensitiveLock();
         }
+        gc_runtime.enterTraceSensitiveLock();
     }
     pub fn realmUnlock(self: *Context) void {
+        gc_runtime.leaveTraceSensitiveLock();
         if (self.parallel_js) {
-            gc_runtime.leaveTraceSensitiveLock();
             self.realm_lock.unlock();
         }
     }
