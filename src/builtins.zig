@@ -2053,6 +2053,7 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
     const target_root = try self.pushTempRoot(Value.obj(target_input));
     defer self.restoreTempRoots(target_root);
     const descriptor_root = try RootedDescriptor.init(self, descriptor_input);
+    try self.keepSourceName(target_input, key);
     var target = target_input;
     var d = descriptor_input;
     var get = d.get;

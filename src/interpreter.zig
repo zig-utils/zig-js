@@ -50,6 +50,7 @@ const cldr_timedata = @import("cldr_timedata.zig");
 const cldr_tzalias = @import("cldr_tzalias.zig");
 const wasm_api = @import("wasm/api.zig");
 const fetch_headers = @import("fetch_headers.zig");
+const webidl = @import("webidl.zig");
 const strcell = @import("strcell.zig");
 const StringCell = strcell.StringCell;
 
@@ -2399,7 +2400,7 @@ pub const Environment = struct {
         return copy;
     }
 
-    fn errorIntrinsic(self: *Environment, name: []const u8, prototype: bool) ?*value.Object {
+    pub fn errorIntrinsic(self: *Environment, name: []const u8, prototype: bool) ?*value.Object {
         const index = ErrorIntrinsics.index(name) orelse return null;
         const realm = rootEnv(self);
         const locked = realm.lockBindingsForRead();
@@ -9823,6 +9824,8 @@ pub const Interpreter = struct {
         defer scratch.deinit();
         const raw_name: []const u8 = if (o.boundFunction() != null)
             ""
+        else if (o.getOwn(webidl.source_name_slot)) |n|
+            try n.asWtf8(scratch.allocator())
         else if (o.getOwn("name")) |n|
             (if (n.isString()) try n.asWtf8(scratch.allocator()) else "")
         else
@@ -16662,19 +16665,19 @@ pub const Interpreter = struct {
 
     const StringCodeUnit = strcell.Utf16CodeUnit;
 
-    const StringCodeUnitIterator = struct {
+    pub const StringCodeUnitIterator = struct {
         inner: strcell.Utf16CodeUnitIterator,
 
-        fn initValue(v: Value) StringCodeUnitIterator {
+        pub fn initValue(v: Value) StringCodeUnitIterator {
             std.debug.assert(v.isString());
             return .{ .inner = .init(v.asStr(), v.strIsFlatLatin1()) };
         }
 
-        fn initWtf8(bytes: []const u8) StringCodeUnitIterator {
+        pub fn initWtf8(bytes: []const u8) StringCodeUnitIterator {
             return .{ .inner = .init(bytes, false) };
         }
 
-        fn next(self: *StringCodeUnitIterator) ?StringCodeUnit {
+        pub fn next(self: *StringCodeUnitIterator) ?StringCodeUnit {
             return self.inner.next();
         }
     };
@@ -21693,11 +21696,20 @@ pub const Interpreter = struct {
         return false;
     }
 
+    /// A built-in function's source text keeps its name when the property is
+    /// about to change.
+    pub fn keepSourceName(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!void {
+        if (o.native == null or !std.mem.eql(u8, key, "name") or o.getOwn(webidl.source_name_slot) != null) return;
+        const name = o.getOwn("name") orelse return;
+        if (name.isString()) try o.setOwn(self.arena, self.root_shape, webidl.source_name_slot, name);
+    }
+
     /// `delete obj[key]`: remove an own property, returning whether the object
     /// no longer has it. Non-configurable own properties can't be deleted
     /// (returns false); a missing property "deletes" successfully (true).
     pub fn deleteOwn(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!bool {
         try self.checkRestricted(o);
+        try self.keepSourceName(o, key);
         if (o.proxyHandler() != null or o.proxy_revoked) return self.proxyDelete(o, key);
         // A module namespace's own properties (exports + @@toStringTag) are
         // non-configurable → [[Delete]] returns false; a non-own key "deletes".
@@ -22775,7 +22787,7 @@ pub const Interpreter = struct {
     /// Pull one step from a GetIteratorDirect record. Call the captured
     /// `next_method` exactly as recorded: if it is non-callable, Call throws
     /// without re-reading `it.next` or observing a later replacement.
-    fn iterStepM(self: *Interpreter, it: Value, next_method: Value) EvalError!IterStepResult {
+    pub fn iterStepM(self: *Interpreter, it: Value, next_method: Value) EvalError!IterStepResult {
         if (builtinCursorIterator(it, next_method)) |o| {
             const step = try builtinCursorIterStep(self, o);
             return .{ .done = step == null, .value = step orelse Value.undef() };
@@ -26710,7 +26722,7 @@ pub const Interpreter = struct {
             // built-in coercion below (calling them would loop through dispatch).
             var method: ?Value = null;
             var cur: ?*value.Object = o;
-            while (cur) |c| : (cur = c.protoAtomic()) {
+            while (cur) |c| : (cur = self.effectiveProto(c)) {
                 if (c.getAccessor(m)) |acc| {
                     if (acc.get) |g| {
                         if (!g.isUndefined()) method = try self.callValueWithThis(g, &.{}, v);
@@ -29553,7 +29565,7 @@ fn appendStringValueWtf8(
     try buf.appendSlice(allocator, try v.asWtf8(scratch.allocator()));
 }
 
-fn objectProtoToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+pub fn objectProtoToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const tag_obj: ?*value.Object = switch (this.kind()) {
@@ -34088,7 +34100,7 @@ fn reverseTypedSlice(slice: []u8, esz: usize) void {
 }
 
 /// Build a fresh typed array of `kind` with `len` zero-initialized elements.
-fn newTypedArray(self: *Interpreter, kind: value.TAKind, len: usize) EvalError!*value.Object {
+pub fn newTypedArray(self: *Interpreter, kind: value.TAKind, len: usize) EvalError!*value.Object {
     return newTypedArrayWithInitialization(self, kind, len, true);
 }
 
@@ -44939,7 +44951,7 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
     try defineGlobalFn(env, root_shape, "parseInt", 2, builtins.parseIntFn);
     try defineGlobalFn(env, root_shape, "parseFloat", 1, builtins.parseFloatFn);
     try defineGlobalFn(env, root_shape, "queueMicrotask", 1, queueMicrotaskFn);
-    try defineGlobalFn(env, root_shape, "structuredClone", 1, structuredCloneFn);
+    try defineGlobalFn(env, root_shape, "structuredClone", 2, structuredCloneFn);
     try defineGlobalFn(env, root_shape, "btoa", 1, btoaFn);
     try defineGlobalFn(env, root_shape, "atob", 1, atobFn);
     try defineGlobalFn(env, root_shape, "isNaN", 1, builtins.isNaNFn);
@@ -44950,9 +44962,9 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
     try defineGlobalFn(env, root_shape, "decodeURIComponent", 1, builtins.decodeURIComponentFn);
     try defineGlobalFn(env, root_shape, "escape", 1, builtins.escapeFn);
     try defineGlobalFn(env, root_shape, "unescape", 1, builtins.unescapeFn);
-    try defineGlobalFn(env, root_shape, "setTimeout", 2, setTimeoutFn);
+    try defineGlobalFn(env, root_shape, "setTimeout", 1, setTimeoutFn);
     try defineGlobalFn(env, root_shape, "clearTimeout", 1, clearTimerFn);
-    try defineGlobalFn(env, root_shape, "setInterval", 2, setIntervalFn);
+    try defineGlobalFn(env, root_shape, "setInterval", 1, setIntervalFn);
     try defineGlobalFn(env, root_shape, "clearInterval", 1, clearTimerFn);
     try defineGlobalFn(env, root_shape, "drainMicrotasks", 0, drainMicrotasksFn);
     try defineGlobalFn(env, root_shape, "$drainRunLoop", 0, drainRunLoopFn);
@@ -45987,7 +45999,7 @@ fn setFindPos(o: *value.Object, val: Value, arena: std.mem.Allocator) ?usize {
 /// The byte length of the well-formed UTF-8 sequence starting at `s[i]`; 1 for a
 /// lone/invalid byte (so iteration always progresses without ever decoding past
 /// the end of the string).
-fn utf8SeqLen(s: []const u8, i: usize) usize {
+pub fn utf8SeqLen(s: []const u8, i: usize) usize {
     const n = std.unicode.utf8ByteSequenceLength(s[i]) catch return 1;
     if (i + n > s.len) return 1;
     return if (std.unicode.utf8ValidateSlice(s[i .. i + n])) n else 1;
@@ -46965,7 +46977,7 @@ fn appendHex4(buf: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, cp: u21) !
     try buf.append(a, digits[cp & 0x0f]);
 }
 
-fn wtf8SurrogateAt(s: []const u8, i: usize) ?u21 {
+pub fn wtf8SurrogateAt(s: []const u8, i: usize) ?u21 {
     if (i + 2 >= s.len or s[i] != 0xED) return null;
     if (s[i + 1] < 0xA0 or s[i + 1] > 0xBF) return null;
     if ((s[i + 2] & 0xC0) != 0x80) return null;
@@ -47663,7 +47675,7 @@ fn installTypedArrays(env: *Environment, rs: *Shape) EvalError!void {
     try installFunctionKinds(env, rs);
     try installDisposableStacks(env, rs, object_proto);
     try installSharedArrayBufferAndAtomics(env, rs, object_proto);
-    try installDOMException(env, rs, object_proto);
+    try installDOMException(env, rs);
     try installTextEncoder(env, rs, object_proto);
     try installTextDecoder(env, rs, object_proto);
     try installCrypto(env, rs, object_proto);
@@ -56856,7 +56868,7 @@ fn domExceptionCodeGet(ctx: *anyopaque, this: Value, args: []const Value) value.
 fn domExceptionConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return throwCoded(self, "TypeError", "ERR_ILLEGAL_CONSTRUCTOR", "Use `new DOMException(...)` instead of `DOMException(...)`", false);
+    if (self.new_target.isUndefined()) return webidl.throwNodeError(self, "TypeError", "ERR_ILLEGAL_CONSTRUCTOR", "Use `new DOMException(...)` instead of `DOMException(...)`");
     var dom_roots_buf: [3]Value = @splat(Value.undef());
     var dom_roots = OperandRoots{ .values = &dom_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &dom_roots;
@@ -56881,58 +56893,20 @@ fn domExceptionConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) 
     return result;
 }
 
-fn installDOMException(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
-    const a = env.arena;
-    // DOMException.prototype's [[Prototype]] is %Error.prototype% (so a
-    // DOMException is `instanceof Error`), falling back to Object.prototype.
-    const error_proto: *value.Object = blk: {
-        if (env.get("Error")) |e| if (e.isObject()) {
-            if (e.asObj().getOwn("prototype")) |p| if (p.isObject()) break :blk p.asObj();
-        };
-        break :blk object_proto;
-    };
-    const sym_tag: ?[]const u8 = blk: {
-        if (env.get("Symbol")) |sym| if (sym.isObject()) {
-            if (sym.asObj().getOwn("toStringTag")) |t| if (t.isObject() and t.asObj().is_symbol) break :blk t.asObj().symbolKey();
-        };
-        break :blk null;
-    };
-    const proto = try gc_mod.allocObj(a);
-    proto.* = .{ .proto = error_proto };
-    // WebIDL attributes are enumerable, configurable accessors.
-    inline for (.{ .{ "code", domExceptionCodeGet }, .{ "name", domExceptionNameGet }, .{ "message", domExceptionMessageGet } }) |g| {
-        try setNativeGetter(a, rs, proto, g[0], g[1]);
-        try proto.setAttr(a, g[0], .{ .enumerable = true, .configurable = true });
-    }
-    if (sym_tag) |k| {
-        try proto.setOwn(a, rs, k, Value.str("DOMException"));
-        try proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const ctor = try gc_mod.allocObj(a);
-    ctor.* = .{ .native = domExceptionConstructorFn, .native_ctor = true };
-    // WebIDL constructor `length` counts REQUIRED args; both message and name are
-    // optional, so DOMException.length is 0.
-    try installNativeProps(a, rs, ctor, "DOMException", 0);
-    try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
-    try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, proto, ctor);
-    // The legacy code constants live on both the constructor and its prototype,
-    // { !writable, enumerable, !configurable }.
-    inline for (dom_exception_codes) |ec| {
-        const cv = Value.num(@floatFromInt(ec.code));
-        const attr = value.PropAttr{ .writable = false, .enumerable = true, .configurable = false };
-        try ctor.setOwn(a, rs, ec.constant, cv);
-        try ctor.setAttr(a, ec.constant, attr);
-        try proto.setOwn(a, rs, ec.constant, cv);
-        try proto.setAttr(a, ec.constant, attr);
-    }
-    try env.put("DOMException", Value.obj(ctor));
+fn installDOMException(env: *Environment, rs: *Shape) EvalError!void {
+    const error_proto = env.get("Error").?.asObj().getOwn("prototype").?.asObj();
+    const class = try webidl.Class.define(env, rs, error_proto, "DOMException", domExceptionConstructorFn, .{});
+    try class.attribute("code", domExceptionCodeGet, null);
+    try class.attribute("name", domExceptionNameGet, null);
+    try class.attribute("message", domExceptionMessageGet, null);
+    inline for (dom_exception_codes) |ec| try class.constant(ec.constant, @floatFromInt(ec.code));
+    try class.tag("DOMException");
 }
 
 // ===== TextEncoder (Encoding standard) ================================
 /// Convert a WTF-8 JS string to valid UTF-8 bytes: combine a surrogate pair into
 /// its scalar, and replace every LONE surrogate with U+FFFD.
-fn wtf8ToUtf8Bytes(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+pub fn wtf8ToUtf8Bytes(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
     var first_surrogate: ?usize = null;
     var i: usize = 0;
     while (i < s.len) {
@@ -57145,7 +57119,7 @@ fn textDecoderEncoding(label: []const u8) ?[]const u8 {
 
 /// The bytes a BufferSource (ArrayBuffer/SharedArrayBuffer/TypedArray/DataView)
 /// currently views, or null if `v` is not a buffer source.
-fn bufferSourceBytes(v: Value) ?[]const u8 {
+pub fn bufferSourceBytes(v: Value) ?[]const u8 {
     if (!v.isObject()) return null;
     const o = v.asObj();
     if (o.typedArray()) |ta| {
@@ -57427,7 +57401,7 @@ fn requireArguments(self: *Interpreter, args: []const Value, count: usize) EvalE
 
 /// The object a web platform constructor returns: `made`, whose prototype is
 /// the interface's own, with that of `new.target` for a subclass.
-fn forNewTarget(self: *Interpreter, made: Value) EvalError!Value {
+pub fn forNewTarget(self: *Interpreter, made: Value) EvalError!Value {
     if (!self.new_target.isObject()) return made;
     const root = try self.pushTempRoot(made);
     defer self.restoreTempRoots(root);
@@ -58705,7 +58679,7 @@ fn installAbort(env: *Environment, rs: *Shape, object_proto: *value.Object) Eval
 }
 
 /// Web IDL operations are enumerable.
-fn setWebMethod(a: std.mem.Allocator, rs: *Shape, obj: *value.Object, name: []const u8, len: usize, f: value.NativeFn) EvalError!void {
+pub fn setWebMethod(a: std.mem.Allocator, rs: *Shape, obj: *value.Object, name: []const u8, len: usize, f: value.NativeFn) EvalError!void {
     try setNative(a, rs, obj, name, len, f);
     try obj.setAttr(a, name, .{ .writable = true, .enumerable = true, .configurable = true });
 }
@@ -58763,7 +58737,7 @@ fn installURL(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalEr
 // ===== URLSearchParams (form-urlencoded) =============================
 /// application/x-www-form-urlencoded byte: unreserved bytes pass through, space
 /// becomes '+', everything else is percent-encoded (uppercase hex).
-fn formUrlEncodeIn(allocator: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+pub fn formUrlEncodeIn(allocator: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
     const utf8 = try wtf8ToUtf8Bytes(allocator, s);
     const hex = "0123456789ABCDEF";
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -58856,7 +58830,7 @@ fn utf8DecodeReplacing(self: *Interpreter, bytes: []const u8) EvalError![]const 
 
 /// application/x-www-form-urlencoded decode: '+' → space, percent-decode,
 /// then UTF-8 decode without BOM using replacement semantics.
-fn formUrlDecodeIn(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
+pub fn formUrlDecodeIn(allocator: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     var i: usize = 0;
     while (i < s.len) {
@@ -60062,10 +60036,10 @@ fn installFormData(env: *Environment, rs: *Shape, object_proto: *value.Object) E
 // Private FormData can additionally expose a File whose backing BlobImpl is a
 // foreign opaque pointer. Such a File is correctly branded but byte-reading
 // APIs reject it instead of fabricating an empty payload.
-fn blobIsBlob(v: Value) bool {
+pub fn blobIsBlob(v: Value) bool {
     return v.isObject() and v.asObj().behavior.is_blob;
 }
-fn blobIsFile(v: Value) bool {
+pub fn blobIsFile(v: Value) bool {
     return blobIsBlob(v) and v.asObj().behavior.is_file;
 }
 fn blobHasBytes(o: *value.Object) bool {
@@ -60126,7 +60100,7 @@ fn blobMake(self: *Interpreter, proto_name: []const u8, bytes: []const u8, blob_
     if (bytes.len > 0) @memcpy(buf.arrayBuffer().?.bytes()[0..bytes.len], bytes);
     return blobMakeWithBuffer(self, proto_name, buf, blob_type);
 }
-fn blobMakeNativeFile(self: *Interpreter, raw_blob: *anyopaque, filename: []const u8) EvalError!*value.Object {
+pub fn blobMakeNativeFile(self: *Interpreter, raw_blob: *anyopaque, filename: []const u8) EvalError!*value.Object {
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{
         .behavior = .{ .is_blob = true, .is_file = true },
@@ -60141,7 +60115,7 @@ fn blobMakeNativeFile(self: *Interpreter, raw_blob: *anyopaque, filename: []cons
     try obj.setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(0));
     return obj;
 }
-fn blobCloneAsFile(self: *Interpreter, source: *value.Object, filename: []const u8) EvalError!*value.Object {
+pub fn blobCloneAsFile(self: *Interpreter, source: *value.Object, filename: []const u8) EvalError!*value.Object {
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const normalized_name = try wtf8ToUtf8Bytes(scratch.allocator(), filename);
@@ -63317,7 +63291,7 @@ fn lessThan(self: *Interpreter, a: Value, b: Value) EvalError!bool {
 /// named `name`? Used by `with`-scope identifier resolution.
 /// The root (global) lexical environment — where the installed globals and
 /// top-level `var`/function bindings live.
-fn rootEnv(env: *Environment) *Environment {
+pub fn rootEnv(env: *Environment) *Environment {
     var root = env;
     while (root.parent) |p| root = p;
     return root;
