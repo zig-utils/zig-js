@@ -8527,9 +8527,20 @@ export fn JSC__JSValue__putRecord(
         stored = privateRecordString(context, &values_ptr[0]) orelse return;
         machine.setTempRoot(stored_root, stored);
     } else {
+        var stack_items: [16]Value = undefined;
+        const heap_items: ?[]Value = if (values_len > stack_items.len)
+            gpa.alloc(Value, values_len) catch |err| {
+                privateSetPendingAbrupt(context, &machine, err);
+                return;
+            }
+        else
+            null;
+        defer if (heap_items) |items| gpa.free(items);
+        const raw_items: []Value = if (heap_items) |items| items else stack_items[0..values_len];
         const items_root = machine.gc_temp_roots.items.len;
-        for (values_ptr[0..values_len]) |*string| {
+        for (values_ptr[0..values_len], 0..) |*string, index| {
             const converted_val = privateRecordString(context, string) orelse return;
+            raw_items[index] = converted_val;
             _ = machine.pushTempRoot(converted_val) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return;
@@ -8541,7 +8552,7 @@ export fn JSC__JSValue__putRecord(
         };
         machine.setTempRoot(stored_root, array);
         for (0..values_len) |index| {
-            const item = machine.gc_temp_roots.items[items_root + index];
+            const item = machine.tempRoot(items_root + index, raw_items[index]);
             machine.putArrayDirectIndex(machine.tempRoot(stored_root, array).asObj(), @intCast(index), item) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 return;
@@ -21068,6 +21079,12 @@ export fn JSValueCompare(
         return .undefined;
     };
     defer machine.restoreTempRoots(roots);
+    // Identical non-Symbol objects are equal without invoking ToPrimitive
+    // (matching JSC's JSValue::compare, where `sameObj == sameObj` is true even
+    // if `valueOf()` returns NaN).
+    if (left.isObject() and right.isObject() and !left.asObj().is_symbol and left.asObj() == right.asObj()) {
+        return .equal;
+    }
     // Convert both operands via ToPrimitive(hint Number) once (matching JSC's
     // JSValue::compare) so user valueOf/toString callbacks run at most once and
     // operands stay rooted across moving GC.

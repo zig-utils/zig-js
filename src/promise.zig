@@ -2820,6 +2820,10 @@ test "Promise job preparation OOM rejects its target and keeps the untouched suf
     method.native = Calls.then;
     try ctx.microtasks.append(ctx.arena(), Microtask.initThenable(Value.obj(thenable), Value.obj(method), promiseOf(Value.obj(wrapper)).?));
     try ctx.microtasks.append(ctx.arena(), Microtask.initNativeCallback(&calls, Calls.suffix));
+    // Reset temp-root backing buffers accumulated during setup (`newPromise`)
+    // so `root_exhausted` deterministically faults on resolving-function root growth.
+    machine.gc_temp_roots.shrinkAndFree(machine.gcRootAllocator(), 0);
+    machine.gc_temp_promise_roots.shrinkAndFree(machine.gcRootAllocator(), 0);
     // The batch copy succeeds; resolving-function root storage cannot grow
     // after the first job has left the queue. Its native then body never runs.
     // Since #1148 both the batch copy and that root storage come from the

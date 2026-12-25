@@ -1499,6 +1499,11 @@ test "Thread asyncJoin commits exact OOM for every pending capability before set
         var pending = publishThreadCompletion(&record, phase == 3, threadResult(&record));
         defer pending.deinit(ctx.arena());
         try std.testing.expect(!record.joins_settled and !threadJoinReadyLocked(&record));
+        // Reset temp-root backing buffers accumulated during test setup (e.g.
+        // `promise.newPromise`) so `root_exhausted` deterministically exercises
+        // OOM on settlement's root-vector growth.
+        machine.gc_temp_roots.shrinkAndFree(machine.gcRootAllocator(), 0);
+        machine.gc_temp_promise_roots.shrinkAndFree(machine.gcRootAllocator(), 0);
         // Settlement allocates from the arena and, since #1148, its root
         // vectors from the interpreter's root allocator; exhaust both.
         const arena = machine.arena;
@@ -5283,7 +5288,7 @@ fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
         Value.undef(),
     });
     defer self.restoreTempRoots(roots);
-    var has_release_fn = false;
+    var release_fn: ?*value.Object = null;
     if (job.cb == null) {
         job.release_state.used = false;
         job.release_state.lock = job.lock;
@@ -5291,7 +5296,7 @@ fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
         rel.* = .{ .native = releaseFnNative, .private_data = &job.release_state, .private_data_tag = .jsthread_release_state };
         gc_mod.barrierValue(Value.obj(rel));
         self.setTempRoot(roots + 2, Value.obj(rel));
-        has_release_fn = true;
+        release_fn = rel;
     }
     const tid = currentTid();
     job.lock.mutex.lockUncancelable(agent.engineIo());
@@ -5345,9 +5350,8 @@ fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
     // no-fn arity: resolve with a once-only release() function.
     job.lock.active_release = &job.release_state;
     job.lock.mutex.unlock(agent.engineIo());
-    std.debug.assert(has_release_fn);
     const outer_pp = promise.promiseOf(self.tempRoot(roots, Value.obj(job.outer))).?;
-    try promise.resolve(self, outer_pp, self.tempRoot(roots + 2, Value.undef()));
+    try promise.resolve(self, outer_pp, self.tempRoot(roots + 2, Value.obj(release_fn.?)));
     if (job.condition_async_reacquire) bumpContention("condition_async_settled");
 }
 
