@@ -174,8 +174,12 @@ function main(): void {
       return entry.modes[options.buildMode].result === "pass";
     return (entry.result || "pass") === "pass";
   };
-  const listing = run([options.binary, "parallel-js", "list"]),
-    cases = (listing.stdout + listing.stderr)
+  const listing = run([options.binary, "parallel-js", "list"]);
+  requireValue(
+    listing.exitCode === 0,
+    listing.stderr || listing.stdout || "parallel-js list exited non-zero",
+  );
+  const cases = (listing.stdout + listing.stderr)
       .split("\n")
       .map((name) => name.trim())
       .filter((name) => name.endsWith(".js"));

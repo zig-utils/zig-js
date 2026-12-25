@@ -591,17 +591,24 @@ pub fn build(b: *std.Build) void {
     const objc_api_audit_step = b.step("objc-api-audit", "Verify the pinned Objective-C JSC inventory");
     objc_api_audit_step.dependOn(&objc_api_audit_cmd.step);
     if (target.result.os.tag == .macos) {
+        const objc_arch = if (target.result.cpu.arch == .x86_64) "x86_64" else "arm64";
         const objc_header_smoke = b.addSystemCommand(&.{
             "xcrun",
             "--sdk",
             "macosx",
             "clang",
+            "-arch",
+            objc_arch,
             "-fsyntax-only",
             "-fobjc-arc",
             "-fblocks",
             "-Iinclude",
-            "tests/objc_api_headers_smoke.m",
         });
+        if (owned_objc) {
+            objc_header_smoke.addArg("-include");
+            objc_header_smoke.addFileArg(b.path("include/ZigJS.h"));
+        }
+        objc_header_smoke.addFileArg(b.path("tests/objc_api_headers_smoke.m"));
         objc_header_smoke.step.dependOn(&objc_api_audit_cmd.step);
         const objc_header_step = b.step("test-objc-api-headers", "Compile the Objective-C bridge headers on macOS");
         objc_header_step.dependOn(&objc_header_smoke.step);
@@ -637,7 +644,10 @@ pub fn build(b: *std.Build) void {
         });
         objc_abi_benchmark.root_module.addCSourceFile(.{
             .file = b.path("bench/objc_abi_dispatch.m"),
-            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .flags = if (owned_objc)
+                &.{ "-fobjc-arc", "-fblocks", "-include", "include/ZigJS.h" }
+            else
+                &.{ "-fobjc-arc", "-fblocks" },
         });
         objc_abi_benchmark.root_module.addIncludePath(b.path("include"));
         objc_abi_benchmark.root_module.addObjectFile(installed_library.?);
@@ -661,7 +671,10 @@ pub fn build(b: *std.Build) void {
         });
         objc_runtime_smoke.root_module.addCSourceFile(.{
             .file = b.path("tests/objc_api_runtime_smoke.m"),
-            .flags = &.{ "-fobjc-arc", "-fblocks", "-Wno-arc-retain-cycles" },
+            .flags = if (owned_objc)
+                &.{ "-fobjc-arc", "-fblocks", "-Wno-arc-retain-cycles", "-include", "include/ZigJS.h" }
+            else
+                &.{ "-fobjc-arc", "-fblocks", "-Wno-arc-retain-cycles" },
         });
         objc_runtime_smoke.root_module.addIncludePath(b.path("include"));
         objc_runtime_smoke.root_module.addObjectFile(installed_library.?);
@@ -682,7 +695,10 @@ pub fn build(b: *std.Build) void {
         });
         objc_lifetime_stress.root_module.addCSourceFile(.{
             .file = b.path("tests/objc_api_lifetime_stress.m"),
-            .flags = &.{ "-fobjc-arc", "-fblocks", "-Wno-arc-retain-cycles", "-Wno-objc-circular-container" },
+            .flags = if (owned_objc)
+                &.{ "-fobjc-arc", "-fblocks", "-Wno-arc-retain-cycles", "-Wno-objc-circular-container", "-include", "include/ZigJS.h" }
+            else
+                &.{ "-fobjc-arc", "-fblocks", "-Wno-arc-retain-cycles", "-Wno-objc-circular-container" },
         });
         objc_lifetime_stress.root_module.addIncludePath(b.path("include"));
         objc_lifetime_stress.root_module.addObjectFile(installed_library.?);
@@ -692,7 +708,6 @@ pub fn build(b: *std.Build) void {
         const objc_lifetime_step = b.step("test-objc-api-lifetime", "Stress Objective-C VM, wrapper, managed-reference, and autorelease teardown");
         objc_lifetime_step.dependOn(&run_objc_lifetime_stress.step);
 
-        const objc_arch = if (target.result.cpu.arch == .x86_64) "x86_64" else "arm64";
         const objc_sanitized_stress = b.addSystemCommand(&.{
             "xcrun",                          "--sdk",                        "macosx",                 "clang",
             "-arch",                          objc_arch,                      "-fobjc-arc",             "-fblocks",
@@ -700,6 +715,10 @@ pub fn build(b: *std.Build) void {
             "-fsanitize=address,undefined",
         });
         objc_sanitized_stress.addPrefixedDirectoryArg("-I", b.path("include"));
+        if (owned_objc) {
+            objc_sanitized_stress.addArg("-include");
+            objc_sanitized_stress.addFileArg(b.path("include/ZigJS.h"));
+        }
         objc_sanitized_stress.addFileArg(b.path("tests/objc_api_lifetime_stress.m"));
         objc_sanitized_stress.addFileArg(b.path("src/objc_bridge.m"));
         objc_sanitized_stress.addArtifactArg(lib);
@@ -722,6 +741,10 @@ pub fn build(b: *std.Build) void {
             "-Wno-incomplete-implementation", "-DZJS_OBJC_BRIDGE_FAULT_INJECTION=1",
         });
         objc_fault_injection.addPrefixedDirectoryArg("-I", b.path("include"));
+        if (owned_objc) {
+            objc_fault_injection.addArg("-include");
+            objc_fault_injection.addFileArg(b.path("include/ZigJS.h"));
+        }
         objc_fault_injection.addFileArg(b.path("tests/objc_api_fault_injection.m"));
         objc_fault_injection.addFileArg(b.path("src/objc_bridge.m"));
         objc_fault_injection.addArtifactArg(lib);
@@ -1644,6 +1667,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/abi/private_jstype_shims.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = tsan,
         }),
     });
     private_jstype_fixture.root_module.addOptions("private_abi_options", private_abi_options);

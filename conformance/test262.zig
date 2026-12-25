@@ -225,17 +225,21 @@ const Meta = struct {
     can_block_false: bool = false,
     /// `includes:` harness file names. Slices point into the source frontmatter,
     /// which outlives `runOne`.
-    includes: [8][]const u8 = undefined,
-    includes_n: usize = 0,
+    includes: std.ArrayListUnmanaged([]const u8) = .empty,
+    includes_oom: bool = false,
+
+    fn deinit(self: *Meta, gpa: std.mem.Allocator) void {
+        self.includes.deinit(gpa);
+    }
 };
 
-fn parseMeta(src: []const u8) Meta {
+fn parseMeta(gpa: std.mem.Allocator, src: []const u8) Meta {
     var meta: Meta = .{};
     const start = std.mem.indexOf(u8, src, "/*---") orelse return meta;
     const end_rel = std.mem.indexOf(u8, src[start..], "---*/") orelse return meta;
     const front = src[start .. start + end_rel];
 
-    if (std.mem.indexOf(u8, front, "includes:")) |ii| parseIncludes(&meta, front[ii + "includes:".len ..]);
+    if (std.mem.indexOf(u8, front, "includes:")) |ii| parseIncludes(gpa, &meta, front[ii + "includes:".len ..]);
     if (std.mem.indexOf(u8, front, "flags:")) |fi| {
         const flags = flagsRegion(front, fi);
         if (std.mem.indexOf(u8, flags, "raw")) |_| meta.raw = true;
@@ -336,13 +340,13 @@ fn moduleRootParses(gpa: std.mem.Allocator, src: []const u8) bool {
 
 /// Parse the include file names following `includes:` — either the inline
 /// bracket form `[a.js, b.js]` or the YAML dash-list form (`  - a.js`).
-fn parseIncludes(meta: *Meta, after: []const u8) void {
+fn parseIncludes(gpa: std.mem.Allocator, meta: *Meta, after: []const u8) void {
     const nl = std.mem.indexOfScalar(u8, after, '\n') orelse after.len;
     if (std.mem.indexOfScalar(u8, after, '[')) |lb| {
         if (lb < nl) {
             const rb = std.mem.indexOfScalarPos(u8, after, lb, ']') orelse after.len;
             var it = std.mem.tokenizeAny(u8, after[lb + 1 .. rb], ", \t\r");
-            while (it.next()) |name| addInclude(meta, name);
+            while (it.next()) |name| addInclude(gpa, meta, name);
             return;
         }
     }
@@ -353,15 +357,14 @@ fn parseIncludes(meta: *Meta, after: []const u8) void {
         if (line.len == 0) continue;
         if (line[0] != '-') break; // end of the list
         const name = std.mem.trim(u8, line[1..], " \t\r");
-        if (name.len != 0) addInclude(meta, name);
+        if (name.len != 0) addInclude(gpa, meta, name);
     }
 }
 
-fn addInclude(meta: *Meta, name: []const u8) void {
-    if (meta.includes_n < meta.includes.len) {
-        meta.includes[meta.includes_n] = name;
-        meta.includes_n += 1;
-    }
+fn addInclude(gpa: std.mem.Allocator, meta: *Meta, name: []const u8) void {
+    meta.includes.append(gpa, name) catch {
+        meta.includes_oom = true;
+    };
 }
 
 /// Reads + caches test262 `harness/` include files so `includes:` tests can run.
@@ -419,7 +422,9 @@ fn runOneDetail(
     detail: ?*std.ArrayListUnmanaged(u8),
     bytecode_mode: BytecodeMode,
 ) Outcome {
-    const meta = parseMeta(src);
+    var meta = parseMeta(gpa, src);
+    defer meta.deinit(gpa);
+    if (meta.includes_oom) return .fail_other;
     if (meta.unsupported_flag) return .skip;
     if (meta.is_module) return runModule(gpa, io, harness, abs_path, src, meta, detail, bytecode_mode);
 
@@ -431,7 +436,7 @@ fn runOneDetail(
     // `onlyStrict` tests carry no directive of their own — the harness supplies
     // it. Prepended before everything so the whole program (harness included)
     // is strict-mode code, as the spec requires.
-    if (meta.only_strict and !meta.raw) buf.appendSlice(gpa, "\"use strict\";\n") catch return .skip;
+    if (meta.only_strict and !meta.raw) buf.appendSlice(gpa, "\"use strict\";\n") catch return .fail_other;
     if (!meta.raw) {
         // Prefer the *real* upstream harness (`sta.js` + `assert.js`) — it now
         // carries `assert.compareArray`, `isPrimitive`, the precise error
@@ -442,31 +447,30 @@ fn runOneDetail(
         const sta = harness.get("sta.js");
         const ass = harness.get("assert.js");
         if (sta != null and ass != null) {
-            harness_target.appendSlice(gpa, sta.?) catch return .skip;
-            harness_target.append(gpa, '\n') catch return .skip;
-            harness_target.appendSlice(gpa, ass.?) catch return .skip;
-            harness_target.append(gpa, '\n') catch return .skip;
+            harness_target.appendSlice(gpa, sta.?) catch return .fail_other;
+            harness_target.append(gpa, '\n') catch return .fail_other;
+            harness_target.appendSlice(gpa, ass.?) catch return .fail_other;
+            harness_target.append(gpa, '\n') catch return .fail_other;
         } else {
-            harness_target.appendSlice(gpa, harness_shim) catch return .skip;
+            harness_target.appendSlice(gpa, harness_shim) catch return .fail_other;
         }
-        var i: usize = 0;
-        while (i < meta.includes_n) : (i += 1) {
-            const inc = harnessIncludeOverride(abs_path, meta.includes[i]) orelse
-                harness.get(meta.includes[i]) orelse return .skip; // can't load → skip
-            harness_target.appendSlice(gpa, inc) catch return .skip;
-            harness_target.append(gpa, '\n') catch return .skip;
+        for (meta.includes.items) |include_name| {
+            const inc = harnessIncludeOverride(abs_path, include_name) orelse
+                harness.get(include_name) orelse return .skip; // can't load → skip
+            harness_target.appendSlice(gpa, inc) catch return .fail_other;
+            harness_target.append(gpa, '\n') catch return .fail_other;
         }
         // Async tests signal completion via `$DONE`, defined in
         // doneprintHandle.js — which the harness auto-provides for the `async`
         // flag rather than listing in `includes:`.
         if (meta.is_async) {
             if (harness.get("doneprintHandle.js")) |dph| {
-                harness_target.appendSlice(gpa, dph) catch return .skip;
-                harness_target.append(gpa, '\n') catch return .skip;
+                harness_target.appendSlice(gpa, dph) catch return .fail_other;
+                harness_target.append(gpa, '\n') catch return .fail_other;
             }
         }
     }
-    buf.appendSlice(gpa, src) catch return .skip;
+    buf.appendSlice(gpa, src) catch return .fail_other;
 
     // `-Dtest262-parallel-js` runs every test in a GIL-free parallel context:
     // the test JS is single-threaded, so this doesn't probe concurrency races,
@@ -484,13 +488,13 @@ fn runOneDetail(
     } else .{
         .main_can_block = !meta.can_block_false,
         .bytecode_execution_mode = .automatic,
-    }) catch return .skip;
+    }) catch return .fail_other;
     defer ctx.destroy();
 
     // Enable top-level-script dynamic `import()` (resolved relative to the test
     // file), so script tests that `import('./fixture.js')` work like the engine's
     // module path. The host only does I/O if the script actually calls import().
-    const root_abs = std.fs.path.resolve(gpa, &.{build_options.root}) catch return .skip;
+    const root_abs = std.fs.path.resolve(gpa, &.{build_options.root}) catch return .fail_other;
     defer gpa.free(root_abs);
     var host = ModHost{ .gpa = gpa, .io = io, .root = root_abs };
     defer host.deinit();
@@ -772,7 +776,9 @@ fn runVmWitness(gpa: std.mem.Allocator, io: std.Io, root: []const u8, relative_p
     const src = std.Io.Dir.cwd().readFileAlloc(io, abs_path, gpa, .limited(max_test_source_bytes)) catch
         return error.Test262Failures;
     defer gpa.free(src);
-    if (parseMeta(src).negative) return error.Test262Failures;
+    var witness_meta = parseMeta(gpa, src);
+    defer witness_meta.deinit(gpa);
+    if (witness_meta.negative) return error.Test262Failures;
 
     const harness_path = std.fs.path.join(gpa, &.{ root, "harness" }) catch return error.Test262Failures;
     defer gpa.free(harness_path);
@@ -897,7 +903,7 @@ fn runModule(
     } else .{
         .main_can_block = !meta.can_block_false,
         .bytecode_execution_mode = .automatic,
-    }) catch return .skip;
+    }) catch return .fail_other;
     defer ctx.destroy();
     if (!meta.raw) {
         var hbuf: std.ArrayListUnmanaged(u8) = .empty;
@@ -905,22 +911,21 @@ fn runModule(
         const sta = harness.get("sta.js");
         const ass = harness.get("assert.js");
         if (sta != null and ass != null) {
-            hbuf.appendSlice(gpa, sta.?) catch return .skip;
-            hbuf.append(gpa, '\n') catch return .skip;
-            hbuf.appendSlice(gpa, ass.?) catch return .skip;
-            hbuf.append(gpa, '\n') catch return .skip;
-        } else hbuf.appendSlice(gpa, harness_shim) catch return .skip;
-        var i: usize = 0;
-        while (i < meta.includes_n) : (i += 1) {
-            const inc = harnessIncludeOverride(abs_path, meta.includes[i]) orelse
-                harness.get(meta.includes[i]) orelse return .skip;
-            hbuf.appendSlice(gpa, inc) catch return .skip;
-            hbuf.append(gpa, '\n') catch return .skip;
+            hbuf.appendSlice(gpa, sta.?) catch return .fail_other;
+            hbuf.append(gpa, '\n') catch return .fail_other;
+            hbuf.appendSlice(gpa, ass.?) catch return .fail_other;
+            hbuf.append(gpa, '\n') catch return .fail_other;
+        } else hbuf.appendSlice(gpa, harness_shim) catch return .fail_other;
+        for (meta.includes.items) |include_name| {
+            const inc = harnessIncludeOverride(abs_path, include_name) orelse
+                harness.get(include_name) orelse return .skip;
+            hbuf.appendSlice(gpa, inc) catch return .fail_other;
+            hbuf.append(gpa, '\n') catch return .fail_other;
         }
         if (meta.is_async) {
             if (harness.get("doneprintHandle.js")) |dph| {
-                hbuf.appendSlice(gpa, dph) catch return .skip;
-                hbuf.append(gpa, '\n') catch return .skip;
+                hbuf.appendSlice(gpa, dph) catch return .fail_other;
+                hbuf.append(gpa, '\n') catch return .fail_other;
             }
         }
         _ = ctx.evaluate(hbuf.items) catch {};
@@ -932,7 +937,7 @@ fn runModule(
             .required => .required,
         });
     }
-    const root_abs = std.fs.path.resolve(gpa, &.{build_options.root}) catch return .skip;
+    const root_abs = std.fs.path.resolve(gpa, &.{build_options.root}) catch return .fail_other;
     defer gpa.free(root_abs);
     var host = ModHost{ .gpa = gpa, .io = io, .root = root_abs };
     defer host.deinit();
@@ -1493,6 +1498,31 @@ fn collectSubtreeRelPaths(
     return rel_paths;
 }
 
+fn collectAllSubtreeRelPaths(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    shallow: bool,
+) !std.ArrayListUnmanaged([]u8) {
+    var rel_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer freeRelPaths(gpa, &rel_paths);
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+    while (walker.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.basename, ".js")) continue;
+        if (std.mem.endsWith(u8, entry.basename, "_FIXTURE.js")) continue;
+        if (shallow and std.mem.indexOfScalar(u8, entry.path, '/') != null) continue;
+        try rel_paths.append(gpa, try gpa.dupe(u8, entry.path));
+    }
+    std.mem.sort([]u8, rel_paths.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return rel_paths;
+}
+
 fn freeRelPaths(gpa: std.mem.Allocator, list: *std.ArrayListUnmanaged([]u8)) void {
     for (list.items) |p| gpa.free(p);
     list.deinit(gpa);
@@ -1547,48 +1577,39 @@ fn listSkipsForSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub
             return;
         };
         defer gpa.free(src);
-        if (skipReasonForSource(&harness, scan_sub, src)) |reason|
+        if (skipReasonForSource(gpa, &harness, scan_sub, src)) |reason|
             emitSkipRow(gpa, io, out, total, sub, 0, scan_sub, reason);
         return;
     }
 
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
     defer dir.close(io);
-    var walker = dir.walk(gpa) catch return;
-    defer walker.deinit();
+    var rel_paths = collectSubtreeRelPaths(gpa, io, dir, scan_sub, shallow) catch return;
+    defer freeRelPaths(gpa, &rel_paths);
 
-    var global_idx: usize = 0;
     var idx: usize = 0;
-    while (walker.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".js")) continue;
-        if (std.mem.endsWith(u8, entry.basename, "_FIXTURE.js")) continue;
-        if (shallow and std.mem.indexOfScalar(u8, entry.path, '/') != null) continue;
-        if (shouldRemovePathFromConfiguredCorpus(scan_sub, entry.path)) continue;
-        if (shouldExcludePath(scan_sub, entry.path)) continue;
-        const current_global_idx = global_idx;
-        global_idx += 1;
+    for (rel_paths.items, 0..) |rel_path, current_global_idx| {
         if (current_global_idx < spec.shard_start) continue;
         if (spec.shard_limit != 0 and current_global_idx >= spec.shard_start + spec.shard_limit) break;
         const current_idx = idx;
         idx += 1;
 
-        if (skipPathReason(scan_sub, entry.path)) |reason| {
-            emitSkipRow(gpa, io, out, total, sub, current_idx, entry.path, reason);
+        if (skipPathReason(scan_sub, rel_path)) |reason| {
+            emitSkipRow(gpa, io, out, total, sub, current_idx, rel_path, reason);
             continue;
         }
 
-        const src = entry.dir.readFileAlloc(io, entry.basename, gpa, .limited(max_test_source_bytes)) catch {
-            emitSkipRow(gpa, io, out, total, sub, current_idx, entry.path, "unreadable test source");
+        const src = dir.readFileAlloc(io, rel_path, gpa, .limited(max_test_source_bytes)) catch {
+            emitSkipRow(gpa, io, out, total, sub, current_idx, rel_path, "unreadable test source");
             continue;
         };
-        const maybe_abs_path = std.fs.path.join(gpa, &.{ path, entry.path }) catch null;
-        const abs_path = maybe_abs_path orelse entry.basename;
-        const maybe_reason = skipReasonForSource(&harness, abs_path, src);
+        const maybe_abs_path = std.fs.path.join(gpa, &.{ path, rel_path }) catch null;
+        const abs_path = maybe_abs_path orelse rel_path;
+        const maybe_reason = skipReasonForSource(gpa, &harness, abs_path, src);
         if (maybe_abs_path) |owned_abs_path| gpa.free(owned_abs_path);
         gpa.free(src);
         if (maybe_reason) |reason|
-            emitSkipRow(gpa, io, out, total, sub, current_idx, entry.path, reason);
+            emitSkipRow(gpa, io, out, total, sub, current_idx, rel_path, reason);
     }
 }
 
@@ -1612,26 +1633,22 @@ fn listExcludedForSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, 
 
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
     defer dir.close(io);
-    var walker = dir.walk(gpa) catch return;
-    defer walker.deinit();
+    var rel_paths = collectAllSubtreeRelPaths(gpa, io, dir, shallow) catch return;
+    defer freeRelPaths(gpa, &rel_paths);
 
     var global_idx: usize = 0;
     var idx: usize = 0;
-    while (walker.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".js")) continue;
-        if (std.mem.endsWith(u8, entry.basename, "_FIXTURE.js")) continue;
-        if (shallow and std.mem.indexOfScalar(u8, entry.path, '/') != null) continue;
-        if (removedPathReason(scan_sub, entry.path)) |reason| {
-            emitSkipRow(gpa, io, out, total, sub, idx, entry.path, reason);
+    for (rel_paths.items) |rel_path| {
+        if (removedPathReason(scan_sub, rel_path)) |reason| {
+            emitSkipRow(gpa, io, out, total, sub, idx, rel_path, reason);
             continue;
         }
         const current_global_idx = global_idx;
         global_idx += 1;
         if (current_global_idx < spec.shard_start) continue;
         if (spec.shard_limit != 0 and current_global_idx >= spec.shard_start + spec.shard_limit) break;
-        if (excludePathReason(scan_sub, entry.path)) |reason| {
-            emitSkipRow(gpa, io, out, total, sub, idx, entry.path, reason);
+        if (excludePathReason(scan_sub, rel_path)) |reason| {
+            emitSkipRow(gpa, io, out, total, sub, idx, rel_path, reason);
             continue;
         }
         idx += 1;
@@ -1645,14 +1662,14 @@ fn emitSkipRow(gpa: std.mem.Allocator, io: std.Io, out: std.Io.File, total: *usi
     total.* += 1;
 }
 
-fn skipReasonForSource(harness: *Harness, abs_path: []const u8, src: []const u8) ?[]const u8 {
-    const meta = parseMeta(src);
+fn skipReasonForSource(gpa: std.mem.Allocator, harness: *Harness, abs_path: []const u8, src: []const u8) ?[]const u8 {
+    var meta = parseMeta(gpa, src);
+    defer meta.deinit(gpa);
     if (meta.unsupported_flag) return meta.unsupported_reason orelse "unsupported metadata";
     if (!meta.raw) {
-        var i: usize = 0;
-        while (i < meta.includes_n) : (i += 1) {
-            _ = harnessIncludeOverride(abs_path, meta.includes[i]) orelse
-                harness.get(meta.includes[i]) orelse return "missing harness include";
+        for (meta.includes.items) |include_name| {
+            _ = harnessIncludeOverride(abs_path, include_name) orelse
+                harness.get(include_name) orelse return "missing harness include";
         }
     }
     return null;

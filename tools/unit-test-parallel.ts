@@ -41,7 +41,11 @@ export function aggregate(logs: string[], codes: number[]): Aggregate {
     text.split("\n").forEach((line) => {
       const slow = /slow: (\d+) ms (.+)$/.exec(line);
       if (slow) result.slow.push([Number(slow[1]), slow[2]]);
-      else if (line.includes("FAIL") || line.startsWith("error:"))
+      else if (
+        /^\d+\/\d+ \[\d+\/\d+\] .+\.\.\.FAIL\b/.test(line) ||
+        line.startsWith("error:") ||
+        / leaked memory$/.test(line)
+      )
         result.failures.push(`shard ${index}: ${line.trim()}`);
     });
   });
@@ -58,9 +62,10 @@ export function timingHistory(logs: string[]): Map<string, number> {
   const history = new Map<string, number>();
   logs.forEach((text) =>
     text.split("\n").forEach((line) => {
-      const timing = /^\d+\/\d+ \[\d+\/\d+\] (.+)\.\.\.(?:OK|FAIL) \((\d+) ms\)$/.exec(
-        line,
-      );
+      const timing =
+        /^\d+\/\d+ \[\d+\/\d+\] (.+)\.\.\.(?:OK|FAIL) \((?:[^,]+, )?(\d+) ms\)$/.exec(
+          line,
+        );
       if (!timing) return;
       const elapsed = Number(timing[2]),
         previous = history.get(timing[1]);
@@ -237,6 +242,17 @@ function main(): void {
     plan = scheduleTests(names, history, options.jobs),
     encodedPlan = plan.assignments.join(","),
     planPath = `${options.logDir}/plan.tsv`;
+  // Prune stale shard logs from earlier runs with larger shard counts so old
+  // timings/failures do not linger in options.logDir.
+  const prune = run([
+    "/bin/sh",
+    "-c",
+    `rm -f ${quote(options.logDir)}/shard-*.log`,
+  ]);
+  requireValue(
+    prune.exitCode === 0,
+    prune.stderr || "cannot prune stale shard logs",
+  );
   writeText(
     planPath,
     "shard\testimated_ms\tname\n" +

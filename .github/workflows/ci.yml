@@ -599,7 +599,7 @@ jobs:
             [ -z "$c" ] && continue
             n=$((n+1))
             rc=0
-            timeout 600 "$BIN" parallel-js one "$c" > case.log 2>&1 || rc=$?
+            timeout -k 10 600 "$BIN" parallel-js one "$c" > case.log 2>&1 || rc=$?
             if [ "$rc" -eq 0 ]; then
               passes=$((passes+1))
             elif grep -q "ThreadSanitizer:" case.log; then
@@ -861,8 +861,10 @@ jobs:
           BASE=./zig-out/bin/test262
           fails_base=0
           total_base=0
+          : > base_fails.txt
           for s in $SUBS; do
             out=$("$BASE" --diag "$s" 2>&1)
+            printf '%s\n' "$out" | awk -F'\t' -v sub="$s" 'NF >= 2 && $1 ~ /^fail_/ { print sub "/" $2 }' >> base_fails.txt
             line=$(printf '%s\n' "$out" | tail -1)
             p=$(printf '%s\n' "$line" | grep -oE '[0-9]+ pass' | grep -oE '[0-9]+' | head -1 || true)
             f=$(printf '%s\n' "$line" | grep -oE '[0-9]+ fail' | grep -oE '[0-9]+' | head -1 || true)
@@ -872,13 +874,16 @@ jobs:
             total_base=$((total_base + p + f))
             fails_base=$((fails_base + f))
           done
+          LC_ALL=C sort -u base_fails.txt > base_fails.sorted
           echo "baseline (arena) total: $total_base tests, $fails_base fails"
           zig build test262-bin -Dtest262-parallel-js=true >/dev/null
           PAR=./zig-out/bin/test262
           fails_par=0
           total_par=0
+          : > par_fails.txt
           for s in $SUBS; do
             out=$("$PAR" --diag "$s" 2>&1)
+            printf '%s\n' "$out" | awk -F'\t' -v sub="$s" 'NF >= 2 && $1 ~ /^fail_/ { print sub "/" $2 }' >> par_fails.txt
             line=$(printf '%s\n' "$out" | tail -1); echo "$line"
             p=$(printf '%s\n' "$line" | grep -oE '[0-9]+ pass' | grep -oE '[0-9]+' | head -1 || true)
             f=$(printf '%s\n' "$line" | grep -oE '[0-9]+ fail' | grep -oE '[0-9]+' | head -1 || true)
@@ -888,12 +893,16 @@ jobs:
             total_par=$((total_par + p + f))
             fails_par=$((fails_par + f))
           done
+          LC_ALL=C sort -u par_fails.txt > par_fails.sorted
           echo "parallel total: $total_par tests, $fails_par fails (baseline: $total_base tests, $fails_base fails)"
           if [ "$total_base" -eq 0 ] || [ "$total_par" -ne "$total_base" ]; then
             echo "::error::test262 denominator mismatch (base=$total_base parallel=$total_par)"; exit 1
           fi
-          if [ "$fails_par" -gt "$fails_base" ]; then
-            echo "::error::parallel mode introduced $((fails_par - fails_base)) new test262 failures"; exit 1
+          new_fails=$(comm -13 base_fails.sorted par_fails.sorted)
+          if [ -n "$new_fails" ]; then
+            echo "::error::parallel mode introduced new test262 failures:"
+            printf '%s\n' "$new_fails"
+            exit 1
           fi
 
   docs:
