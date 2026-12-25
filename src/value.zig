@@ -6092,7 +6092,7 @@ pub const Object = struct {
     pub fn packedDenseStorageSnapshot(self: *const Object, arena: std.mem.Allocator) std.mem.Allocator.Error!?PackedDenseStorageSnapshot {
         const elements_locked_27 = @constCast(self).lockElements();
         defer @constCast(self).unlockElements(elements_locked_27);
-        if (self.holesMap() != null or self.arrayLengthFloor() > self.elementsItems().len or self.accessorsMap() != null) return null;
+        if (self.is_arguments or self.holesMap() != null or self.arrayLengthFloor() > self.elementsItems().len or self.accessorsMap() != null) return null;
         const out = try arena.alloc(Value, self.elementsItems().len);
         @memcpy(out, self.elementsItems());
         return .{ .values = out, .source_address = @intFromPtr(self.elementsItems().ptr) };

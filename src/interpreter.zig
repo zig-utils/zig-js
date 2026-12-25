@@ -13547,53 +13547,65 @@ pub const Interpreter = struct {
         var obj = callee.asObj();
         // A Proxy without a `construct` trap constructs its target with the
         // same newTarget (10.5.13 step 7); forwarded in a loop, as for [[Call]]
-        // (#968).
+        // (#968). Hoist rooting outside the proxy loop so unwrapped `callee`,
+        // `cur_new_target`, and `cur_args` stay rooted and are forwarded cleanly
+        // into every downstream constructor branch.
         var cur_new_target = new_target;
-        while (obj.proxyHandler() != null or obj.proxy_revoked) {
-            const target = obj.proxyTarget() orelse return self.throwError("TypeError", "Cannot perform 'construct' on a proxy that has been revoked");
-            const handler = obj.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'construct' on a proxy that has been revoked");
-            // A Proxy has a [[Construct]] method only if its target is a
-            // constructor; if not, `new proxy()` is a TypeError before the
-            // construct trap runs (10.5.13).
-            if (!obj.proxyIsConstructor()) return throwNotAConstructor(self, callee, site);
-            // Pre-capture and root handler, target, and newTarget before
-            // GetMethod(handler, "construct") so a getter revoking the proxy
-            // cannot null-deref `proxyHandler()` or stale GC pointers.
-            const target_root = try self.pushTempRoot(Value.obj(target));
-            defer self.restoreTempRoots(target_root);
-            const handler_root = try self.pushTempRoot(Value.obj(handler));
-            defer self.restoreTempRoots(handler_root);
-            const nt_root = try self.pushTempRoot(cur_new_target);
-            defer self.restoreTempRoots(nt_root);
-            const args_root = self.gc_temp_roots.items.len;
-            defer self.restoreTempRoots(args_root);
-            for (args) |a| _ = try self.pushTempRoot(a);
-            if (try self.proxyTrap(obj, "construct")) |trap| {
-                const trap_root = try self.pushTempRoot(trap);
-                defer self.restoreTempRoots(trap_root);
-                const arr = try self.newArray();
-                const arr_root = try self.pushTempRoot(arr);
-                defer self.restoreTempRoots(arr_root);
-                for (0..args.len) |idx| {
-                    try self.tempRoot(arr_root, arr).asObj().appendElement(self.arena, self.tempRoot(args_root + idx, args[idx]));
+        var cur_args = args;
+        var proxy_roots_buf: RootedArgBuffer = .{};
+        defer proxy_roots_buf.deinit(self);
+        var proxy_frame: OperandFrame(2) = .{};
+        var has_proxy_roots = false;
+        defer if (has_proxy_roots) proxy_frame.leave(self);
+        if (obj.proxyHandler() != null or obj.proxy_revoked) {
+            proxy_frame.enter(self);
+            has_proxy_roots = true;
+            proxy_frame.slot(0).* = callee;
+            proxy_frame.slot(1).* = cur_new_target;
+            cur_args = try proxy_roots_buf.copyFrom(self, args);
+            while (obj.proxyHandler() != null or obj.proxy_revoked) {
+                const target = obj.proxyTarget() orelse return self.throwError("TypeError", "Cannot perform 'construct' on a proxy that has been revoked");
+                const handler = obj.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'construct' on a proxy that has been revoked");
+                // A Proxy has a [[Construct]] method only if its target is a
+                // constructor; if not, `new proxy()` is a TypeError before the
+                // construct trap runs (10.5.13).
+                if (!obj.proxyIsConstructor()) return throwNotAConstructor(self, proxy_frame.slot(0).*, site);
+                // Pre-capture and root handler and target before
+                // GetMethod(handler, "construct") so a getter revoking the proxy
+                // cannot null-deref `proxyHandler()` or stale GC pointers.
+                const target_root = try self.pushTempRoot(Value.obj(target));
+                defer self.restoreTempRoots(target_root);
+                const handler_root = try self.pushTempRoot(Value.obj(handler));
+                defer self.restoreTempRoots(handler_root);
+                if (try self.proxyTrap(obj, "construct")) |trap| {
+                    const trap_root = try self.pushTempRoot(trap);
+                    defer self.restoreTempRoots(trap_root);
+                    const arr = try self.newArray();
+                    const arr_root = try self.pushTempRoot(arr);
+                    defer self.restoreTempRoots(arr_root);
+                    for (0..cur_args.len) |idx| {
+                        try self.tempRoot(arr_root, arr).asObj().appendElement(self.arena, proxy_roots_buf.slice()[idx]);
+                    }
+                    const res = try self.callValueWithThis(
+                        self.tempRoot(trap_root, trap),
+                        &.{
+                            self.tempRoot(target_root, Value.obj(target)),
+                            self.tempRoot(arr_root, arr),
+                            proxy_frame.slot(1).*,
+                        },
+                        self.tempRoot(handler_root, Value.obj(handler)),
+                    );
+                    // The [[Construct]] trap must return an Object (10.5.13 step 11).
+                    if (!builtins.isRealObject(res))
+                        return self.throwError("TypeError", "Result from Proxy handler's 'construct' method should be an object");
+                    return res;
                 }
-                const res = try self.callValueWithThis(
-                    self.tempRoot(trap_root, trap),
-                    &.{
-                        self.tempRoot(target_root, Value.obj(target)),
-                        self.tempRoot(arr_root, arr),
-                        self.tempRoot(nt_root, cur_new_target),
-                    },
-                    self.tempRoot(handler_root, Value.obj(handler)),
-                );
-                // The [[Construct]] trap must return an Object (10.5.13 step 11).
-                if (!builtins.isRealObject(res))
-                    return self.throwError("TypeError", "Result from Proxy handler's 'construct' method should be an object");
-                return res;
+                proxy_frame.slot(0).* = self.tempRoot(target_root, Value.obj(target));
+                callee = proxy_frame.slot(0).*;
+                cur_new_target = proxy_frame.slot(1).*;
+                cur_args = proxy_roots_buf.slice();
+                obj = callee.asObj();
             }
-            cur_new_target = self.tempRoot(nt_root, cur_new_target);
-            callee = self.tempRoot(target_root, Value.obj(target));
-            obj = callee.asObj();
         }
         if (obj.boundFunction()) |erased| {
             // `new (fn.bind(...))(...)`: construct the target with bound args
@@ -13605,7 +13617,7 @@ pub const Interpreter = struct {
             var current = callee;
             var target = first_bf.target;
             var total_bound: usize = first_bf.args.len;
-            var nt = if (std.meta.eql(new_target, current)) target else new_target;
+            var nt = if (std.meta.eql(cur_new_target, current)) target else cur_new_target;
             while (target.isObject()) {
                 const next = target.asObj().boundFunction() orelse break;
                 current = target;
@@ -13615,13 +13627,13 @@ pub const Interpreter = struct {
                 target = next_bf.target;
             }
             if (total_bound == 0) {
-                return self.constructNTAtSite(target, args, nt, site);
+                return self.constructNTAtSite(target, cur_args, nt, site);
             }
-            const total_len = total_bound + args.len;
+            const total_len = total_bound + cur_args.len;
             var arg_buf: RootedArgBuffer = .{};
             defer arg_buf.deinit(self);
             const dest = try arg_buf.prepare(self, total_len);
-            if (args.len != 0) @memcpy(dest[total_bound..], args);
+            if (cur_args.len != 0) @memcpy(dest[total_bound..], cur_args);
             var write_end: usize = total_bound;
             var cur_bf = first_bf;
             while (true) {
@@ -13636,11 +13648,11 @@ pub const Interpreter = struct {
             }
             return self.constructNTAtSite(target, arg_buf.slice(), nt, site);
         }
-        if (obj.errorCtor()) |name| return self.callErrorConstructor(obj, name, args, new_target);
+        if (obj.errorCtor()) |name| return self.callErrorConstructor(obj, name, cur_args, cur_new_target);
         if (obj.hostClassHooks()) |hooks| if (hooks.construct) |construct_callback| {
             if (hooks.is_constructor != null and hooks.is_constructor.?(obj)) {
                 self.recordExecutionTier(.host_callbacks);
-                return construct_callback(@ptrCast(self), obj, args);
+                return construct_callback(@ptrCast(self), obj, cur_args);
             }
         };
         if (obj.native) |nf| {
@@ -13650,12 +13662,12 @@ pub const Interpreter = struct {
             // so e.g. `new Number(x)` boxes a wrapper object while `Number(x)`
             // returns a primitive.
             const saved_nt = self.new_target;
-            self.new_target = new_target;
+            self.new_target = cur_new_target;
             defer self.new_target = saved_nt;
             const saved_native = self.active_native;
             self.active_native = obj;
             defer self.active_native = saved_native;
-            return nf(@ptrCast(self), Value.undef(), args); // native ctor (Array, Map, RegExp, ...)
+            return nf(@ptrCast(self), Value.undef(), cur_args); // native ctor (Array, Map, RegExp, ...)
         }
         if (obj.jsFunction()) |erased| {
             var func: *Function = @ptrCast(@alignCast(erased));
@@ -13668,7 +13680,7 @@ pub const Interpreter = struct {
             // Derived constructors leave `this` uninitialized until `super()` and
             // must NOT eagerly read `newTarget.prototype` before body execution.
             if (func.is_derived_constructor) {
-                return self.callFunctionNT(func, args, Value.undef(), cur_new_target);
+                return self.callFunctionNT(func, cur_args, Value.undef(), cur_new_target);
             }
             const callee_root = try self.pushTempRoot(callee);
             defer self.restoreTempRoots(callee_root);
@@ -13676,7 +13688,7 @@ pub const Interpreter = struct {
             defer self.restoreTempRoots(nt_root);
             var args_buf: RootedArgBuffer = .{};
             defer args_buf.deinit(self);
-            const rooted_args = try args_buf.copyFrom(self, args);
+            const rooted_args = try args_buf.copyFrom(self, cur_args);
             // Resolve prototype BEFORE allocating `inst` so a `newTarget.prototype`
             // getter cannot move or collect an unrooted `inst`.
             const proto_obj: ?*value.Object = if (cur_new_target.isObject())
@@ -13823,6 +13835,13 @@ pub const Interpreter = struct {
         // lookup can run user code or consult an exotic/live descriptor.
         return o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked and
             o.accessorsMap() == null and o.hostClassHooks() == null and
+            !self.arrayProtoMayAffectIndexedHas(o);
+    }
+
+    fn arrayIterationCanSkipHoles(self: *Interpreter, o: *value.Object) bool {
+        return !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked and
+            o.accessorsMap() == null and o.hostClassHooks() == null and
+            o.boxedPrimitive() == null and o.typedArray() == null and o.moduleNs() == null and
             !self.arrayProtoMayAffectIndexedHas(o);
     }
 
@@ -19524,11 +19543,14 @@ pub const Interpreter = struct {
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
         const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        const owned_key = try key_scratch.allocator().dupe(u8, key);
         const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), receiver, Value.undef(), Value.undef(), Value.undef() });
         defer self.restoreTempRoots(roots);
         if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "get")) |trap| {
             self.setTempRoot(roots + 3, trap);
-            const key_v = try self.keyToValue(key);
+            const key_v = try self.keyToValue(owned_key);
             self.setTempRoot(roots + 4, key_v);
             const res = try self.callValueWithThis(
                 self.tempRoot(roots + 3, trap),
@@ -19542,7 +19564,7 @@ pub const Interpreter = struct {
             try self.checkRestricted(live_target_v.asObj());
             const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
                 self.tempRoot(roots, Value.obj(target)),
-                key,
+                owned_key,
                 self.tempRoot(roots + 4, key_v),
             );
             const live_res = self.tempRoot(roots + 5, res);
@@ -19566,7 +19588,7 @@ pub const Interpreter = struct {
             }
             return live_res;
         }
-        return self.getPropertyWithReceiver(self.tempRoot(roots, Value.obj(target)), key, self.tempRoot(roots + 2, receiver));
+        return self.getPropertyWithReceiver(self.tempRoot(roots, Value.obj(target)), owned_key, self.tempRoot(roots + 2, receiver));
     }
 
     fn proxySet(self: *Interpreter, o: *value.Object, key: []const u8, v: Value, receiver: Value) EvalError!bool {
@@ -19575,11 +19597,14 @@ pub const Interpreter = struct {
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
         const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        const owned_key = try key_scratch.allocator().dupe(u8, key);
         const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), v, receiver, Value.undef(), Value.undef() });
         defer self.restoreTempRoots(roots);
         if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "set")) |trap| {
             self.setTempRoot(roots + 4, trap);
-            const key_v = try self.keyToValue(key);
+            const key_v = try self.keyToValue(owned_key);
             self.setTempRoot(roots + 5, key_v);
             const ok = (try self.callValueWithThis(
                 self.tempRoot(roots + 4, trap),
@@ -19592,7 +19617,7 @@ pub const Interpreter = struct {
                 try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
                 const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
                     self.tempRoot(roots, Value.obj(target)),
-                    key,
+                    owned_key,
                     self.tempRoot(roots + 5, key_v),
                 );
                 const live_v = self.tempRoot(roots + 2, v);
@@ -19617,7 +19642,7 @@ pub const Interpreter = struct {
             }
             return ok;
         }
-        return self.setMemberResult(self.tempRoot(roots, Value.obj(target)), key, self.tempRoot(roots + 2, v), self.tempRoot(roots + 3, receiver));
+        return self.setMemberResult(self.tempRoot(roots, Value.obj(target)), owned_key, self.tempRoot(roots + 2, v), self.tempRoot(roots + 3, receiver));
     }
 
     fn proxyHas(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!bool {
@@ -19626,11 +19651,14 @@ pub const Interpreter = struct {
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
         const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        const owned_key = try key_scratch.allocator().dupe(u8, key);
         const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), Value.undef(), Value.undef() });
         defer self.restoreTempRoots(roots);
         if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "has")) |trap| {
             self.setTempRoot(roots + 2, trap);
-            const key_v = try self.keyToValue(key);
+            const key_v = try self.keyToValue(owned_key);
             self.setTempRoot(roots + 3, key_v);
             const b = (try self.callValueWithThis(
                 self.tempRoot(roots + 2, trap),
@@ -19643,7 +19671,7 @@ pub const Interpreter = struct {
                 try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
                 const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
                     self.tempRoot(roots, Value.obj(target)),
-                    key,
+                    owned_key,
                     self.tempRoot(roots + 3, key_v),
                 );
                 if (target_desc.isObject()) {
@@ -19655,7 +19683,7 @@ pub const Interpreter = struct {
             }
             return b;
         }
-        return self.hasPropertyResult(self.tempRoot(roots, Value.obj(target)).asObj(), key);
+        return self.hasPropertyResult(self.tempRoot(roots, Value.obj(target)).asObj(), owned_key);
     }
 
     fn proxyDelete(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!bool {
@@ -19664,11 +19692,14 @@ pub const Interpreter = struct {
         defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
         const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        const owned_key = try key_scratch.allocator().dupe(u8, key);
         const roots = try self.pushTempRootSlice(&.{ Value.obj(target), Value.obj(handler), Value.undef(), Value.undef() });
         defer self.restoreTempRoots(roots);
         if (try self.proxyTrapFromHandler(self.tempRoot(roots + 1, Value.obj(handler)), "deleteProperty")) |trap| {
             self.setTempRoot(roots + 2, trap);
-            const key_v = try self.keyToValue(key);
+            const key_v = try self.keyToValue(owned_key);
             self.setTempRoot(roots + 3, key_v);
             const b = (try self.callValueWithThis(
                 self.tempRoot(roots + 2, trap),
@@ -19681,7 +19712,7 @@ pub const Interpreter = struct {
                 try self.checkRestricted(self.tempRoot(roots, Value.obj(target)).asObj());
                 const target_desc = try self.proxyTargetOwnDescriptorForInvariant(
                     self.tempRoot(roots, Value.obj(target)),
-                    key,
+                    owned_key,
                     self.tempRoot(roots + 3, key_v),
                 );
                 if (target_desc.isObject()) {
@@ -19693,7 +19724,7 @@ pub const Interpreter = struct {
             }
             return b;
         }
-        return self.deleteOwn(self.tempRoot(roots, Value.obj(target)).asObj(), key);
+        return self.deleteOwn(self.tempRoot(roots, Value.obj(target)).asObj(), owned_key);
     }
 
     /// Sort canonical array-index keys in spec order and collapse overlaps from
@@ -21977,15 +22008,25 @@ pub const Interpreter = struct {
     /// `originalArray.constructor[Symbol.species]` can redirect it: a null/
     /// undefined species (or the intrinsic Array) gives a plain array, a
     /// non-constructor species throws a TypeError, and any other constructor is
+    const ArraySpeciesResult = struct {
+        value: Value,
+        is_intrinsic_array: bool,
+    };
+
     /// `new`-ed with the length (its abrupt completion propagates).
     pub fn arraySpeciesCreate(self: *Interpreter, original: Value, len: usize) EvalError!Value {
+        return (try self.arraySpeciesCreateDetailed(original, len)).value;
+    }
+
+    fn arraySpeciesCreateDetailed(self: *Interpreter, original: Value, len: usize) EvalError!ArraySpeciesResult {
         var default_realm: *Environment = if (self.active_native) |nat| blk: {
             if (nat.private_data) |pd| break :blk @ptrCast(@alignCast(pd));
             break :blk self.env;
         } else self.env;
         const realm_root = try self.pushTempEnvRoot(default_realm);
         defer self.restoreTempEnvRoots(realm_root);
-        if (!original.isObject() or !try objectToStringIsArray(self, original.asObj())) return self.newArrayWithLengthInRealm(default_realm, len);
+        if (!original.isObject() or !try objectToStringIsArray(self, original.asObj()))
+            return .{ .value = try self.newArrayWithLengthInRealm(default_realm, len), .is_intrinsic_array = true };
         const c = try self.getProperty(original, "constructor");
         default_realm = self.tempEnvRoot(realm_root, default_realm);
         if (c.isObject() and (c.asObj().is_symbol or c.asObj().is_bigint))
@@ -21994,25 +22035,29 @@ pub const Interpreter = struct {
         // realm's %Array% is treated as the default — ArrayCreate, WITHOUT
         // consulting its @@species (so a cross-realm species getter is untouched).
         if (c.isObject() and c.asObj().native == builtins.arrayConstructor) {
-            if (c.asObj() != default_realm.arrayIntrinsic(false)) return self.newArrayWithLengthInRealm(default_realm, len);
+            if (c.asObj() != default_realm.arrayIntrinsic(false))
+                return .{ .value = try self.newArrayWithLengthInRealm(default_realm, len), .is_intrinsic_array = true };
         }
         var ctor: Value = c;
         if (c.isObject()) {
-            const skey = self.wellKnownSymbolKey("species") orelse return self.newArrayWithLengthInRealm(default_realm, len);
+            const skey = self.wellKnownSymbolKey("species") orelse
+                return .{ .value = try self.newArrayWithLengthInRealm(default_realm, len), .is_intrinsic_array = true };
             const s = try self.getProperty(c, skey);
             default_realm = self.tempEnvRoot(realm_root, default_realm);
-            if (s.isNull() or s.isUndefined()) return self.newArrayWithLengthInRealm(default_realm, len);
+            if (s.isNull() or s.isUndefined())
+                return .{ .value = try self.newArrayWithLengthInRealm(default_realm, len), .is_intrinsic_array = true };
             ctor = s;
         } else if (c.isUndefined()) {
-            return self.newArrayWithLengthInRealm(default_realm, len);
+            return .{ .value = try self.newArrayWithLengthInRealm(default_realm, len), .is_intrinsic_array = true };
         }
         // The intrinsic Array constructor → a plain array (fast path, matching
         // `new Array(len)` then filling in 0..len).
         if (default_realm.arrayIntrinsic(false)) |arr| {
-            if (ctor.isObject() and ctor.asObj() == arr) return self.newArrayWithLengthInRealm(default_realm, len);
+            if (ctor.isObject() and ctor.asObj() == arr)
+                return .{ .value = try self.newArrayWithLengthInRealm(default_realm, len), .is_intrinsic_array = true };
         }
         if (!isConstructorValue(ctor)) return self.throwError("TypeError", bad_species_generic);
-        return self.construct(ctor, &.{Value.num(@floatFromInt(len))});
+        return .{ .value = try self.construct(ctor, &.{Value.num(@floatFromInt(len))}), .is_intrinsic_array = false };
     }
 
     /// TypedArraySpeciesCreate(exemplar, «length»): the result a method like
@@ -22937,8 +22982,11 @@ pub const Interpreter = struct {
     /// length comes from the source `length` — so a length above 2^32-1 is a
     /// RangeError. Read-only / in-place methods don't create such a result.
     fn arrayCreatesResult(name: []const u8) bool {
+        // `with` validates and coerces its index argument before rejecting
+        // `length >= 2^32` (ECMA-262 23.1.3.39), so it enforces the cap inside
+        // the `"with"` branch after `toNumberV(index)`.
         const names = [_][]const u8{
-            "map", "concat", "with", "toReversed", "toSorted",
+            "map", "concat", "toReversed", "toSorted",
         };
         for (names) |n| if (eq(name, n)) return true;
         return false;
@@ -23056,29 +23104,32 @@ pub const Interpreter = struct {
     /// Spread one concat-spreadable source into `dst`, preserving holes: a real
     /// Array uses its sparse `length`, an array-like reads ToLength(.length).
     /// A pathological 2**53-style length throws (instead of OOM-crashing).
-    fn concatSpreadInto(self: *Interpreter, dst: Value, src: *value.Object, n: *usize) EvalError!void {
+    fn concatSpreadInto(self: *Interpreter, dst: Value, is_intrinsic_array: bool, src: *value.Object, n: *usize) EvalError!void {
         const source = Value.obj(src);
         const roots = try self.pushTempRootSlice(&.{ dst, source });
         defer self.restoreTempRoots(roots);
         const live_source = self.tempRoot(roots + 1, source).asObj();
         const slen: usize = if (live_source.is_array and !live_source.is_arguments) live_source.arrayLength() else blk: {
-            break :blk toArrayLikeLen((try self.toPrimitive(try self.getProperty(self.tempRoot(roots + 1, source), "length"), .number)).toNumber());
+            break :blk toArrayLikeLen(try self.toNumberV(try self.getProperty(self.tempRoot(roots + 1, source), "length")));
         };
         const max_safe_len: usize = 9007199254740991;
         if (slen > max_safe_len - n.*) return self.throwError("TypeError", "Invalid array length");
         var j: usize = 0;
         while (j < slen) : (j += 1) {
-            if (j > (1 << 22)) return self.throwError("TypeError", "Invalid array length");
+            if (j > (1 << 22)) return self.throwError("RangeError", "Invalid array length");
             if (try self.arrIndexPresent(self.tempRoot(roots + 1, source).asObj(), j)) {
                 const element = try self.arrIndexGet(self.tempRoot(roots + 1, source).asObj(), j);
                 try self.arrayResultPush(self.tempRoot(roots, dst), n.*, element);
-            } else if (arrayResultIsPlainDense(self.tempRoot(roots, dst))) {
-                // A plain dense Array result preserves holes (append + markHole);
-                // an exotic result leaves the index absent.
+            } else if (is_intrinsic_array and arrayResultIsPlainDense(self.tempRoot(roots, dst))) {
+                // Only fresh intrinsic %Array% results use the dense append +
+                // markHole fast path; custom @@species arrays may already be
+                // pre-populated and must leave holes untouched per spec.
                 const result = self.tempRoot(roots, dst).asObj();
                 const base = result.elementsLen();
-                try result.appendElement(self.arena, Value.undef());
-                try result.markHole(self.arena, base);
+                if (base == n.*) {
+                    try result.appendElement(self.arena, Value.undef());
+                    try result.markHole(self.arena, base);
+                }
             }
             n.* += 1;
         }
@@ -23088,7 +23139,7 @@ pub const Interpreter = struct {
     /// `Symbol.isConcatSpreadable` override, else only real Arrays), else
     /// CreateDataProperty it whole at the running result index `n`. `ck` is the
     /// cached `Symbol.isConcatSpreadable` property key.
-    fn concatProcessOne(self: *Interpreter, dst: Value, v: Value, ck: ?[]const u8, n: *usize) EvalError!void {
+    fn concatProcessOne(self: *Interpreter, dst: Value, is_intrinsic_array: bool, v: Value, ck: ?[]const u8, n: *usize) EvalError!void {
         const roots = try self.pushTempRootSlice(&.{ dst, v });
         defer self.restoreTempRoots(roots);
         var spread: bool = false;
@@ -23101,7 +23152,7 @@ pub const Interpreter = struct {
             }
         }
         if (spread) {
-            try self.concatSpreadInto(self.tempRoot(roots, dst), self.tempRoot(roots + 1, v).asObj(), n);
+            try self.concatSpreadInto(self.tempRoot(roots, dst), is_intrinsic_array, self.tempRoot(roots + 1, v).asObj(), n);
         } else {
             try self.arrayResultPush(self.tempRoot(roots, dst), n.*, self.tempRoot(roots + 1, v));
             n.* += 1;
@@ -23399,8 +23450,10 @@ pub const Interpreter = struct {
                 return self.throwError("RangeError", "Length exceeded the maximum array length");
             array_like_len = toArrayLikeLen(lenf);
             // A full-length-iterating method on a pathological array-like length
-            // would spin a native loop forever — bail (matches the prior guard).
-            if (!arraySearchReadsLive(name) and array_like_len > (1 << 22) and !(species_array and arrayCreatesResult(name)) and !eq(name, "fill") and !eq(name, "copyWithin") and !eq(name, "reverse") and !eq(name, "unshift") and !eq(name, "slice") and !eq(name, "splice") and !eq(name, "toSpliced")) return null;
+            // would spin a native loop forever — throw RangeError instead of
+            // returning null (which previously evaluated silently to undefined).
+            if (!arraySearchReadsLive(name) and array_like_len > (1 << 22) and !(species_array and arrayCreatesResult(name)) and !eq(name, "fill") and !eq(name, "copyWithin") and !eq(name, "reverse") and !eq(name, "unshift") and !eq(name, "slice") and !eq(name, "splice") and !eq(name, "toSpliced") and !eq(name, "with"))
+                return self.throwError("RangeError", "Length exceeded the maximum array length");
         }
         // The optional `thisArg` (2nd argument) bound as `this` inside the
         // callback of map/filter/forEach/some/every/find*/flatMap. reduce/
@@ -23481,7 +23534,8 @@ pub const Interpreter = struct {
                 }
                 const live_after_del = self.tempRoot(roots, receiver).asObj();
                 if (!arrayLenWritable(live_after_del)) return self.throwError("TypeError", "Array length is not writable");
-                try live_after_del.truncateDenseElementsAndSetLength(self.arena, last);
+                if (!try self.setArrayLength(live_after_del, last))
+                    return self.throwError("TypeError", "Unable to delete property.");
                 return self.tempRoot(element_root, element);
             }
             if (!try self.deleteOwn(self.tempRoot(roots, receiver).asObj(), idx)) return self.throwError("TypeError", "Unable to delete property.");
@@ -23545,7 +23599,7 @@ pub const Interpreter = struct {
                 var k: usize = len;
                 var moved: usize = 0;
                 while (k > 0) : (k -= 1) {
-                    if (moved > (1 << 22)) return null;
+                    if (moved > (1 << 22)) return self.throwError("RangeError", "Length exceeded the maximum array length");
                     const to = k - 1 + args.len;
                     if (try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), k - 1)) {
                         const element = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), k - 1);
@@ -23726,38 +23780,48 @@ pub const Interpreter = struct {
             const start = try relIndex(self, self.arrayMethodArgument(roots, args, 0), ilen, 0);
             const end = try relIndex(self, self.arrayMethodArgument(roots, args, 1), ilen, @floatFromInt(ilen));
             const count = if (end > start) end - start else 0;
-            if (count > 4294967295) return self.throwError("RangeError", "Length exceeded the maximum array length");
-            if (count > (1 << 22)) return null;
-            const result = try self.arraySpeciesCreate(self.tempRoot(roots, receiver), count);
+            // ArraySpeciesCreate runs before the iteration-cap guard so custom
+            // @@species constructors observe `count` (including > 2^32-1) while
+            // intrinsic %Array% enforces the 2^32-1 RangeError in ArrayCreate.
+            const species = try self.arraySpeciesCreateDetailed(self.tempRoot(roots, receiver), count);
+            const result = species.value;
             const result_root = try self.pushTempRoot(result);
+            if (count > (1 << 22)) return self.throwError("RangeError", "Length exceeded the maximum array length");
             var i = start;
             var k: usize = 0; // result index, for hole preservation
             while (i < end) : (i += 1) {
                 if (try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), i)) {
                     const element = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), i);
                     try self.arrayResultPush(self.tempRoot(result_root, result), k, element); // CreateDataPropertyOrThrow
-                } else if (arrayResultIsPlainDense(self.tempRoot(result_root, result))) { // slice preserves holes on a plain dense result
-                    try self.tempRoot(result_root, result).asObj().appendElement(self.arena, Value.undef());
-                    try self.tempRoot(result_root, result).asObj().markHole(self.arena, k);
+                } else if (species.is_intrinsic_array and arrayResultIsPlainDense(self.tempRoot(result_root, result))) {
+                    // Only fresh intrinsic %Array% results preserve holes via
+                    // dense append+markHole; custom @@species arrays leave holes
+                    // untouched so pre-populated entries are not clobbered.
+                    const dst_obj = self.tempRoot(result_root, result).asObj();
+                    if (dst_obj.elementsLen() == k) {
+                        try dst_obj.appendElement(self.arena, Value.undef());
+                        try dst_obj.markHole(self.arena, k);
+                    }
                 }
                 k += 1;
             }
-            if (!arrayResultIsPlainDense(self.tempRoot(result_root, result)))
+            if (!species.is_intrinsic_array or !arrayResultIsPlainDense(self.tempRoot(result_root, result)))
                 try self.arraySetLengthThrowing(self.tempRoot(result_root, result).asObj(), k);
             return self.tempRoot(result_root, result);
         }
         if (eq(name, "concat")) {
             const roots = operand_roots.?;
-            const result = try self.arraySpeciesCreate(self.tempRoot(roots, receiver), 0);
+            const species = try self.arraySpeciesCreateDetailed(self.tempRoot(roots, receiver), 0);
+            const result = species.value;
             const result_root = try self.pushTempRoot(result);
             const ck = self.wellKnownSymbolKey("isConcatSpreadable");
             var n: usize = 0;
-            try self.concatProcessOne(self.tempRoot(result_root, result), self.tempRoot(roots, receiver), ck, &n);
+            try self.concatProcessOne(self.tempRoot(result_root, result), species.is_intrinsic_array, self.tempRoot(roots, receiver), ck, &n);
             for (args, 0..) |_, index|
-                try self.concatProcessOne(self.tempRoot(result_root, result), self.arrayMethodArgument(roots, args, index), ck, &n);
-            // Set the result length (so trailing holes are reflected) when the
-            // species result isn't a plain dense array that already tracks it.
-            if (!arrayResultIsPlainDense(self.tempRoot(result_root, result)))
+                try self.concatProcessOne(self.tempRoot(result_root, result), species.is_intrinsic_array, self.arrayMethodArgument(roots, args, index), ck, &n);
+            // Always Set(A, "length", n, true) for non-intrinsic @@species
+            // results or whenever trailing holes were skipped.
+            if (!species.is_intrinsic_array or !arrayResultIsPlainDense(self.tempRoot(result_root, result)) or self.tempRoot(result_root, result).asObj().arrayLength() != n)
                 try self.arraySetLengthThrowing(self.tempRoot(result_root, result).asObj(), n);
             return self.tempRoot(result_root, result);
         }
@@ -23775,7 +23839,7 @@ pub const Interpreter = struct {
             const middle = ilen / 2;
             var lower: usize = 0;
             while (lower != middle) : (lower += 1) {
-                if (lower > (1 << 22)) return null;
+                if (lower > (1 << 22)) return self.throwError("RangeError", "Length exceeded the maximum array length");
                 const upper = ilen - lower - 1;
                 const lower_exists = try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), lower);
                 const lower_val: Value = if (lower_exists) try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), lower) else Value.undef();
@@ -23809,7 +23873,7 @@ pub const Interpreter = struct {
         // pathological length mirrors the materialization OOM guard.)
         if (eq(name, "toReversed")) {
             const roots = operand_roots.?;
-            if (ilen > (1 << 22)) return null;
+            if (ilen > (1 << 22)) return self.throwError("RangeError", "Length exceeded the maximum array length");
             const result = try self.newArray();
             const result_root = try self.pushTempRoot(result);
             var k: usize = 0;
@@ -23826,7 +23890,7 @@ pub const Interpreter = struct {
             const cmp = self.arrayMethodArgument(roots, args, 0);
             if (!cmp.isUndefined() and !cmp.isCallable())
                 return self.throwError("TypeError", "Array.prototype.toSorted requires the comparator argument to be a function or undefined");
-            if (ilen > (1 << 22)) return null;
+            if (ilen > (1 << 22)) return self.throwError("RangeError", "Length exceeded the maximum array length");
             var operation_arena = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
             defer operation_arena.deinit();
             const operation_allocator = operation_arena.allocator();
@@ -23862,7 +23926,7 @@ pub const Interpreter = struct {
             const rel: f64 = if (std.math.isNan(raw)) 0 else @trunc(raw);
             const actual_f: f64 = if (rel < 0) @as(f64, @floatFromInt(len)) + rel else rel;
             if (actual_f < 0 or actual_f >= @as(f64, @floatFromInt(len))) return self.throwError("RangeError", "Invalid index");
-            if (len > (1 << 22)) return null;
+            if (len > 4294967295 or len > (1 << 22)) return self.throwError("RangeError", "Length exceeded the maximum array length");
             const actual: usize = @intFromFloat(actual_f);
             const result = try self.newArray();
             const result_root = try self.pushTempRoot(result);
@@ -23892,8 +23956,7 @@ pub const Interpreter = struct {
             if (insert_count > del and len > 9007199254740991 - (insert_count - del))
                 return self.throwError("TypeError", "Invalid array length");
             const new_len = len - del + insert_count;
-            if (new_len > 4294967295) return self.throwError("RangeError", "Length exceeded the maximum array length");
-            if (new_len > (1 << 22)) return null;
+            if (new_len > 4294967295 or new_len > (1 << 22)) return self.throwError("RangeError", "Length exceeded the maximum array length");
             const result = try self.newArray();
             const result_root = try self.pushTempRoot(result);
             var i: usize = 0;
@@ -23922,30 +23985,83 @@ pub const Interpreter = struct {
             const cb = callback;
             const result = try self.arraySpeciesCreate(self.arrayMethodOperand(callback_roots, 0, receiver), 0);
             const result_root = try self.pushTempRoot(result);
-            if (!self.arrayMethodOperand(callback_roots, 0, receiver).asObj().is_array and ilen > (1 << 22)) {
-                var sparse_snapshot = OwnKeySnapshot.init(self);
-                defer sparse_snapshot.deinit();
-                const sparse = try self.arrSparseIndices(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), 0, ilen, sparse_snapshot.arena.allocator());
-                var ridx: usize = 0;
-                for (sparse) |idx| {
-                    if (!(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx))) continue;
-                    const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx);
-                    const element_root = try self.pushTempRoot(el);
-                    defer self.restoreTempRoots(element_root);
-                    if ((try self.callValueWithThis(
-                        self.arrayMethodOperand(callback_roots, 1, cb),
-                        &.{ self.tempRoot(element_root, el), Value.num(@floatFromInt(idx)), self.arrayMethodOperand(callback_roots, 0, receiver) },
-                        self.arrayMethodOperand(callback_roots, 2, cb_this),
-                    )).toBoolean()) {
-                        try self.arrayResultPush(self.tempRoot(result_root, result), ridx, self.tempRoot(element_root, el));
-                        ridx += 1;
-                    }
-                }
-                return self.tempRoot(result_root, result);
-            }
             var i: usize = 0;
             var ridx: usize = 0;
+            if (ilen > (1 << 22) and self.arrayIterationCanSkipHoles(self.arrayMethodOperand(callback_roots, 0, receiver).asObj())) {
+                var fell_back = false;
+                while (i < ilen) {
+                    const live_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                    if (!self.arrayIterationCanSkipHoles(live_o)) {
+                        fell_back = true;
+                        break;
+                    }
+                    const dense_hi = live_o.denseElementLimit(ilen);
+                    if (i < dense_hi) {
+                        if (try self.arrIndexPresent(live_o, i)) {
+                            const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
+                            const element_root = try self.pushTempRoot(el);
+                            defer self.restoreTempRoots(element_root);
+                            if ((try self.callValueWithThis(
+                                self.arrayMethodOperand(callback_roots, 1, cb),
+                                &.{ self.tempRoot(element_root, el), Value.num(@floatFromInt(i)), self.arrayMethodOperand(callback_roots, 0, receiver) },
+                                self.arrayMethodOperand(callback_roots, 2, cb_this),
+                            )).toBoolean()) {
+                                try self.arrayResultPush(self.tempRoot(result_root, result), ridx, self.tempRoot(element_root, el));
+                                ridx += 1;
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    var sparse_snapshot = OwnKeySnapshot.init(self);
+                    defer sparse_snapshot.deinit();
+                    const shape_snap = live_o.shapeAtomic();
+                    const dense_snap = live_o.elementsLen();
+                    const sparse = try self.arrSparseIndices(live_o, i, ilen, sparse_snapshot.arena.allocator());
+                    var mutated = false;
+                    for (sparse) |idx| {
+                        const cur_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                        if (!self.arrayIterationCanSkipHoles(cur_o)) {
+                            i = idx;
+                            fell_back = true;
+                            break;
+                        }
+                        if (cur_o.shapeAtomic() != shape_snap or cur_o.elementsLen() != dense_snap) {
+                            mutated = true;
+                            break;
+                        }
+                        if (!(try self.arrIndexPresent(cur_o, idx))) {
+                            i = idx + 1;
+                            continue;
+                        }
+                        const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx);
+                        const element_root = try self.pushTempRoot(el);
+                        defer self.restoreTempRoots(element_root);
+                        if ((try self.callValueWithThis(
+                            self.arrayMethodOperand(callback_roots, 1, cb),
+                            &.{ self.tempRoot(element_root, el), Value.num(@floatFromInt(idx)), self.arrayMethodOperand(callback_roots, 0, receiver) },
+                            self.arrayMethodOperand(callback_roots, 2, cb_this),
+                        )).toBoolean()) {
+                            try self.arrayResultPush(self.tempRoot(result_root, result), ridx, self.tempRoot(element_root, el));
+                            ridx += 1;
+                        }
+                        i = idx + 1;
+                    }
+                    if (fell_back) break;
+                    if (!mutated) {
+                        const after_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                        if (!self.arrayIterationCanSkipHoles(after_o)) {
+                            fell_back = true;
+                            break;
+                        }
+                        if (after_o.shapeAtomic() != shape_snap or after_o.elementsLen() != dense_snap) continue;
+                        return self.tempRoot(result_root, result);
+                    }
+                }
+                if (!fell_back) return self.tempRoot(result_root, result);
+            }
             while (i < ilen) : (i += 1) {
+                try self.checkArraySearchInterrupts(i);
                 if (!(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i))) continue; // skip holes (filter packs)
                 const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
                 const element_root = try self.pushTempRoot(el);
@@ -23963,23 +24079,72 @@ pub const Interpreter = struct {
         }
         if (eq(name, "forEach")) {
             const cb = callback;
-            if (!self.arrayMethodOperand(callback_roots, 0, receiver).asObj().is_array and ilen > (1 << 22)) {
-                var sparse_snapshot = OwnKeySnapshot.init(self);
-                defer sparse_snapshot.deinit();
-                const sparse = try self.arrSparseIndices(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), 0, ilen, sparse_snapshot.arena.allocator());
-                for (sparse) |idx| {
-                    if (!(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx))) continue;
-                    const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx);
-                    _ = try self.callValueWithThis(
-                        self.arrayMethodOperand(callback_roots, 1, cb),
-                        &.{ el, Value.num(@floatFromInt(idx)), self.arrayMethodOperand(callback_roots, 0, receiver) },
-                        self.arrayMethodOperand(callback_roots, 2, cb_this),
-                    );
-                }
-                return Value.undef();
-            }
             var i: usize = 0;
+            if (ilen > (1 << 22) and self.arrayIterationCanSkipHoles(self.arrayMethodOperand(callback_roots, 0, receiver).asObj())) {
+                var fell_back = false;
+                while (i < ilen) {
+                    const live_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                    if (!self.arrayIterationCanSkipHoles(live_o)) {
+                        fell_back = true;
+                        break;
+                    }
+                    const dense_hi = live_o.denseElementLimit(ilen);
+                    if (i < dense_hi) {
+                        if (try self.arrIndexPresent(live_o, i)) {
+                            const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
+                            _ = try self.callValueWithThis(
+                                self.arrayMethodOperand(callback_roots, 1, cb),
+                                &.{ el, Value.num(@floatFromInt(i)), self.arrayMethodOperand(callback_roots, 0, receiver) },
+                                self.arrayMethodOperand(callback_roots, 2, cb_this),
+                            );
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    var sparse_snapshot = OwnKeySnapshot.init(self);
+                    defer sparse_snapshot.deinit();
+                    const shape_snap = live_o.shapeAtomic();
+                    const dense_snap = live_o.elementsLen();
+                    const sparse = try self.arrSparseIndices(live_o, i, ilen, sparse_snapshot.arena.allocator());
+                    var mutated = false;
+                    for (sparse) |idx| {
+                        const cur_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                        if (!self.arrayIterationCanSkipHoles(cur_o)) {
+                            i = idx;
+                            fell_back = true;
+                            break;
+                        }
+                        if (cur_o.shapeAtomic() != shape_snap or cur_o.elementsLen() != dense_snap) {
+                            mutated = true;
+                            break;
+                        }
+                        if (!(try self.arrIndexPresent(cur_o, idx))) {
+                            i = idx + 1;
+                            continue;
+                        }
+                        const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx);
+                        _ = try self.callValueWithThis(
+                            self.arrayMethodOperand(callback_roots, 1, cb),
+                            &.{ el, Value.num(@floatFromInt(idx)), self.arrayMethodOperand(callback_roots, 0, receiver) },
+                            self.arrayMethodOperand(callback_roots, 2, cb_this),
+                        );
+                        i = idx + 1;
+                    }
+                    if (fell_back) break;
+                    if (!mutated) {
+                        const after_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                        if (!self.arrayIterationCanSkipHoles(after_o)) {
+                            fell_back = true;
+                            break;
+                        }
+                        if (after_o.shapeAtomic() != shape_snap or after_o.elementsLen() != dense_snap) continue;
+                        return Value.undef();
+                    }
+                }
+                if (!fell_back) return Value.undef();
+            }
             while (i < ilen) : (i += 1) {
+                try self.checkArraySearchInterrupts(i);
                 if (!(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i))) continue; // skip holes
                 const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
                 _ = try self.callValueWithThis(
@@ -24042,38 +24207,98 @@ pub const Interpreter = struct {
             var acc = initial;
             const acc_root = try self.pushTempRoot(initial);
             var i: usize = 0;
-            if (!self.arrayMethodOperand(callback_roots, 0, receiver).asObj().is_array and ilen > (1 << 22)) {
-                var sparse_snapshot = OwnKeySnapshot.init(self);
-                defer sparse_snapshot.deinit();
-                const sparse = try self.arrSparseIndices(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), 0, ilen, sparse_snapshot.arena.allocator());
-                var seeded = args.len >= 2;
-                for (sparse) |idx| {
-                    if (!(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx))) continue;
-                    const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx);
-                    if (!seeded) {
-                        acc = el;
-                        self.setTempRoot(acc_root, el);
-                        seeded = true;
+            var seeded = args.len >= 2;
+            if (ilen > (1 << 22) and self.arrayIterationCanSkipHoles(self.arrayMethodOperand(callback_roots, 0, receiver).asObj())) {
+                var fell_back = false;
+                while (i < ilen) {
+                    const live_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                    if (!self.arrayIterationCanSkipHoles(live_o)) {
+                        fell_back = true;
+                        break;
+                    }
+                    const dense_hi = live_o.denseElementLimit(ilen);
+                    if (i < dense_hi) {
+                        if (try self.arrIndexPresent(live_o, i)) {
+                            const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
+                            if (!seeded) {
+                                acc = el;
+                                self.setTempRoot(acc_root, el);
+                                seeded = true;
+                            } else {
+                                acc = try self.callValue(
+                                    self.arrayMethodOperand(callback_roots, 1, cb),
+                                    &.{ self.tempRoot(acc_root, acc), el, Value.num(@floatFromInt(i)), self.arrayMethodOperand(callback_roots, 0, receiver) },
+                                );
+                                self.setTempRoot(acc_root, acc);
+                            }
+                        }
+                        i += 1;
                         continue;
                     }
-                    acc = try self.callValue(
-                        self.arrayMethodOperand(callback_roots, 1, cb),
-                        &.{ self.tempRoot(acc_root, acc), el, Value.num(@floatFromInt(idx)), self.arrayMethodOperand(callback_roots, 0, receiver) },
-                    );
-                    self.setTempRoot(acc_root, acc);
+                    var sparse_snapshot = OwnKeySnapshot.init(self);
+                    defer sparse_snapshot.deinit();
+                    const shape_snap = live_o.shapeAtomic();
+                    const dense_snap = live_o.elementsLen();
+                    const sparse = try self.arrSparseIndices(live_o, i, ilen, sparse_snapshot.arena.allocator());
+                    var mutated = false;
+                    for (sparse) |idx| {
+                        const cur_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                        if (!self.arrayIterationCanSkipHoles(cur_o)) {
+                            i = idx;
+                            fell_back = true;
+                            break;
+                        }
+                        if (cur_o.shapeAtomic() != shape_snap or cur_o.elementsLen() != dense_snap) {
+                            mutated = true;
+                            break;
+                        }
+                        if (!(try self.arrIndexPresent(cur_o, idx))) {
+                            i = idx + 1;
+                            continue;
+                        }
+                        const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx);
+                        if (!seeded) {
+                            acc = el;
+                            self.setTempRoot(acc_root, el);
+                            seeded = true;
+                        } else {
+                            acc = try self.callValue(
+                                self.arrayMethodOperand(callback_roots, 1, cb),
+                                &.{ self.tempRoot(acc_root, acc), el, Value.num(@floatFromInt(idx)), self.arrayMethodOperand(callback_roots, 0, receiver) },
+                            );
+                            self.setTempRoot(acc_root, acc);
+                        }
+                        i = idx + 1;
+                    }
+                    if (fell_back) break;
+                    if (!mutated) {
+                        const after_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                        if (!self.arrayIterationCanSkipHoles(after_o)) {
+                            fell_back = true;
+                            break;
+                        }
+                        if (after_o.shapeAtomic() != shape_snap or after_o.elementsLen() != dense_snap) continue;
+                        if (!seeded) return self.throwErrorFmt("TypeError", "{s} of empty array with no initial value", .{name});
+                        return self.tempRoot(acc_root, acc);
+                    }
                 }
-                if (!seeded) return self.throwErrorFmt("TypeError", "{s} of empty array with no initial value", .{name});
-                return self.tempRoot(acc_root, acc);
+                if (!fell_back) {
+                    if (!seeded) return self.throwErrorFmt("TypeError", "{s} of empty array with no initial value", .{name});
+                    return self.tempRoot(acc_root, acc);
+                }
             }
-            if (args.len < 2) {
+            if (!seeded) {
                 // Seed with the first *present* element; empty (all-hole) → throw.
-                while (i < ilen and !(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i))) i += 1;
+                while (i < ilen and !(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i))) : (i += 1) {
+                    try self.checkArraySearchInterrupts(i);
+                }
                 if (i >= ilen) return self.throwErrorFmt("TypeError", "{s} of empty array with no initial value", .{name});
                 acc = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
                 self.setTempRoot(acc_root, acc);
                 i += 1;
             }
             while (i < ilen) : (i += 1) {
+                try self.checkArraySearchInterrupts(i);
                 if (!(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i))) continue; // skip holes
                 const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
                 acc = try self.callValue(
@@ -24089,35 +24314,94 @@ pub const Interpreter = struct {
             const initial = if (args.len >= 2) callback_this else Value.undef();
             var acc = initial;
             const acc_root = try self.pushTempRoot(initial);
-            if (!self.arrayMethodOperand(callback_roots, 0, receiver).asObj().is_array and ilen > (1 << 22)) {
-                var sparse_snapshot = OwnKeySnapshot.init(self);
-                defer sparse_snapshot.deinit();
-                const sparse = try self.arrSparseIndices(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), 0, ilen, sparse_snapshot.arena.allocator());
-                var seeded = args.len >= 2;
-                var si = sparse.len;
-                while (si > 0) {
-                    si -= 1;
-                    const idx = sparse[si];
-                    if (!(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx))) continue;
-                    const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx);
-                    if (!seeded) {
-                        acc = el;
-                        self.setTempRoot(acc_root, el);
-                        seeded = true;
+            var i: usize = ilen;
+            var seeded = args.len >= 2;
+            if (ilen > (1 << 22) and self.arrayIterationCanSkipHoles(self.arrayMethodOperand(callback_roots, 0, receiver).asObj())) {
+                var fell_back = false;
+                while (i > 0) {
+                    const live_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                    if (!self.arrayIterationCanSkipHoles(live_o)) {
+                        fell_back = true;
+                        break;
+                    }
+                    const dense_hi = live_o.denseElementLimit(ilen);
+                    if (i > dense_hi) {
+                        var sparse_snapshot = OwnKeySnapshot.init(self);
+                        defer sparse_snapshot.deinit();
+                        const shape_snap = live_o.shapeAtomic();
+                        const dense_snap = live_o.elementsLen();
+                        const sparse = try self.arrSparseIndices(live_o, dense_hi, i, sparse_snapshot.arena.allocator());
+                        var mutated = false;
+                        var si = sparse.len;
+                        while (si > 0) {
+                            si -= 1;
+                            const idx = sparse[si];
+                            const cur_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                            if (!self.arrayIterationCanSkipHoles(cur_o)) {
+                                i = idx + 1;
+                                fell_back = true;
+                                break;
+                            }
+                            if (cur_o.shapeAtomic() != shape_snap or cur_o.elementsLen() != dense_snap) {
+                                mutated = true;
+                                break;
+                            }
+                            if (!(try self.arrIndexPresent(cur_o, idx))) {
+                                i = idx;
+                                continue;
+                            }
+                            const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), idx);
+                            if (!seeded) {
+                                acc = el;
+                                self.setTempRoot(acc_root, el);
+                                seeded = true;
+                            } else {
+                                acc = try self.callValue(
+                                    self.arrayMethodOperand(callback_roots, 1, cb),
+                                    &.{ self.tempRoot(acc_root, acc), el, Value.num(@floatFromInt(idx)), self.arrayMethodOperand(callback_roots, 0, receiver) },
+                                );
+                                self.setTempRoot(acc_root, acc);
+                            }
+                            i = idx;
+                        }
+                        if (fell_back) break;
+                        if (!mutated) {
+                            const after_o = self.arrayMethodOperand(callback_roots, 0, receiver).asObj();
+                            if (!self.arrayIterationCanSkipHoles(after_o)) {
+                                fell_back = true;
+                                break;
+                            }
+                            if (after_o.shapeAtomic() != shape_snap or after_o.elementsLen() != dense_snap) continue;
+                            i = dense_hi;
+                        }
                         continue;
                     }
-                    acc = try self.callValue(
-                        self.arrayMethodOperand(callback_roots, 1, cb),
-                        &.{ self.tempRoot(acc_root, acc), el, Value.num(@floatFromInt(idx)), self.arrayMethodOperand(callback_roots, 0, receiver) },
-                    );
-                    self.setTempRoot(acc_root, acc);
+                    i -= 1;
+                    if (try self.arrIndexPresent(live_o, i)) {
+                        const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
+                        if (!seeded) {
+                            acc = el;
+                            self.setTempRoot(acc_root, el);
+                            seeded = true;
+                        } else {
+                            acc = try self.callValue(
+                                self.arrayMethodOperand(callback_roots, 1, cb),
+                                &.{ self.tempRoot(acc_root, acc), el, Value.num(@floatFromInt(i)), self.arrayMethodOperand(callback_roots, 0, receiver) },
+                            );
+                            self.setTempRoot(acc_root, acc);
+                        }
+                    }
                 }
-                if (!seeded) return self.throwErrorFmt("TypeError", "{s} of empty array with no initial value", .{name});
-                return self.tempRoot(acc_root, acc);
+                if (!fell_back) {
+                    if (!seeded) return self.throwErrorFmt("TypeError", "{s} of empty array with no initial value", .{name});
+                    return self.tempRoot(acc_root, acc);
+                }
             }
-            var i: usize = ilen;
-            if (args.len < 2) {
-                while (i > 0 and !(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i - 1))) i -= 1;
+            if (!seeded) {
+                while (i > 0 and !(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i - 1))) {
+                    i -= 1;
+                    try self.checkArraySearchInterrupts(i);
+                }
                 if (i == 0) return self.throwErrorFmt("TypeError", "{s} of empty array with no initial value", .{name});
                 i -= 1;
                 acc = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
@@ -24125,6 +24409,7 @@ pub const Interpreter = struct {
             }
             while (i > 0) {
                 i -= 1;
+                try self.checkArraySearchInterrupts(i);
                 if (!(try self.arrIndexPresent(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i))) continue;
                 const el = try self.arrIndexGet(self.arrayMethodOperand(callback_roots, 0, receiver).asObj(), i);
                 acc = try self.callValue(
@@ -24217,7 +24502,7 @@ pub const Interpreter = struct {
             if (end > start and end - start > (1 << 22)) {
                 if (!self.tempRoot(roots, receiver).asObj().is_array)
                     try self.arrIndexSetOrThrow(self.tempRoot(roots, receiver).asObj(), start, self.arrayMethodArgument(roots, args, 0));
-                return null;
+                return self.throwError("RangeError", "Length exceeded the maximum array length");
             }
             // fill writes through [[Set]] over the full length, so it also fills
             // holes (and creates indexed properties on an array-like `this`).
@@ -24276,6 +24561,9 @@ pub const Interpreter = struct {
                 sorted_receiver.accessorsMap() == null and
                 sorted_receiver.attrsMap() == null and
                 sorted_receiver.proxyHandler() == null and
+                sorted_receiver.isExtensible() and
+                sorted_receiver.arrayLength() == ilen and
+                self.arrayProtoChainCleanForIndexedSet(sorted_receiver) and
                 sorted_receiver.packedDenseElementsCoverLength();
             if (dense_plain_array) {
                 // Drop any sparse named-index props (their values are rooted).
@@ -24318,16 +24606,20 @@ pub const Interpreter = struct {
             const item_count = if (args.len > 2) args.len - 2 else 0;
             if (item_count > del and len > 9007199254740991 - (item_count - del))
                 return self.throwError("TypeError", "Invalid array length");
-            const removed = try self.arraySpeciesCreate(self.tempRoot(roots, receiver), del);
+            const species = try self.arraySpeciesCreateDetailed(self.tempRoot(roots, receiver), del);
+            const removed = species.value;
             const removed_root = try self.pushTempRoot(removed);
             var i: usize = 0;
             while (i < del) : (i += 1) {
                 if (try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), start + i)) {
                     const element = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), start + i);
                     try self.arrayResultPush(self.tempRoot(removed_root, removed), i, element); // CreateDataPropertyOrThrow
-                } else if (arrayResultIsPlainDense(self.tempRoot(removed_root, removed))) { // preserve a hole in the removed array
-                    try self.tempRoot(removed_root, removed).asObj().appendElement(self.arena, Value.undef());
-                    try self.tempRoot(removed_root, removed).asObj().markHole(self.arena, i);
+                } else if (species.is_intrinsic_array and arrayResultIsPlainDense(self.tempRoot(removed_root, removed))) {
+                    const dst_obj = self.tempRoot(removed_root, removed).asObj();
+                    if (dst_obj.elementsLen() == i) {
+                        try dst_obj.appendElement(self.arena, Value.undef());
+                        try dst_obj.markHole(self.arena, i);
+                    }
                 }
             }
             try self.arraySetLengthThrowing(self.tempRoot(removed_root, removed).asObj(), del);
@@ -24380,7 +24672,7 @@ pub const Interpreter = struct {
             const start = try relIndex(self, self.arrayMethodArgument(roots, args, 1), len, 0);
             const end = try relIndex(self, self.arrayMethodArgument(roots, args, 2), len, @floatFromInt(len));
             var count = @min(if (end > start) end - start else 0, len - target);
-            if (count > (1 << 22)) return null;
+            if (count > (1 << 22)) return self.throwError("RangeError", "Length exceeded the maximum array length");
             // Copy through [[Get]]/[[Set]] over the full length; a hole at the
             // source deletes the target (so holes move correctly). Walk backward
             // when the ranges overlap with target after source.
@@ -29719,10 +30011,21 @@ fn proxyConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         return self.throwError("TypeError", "A Proxy's 'target' should be an Object");
     if (!builtins.isRealObject(handler))
         return self.throwError("TypeError", "A Proxy's 'handler' should be an Object");
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = target;
+    roots.slot(1).* = handler;
     const o = try gc_mod.allocObj(self.arena);
-    o.* = .{ .behavior = .{ .proxy_callable = target.asObj().isCallableObject() } };
-    try o.setProxyState(self.arena, target.asObj(), handler.asObj(), isConstructorValue(target));
-    return Value.obj(o);
+    roots.slot(2).* = Value.obj(o);
+    o.* = .{ .behavior = .{ .proxy_callable = roots.slot(0).*.asObj().isCallableObject() } };
+    try roots.slot(2).*.asObj().setProxyState(
+        self.arena,
+        roots.slot(0).*.asObj(),
+        roots.slot(1).*.asObj(),
+        isConstructorValue(roots.slot(0).*),
+    );
+    return roots.slot(2).*;
 }
 
 /// `Proxy.revocable(target, handler)` → `{ proxy, revoke }`.
@@ -29792,7 +30095,9 @@ fn reflectGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     defer roots.leave(self);
     roots.slot(0).* = target;
     roots.slot(1).* = if (args.len > 2) args[2] else target;
-    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    var key_scratch = self.stringScratch();
+    defer key_scratch.deinit();
+    const key = try key_scratch.allocator().dupe(u8, try self.keyOf(if (args.len > 1) args[1] else Value.undef()));
     return self.getPropertyWithReceiver(roots.slot(0).*, key, roots.slot(1).*);
 }
 
@@ -29809,7 +30114,9 @@ fn reflectSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     roots.slot(2).* = if (args.len > 3) args[3] else target;
     // ECMA-262 28.1.12: ToPropertyKey runs BEFORE target.[[Set]] (including
     // ModuleNamespace exotic [[Set]]).
-    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    var key_scratch = self.stringScratch();
+    defer key_scratch.deinit();
+    const key = try key_scratch.allocator().dupe(u8, try self.keyOf(if (args.len > 1) args[1] else Value.undef()));
     if (isModuleNs(roots.slot(0).*.asObj())) return Value.boolVal(false);
     return Value.boolVal(try self.setMemberResult(roots.slot(0).*, key, roots.slot(1).*, roots.slot(2).*));
 }
@@ -29835,7 +30142,9 @@ fn reflectDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     root.enter(self);
     defer root.leave(self);
     root.slot(0).* = target;
-    const key = try self.keyOf(if (args.len > 1) args[1] else Value.undef());
+    var key_scratch = self.stringScratch();
+    defer key_scratch.deinit();
+    const key = try key_scratch.allocator().dupe(u8, try self.keyOf(if (args.len > 1) args[1] else Value.undef()));
     return Value.boolVal(try self.deleteOwn(root.slot(0).*.asObj(), key));
 }
 
@@ -29865,8 +30174,7 @@ fn reflectGetProtoFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!builtins.isRealObject(target)) return self.throwError("TypeError", "Reflect.getPrototypeOf requires the first argument be an object");
-    if (target.asObj().proxyHandler() != null or target.asObj().proxy_revoked) return self.proxyGetProto(target.asObj());
-    return if (self.effectiveProto(target.asObj())) |p| Value.obj(p) else Value.nul();
+    return self.getPrototypeOfObject(target.asObj());
 }
 
 /// CreateListFromArrayLike: a non-Array argumentsList is still read via its
@@ -64644,7 +64952,7 @@ pub fn objectHasOwn(o: *value.Object, name: []const u8) bool {
     return false;
 }
 
-fn isLazyFunctionPrototypeSlot(o: *value.Object, name: []const u8) bool {
+pub fn isLazyFunctionPrototypeSlot(o: *value.Object, name: []const u8) bool {
     return std.mem.eql(u8, name, "prototype") and
         o.jsFunction() != null and
         Interpreter.jsFunctionHasOwnPrototypeSlot(o) and
