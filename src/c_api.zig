@@ -8080,7 +8080,7 @@ fn privateSystemErrorInstallField(
     fallback_object: Value,
     comptime name: []const u8,
     string: *const PrivateBunString,
-) error{OutOfMemory}!void {
+) value.HostError!void {
     if (string.tag == .empty) return;
     const field = privateBunStringValue(context, string, null) catch return;
     const field_root = try machine.pushTempRoot(field);
@@ -9783,7 +9783,7 @@ fn privateCustomAccessor(object: *Object, key: []const u8) ?PrivateCustomAccesso
 fn privateCreateGetterSetterCell(
     machine: *interp.Interpreter,
     data: value.GetterSetterCellData,
-) std.mem.Allocator.Error!*Object {
+) value.HostError!*Object {
     if (!data.custom) {
         const first_val: Value = .{ .bits = data.first };
         const second_val: Value = .{ .bits = data.second };
@@ -9807,7 +9807,7 @@ fn privateCustomGetterSetterCell(
     owner: *Object,
     key: []const u8,
     data: value.GetterSetterCellData,
-) std.mem.Allocator.Error!*Object {
+) value.HostError!*Object {
     if (owner.customAccessorDescriptorCell(key)) |existing| return existing;
     const owner_root = try machine.pushTempRoot(Value.obj(owner));
     defer machine.restoreTempRoots(owner_root);
@@ -9821,7 +9821,7 @@ fn privateOrdinaryGetterSetterCell(
     owner: *Object,
     key: []const u8,
     initial: value.Accessor,
-) std.mem.Allocator.Error!?*Object {
+) value.HostError!?*Object {
     const owner_root = try machine.pushTempRoot(Value.obj(owner));
     defer machine.restoreTempRoots(owner_root);
     var accessor = initial;
@@ -20522,7 +20522,9 @@ fn sendInspectorRemoteObject(session: *CInspectorSession, id: i64, value_ref: JS
     const ctx: JSContextRef = @ptrCast(session.state.context);
     const target = if (value_ref != null) value_ref else exception_ref;
     const target_protected = target != null and valueProtect(ctx, target);
-    defer if (target_protected) _ = valueUnprotect(ctx, target);
+    defer if (target_protected) {
+        _ = valueUnprotect(ctx, target);
+    };
     const description = inspectorDescription(ctx, target);
     defer if (description) |desc| desc.deinit();
     const description_bytes = if (description) |desc| desc.bytes else "";
