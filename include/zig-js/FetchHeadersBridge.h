@@ -1,6 +1,7 @@
 #ifndef ZIG_JS_FETCH_HEADERS_BRIDGE_H
 #define ZIG_JS_FETCH_HEADERS_BRIDGE_H
 
+#include <JavaScriptCore/JSBase.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -60,24 +61,8 @@ typedef struct ZJSFetchHeadersBridgeV1 {
 /* Copies each callback with release ordering; adapter calls acquire only the
  * callback they use. NULL clears the table. Invalid versions/sizes leave the
  * current table intact. */
-bool ZigJS__FetchHeadersBridge__installV1(
+JS_EXPORT bool ZigJS__FetchHeadersBridge__installV1(
     const ZJSFetchHeadersBridgeV1* bridge);
-
-bool ZigJS__FetchHeadersBridge__visitUWSRequestV1(
-    void* request,
-    void* context,
-    ZJSFetchHeadersBridgeVisitorV1 visitor);
-
-bool ZigJS__FetchHeadersBridge__visitH3RequestV1(
-    void* request,
-    void* context,
-    ZJSFetchHeadersBridgeVisitorV1 visitor);
-
-bool ZigJS__FetchHeadersBridge__writeResponseV1(
-    void* response,
-    int32_t kind,
-    const ZJSFetchHeadersBridgeRowV1* rows,
-    size_t count);
 
 #ifdef __cplusplus
 }

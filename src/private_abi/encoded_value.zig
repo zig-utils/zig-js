@@ -53,7 +53,11 @@ pub const EncodedValue = enum(i64) {
     }
 
     pub inline fn fromDouble(value: f64) EncodedValue {
-        return fromRawBits(@as(u64, @bitCast(value)) +% DOUBLE_ENCODE_OFFSET);
+        // Purify NaN (WebKit JSC64 purifyNaN): negative NaNs >= 0xfffc_0000_0000_0000
+        // would otherwise wrap around u64 when adding DOUBLE_ENCODE_OFFSET and
+        // forge Int32, empty, or arbitrary Cell pointers.
+        const bits: u64 = if (std.math.isNan(value)) 0x7ff8_0000_0000_0000 else @bitCast(value);
+        return fromRawBits(bits +% DOUBLE_ENCODE_OFFSET);
     }
 
     pub inline fn asDouble(self: EncodedValue) f64 {
@@ -149,14 +153,29 @@ test "pinned JSC64 numbers preserve exact payloads" {
         @bitCast(@as(f64, 1.5)),
         @bitCast(std.math.inf(f64)),
         @bitCast(-std.math.inf(f64)),
-        0x7ff8_0000_0000_0001,
-        0xfff8_0000_0000_0042,
     };
     for (double_bits) |bits| {
         const encoded = EncodedValue.fromDouble(@bitCast(bits));
         try std.testing.expect(encoded.isDouble());
         try std.testing.expectEqual(bits, @as(u64, @bitCast(encoded.asDouble())));
         try std.testing.expect(!encoded.isCell());
+    }
+    const nan_bits = [_]u64{
+        0x7ff8_0000_0000_0000,
+        0x7ff8_0000_0000_0001,
+        0xfff8_0000_0000_0042,
+        0xfffc_0000_0000_0000,
+        0xfffe_0000_0000_0000,
+        0xfffe_0000_0000_1000,
+        0xffff_ffff_ffff_ffff,
+    };
+    for (nan_bits) |bits| {
+        const encoded = EncodedValue.fromDouble(@bitCast(bits));
+        try std.testing.expect(encoded.isDouble());
+        try std.testing.expect(!encoded.isInt32());
+        try std.testing.expect(!encoded.isCell());
+        try std.testing.expect(std.math.isNan(encoded.asDouble()));
+        try std.testing.expectEqual(@as(u64, 0x7ff8_0000_0000_0000), @as(u64, @bitCast(encoded.asDouble())));
     }
 }
 

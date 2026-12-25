@@ -1068,7 +1068,7 @@ pub const Record = struct {
                 const right_cookie = std.ascii.eqlIgnoreCase(right.name, "set-cookie");
                 if (left_cookie != right_cookie) return !left_cookie;
                 if (left_cookie) return false;
-                return std.mem.order(u8, left.name, right.name) == .lt;
+                return std.ascii.orderIgnoreCase(left.name, right.name) == .lt;
             }
         }.lessThan);
         return .{ .rows = rows };
@@ -1463,4 +1463,18 @@ test "FetchHeaders concurrent uncommon mutations are race-free (#1231)" {
     for (&threads, 0..) |*t, tid| t.* = try std.Thread.spawn(.{}, Worker.run, .{ rec, tid });
     for (&threads) |*t| t.join();
     try std.testing.expectEqual(@as(usize, 80), rec.count());
+}
+
+test "FetchHeaders display snapshot sorts case-insensitively" {
+    const rec = try Record.create();
+    defer rec.release();
+    try rec.set("X-Zebra", "1");
+    try rec.set("a-custom", "2");
+    try rec.set("M-Middle", "3");
+    const snap = try rec.snapshot(std.testing.allocator, .display);
+    defer snap.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), snap.rows.len);
+    try std.testing.expectEqualStrings("a-custom", snap.rows[0].name);
+    try std.testing.expectEqualStrings("M-Middle", snap.rows[1].name);
+    try std.testing.expectEqualStrings("X-Zebra", snap.rows[2].name);
 }

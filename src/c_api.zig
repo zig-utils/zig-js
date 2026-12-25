@@ -2899,33 +2899,36 @@ fn attachClassToExistingObject(ctx: JSContextRef, c: *Context, obj: *Object, cla
     var machine = c.interpreter();
     c.pushActiveInterpreter(&machine) catch return false;
     defer c.popActiveInterpreter(&machine);
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch return false;
+    defer machine.restoreTempRoots(obj_root);
 
     if ((class.definition.attributes & kJSClassAttributeNoAutomaticPrototype) != 0) {
-        installStaticFunctionChain(c, &machine, obj, class) catch return false;
+        installStaticFunctionChain(c, &machine, machine.tempRoot(obj_root, Value.obj(obj)).asObj(), class) catch return false;
     } else {
         const prototype = ensureClassPrototype(c, &machine, class) catch return false;
-        obj.setProtoAtomic(prototype);
+        machine.tempRoot(obj_root, Value.obj(obj)).asObj().setProtoAtomic(prototype);
     }
     if (!retainClass(class)) return false;
     const owner = c.createCApiObjectOwner(@ptrCast(class), finishClassObject) catch {
         releaseClass(class);
         return false;
     };
-    obj.spillPromiseData(c.arena()) catch {
+    machine.tempRoot(obj_root, Value.obj(obj)).asObj().spillPromiseData(c.arena()) catch {
         owner.finishOnce();
         return false;
     };
-    obj.spillTemporalData(c.arena()) catch {
+    machine.tempRoot(obj_root, Value.obj(obj)).asObj().spillTemporalData(c.arena()) catch {
         owner.finishOnce();
         return false;
     };
-    obj.private_data = data;
-    obj.private_data_tag = .host;
-    obj.setCApiObjectClass(c.arena(), owner, &c_api_class_hooks) catch {
+    const live_obj = machine.tempRoot(obj_root, Value.obj(obj)).asObj();
+    live_obj.private_data = data;
+    live_obj.private_data_tag = .host;
+    live_obj.setCApiObjectClass(c.arena(), owner, &c_api_class_hooks) catch {
         owner.finishOnce();
         return false;
     };
-    const object_ref = box(c, Value.obj(obj)) orelse {
+    const object_ref = box(c, machine.tempRoot(obj_root, Value.obj(obj))) orelse {
         owner.finishOnce();
         return false;
     };
@@ -3084,6 +3087,8 @@ fn callHasPropertyCallback(
 ) value.HostError!bool {
     const property_name = try callbackPropertyName(key);
     defer JSStringRelease(property_name);
+    try protectCallbackRef(target.context, target.object_ref);
+    defer unprotectCallbackRef(target.context, target.object_ref);
     return callback(@ptrCast(target.context), target.object_ref, property_name);
 }
 
@@ -3095,6 +3100,8 @@ fn callGetPropertyCallback(
 ) value.HostError!?Value {
     const property_name = try callbackPropertyName(key);
     defer JSStringRelease(property_name);
+    try protectCallbackRef(target.context, target.object_ref);
+    defer unprotectCallbackRef(target.context, target.object_ref);
     var exception: JSValueRef = null;
     const result = callback(@ptrCast(target.context), target.object_ref, property_name, &exception);
     try applyCallbackException(machine, target.context, exception);
@@ -3116,6 +3123,10 @@ fn callSetPropertyCallback(
     defer JSStringRelease(property_name);
     var exception: JSValueRef = null;
     const value_ref = box(target.context, new_value) orelse return error.OutOfMemory;
+    try protectCallbackRef(target.context, target.object_ref);
+    defer unprotectCallbackRef(target.context, target.object_ref);
+    try protectCallbackRef(target.context, value_ref);
+    defer unprotectCallbackRef(target.context, value_ref);
     const handled = callback(
         @ptrCast(target.context),
         target.object_ref,
@@ -3234,6 +3245,8 @@ fn classDelete(
         if (item.definition.delete_property) |callback| {
             const property_name = try callbackPropertyName(key);
             defer JSStringRelease(property_name);
+            try protectCallbackRef(target.context, target.object_ref);
+            defer unprotectCallbackRef(target.context, target.object_ref);
             var exception: JSValueRef = null;
             const handled = callback(
                 @ptrCast(target.context),
@@ -3285,6 +3298,8 @@ fn classOwnKeys(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         if (item.definition.get_property_names) |callback| {
+            try protectCallbackRef(target.context, target.object_ref);
+            defer unprotectCallbackRef(target.context, target.object_ref);
             callback(@ptrCast(target.context), target.object_ref, @ptrCast(&accumulator));
             if (accumulator.failed) return error.OutOfMemory;
         }
@@ -3439,6 +3454,10 @@ fn classHasInstance(
         const callback = item.definition.has_instance orelse continue;
         var exception: JSValueRef = null;
         const candidate_ref = box(target.context, candidate) orelse return error.OutOfMemory;
+        try protectCallbackRef(target.context, target.object_ref);
+        defer unprotectCallbackRef(target.context, target.object_ref);
+        try protectCallbackRef(target.context, candidate_ref);
+        defer unprotectCallbackRef(target.context, candidate_ref);
         const result = callback(
             @ptrCast(target.context),
             target.object_ref,
@@ -3461,6 +3480,8 @@ fn classConvert(
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         const callback = item.definition.convert_to_type orelse continue;
+        try protectCallbackRef(target.context, target.object_ref);
+        defer unprotectCallbackRef(target.context, target.object_ref);
         var exception: JSValueRef = null;
         const result = callback(
             @ptrCast(target.context),
@@ -12917,8 +12938,9 @@ export fn WebCore__FetchHeaders__createFromPicoHeaders_(raw_headers: ?*const any
         if (row.value.len != 0) _ = std.math.add(usize, @intFromPtr(row.value.ptr), row.value.len) catch return headers;
     }
     for (rows) |row| {
-        if (row.name.len == 0 or row.value.len == 0) continue;
-        headers.putParsed(row.name.ptr[0..row.name.len], row.value.ptr[0..row.value.len]) catch {
+        if (row.name.len == 0) continue;
+        const val_bytes: []const u8 = if (row.value.len == 0) "" else row.value.ptr[0..row.value.len];
+        headers.putParsed(row.name.ptr[0..row.name.len], val_bytes) catch {
             headers.release();
             @panic("FetchHeaders allocation failed");
         };
@@ -20881,12 +20903,47 @@ export fn JSValueCompare(
         return .undefined;
     };
     defer c.popActiveInterpreter(&machine);
+    const roots = machine.pushTempRootSlice(&.{ left, right }) catch {
+        setException(c, exception, "OutOfMemory");
+        return .undefined;
+    };
+    defer machine.restoreTempRoots(roots);
+    // Convert both operands via ToPrimitive(hint Number) once (matching JSC's
+    // JSValue::compare) so user valueOf/toString callbacks run at most once and
+    // operands stay rooted across moving GC.
+    const px = machine.toPrimitive(machine.tempRoot(roots, left), .number) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else {
+            setException(c, exception, @errorName(err));
+        }
+        return .undefined;
+    };
+    machine.setTempRoot(roots, px);
+    const py = machine.toPrimitive(machine.tempRoot(roots + 1, right), .number) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else {
+            setException(c, exception, @errorName(err));
+        }
+        return .undefined;
+    };
+    machine.setTempRoot(roots + 1, py);
+    const a = machine.tempRoot(roots, px);
+    const b = machine.tempRoot(roots + 1, py);
+    // Both primitives are now converted; null and undefined are NOT equal in
+    // numeric relational comparison (ToNumber(undefined) = NaN -> .undefined).
+    if (a.isUndefined() or b.isUndefined()) return .undefined;
     inline for (.{
-        .{ .op = ast.BinaryOp.eq, .condition = JSRelationCondition.equal },
         .{ .op = ast.BinaryOp.lt, .condition = JSRelationCondition.less_than },
         .{ .op = ast.BinaryOp.gt, .condition = JSRelationCondition.greater_than },
+        .{ .op = ast.BinaryOp.eq, .condition = JSRelationCondition.equal },
     }) |comparison| {
-        const result = machine.applyBinary(comparison.op, left, right) catch |err| {
+        const result = machine.applyBinary(
+            comparison.op,
+            machine.tempRoot(roots, a),
+            machine.tempRoot(roots + 1, b),
+        ) catch |err| {
             if (err == error.Throw) {
                 if (exception != null) exception[0] = box(c, machine.exception);
             } else {
@@ -20901,11 +20958,19 @@ export fn JSValueCompare(
 
 export fn JSValueCompareInt64(ctx: JSContextRef, left: JSValueRef, right: i64, exception: ExceptionRef) callconv(.c) JSRelationCondition {
     const right_ref = JSBigIntCreateWithInt64(ctx, right, exception) orelse return .undefined;
+    const protected = valueProtect(ctx, right_ref);
+    defer if (protected) {
+        _ = valueUnprotect(ctx, right_ref);
+    };
     return JSValueCompare(ctx, left, right_ref, exception);
 }
 
 export fn JSValueCompareUInt64(ctx: JSContextRef, left: JSValueRef, right: u64, exception: ExceptionRef) callconv(.c) JSRelationCondition {
     const right_ref = JSBigIntCreateWithUInt64(ctx, right, exception) orelse return .undefined;
+    const protected = valueProtect(ctx, right_ref);
+    defer if (protected) {
+        _ = valueUnprotect(ctx, right_ref);
+    };
     return JSValueCompare(ctx, left, right_ref, exception);
 }
 
@@ -21495,17 +21560,18 @@ export fn JSObjectMake(ctx: JSContextRef, js_class: JSClassRef, data: ?*anyopaqu
     c.pushActiveInterpreter(&machine) catch return null;
     defer c.popActiveInterpreter(&machine);
     const value_obj = machine.newObject() catch return null;
-    const obj = value_obj.asObj();
-    obj.private_data = data;
-    obj.private_data_tag = .host;
+    const obj_root = machine.pushTempRoot(value_obj) catch return null;
+    defer machine.restoreTempRoots(obj_root);
+    value_obj.asObj().private_data = data;
+    value_obj.asObj().private_data_tag = .host;
     const class = classFrom(js_class);
     var owner: ?*value.CApiObjectOwner = null;
     if (class) |item| {
         if ((item.definition.attributes & kJSClassAttributeNoAutomaticPrototype) != 0) {
-            installStaticFunctionChain(c, &machine, obj, item) catch return null;
+            installStaticFunctionChain(c, &machine, machine.tempRoot(obj_root, value_obj).asObj(), item) catch return null;
         } else {
             const prototype = ensureClassPrototype(c, &machine, item) catch return null;
-            obj.setProtoAtomic(prototype);
+            machine.tempRoot(obj_root, value_obj).asObj().setProtoAtomic(prototype);
         }
         if (!retainClass(item)) return null;
         const created = c.createCApiObjectOwner(@ptrCast(item), finishClassObject) catch {
@@ -21513,12 +21579,12 @@ export fn JSObjectMake(ctx: JSContextRef, js_class: JSClassRef, data: ?*anyopaqu
             return null;
         };
         owner = created;
-        obj.setCApiObjectClass(c.arena(), created, &c_api_class_hooks) catch {
+        machine.tempRoot(obj_root, value_obj).asObj().setCApiObjectClass(c.arena(), created, &c_api_class_hooks) catch {
             created.finishOnce();
             return null;
         };
     }
-    const object_ref = box(c, Value.obj(obj)) orelse {
+    const object_ref = box(c, machine.tempRoot(obj_root, value_obj)) orelse {
         if (owner) |record| record.finishOnce();
         return null;
     };
@@ -21726,7 +21792,16 @@ fn makeBuiltinObject(
     machine.debug_dynamic_url_override = debug_source_url;
     machine.debug_dynamic_start_line = debug_start_line;
     const constructor = c.c_api_builtin_constructors[@backingInt(constructor_kind)];
-    const result = machine.construct(constructor, args) catch |err| {
+    const args_root = machine.pushTempRootSlice(args) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(args_root);
+    const rooted_args = if (machine.gc != null)
+        machine.gc_temp_roots.items[args_root .. args_root + args.len]
+    else
+        args;
+    const result = machine.construct(constructor, rooted_args) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -21954,23 +22029,33 @@ export fn JSObjectMakeDeferredPromise(ctx: JSContextRef, resolve: [*c]JSObjectRe
         } else setException(c, exception, @errorName(err));
         return null;
     };
-    const p: *promise.Promise = @ptrCast(@alignCast(obj.promiseData().?));
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    const p: *promise.Promise = @ptrCast(@alignCast(machine.tempRoot(obj_root, Value.obj(obj)).asObj().promiseData().?));
     const capability = promise.nativeResolveReject(&machine, p) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
         return null;
     };
+    const cap_root = machine.pushTempRootSlice(&.{ capability.resolve, capability.reject }) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(cap_root);
 
-    resolve[0] = box(c, capability.resolve) orelse {
+    resolve[0] = box(c, machine.tempRoot(cap_root, capability.resolve)) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    reject[0] = box(c, capability.reject) orelse {
+    reject[0] = box(c, machine.tempRoot(cap_root + 1, capability.reject)) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    return box(c, Value.obj(obj)) orelse {
+    return box(c, machine.tempRoot(obj_root, Value.obj(obj))) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
     };
@@ -21995,7 +22080,16 @@ fn makeTypedArrayObject(c: *Context, kind: value.TAKind, args: []const Value, ex
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const result = machine.makeTypedArray(kind, args) catch |err| {
+    const args_root = machine.pushTempRootSlice(args) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(args_root);
+    const rooted_args = if (machine.gc != null)
+        machine.gc_temp_roots.items[args_root .. args_root + args.len]
+    else
+        args;
+    const result = machine.makeTypedArray(kind, rooted_args) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else {
@@ -22900,10 +22994,64 @@ export fn JSObjectMakeTypedArrayWithBytesNoCopy(
         setException(c, exception, "RangeError: external byte length is not a multiple of the element size");
         return null;
     }
-    const external = makeExternalArrayBuffer(c, bytes, byte_length, bytes_deallocator, deallocator_context, exception) orelse return null;
-    const args = [_]Value{Value.obj(external.object)};
-    return makeTypedArrayObject(c, kind, &args, exception) orelse {
-        _ = external.owner.release();
+    if (byte_length > 0 and bytes == null) {
+        releaseExternalInput(bytes, bytes_deallocator, deallocator_context);
+        setException(c, exception, "TypeError: non-empty external buffer requires non-null bytes");
+        return null;
+    }
+    const owner = c.createExternalBufferOwner(bytes, bytes_deallocator, deallocator_context) catch {
+        releaseExternalInput(bytes, bytes_deallocator, deallocator_context);
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    var owner_transferred = false;
+    defer {
+        if (!owner_transferred) _ = owner.release();
+    }
+    const data: []u8 = if (byte_length == 0)
+        &.{}
+    else
+        @as([*]u8, @ptrCast(bytes.?))[0..byte_length];
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer c.popActiveInterpreter(&machine);
+    const buffer_obj = machine.makeExternalArrayBuffer(data, owner) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else {
+            setException(c, exception, @errorName(err));
+        }
+        return null;
+    };
+    owner_transferred = true;
+    const buf_root = machine.pushTempRoot(Value.obj(buffer_obj)) catch {
+        _ = owner.release();
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(buf_root);
+    const rooted_args: []const Value = if (machine.gc != null)
+        machine.gc_temp_roots.items[buf_root .. buf_root + 1]
+    else
+        &.{Value.obj(buffer_obj)};
+    const result = machine.makeTypedArray(kind, rooted_args) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else {
+            setException(c, exception, @errorName(err));
+        }
+        _ = owner.release();
+        return null;
+    };
+    return boxResult(c, exception, result) orelse {
+        _ = owner.release();
         return null;
     };
 }
@@ -23120,7 +23268,13 @@ export fn JSObjectHasProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
     return machine.hasPropertyResult(obj, key_bytes) catch false;
 }
 
-fn propertyKeyBytes(c: *Context, machine: *interp.Interpreter, key_ref: JSValueRef, exception: ExceptionRef) ?[]const u8 {
+fn propertyKeyBytesOwned(
+    c: *Context,
+    machine: *interp.Interpreter,
+    key_ref: JSValueRef,
+    scratch: *std.ArrayListUnmanaged(u8),
+    exception: ExceptionRef,
+) ?[]const u8 {
     const input = valueArgFrom(c, key_ref, exception) orelse return null;
     const key = machine.toPropertyKeyValue(input) catch |err| {
         if (err == error.Throw) {
@@ -23128,22 +23282,30 @@ fn propertyKeyBytes(c: *Context, machine: *interp.Interpreter, key_ref: JSValueR
         } else setException(c, exception, @errorName(err));
         return null;
     };
-    // ToPropertyKey yields a semantic String, not permission to expose its
-    // physical StringCell image. Property lookup consumes canonical WTF-8;
-    // ASCII/current cells borrow while a flat Latin-1 cell converts once in
-    // the context arena. Preserve allocation failure at the public boundary.
-    if (key.isString()) return key.asWtf8(c.arena()) catch {
+    // Copy the canonical WTF-8 / symbol key bytes into non-GC storage so the
+    // returned slice remains valid even if subsequent JS getters, setters, or
+    // Proxy traps trigger moving GC on the StringCell.
+    const raw: []const u8 = if (key.isString())
+        key.asWtf8(c.arena()) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        }
+    else if (key.isObject() and key.asObj().is_symbol)
+        machine.registerSymbol(key.asObj()) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        }
+    else
+        key.toString(c.arena()) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        };
+    scratch.clearRetainingCapacity();
+    scratch.appendSlice(gpa, raw) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
-    if (key.isObject() and key.asObj().is_symbol) return machine.registerSymbol(key.asObj()) catch {
-        setException(c, exception, "OutOfMemory");
-        return null;
-    };
-    return key.toString(c.arena()) catch {
-        setException(c, exception, "OutOfMemory");
-        return null;
-    };
+    return scratch.items;
 }
 
 export fn JSObjectHasPropertyForKey(ctx: JSContextRef, object: JSObjectRef, property_key: JSValueRef, exception: ExceptionRef) callconv(.c) bool {
@@ -23159,8 +23321,15 @@ export fn JSObjectHasPropertyForKey(ctx: JSContextRef, object: JSObjectRef, prop
         return false;
     };
     defer c.popActiveInterpreter(&machine);
-    const key = propertyKeyBytes(c, &machine, property_key, exception) orelse return false;
-    return machine.hasPropertyResult(obj, key) catch |err| {
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return false;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer key_buf.deinit(gpa);
+    const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return false;
+    return machine.hasPropertyResult(machine.tempRoot(obj_root, Value.obj(obj)).asObj(), key) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23215,8 +23384,15 @@ export fn JSObjectGetPropertyForKey(ctx: JSContextRef, object: JSObjectRef, prop
         return null;
     };
     defer c.popActiveInterpreter(&machine);
-    const key = propertyKeyBytes(c, &machine, property_key, exception) orelse return null;
-    const result = machine.getProperty(Value.obj(obj), key) catch |err| {
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer key_buf.deinit(gpa);
+    const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return null;
+    const result = machine.getProperty(machine.tempRoot(obj_root, Value.obj(obj)), key) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23243,14 +23419,20 @@ export fn JSObjectSetProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
         return;
     };
     defer c.popActiveInterpreter(&machine);
+    const roots = machine.pushTempRootSlice(&.{ Value.obj(obj), property_value }) catch {
+        setException(c, exception, "OutOfMemory");
+        return;
+    };
+    defer machine.restoreTempRoots(roots);
     var wtf8_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer wtf8_buf.deinit(gpa);
     const key_bytes = jsStringAsWtf8(key, &wtf8_buf) catch {
         setException(c, exception, "OutOfMemory");
         return;
     };
-    const had_own = interp.objectHasOwn(obj, key_bytes);
-    const accepted = machine.setMemberResult(Value.obj(obj), key_bytes, property_value, Value.obj(obj)) catch |err| {
+    const had_own = interp.objectHasOwn(machine.tempRoot(roots, Value.obj(obj)).asObj(), key_bytes);
+    const target_val = machine.tempRoot(roots, Value.obj(obj));
+    const accepted = machine.setMemberResult(target_val, key_bytes, machine.tempRoot(roots + 1, property_value), target_val) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23260,8 +23442,9 @@ export fn JSObjectSetProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
         setException(c, exception, "TypeError: property assignment was rejected");
         return;
     }
-    if (!had_own and interp.objectHasOwn(obj, key_bytes)) {
-        obj.setAttr(c.arena(), key_bytes, propAttrFromC(attrs)) catch {
+    const live_obj = machine.tempRoot(roots, Value.obj(obj)).asObj();
+    if (!had_own and interp.objectHasOwn(live_obj, key_bytes)) {
+        live_obj.setAttr(c.arena(), key_bytes, propAttrFromC(attrs)) catch {
             setException(c, exception, "OutOfMemory");
         };
     }
@@ -23319,9 +23502,17 @@ export fn JSObjectSetPropertyForKey(
         return;
     };
     defer c.popActiveInterpreter(&machine);
-    const key = propertyKeyBytes(c, &machine, property_key, exception) orelse return;
-    const had_own = interp.objectHasOwn(obj, key);
-    const accepted = machine.setMemberResult(Value.obj(obj), key, property_value, Value.obj(obj)) catch |err| {
+    const roots = machine.pushTempRootSlice(&.{ Value.obj(obj), property_value }) catch {
+        setException(c, exception, "OutOfMemory");
+        return;
+    };
+    defer machine.restoreTempRoots(roots);
+    var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer key_buf.deinit(gpa);
+    const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return;
+    const had_own = interp.objectHasOwn(machine.tempRoot(roots, Value.obj(obj)).asObj(), key);
+    const target_val = machine.tempRoot(roots, Value.obj(obj));
+    const accepted = machine.setMemberResult(target_val, key, machine.tempRoot(roots + 1, property_value), target_val) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23331,8 +23522,9 @@ export fn JSObjectSetPropertyForKey(
         setException(c, exception, "TypeError: property assignment was rejected");
         return;
     }
-    if (!had_own and interp.objectHasOwn(obj, key)) {
-        obj.setAttr(c.arena(), key, propAttrFromC(attrs)) catch {
+    const live_obj = machine.tempRoot(roots, Value.obj(obj)).asObj();
+    if (!had_own and interp.objectHasOwn(live_obj, key)) {
+        live_obj.setAttr(c.arena(), key, propAttrFromC(attrs)) catch {
             setException(c, exception, "OutOfMemory");
         };
     }
@@ -23351,8 +23543,15 @@ export fn JSObjectDeletePropertyForKey(ctx: JSContextRef, object: JSObjectRef, p
         return false;
     };
     defer c.popActiveInterpreter(&machine);
-    const key = propertyKeyBytes(c, &machine, property_key, exception) orelse return false;
-    return machine.deleteOwn(obj, key) catch |err| {
+    const obj_root = machine.pushTempRoot(Value.obj(obj)) catch {
+        setException(c, exception, "OutOfMemory");
+        return false;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer key_buf.deinit(gpa);
+    const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return false;
+    return machine.deleteOwn(machine.tempRoot(obj_root, Value.obj(obj)).asObj(), key) catch |err| {
         if (err == error.Throw) {
             if (exception != null) exception[0] = box(c, machine.exception);
         } else setException(c, exception, @errorName(err));
@@ -23471,15 +23670,19 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
         return null;
     };
     defer interpreter.restoreTempRoots(roots);
-    _ = interpreter.pushTempRootSlice(args) catch {
+    const args_root = interpreter.pushTempRootSlice(args) catch {
         setException(c, exception, "OutOfMemory");
         return null;
     };
+    const rooted_args = if (interpreter.gc != null)
+        interpreter.gc_temp_roots.items[args_root .. args_root + argc]
+    else
+        args;
     var result_ref: JSValueRef = null;
     var thrown_ref: JSValueRef = null;
     var result_value = Value.undef();
     var thrown_value = Value.undef();
-    if (obj.hostCallback()) |cb| {
+    if (interpreter.tempRoot(roots, Value.obj(obj)).asObj().hostCallback()) |cb| {
         // Preserve the caller's original C handles, including an echoed result.
         c.recordExecutionTier(.host_callbacks);
         result_ref = cb(ctx, function, this_ref, argc, argv, &thrown_ref);
@@ -23489,7 +23692,11 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
             setException(c, &thrown_ref, "TypeError: host callback returned null without exception");
         }
     } else {
-        const outcome = interpreter.callValueWithThis(Value.obj(obj), args, this_value);
+        const outcome = interpreter.callValueWithThis(
+            interpreter.tempRoot(roots, Value.obj(obj)),
+            rooted_args,
+            interpreter.tempRoot(roots + 1, this_value),
+        );
         if (outcome) |v| {
             result_value = v;
             result_ref = @ptrCast(completion);
@@ -23614,10 +23821,16 @@ fn makeHostFunctionObject(
     const cb = callback orelse return error.InvalidCallback;
     const obj = try gc_mod.allocObject(c.gc, c.arena());
     obj.* = .{ .native = hostCallbackNative, .proto = machine.functionProto() };
-    try obj.setHostCallback(c.arena(), cb, c);
-    try obj.setOwn(c.arena(), c.root_shape, "name", try Value.strAlloc(c.arena(), name));
-    try obj.setAttr(c.arena(), "name", .{ .writable = false, .enumerable = false, .configurable = true });
-    return obj;
+    const obj_root = try machine.pushTempRoot(Value.obj(obj));
+    defer machine.restoreTempRoots(obj_root);
+    try machine.tempRoot(obj_root, Value.obj(obj)).asObj().setHostCallback(c.arena(), cb, c);
+    const name_val = try Value.strAlloc(c.arena(), name);
+    const name_root = try machine.pushTempRoot(name_val);
+    defer machine.restoreTempRoots(name_root);
+    const live_obj = machine.tempRoot(obj_root, Value.obj(obj)).asObj();
+    try live_obj.setOwn(c.arena(), c.root_shape, "name", machine.tempRoot(name_root, name_val));
+    try live_obj.setAttr(c.arena(), "name", .{ .writable = false, .enumerable = false, .configurable = true });
+    return machine.tempRoot(obj_root, Value.obj(obj)).asObj();
 }
 
 fn installStaticFunctions(
@@ -23626,13 +23839,18 @@ fn installStaticFunctions(
     target: *Object,
     class: *CClass,
 ) !void {
+    const target_root = try machine.pushTempRoot(Value.obj(target));
+    defer machine.restoreTempRoots(target_root);
     for (class.static_functions) |entry| {
         const name_ptr = entry.name orelse continue;
         const callback = entry.call_as_function orelse continue;
         const name = std.mem.span(name_ptr);
         const function = try makeHostFunctionObject(c, machine, name, callback);
-        try target.setOwn(c.arena(), c.root_shape, name, Value.obj(function));
-        try target.setAttr(c.arena(), name, propAttrFromC(entry.attributes));
+        const fn_root = try machine.pushTempRoot(Value.obj(function));
+        defer machine.restoreTempRoots(fn_root);
+        const live_target = machine.tempRoot(target_root, Value.obj(target)).asObj();
+        try live_target.setOwn(c.arena(), c.root_shape, name, machine.tempRoot(fn_root, Value.obj(function)));
+        try live_target.setAttr(c.arena(), name, propAttrFromC(entry.attributes));
     }
 }
 
@@ -23642,29 +23860,35 @@ fn installStaticFunctionChain(
     target: *Object,
     class: *CClass,
 ) !void {
-    if (class.parent) |parent| try installStaticFunctionChain(c, machine, target, parent);
-    try installStaticFunctions(c, machine, target, class);
+    const target_root = try machine.pushTempRoot(Value.obj(target));
+    defer machine.restoreTempRoots(target_root);
+    if (class.parent) |parent| try installStaticFunctionChain(c, machine, machine.tempRoot(target_root, Value.obj(target)).asObj(), parent);
+    try installStaticFunctions(c, machine, machine.tempRoot(target_root, Value.obj(target)).asObj(), class);
 }
 
 fn ensureClassPrototype(c: *Context, machine: *interp.Interpreter, class: *CClass) !*Object {
     const class_ref: *anyopaque = @ptrCast(class);
     if (c.findCApiClassPrototype(class_ref)) |prototype| return prototype;
 
-    const prototype = (try machine.newObject()).asObj();
+    const proto_val = try machine.newObject();
+    const proto_root = try machine.pushTempRoot(proto_val);
+    defer machine.restoreTempRoots(proto_root);
     if (class.parent) |parent| {
         if ((parent.definition.attributes & kJSClassAttributeNoAutomaticPrototype) == 0) {
-            prototype.setProtoAtomic(try ensureClassPrototype(c, machine, parent));
+            const parent_proto = try ensureClassPrototype(c, machine, parent);
+            machine.tempRoot(proto_root, proto_val).asObj().setProtoAtomic(parent_proto);
         } else {
-            try installStaticFunctionChain(c, machine, prototype, parent);
+            try installStaticFunctionChain(c, machine, machine.tempRoot(proto_root, proto_val).asObj(), parent);
         }
     }
-    try installStaticFunctions(c, machine, prototype, class);
+    try installStaticFunctions(c, machine, machine.tempRoot(proto_root, proto_val).asObj(), class);
     if (!retainClass(class)) return error.ReferenceCountOverflow;
-    c.createCApiClassPrototype(class_ref, prototype, finishClassPrototype) catch |err| {
+    const live_proto = machine.tempRoot(proto_root, proto_val).asObj();
+    c.createCApiClassPrototype(class_ref, live_proto, finishClassPrototype) catch |err| {
         releaseClass(class);
         return err;
     };
-    return prototype;
+    return machine.tempRoot(proto_root, proto_val).asObj();
 }
 
 export fn JSObjectMakeFunctionWithCallback(ctx: JSContextRef, name: JSStringRef, callback: JSObjectCallAsFunctionCallback) callconv(.c) JSObjectRef {
