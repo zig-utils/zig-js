@@ -2134,6 +2134,11 @@ pub inline fn barrierFunctionEdge(function: *interp.Function, cell: ?*value.Obje
     barrierCellFrom(@ptrCast(functionCell(function)), if (cell) |object| @ptrCast(object) else null);
 }
 
+/// Owner barrier for an Environment edge written onto a Function after creation.
+pub inline fn barrierFunctionEnvEdge(function: *interp.Function, env: ?*Environment) void {
+    barrierCellFrom(@ptrCast(functionCell(function)), if (env) |e| if (e.gc_managed) @ptrCast(e) else null else null);
+}
+
 /// Have the next minor cycle trace `function` if it is already old, for
 /// edges added through containers it owns (a freshly compiled chunk).
 pub inline fn rememberFunction(function: *interp.Function) void {
@@ -2208,6 +2213,7 @@ pub fn traceFunction(f: *interp.Function, v: anytype) void {
     v.mark(f.home_object);
     v.mark(f.super_ctor);
     v.mark(f.derived_constructor);
+    if (f.class_env) |ce| markManaged(v, ce);
     v.mark(f.code_owner);
     v.mark(f.obj);
     if (f.import_meta_slot) |slot| if (slot.load()) |o| v.mark(o);
@@ -2234,6 +2240,7 @@ pub fn relocateFunction(f: *interp.Function, v: anytype) void {
     gc_relocation.rewriteOptionalSlot(v, Object, &f.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.derived_constructor);
+    gc_relocation.rewriteOptionalSlot(v, Environment, &f.class_env);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.code_owner);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.obj);
     if (f.import_meta_slot) |slot|
@@ -3243,6 +3250,7 @@ fn traceExecRoots(exec: *vm.Exec, v: anytype) void {
     v.mark(exec.saved_call_state.home_object);
     v.mark(exec.saved_call_state.super_ctor);
     v.mark(exec.saved_call_state.current_code_owner);
+    if (exec.saved_call_state.pending_field_env) |fe| markManaged(v, fe);
     markValue(v, exec.saved_this);
     markValue(v, exec.saved_nt);
     v.mark(exec.saved_global);
@@ -3326,6 +3334,7 @@ fn relocateExecRoots(exec: *vm.Exec, v: anytype) void {
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_call_state.current_code_owner);
+    gc_relocation.rewriteOptionalSlot(v, Environment, &exec.saved_call_state.pending_field_env);
     gc_relocation.rewriteValueSlot(v, &exec.saved_this);
     gc_relocation.rewriteValueSlot(v, &exec.saved_nt);
     gc_relocation.rewriteOptionalSlot(v, Object, &exec.saved_global);
@@ -3409,6 +3418,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         v.mark(call.caller_import_meta);
         v.mark(call.caller_function);
         v.mark(call.caller_code_owner);
+        if (call.caller_pending_field_env) |fe| markManaged(v, fe);
         if (call.caller_this_cell) |cell| markValue(v, cell.value());
     }
     var operand_roots = machine.gc_operand_roots;
@@ -3549,6 +3559,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     }
     if (machine.call_state.home_object) |o| v.mark(o);
     if (machine.call_state.super_ctor) |o| v.mark(o);
+    if (machine.call_state.pending_field_env) |fe| markManaged(v, fe);
     for (machine.with_stack.items) |o| v.mark(o);
 }
 
@@ -3579,6 +3590,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_import_meta);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_function);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_code_owner);
+        gc_relocation.rewriteOptionalSlot(v, Environment, &call.caller_pending_field_env);
         if (call.caller_this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
     }
     var operand_roots = machine.gc_operand_roots;
@@ -3696,6 +3708,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     if (machine.debug_top_level_environment) |environment| relocateEnv(environment, v);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.super_ctor);
+    gc_relocation.rewriteOptionalSlot(v, Environment, &machine.call_state.pending_field_env);
     for (machine.with_stack.items) |*object|
         gc_relocation.rewriteRequiredSlot(v, Object, object);
 }

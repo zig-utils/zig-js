@@ -78,18 +78,19 @@ fn Analysis(comptime Error: type, comptime Visitor: type) type {
             }
         }
 
-        fn appendLexical(self: *Self, node: *Node) Error!void {
+        fn appendLexical(self: *Self, node: *Node, depth: u32) Error!void {
             switch (node.*) {
                 .var_decl => |declaration| if (declaration.kind != .@"var")
                     try self.names.append(self.allocator, declaration.name),
-                .decl_group => |group| for (group) |declaration| try self.appendLexical(declaration),
+                .decl_group => |group| for (group) |declaration| try self.appendLexical(declaration, depth),
                 .destructure_decl => |declaration| if (declaration.kind != .@"var")
                     try self.appendPattern(declaration.pattern),
                 .class_expr => |class| if (class.name.len != 0) try self.names.append(self.allocator, class.name),
-                // Async/generator declarations are lexical exclusions, never
-                // legacy candidates. Ordinary functions are handled below so a
-                // block's own candidates do not exclude one another.
-                .func_decl => |function| if (function.is_generator or function.is_async)
+                // Async/generator declarations are lexical exclusions inside
+                // blocks (`depth != 0`). At the variable scope (`depth == 0`)
+                // they are VarDeclaredNames per ECMA-262 B.3.2 and must not
+                // block Annex B hoisting of inner block functions.
+                .func_decl => |function| if (depth != 0 and (function.is_generator or function.is_async))
                     try self.names.append(self.allocator, function.name),
                 else => {},
             }
@@ -113,7 +114,7 @@ fn Analysis(comptime Error: type, comptime Visitor: type) type {
             try self.checkNesting();
             const base = self.names.items.len;
             defer self.names.shrinkRetainingCapacity(base);
-            for (statements) |statement| try self.appendLexical(statement);
+            for (statements) |statement| try self.appendLexical(statement, depth);
             if (depth != 0) {
                 for (statements) |statement| try self.candidate(statement);
                 // A block function excludes deeper same-named legacy vars,
