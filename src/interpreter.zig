@@ -51,6 +51,7 @@ const cldr_tzalias = @import("cldr_tzalias.zig");
 const wasm_api = @import("wasm/api.zig");
 const fetch_headers = @import("fetch_headers.zig");
 const webidl = @import("webidl.zig");
+const web_events = @import("web_events.zig");
 const strcell = @import("strcell.zig");
 const StringCell = strcell.StringCell;
 
@@ -4491,6 +4492,9 @@ pub const Interpreter = struct {
     abort_timeout_schedule: ?*const fn (?*anyopaque, *Interpreter, *value.Object, u64) EvalError!void = null,
     abort_timeout_poll: ?*const fn (?*anyopaque, *Interpreter) EvalError!void = null,
     polling_abort_timeouts: bool = false,
+    /// The embedder's part of `reportUncaughtException`.
+    uncaught_exception_ctx: ?*anyopaque = null,
+    uncaught_exception_handler: ?*const fn (?*anyopaque, *Interpreter, Value) EvalError!void = null,
     /// Context-owned finalizer bridge for the independently ref-counted native
     /// FetchHeaders record. Standalone interpreter helpers leave this null;
     /// their arena lifetime deliberately owns the wrapper for the whole run.
@@ -6800,6 +6804,24 @@ pub const Interpreter = struct {
         self.exception = try self.makeErrorWithProto(name, message, proto);
         try self.notifyDebuggerException(false);
         return error.Throw;
+    }
+
+    /// An error that has no JavaScript caller, such as one an event listener
+    /// throws. The embedder's handler gets it at once; then the caller goes on
+    /// with its next step. Without a handler it is emitted as the
+    /// `uncaughtException` event of the engine's own `process`, and dropped if
+    /// that has no listener.
+    pub fn reportUncaughtException(self: *Interpreter, thrown: Value) EvalError!void {
+        var frame: OperandFrame(1) = .{};
+        frame.enter(self);
+        defer frame.leave(self);
+        frame.slot(0).* = thrown;
+        self.exception = Value.undef();
+        if (self.uncaught_exception_handler) |handler| return handler(self.uncaught_exception_ctx, self, thrown);
+        _ = handleProcessUncaughtException(self, frame.slot(0), false) catch |err| {
+            if (err != error.Throw or self.isTerminating()) return err;
+            self.exception = Value.undef();
+        };
     }
 
     pub fn notifyDebuggerException(self: *Interpreter, uncaught: bool) EvalError!void {
@@ -18517,6 +18539,26 @@ pub const Interpreter = struct {
     pub fn prepareWeakCollection(self: *Interpreter, o: *value.Object) EvalError!void {
         if (o.collHashSeed() != null) return;
         _ = try o.ensureWeakCollectionState(self.arena, try self.newSecureHashSeed());
+    }
+
+    /// An object that refers to `target` weakly, as a WeakRef does.
+    pub fn makeWeakHolder(self: *Interpreter, target: *value.Object) EvalError!Value {
+        self.noteWeakWork();
+        const holder = try gc_mod.allocObj(self.arena);
+        holder.* = .{};
+        try holder.setWeakRefTarget(self.arena, target);
+        holder.behavior.is_weak_ref = true;
+        gc_mod.barrierWeak(holder);
+        return Value.obj(holder);
+    }
+
+    pub fn derefWeakHolder(self: *Interpreter, holder: Value) ?*value.Object {
+        _ = self;
+        const target = holder.asObj().weakRefTarget() orelse return null;
+        // Shade the weakly held target on deref when a concurrent/incremental mark
+        // is active so the marker cannot sweep it after handing a strong ref to JS.
+        gc_mod.barrierMarkOnly(target);
+        return target;
     }
 
     fn noteWeakWork(self: *Interpreter) void {
@@ -33487,11 +33529,7 @@ fn weakRefDerefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or !this.asObj().behavior.is_weak_ref) return self.throwError("TypeError", "WeakRef.prototype.deref called on a non-WeakRef");
-    const target = this.asObj().weakRefTarget() orelse return Value.undef();
-    // Shade the weakly held target on deref when a concurrent/incremental mark
-    // is active so the marker cannot sweep it after handing a strong ref to JS.
-    gc_mod.barrierMarkOnly(target);
-    return Value.obj(target);
+    return Value.obj(self.derefWeakHolder(this) orelse return Value.undef());
 }
 
 fn finalizationRegistryConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -47682,8 +47720,7 @@ fn installTypedArrays(env: *Environment, rs: *Shape) EvalError!void {
     try installURLSearchParams(env, rs, object_proto);
     try installURL(env, rs, object_proto);
     try installProcess(env, rs, object_proto);
-    try installEventTarget(env, rs, object_proto);
-    try installAbort(env, rs, object_proto);
+    try web_events.install(env, rs, object_proto);
     try installHeaders(env, rs, object_proto);
     try installFormData(env, rs, object_proto);
     try installBlob(env, rs, object_proto);
@@ -57584,6 +57621,9 @@ fn urlStaticFn(comptime which: enum { can_parse, parse }) value.NativeFn {
 // object. Keep the listener graph in hidden JS-owned slots so callbacks remain
 // precise-GC roots and every realm gets an isolated emitter. Listener records
 // contain the normalized event key, callback, and once flag.
+fn evBool(o: *value.Object, k: []const u8) bool {
+    return if (o.getOwn(k)) |v| v.toBoolean() else false;
+}
 fn processIsProcess(v: Value) bool {
     return v.isObject() and evBool(v.asObj(), "#processBrand\x00runtime");
 }
@@ -57873,810 +57913,12 @@ fn installProcess(env: *Environment, rs: *Shape, object_proto: *value.Object) Ev
     try env.put("process", Value.obj(process_obj));
 }
 
-// ===== Event / EventTarget (DOM Events, tree-less flat model) =========
-// An Event carries its state in hidden slots: \x00Et type, \x00Eb/Ec/Eo bubbles/
-// cancelable/composed, \x00Ed defaultPrevented, \x00Esp/Esi stop(-immediate)
-// flags, \x00Edf dispatch-in-progress, \x00Etg/Ect target/currentTarget,
-// \x00Ets timeStamp, \x00Eit isTrusted. An EventTarget keeps its listener
-// records in the \x00etl array; each record is an object with \x00Lt type,
-// \x00Lc callback, \x00Lcap capture, \x00Lonce once.
-fn evBool(o: *value.Object, k: []const u8) bool {
-    if (o.getOwn(k)) |v| return v.toBoolean();
-    return false;
-}
-fn evIsEvent(v: Value) bool {
-    return v.isObject() and v.asObj().getOwn("\x00Et") != null;
-}
-fn eventTypeEquals(self: *Interpreter, stored: Value, canonical: []const u8) EvalError!bool {
-    if (!stored.isString()) return false;
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    return std.mem.eql(u8, try stored.asWtf8(scratch.allocator()), canonical);
-}
-fn eventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'Event': Please use the 'new' operator");
-    if (args.len == 0) return self.throwError("TypeError", "Failed to construct 'Event': 1 argument required, but only 0 present.");
-    var ty_root: OperandFrame(1) = .{};
-    ty_root.enter(self);
-    defer ty_root.leave(self);
-    const ty = try self.toStringWtf8Rooted(args[0], ty_root.slot(0));
-    var bubbles = false;
-    var cancelable = false;
-    var composed = false;
-    if (args.len > 1 and args[1].isObject()) {
-        bubbles = (try self.getProperty(args[1], "bubbles")).toBoolean();
-        cancelable = (try self.getProperty(args[1], "cancelable")).toBoolean();
-        composed = (try self.getProperty(args[1], "composed")).toBoolean();
-    }
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
-    if (self.env.get("Event")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
-    const rs = self.root_shape;
-    try obj.setOwn(self.arena, rs, "\x00Et", try Value.strAlloc(self.arena, ty));
-    try obj.setOwn(self.arena, rs, "\x00Eb", Value.boolVal(bubbles));
-    try obj.setOwn(self.arena, rs, "\x00Ec", Value.boolVal(cancelable));
-    try obj.setOwn(self.arena, rs, "\x00Eo", Value.boolVal(composed));
-    try obj.setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
-    try obj.setOwn(self.arena, rs, "\x00Etg", Value.nul());
-    try obj.setOwn(self.arena, rs, "\x00Ect", Value.nul());
-    try obj.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
-    return forNewTarget(self, Value.obj(obj));
-}
-fn customEventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'CustomEvent': Please use the 'new' operator");
-    if (args.len == 0) return self.throwError("TypeError", "Failed to construct 'CustomEvent': 1 argument required, but only 0 present.");
-    var ty_root: OperandFrame(1) = .{};
-    ty_root.enter(self);
-    defer ty_root.leave(self);
-    const ty = try self.toStringWtf8Rooted(args[0], ty_root.slot(0));
-    var bubbles = false;
-    var cancelable = false;
-    var composed = false;
-    var detail = Value.nul();
-    if (args.len > 1 and args[1].isObject()) {
-        bubbles = (try self.getProperty(args[1], "bubbles")).toBoolean();
-        cancelable = (try self.getProperty(args[1], "cancelable")).toBoolean();
-        composed = (try self.getProperty(args[1], "composed")).toBoolean();
-        const d = try self.getProperty(args[1], "detail");
-        if (!d.isUndefined()) detail = d;
-    }
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
-    if (self.env.get("CustomEvent")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
-    const rs = self.root_shape;
-    try obj.setOwn(self.arena, rs, "\x00Et", try Value.strAlloc(self.arena, ty));
-    try obj.setOwn(self.arena, rs, "\x00Eb", Value.boolVal(bubbles));
-    try obj.setOwn(self.arena, rs, "\x00Ec", Value.boolVal(cancelable));
-    try obj.setOwn(self.arena, rs, "\x00Eo", Value.boolVal(composed));
-    try obj.setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
-    try obj.setOwn(self.arena, rs, "\x00Etg", Value.nul());
-    try obj.setOwn(self.arena, rs, "\x00Ect", Value.nul());
-    try obj.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
-    try obj.setOwn(self.arena, rs, "\x00Edetail", detail);
-    return forNewTarget(self, Value.obj(obj));
-}
-fn customEventDetailGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!evIsEvent(this)) return self.throwError("TypeError", "Illegal invocation");
-    return this.asObj().getOwn("\x00Edetail") orelse Value.nul();
-}
-fn eventGetter(comptime which: []const u8) value.NativeFn {
-    return struct {
-        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-            _ = args;
-            const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            if (!evIsEvent(this)) return self.throwError("TypeError", "Illegal invocation");
-            const o = this.asObj();
-            if (comptime std.mem.eql(u8, which, "type")) return o.getOwn("\x00Et") orelse Value.str("");
-            if (comptime std.mem.eql(u8, which, "bubbles")) return Value.boolVal(evBool(o, "\x00Eb"));
-            if (comptime std.mem.eql(u8, which, "cancelable")) return Value.boolVal(evBool(o, "\x00Ec"));
-            if (comptime std.mem.eql(u8, which, "composed")) return Value.boolVal(evBool(o, "\x00Eo"));
-            if (comptime std.mem.eql(u8, which, "defaultPrevented")) return Value.boolVal(evBool(o, "\x00Ed"));
-            if (comptime std.mem.eql(u8, which, "returnValue")) return Value.boolVal(!evBool(o, "\x00Ed"));
-            if (comptime std.mem.eql(u8, which, "isTrusted")) return Value.boolVal(evBool(o, "\x00Eit"));
-            if (comptime std.mem.eql(u8, which, "timeStamp")) return o.getOwn("\x00Ets") orelse Value.num(0);
-            if (comptime std.mem.eql(u8, which, "target") or std.mem.eql(u8, which, "srcElement")) return o.getOwn("\x00Etg") orelse Value.nul();
-            if (comptime std.mem.eql(u8, which, "currentTarget")) return o.getOwn("\x00Ect") orelse Value.nul();
-            if (comptime std.mem.eql(u8, which, "eventPhase")) return Value.num(if (evBool(o, "\x00Edf")) 2 else 0);
-            return Value.undef();
-        }
-    }.call;
-}
-fn eventPreventDefaultFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!evIsEvent(this)) return self.throwError("TypeError", "Illegal invocation");
-    const o = this.asObj();
-    if (evBool(o, "\x00Ec")) try o.setOwn(self.arena, self.root_shape, "\x00Ed", Value.boolVal(true));
-    return Value.undef();
-}
-fn eventStopPropFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!evIsEvent(this)) return self.throwError("TypeError", "Illegal invocation");
-    try this.asObj().setOwn(self.arena, self.root_shape, "\x00Esp", Value.boolVal(true));
-    return Value.undef();
-}
-fn eventStopImmediateFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!evIsEvent(this)) return self.throwError("TypeError", "Illegal invocation");
-    const o = this.asObj();
-    try o.setOwn(self.arena, self.root_shape, "\x00Esp", Value.boolVal(true));
-    try o.setOwn(self.arena, self.root_shape, "\x00Esi", Value.boolVal(true));
-    return Value.undef();
-}
-fn eventComposedPathFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!evIsEvent(this)) return self.throwError("TypeError", "Illegal invocation");
-    const arr = (try self.newArray()).asObj();
-    const o = this.asObj();
-    if (evBool(o, "\x00Edf")) if (o.getOwn("\x00Ect")) |ct| if (!ct.isNull()) try arr.appendElement(self.arena, ct);
-    return Value.obj(arr);
-}
-fn etListeners(self: *Interpreter, target: *value.Object) EvalError!*value.Object {
-    if (target.getOwn("\x00etl")) |v| if (v.isObject()) return v.asObj();
-    const arr = (try self.newArray()).asObj();
-    try target.setOwn(self.arena, self.root_shape, "\x00etl", Value.obj(arr));
-    return arr;
-}
-fn etCallbackOf(rec: Value) Value {
-    if (rec.isObject()) if (rec.asObj().getOwn("\x00Lc")) |c| return c;
-    return Value.undef();
-}
-fn eventTargetConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'EventTarget': Please use the 'new' operator");
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
-    // Honour a subclass new.target's prototype (AbortSignal etc.).
-    var proto_set = false;
-    if (self.new_target.isObject()) if (self.new_target.asObj().getOwn("prototype")) |pp| if (pp.isObject()) {
-        obj.setProtoAtomic(pp.asObj());
-        proto_set = true;
-    };
-    if (!proto_set) if (self.env.get("EventTarget")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
-    return Value.obj(obj);
-}
-fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var ty_slot: Value = Value.undef();
-    const ty_raw = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &ty_slot);
-    const ty = try tmp.dupe(u8, ty_raw);
-    const cb = if (args.len > 1) args[1] else Value.undef();
-    if (cb.isNull() or cb.isUndefined()) return Value.undef(); // no-op
-    if (!cb.isObject()) return self.throwError("TypeError", "The \"listener\" argument must be an object or function");
-    var capture = false;
-    var once = false;
-    var signal: Value = Value.undef();
-    if (args.len > 2) {
-        const opt = args[2];
-        if (opt.isObject()) {
-            capture = (try self.getProperty(opt, "capture")).toBoolean();
-            once = (try self.getProperty(opt, "once")).toBoolean();
-            signal = try self.getProperty(opt, "signal");
-        } else capture = opt.toBoolean();
-    }
-    // A listener with an already-aborted signal is never added.
-    if (signal.isObject()) {
-        if ((try self.getProperty(signal, "aborted")).toBoolean()) return Value.undef();
-    }
-    const list = try etListeners(self, this.asObj());
-    // Dedup: same type + same callback identity + same capture.
-    for (try list.internalElementsSnapshot(tmp)) |rec| {
-        if (!rec.isObject()) continue;
-        const ro = rec.asObj();
-        const rt = ro.getOwn("\x00Lt") orelse continue;
-        if (!try eventTypeEquals(self, rt, ty)) continue;
-        if (evBool(ro, "\x00Lcap") != capture) continue;
-        const rc = ro.getOwn("\x00Lc") orelse continue;
-        if (rc.isObject() and cb.isObject() and rc.asObj() == cb.asObj()) return Value.undef();
-    }
-    const rec = try gc_mod.allocObj(self.arena);
-    rec.* = .{};
-    try rec.setOwn(self.arena, self.root_shape, "\x00Lt", try Value.strAlloc(self.arena, ty));
-    try rec.setOwn(self.arena, self.root_shape, "\x00Lc", cb);
-    try rec.setOwn(self.arena, self.root_shape, "\x00Lcap", Value.boolVal(capture));
-    try rec.setOwn(self.arena, self.root_shape, "\x00Lonce", Value.boolVal(once));
-    try list.appendElement(self.arena, Value.obj(rec));
-    if (this.asObj().behavior.is_abort_signal and std.mem.eql(u8, ty, "abort"))
-        try refreshAbortSignalJsObservation(self, this.asObj());
-    // When a live AbortSignal is supplied, aborting it removes this listener.
-    // Recorded on the signal's removal list and processed by signalAbort (a
-    // JS-listener would receive the signal as `this`, losing the target/record).
-    if (abortIsSignal(signal)) {
-        const so = signal.asObj();
-        const removals: *value.Object = blk: {
-            if (so.getOwn("\x00ASremovals")) |d| if (d.isObject()) break :blk d.asObj();
-            const arr = (try self.newArray()).asObj();
-            try so.setOwn(self.arena, self.root_shape, "\x00ASremovals", Value.obj(arr));
-            break :blk arr;
-        };
-        const entry = try gc_mod.allocObj(self.arena);
-        entry.* = .{};
-        try entry.setOwn(self.arena, self.root_shape, "\x00SRtgt", this);
-        try entry.setOwn(self.arena, self.root_shape, "\x00SRrec", Value.obj(rec));
-        try removals.appendElement(self.arena, Value.obj(entry));
-    }
-    return Value.undef();
-}
-fn etRemoveRecord(self: *Interpreter, target: *value.Object, rec: *value.Object) EvalError!void {
-    try rec.setOwn(self.arena, self.root_shape, "\x00Lrem", Value.boolVal(true));
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const list = try etListeners(self, target);
-    const fresh = (try self.newArray()).asObj();
-    const snapshot = try list.internalElementsSnapshot(tmp);
-    defer tmp.free(snapshot);
-    for (snapshot) |r| {
-        if (r.isObject() and r.asObj() == rec) continue;
-        try fresh.appendElement(self.arena, r);
-    }
-    try target.setOwn(self.arena, self.root_shape, "\x00etl", Value.obj(fresh));
-    if (target.behavior.is_abort_signal) try refreshAbortSignalJsObservation(self, target);
-}
-fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var ty_slot: Value = Value.undef();
-    const ty_raw = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &ty_slot);
-    const ty = try tmp.dupe(u8, ty_raw);
-    const cb = if (args.len > 1) args[1] else Value.undef();
-    if (!cb.isObject()) return Value.undef();
-    var capture = false;
-    if (args.len > 2) {
-        const opt = args[2];
-        if (opt.isObject()) capture = (try self.getProperty(opt, "capture")).toBoolean() else capture = opt.toBoolean();
-    }
-    const list = try etListeners(self, this.asObj());
-    const fresh = (try self.newArray()).asObj();
-    for (try list.internalElementsSnapshot(tmp)) |rec| {
-        var drop = false;
-        if (rec.isObject()) {
-            const ro = rec.asObj();
-            const rt = ro.getOwn("\x00Lt");
-            const rc = ro.getOwn("\x00Lc");
-            const same_type = if (rt) |stored| try eventTypeEquals(self, stored, ty) else false;
-            if (same_type and
-                evBool(ro, "\x00Lcap") == capture and rc != null and rc.?.isObject() and cb.isObject() and rc.?.asObj() == cb.asObj())
-            {
-                drop = true;
-                try ro.setOwn(self.arena, self.root_shape, "\x00Lrem", Value.boolVal(true));
-            }
-        }
-        if (!drop) try fresh.appendElement(self.arena, rec);
-    }
-    try this.asObj().setOwn(self.arena, self.root_shape, "\x00etl", Value.obj(fresh));
-    if (this.asObj().behavior.is_abort_signal) try refreshAbortSignalJsObservation(self, this.asObj());
-    return Value.undef();
-}
-fn etDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    const evv = if (args.len > 0) args[0] else Value.undef();
-    if (!evIsEvent(evv)) return self.throwError("TypeError", "parameter 1 is not of type 'Event'.");
-    const root_mark = self.gc_temp_roots.items.len;
-    defer self.restoreTempRoots(root_mark);
-    const this_root = try self.pushTempRoot(this);
-    const ev_root = try self.pushTempRoot(evv);
-    const rs = self.root_shape;
-    if (evBool(evv.asObj(), "\x00Edf")) return self.throwDOMException("InvalidStateError", "The event is already being dispatched.");
-    // Initialise dispatch: set flags/target, reset propagation stops.
-    try evv.asObj().setOwn(self.arena, rs, "\x00Edf", Value.boolVal(true));
-    try evv.asObj().setOwn(self.arena, rs, "\x00Esp", Value.boolVal(false));
-    try evv.asObj().setOwn(self.arena, rs, "\x00Esi", Value.boolVal(false));
-    try evv.asObj().setOwn(self.arena, rs, "\x00Etg", this);
-    try evv.asObj().setOwn(self.arena, rs, "\x00Ect", this);
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    const ty_value = evv.asObj().getOwn("\x00Et") orelse Value.str("");
-    const ty = try tmp.dupe(u8, try ty_value.asWtf8(tmp));
-    const list = try etListeners(self, self.tempRoot(this_root, this).asObj());
-    const snapshot = try list.internalElementsSnapshot(tmp);
-    const snap_root = try self.pushTempRootSlice(snapshot);
-    for (snapshot, 0..) |snap_item, idx| {
-        const rec = self.tempRoot(snap_root + idx, snap_item);
-        if (!rec.isObject()) continue;
-        const ro = rec.asObj();
-        // O(1) removed-flag check replaces O(N^2) per-listener re-snapshotting.
-        if (evBool(ro, "\x00Lrem")) continue;
-        const rt = ro.getOwn("\x00Lt") orelse continue;
-        if (!try eventTypeEquals(self, rt, ty)) continue;
-        if (evBool(ro, "\x00Lonce")) try etRemoveRecord(self, self.tempRoot(this_root, this).asObj(), ro);
-        const ro_live = self.tempRoot(snap_root + idx, rec).asObj();
-        const cb = ro_live.getOwn("\x00Lc") orelse continue;
-        if (!cb.isObject()) continue;
-        // An object listener dispatches through its handleEvent method.
-        var callee = cb;
-        var this_arg = self.tempRoot(this_root, this);
-        if (!cb.asObj().isCallableObject()) {
-            const he = try self.getProperty(cb, "handleEvent");
-            if (!he.isObject() or !he.asObj().isCallableObject()) continue;
-            callee = he;
-            this_arg = cb;
-        }
-        _ = self.callValueWithThis(callee, &.{self.tempRoot(ev_root, evv)}, this_arg) catch |err| {
-            if (err == error.Throw) {
-                self.exception = Value.undef(); // report + continue per spec
-            } else return err;
-        };
-        if (evBool(self.tempRoot(ev_root, evv).asObj(), "\x00Esi")) break;
-    }
-    const final_ev = self.tempRoot(ev_root, evv).asObj();
-    try final_ev.setOwn(self.arena, rs, "\x00Edf", Value.boolVal(false));
-    try final_ev.setOwn(self.arena, rs, "\x00Ect", Value.nul());
-    return Value.boolVal(!evBool(final_ev, "\x00Ed"));
-}
-fn installEventTarget(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
-    const a = env.arena;
-    const symKey = struct {
-        fn f(e: *Environment, name: []const u8) ?[]const u8 {
-            if (e.get("Symbol")) |s| if (s.isObject()) {
-                if (s.asObj().getOwn(name)) |t| if (t.isObject() and t.asObj().is_symbol) return t.asObj().symbolKey();
-            };
-            return null;
-        }
-    }.f;
-    // ---- Event ----
-    const ev_proto = try gc_mod.allocObj(a);
-    ev_proto.* = .{ .proto = object_proto };
-    inline for (.{ "type", "bubbles", "cancelable", "composed", "defaultPrevented", "returnValue", "isTrusted", "timeStamp", "target", "srcElement", "currentTarget", "eventPhase" }) |g| {
-        try setNativeGetter(a, rs, ev_proto, g, eventGetter(g));
-        try ev_proto.setAttr(a, g, .{ .enumerable = true, .configurable = true });
-    }
-    try setNative(a, rs, ev_proto, "preventDefault", 0, eventPreventDefaultFn);
-    try setNative(a, rs, ev_proto, "stopPropagation", 0, eventStopPropFn);
-    try setNative(a, rs, ev_proto, "stopImmediatePropagation", 0, eventStopImmediateFn);
-    try setNative(a, rs, ev_proto, "composedPath", 0, eventComposedPathFn);
-    if (symKey(env, "toStringTag")) |k| {
-        try ev_proto.setOwn(a, rs, k, Value.str("Event"));
-        try ev_proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const ev_ctor = try gc_mod.allocObj(a);
-    ev_ctor.* = .{ .native = eventConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, ev_ctor, "Event", 1);
-    try ev_ctor.setOwn(a, rs, "prototype", Value.obj(ev_proto));
-    try ev_ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, ev_proto, ev_ctor);
-    inline for (.{ .{ "NONE", 0 }, .{ "CAPTURING_PHASE", 1 }, .{ "AT_TARGET", 2 }, .{ "BUBBLING_PHASE", 3 } }) |pair| {
-        try ev_ctor.setOwn(a, rs, pair[0], Value.num(pair[1]));
-        try ev_ctor.setAttr(a, pair[0], .{ .writable = false, .enumerable = true, .configurable = false });
-        try ev_proto.setOwn(a, rs, pair[0], Value.num(pair[1]));
-        try ev_proto.setAttr(a, pair[0], .{ .writable = false, .enumerable = true, .configurable = false });
-    }
-    try env.put("Event", Value.obj(ev_ctor));
-    // ---- CustomEvent (Event subclass with a detail payload) ----
-    const ce_proto = try gc_mod.allocObj(a);
-    ce_proto.* = .{ .proto = ev_proto };
-    try setNativeGetter(a, rs, ce_proto, "detail", customEventDetailGet);
-    try ce_proto.setAttr(a, "detail", .{ .enumerable = true, .configurable = true });
-    if (symKey(env, "toStringTag")) |k| {
-        try ce_proto.setOwn(a, rs, k, Value.str("CustomEvent"));
-        try ce_proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const ce_ctor = try gc_mod.allocObj(a);
-    ce_ctor.* = .{ .native = customEventConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, ce_ctor, "CustomEvent", 1);
-    try ce_ctor.setOwn(a, rs, "prototype", Value.obj(ce_proto));
-    try ce_ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, ce_proto, ce_ctor);
-    try env.put("CustomEvent", Value.obj(ce_ctor));
-    // ---- EventTarget ----
-    const et_proto = try gc_mod.allocObj(a);
-    et_proto.* = .{ .proto = object_proto };
-    try setNative(a, rs, et_proto, "addEventListener", 2, etAddListenerFn);
-    try setNative(a, rs, et_proto, "removeEventListener", 2, etRemoveListenerFn);
-    try setNative(a, rs, et_proto, "dispatchEvent", 1, etDispatchFn);
-    if (symKey(env, "toStringTag")) |k| {
-        try et_proto.setOwn(a, rs, k, Value.str("EventTarget"));
-        try et_proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const et_ctor = try gc_mod.allocObj(a);
-    et_ctor.* = .{ .native = eventTargetConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, et_ctor, "EventTarget", 0);
-    try et_ctor.setOwn(a, rs, "prototype", Value.obj(et_proto));
-    try et_ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, et_proto, et_ctor);
-    try env.put("EventTarget", Value.obj(et_ctor));
-}
-
-// ===== AbortController / AbortSignal =================================
-// An AbortSignal is an EventTarget subclass with hidden slots \x00ASsig (brand),
-// \x00ASaborted, \x00ASreason, \x00onabort (event-handler IDL attribute). An
-// AbortController holds its signal in \x00ACsig.
-fn abortIsSignal(v: Value) bool {
-    return v.isObject() and v.asObj().behavior.is_abort_signal;
-}
-
-fn abortSignalNativeState(sig: *value.Object) ?*value.AbortSignalNativeState {
-    if (sig.private_data_tag != .abort_signal) return null;
-    return @ptrCast(@alignCast(sig.private_data orelse return null));
-}
-
-fn abortSignalHasJsObservation(self: *Interpreter, sig: *value.Object) EvalError!bool {
-    if (sig.getOwn("\x00onabort")) |handler| {
-        if (handler.isObject() and handler.asObj().isCallableObject()) return true;
-    }
-    const listeners = sig.getOwn("\x00etl") orelse return false;
-    if (!listeners.isObject()) return false;
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const snapshot = try listeners.asObj().internalElementsSnapshot(tmp);
-    defer tmp.free(snapshot);
-    for (snapshot) |record| {
-        if (!record.isObject()) continue;
-        const item = record.asObj();
-        const event_type = item.getOwn("\x00Lt") orelse continue;
-        if (!try eventTypeEquals(self, event_type, "abort")) continue;
-        const callback = item.getOwn("\x00Lc") orelse continue;
-        if (!callback.isObject()) continue;
-        if (callback.asObj().native == abortOnabortDispatchFn) continue;
-        return true;
-    }
-    return false;
-}
-
-fn refreshAbortSignalJsObservation(self: *Interpreter, sig: *value.Object) EvalError!void {
-    const native = abortSignalNativeState(sig) orelse return;
-    const update = native.set_js_observed orelse return;
-    if (!update(native, try abortSignalHasJsObservation(self, sig))) return error.OutOfMemory;
-}
-
-pub fn makeAbortSignal(self: *Interpreter) EvalError!*value.Object {
-    const sig = try gc_mod.allocObj(self.arena);
-    sig.* = .{};
-    sig.behavior.is_abort_signal = true;
-    if (self.env.get("AbortSignal")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) sig.setProtoAtomic(pp.asObj());
-    };
-    const rs = self.root_shape;
-    try sig.setOwn(self.arena, rs, "\x00ASsig", Value.boolVal(true));
-    try sig.setOwn(self.arena, rs, "\x00ASaborted", Value.boolVal(false));
-    try sig.setOwn(self.arena, rs, "\x00ASreason", Value.undef());
-    return sig;
-}
-fn dispatchNamedEvent(self: *Interpreter, target: *value.Object, name: []const u8) EvalError!void {
-    const ev = try gc_mod.allocObj(self.arena);
-    ev.* = .{};
-    if (self.env.get("Event")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) ev.setProtoAtomic(pp.asObj());
-    };
-    const rs = self.root_shape;
-    try ev.setOwn(self.arena, rs, "\x00Et", try Value.strAlloc(self.arena, name));
-    try ev.setOwn(self.arena, rs, "\x00Eb", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Ec", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Eo", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Etg", Value.nul());
-    try ev.setOwn(self.arena, rs, "\x00Ect", Value.nul());
-    try ev.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
-    _ = try etDispatchFn(self, Value.obj(target), &.{Value.obj(ev)});
-}
-const OrderedAbortSignal = struct { root: usize, fallback: Value };
-
-fn markAbortSignal(self: *Interpreter, sig: *value.Object, reason_root: usize, reason_fallback: Value, ordered: *std.ArrayListUnmanaged(OrderedAbortSignal)) EvalError!void {
-    if (evBool(sig, "\x00ASaborted")) return;
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const sig_root = try self.pushTempRoot(Value.obj(sig));
-    try ordered.append(tmp, .{ .root = sig_root, .fallback = Value.obj(sig) });
-    try sig.setOwn(self.arena, self.root_shape, "\x00ASreason", self.tempRoot(reason_root, reason_fallback));
-    try self.tempRoot(sig_root, Value.obj(sig)).asObj().setOwn(self.arena, self.root_shape, "\x00ASaborted", Value.boolVal(true));
-    if (self.tempRoot(sig_root, Value.obj(sig)).asObj().getOwn("\x00ASdeps")) |dv| if (dv.isObject()) {
-        const deps = try dv.asObj().internalElementsSnapshot(tmp);
-        defer tmp.free(deps);
-        const deps_root = try self.pushTempRootSlice(deps);
-        for (deps, 0..) |dep_init, idx| {
-            const dep = self.tempRoot(deps_root + idx, dep_init);
-            if (dep.isObject()) try markAbortSignal(self, dep.asObj(), reason_root, reason_fallback, ordered);
-        }
-    };
-}
-
-fn runAbortSignalSteps(self: *Interpreter, sig: *value.Object, reason: Value) EvalError!void {
-    const root_mark = self.gc_temp_roots.items.len;
-    defer self.restoreTempRoots(root_mark);
-    const sig_root = try self.pushTempRoot(Value.obj(sig));
-    const reason_root = try self.pushTempRoot(reason);
-    if (abortSignalNativeState(sig)) |native| {
-        if (native.cancel_timeout) |cancel| cancel(native);
-        if (native.run_abort_steps) |run| run(native.owner, self.tempRoot(reason_root, reason));
-    }
-    // Remove listeners that were added with this signal (addEventListener signal
-    // option) before firing, so they do not run for the abort event.
-    if (self.tempRoot(sig_root, Value.obj(sig)).asObj().getOwn("\x00ASremovals")) |rv| if (rv.isObject()) {
-        const tmp = gc_mod.temporaryAllocator(self.arena);
-        const removals = try rv.asObj().internalElementsSnapshot(tmp);
-        defer tmp.free(removals);
-        const rem_root = try self.pushTempRootSlice(removals);
-        for (removals, 0..) |e_init, idx| {
-            const e = self.tempRoot(rem_root + idx, e_init);
-            if (!e.isObject()) continue;
-            const tgt = e.asObj().getOwn("\x00SRtgt") orelse continue;
-            const rec = e.asObj().getOwn("\x00SRrec") orelse continue;
-            if (tgt.isObject() and rec.isObject()) try etRemoveRecord(self, tgt.asObj(), rec.asObj());
-        }
-    };
-    try dispatchNamedEvent(self, self.tempRoot(sig_root, Value.obj(sig)).asObj(), "abort");
-}
-
-pub fn signalAbort(self: *Interpreter, sig: *value.Object, reason: Value) EvalError!void {
-    if (!sig.behavior.is_abort_signal or evBool(sig, "\x00ASaborted")) return;
-    const root_mark = self.gc_temp_roots.items.len;
-    defer self.restoreTempRoots(root_mark);
-    const sig_root = try self.pushTempRoot(Value.obj(sig));
-    const r = if (reason.isUndefined()) try self.makeDOMException("AbortError", "The operation was aborted.") else reason;
-    const r_root = try self.pushTempRoot(r);
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    var ordered: std.ArrayListUnmanaged(OrderedAbortSignal) = .empty;
-    defer ordered.deinit(tmp);
-    try markAbortSignal(self, self.tempRoot(sig_root, Value.obj(sig)).asObj(), r_root, r, &ordered);
-    for (ordered.items) |entry| {
-        const item = self.tempRoot(entry.root, entry.fallback);
-        if (item.isObject()) try runAbortSignalSteps(self, item.asObj(), self.tempRoot(r_root, r));
-    }
-}
-
-/// DOM's dependent-signal operation for the single-source case used by
-/// Request construction and cloning. The dependent is always a fresh signal;
-/// an already-aborted source synchronously transfers its exact reason.
-fn makeDependentAbortSignal(self: *Interpreter, source: ?*value.Object) EvalError!*value.Object {
-    const dependent = try makeAbortSignal(self);
-    const parent = source orelse return dependent;
-    if (abortSignalAborted(parent)) {
-        try signalAbort(self, dependent, abortSignalReason(parent));
-        return dependent;
-    }
-    const deps: *value.Object = blk: {
-        if (parent.getOwn("\x00ASdeps")) |stored| if (stored.isObject()) break :blk stored.asObj();
-        const created = (try self.newArray()).asObj();
-        try parent.setOwn(self.arena, self.root_shape, "\x00ASdeps", Value.obj(created));
-        break :blk created;
-    };
-    try deps.appendElement(self.arena, Value.obj(dependent));
-    return dependent;
-}
-
-pub fn abortSignalAborted(sig: *value.Object) bool {
-    return sig.behavior.is_abort_signal and evBool(sig, "\x00ASaborted");
-}
-
-pub fn abortSignalReason(sig: *value.Object) Value {
-    if (!sig.behavior.is_abort_signal) return Value.undef();
-    return sig.getOwn("\x00ASreason") orelse Value.undef();
-}
-fn abortSignalGetter(comptime which: []const u8) value.NativeFn {
-    return struct {
-        fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-            _ = args;
-            const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            if (!abortIsSignal(this)) return self.throwError("TypeError", "Illegal invocation");
-            const o = this.asObj();
-            if (comptime std.mem.eql(u8, which, "aborted")) return Value.boolVal(evBool(o, "\x00ASaborted"));
-            if (comptime std.mem.eql(u8, which, "reason")) return o.getOwn("\x00ASreason") orelse Value.undef();
-            if (comptime std.mem.eql(u8, which, "onabort")) return o.getOwn("\x00onabort") orelse Value.nul();
-            return Value.undef();
-        }
-    }.call;
-}
-fn abortThrowIfAbortedFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!abortIsSignal(this)) return self.throwError("TypeError", "Illegal invocation");
-    if (evBool(this.asObj(), "\x00ASaborted")) {
-        self.exception = this.asObj().getOwn("\x00ASreason") orelse Value.undef();
-        return error.Throw;
-    }
-    return Value.undef();
-}
-fn abortOnabortDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    // Internal "abort" listener that forwards to the current onabort handler.
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return Value.undef();
-    const h = this.asObj().getOwn("\x00onabort") orelse return Value.undef();
-    if (!h.isObject() or !h.asObj().isCallableObject()) return Value.undef();
-    _ = try self.callValueWithThis(h, &.{if (args.len > 0) args[0] else Value.undef()}, this);
-    return Value.undef();
-}
-fn abortOnabortSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!abortIsSignal(this)) return self.throwError("TypeError", "Illegal invocation");
-    const o = this.asObj();
-    const v = if (args.len > 0) args[0] else Value.undef();
-    try o.setOwn(self.arena, self.root_shape, "\x00onabort", v);
-    // Register the internal forwarding listener once, at first assignment, so it
-    // occupies the correct position relative to addEventListener listeners.
-    if (!evBool(o, "\x00ASob")) {
-        try o.setOwn(self.arena, self.root_shape, "\x00ASob", Value.boolVal(true));
-        const lst = try gc_mod.allocObj(self.arena);
-        lst.* = .{ .native = abortOnabortDispatchFn };
-        // The forwarding listener reads the handler off the signal via `this`.
-        _ = try etAddListenerFn(self, this, &.{ Value.str("abort"), Value.obj(lst) });
-        // Rewire the record's callback `this` binding: the internal listener must
-        // run with the signal as `this`; etDispatch already passes the target as
-        // `this` for function listeners, so no extra wiring is needed.
-    }
-    try refreshAbortSignalJsObservation(self, o);
-    return Value.undef();
-}
-fn abortSignalConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    return throwCoded(self, "TypeError", "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor", false);
-}
-fn abortSignalStaticAbortFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const sig = try makeAbortSignal(self);
-    try signalAbort(self, sig, if (args.len > 0) args[0] else Value.undef());
-    return Value.obj(sig);
-}
-
-fn abortSignalStaticTimeoutFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (args.len == 0) return self.throwError("TypeError", "AbortSignal.timeout requires a delay");
-    const numeric = try self.toNumberV(args[0]);
-    if (!std.math.isFinite(numeric))
-        return self.throwError("TypeError", "AbortSignal.timeout delay must be a finite number");
-    const integer = if (numeric == 0) 0 else @trunc(numeric);
-    // Web IDL narrows [EnforceRange] 64-bit integers to the unambiguous Number
-    // range, rather than accepting imprecise values up to 2^64 - 1.
-    if (integer < 0 or integer > 9007199254740991.0)
-        return self.throwError("TypeError", "AbortSignal.timeout delay is outside the safe integer range");
-    const schedule = self.abort_timeout_schedule orelse
-        return self.throwError("NotSupportedError", "AbortSignal.timeout requires a host event loop");
-    const sig = try makeAbortSignal(self);
-    try schedule(self.abort_timeout_ctx, self, sig, @intFromFloat(integer));
-    return Value.obj(sig);
-}
-
-fn abortSignalStaticAnyFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var res_slot = [_]Value{Value.obj(try makeAbortSignal(self))};
-    var res_roots = OperandRoots{ .values = &res_slot, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &res_roots;
-    defer self.gc_operand_roots = res_roots.previous;
-    var src_buf: Interpreter.RootedArgBuffer = .{};
-    defer src_buf.deinit(self);
-    const sources = try collectIterableInto(self, &src_buf, if (args.len > 0) args[0] else Value.undef());
-    for (sources) |src| {
-        if (!abortIsSignal(src)) return self.throwError("TypeError", "AbortSignal.any expects AbortSignal instances");
-        if (evBool(src.asObj(), "\x00ASaborted")) {
-            try signalAbort(self, res_slot[0].asObj(), src.asObj().getOwn("\x00ASreason") orelse Value.undef());
-            return res_slot[0];
-        }
-    }
-    // Register `res` as a dependent of each source: aborting any source aborts
-    // `res` with that source's reason (see signalAbort propagation).
-    for (0..sources.len) |i| {
-        const so = sources[i].asObj();
-        const deps: *value.Object = blk: {
-            if (so.getOwn("\x00ASdeps")) |d| if (d.isObject()) break :blk d.asObj();
-            const arr = (try self.newArray()).asObj();
-            try sources[i].asObj().setOwn(self.arena, self.root_shape, "\x00ASdeps", Value.obj(arr));
-            break :blk arr;
-        };
-        try deps.appendElement(self.arena, res_slot[0]);
-    }
-    return res_slot[0];
-}
-fn abortControllerConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'AbortController': Please use the 'new' operator");
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
-    if (self.env.get("AbortController")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
-    const sig = try makeAbortSignal(self);
-    try obj.setOwn(self.arena, self.root_shape, "\x00ACsig", Value.obj(sig));
-    return forNewTarget(self, Value.obj(obj));
-}
-fn abortControllerSignalGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    return this.asObj().getOwn("\x00ACsig") orelse Value.undef();
-}
-fn abortControllerAbortFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    const sigv = this.asObj().getOwn("\x00ACsig") orelse return Value.undef();
-    if (sigv.isObject()) try signalAbort(self, sigv.asObj(), if (args.len > 0) args[0] else Value.undef());
-    return Value.undef();
-}
-fn installAbort(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
-    const a = env.arena;
-    const symKey = struct {
-        fn f(e: *Environment, name: []const u8) ?[]const u8 {
-            if (e.get("Symbol")) |s| if (s.isObject()) {
-                if (s.asObj().getOwn(name)) |t| if (t.isObject() and t.asObj().is_symbol) return t.asObj().symbolKey();
-            };
-            return null;
-        }
-    }.f;
-    // AbortSignal.prototype chains to EventTarget.prototype.
-    const et_proto: *value.Object = blk: {
-        if (env.get("EventTarget")) |c| if (c.isObject()) {
-            if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) break :blk pp.asObj();
-        };
-        break :blk object_proto;
-    };
-    const sig_proto = try gc_mod.allocObj(a);
-    sig_proto.* = .{ .proto = et_proto };
-    inline for (.{ "aborted", "reason" }) |g| {
-        try setNativeGetter(a, rs, sig_proto, g, abortSignalGetter(g));
-        try sig_proto.setAttr(a, g, .{ .enumerable = true, .configurable = true });
-    }
-    // onabort is a read/write event-handler attribute.
-    {
-        const getter = try gc_mod.allocObj(a);
-        getter.* = .{ .native = abortSignalGetter("onabort") };
-        try installNativeProps(a, rs, getter, "get onabort", 0);
-        const setter = try gc_mod.allocObj(a);
-        setter.* = .{ .native = abortOnabortSetFn };
-        try installNativeProps(a, rs, setter, "set onabort", 1);
-        try sig_proto.setAccessor(a, "onabort", Value.obj(getter), Value.obj(setter));
-        try sig_proto.setAttr(a, "onabort", .{ .enumerable = true, .configurable = true });
-    }
-    try setNative(a, rs, sig_proto, "throwIfAborted", 0, abortThrowIfAbortedFn);
-    if (symKey(env, "toStringTag")) |k| {
-        try sig_proto.setOwn(a, rs, k, Value.str("AbortSignal"));
-        try sig_proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const sig_ctor = try gc_mod.allocObj(a);
-    sig_ctor.* = .{ .native = abortSignalConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, sig_ctor, "AbortSignal", 0);
-    try sig_ctor.setOwn(a, rs, "prototype", Value.obj(sig_proto));
-    try sig_ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, sig_proto, sig_ctor);
-    try setNative(a, rs, sig_ctor, "abort", 1, abortSignalStaticAbortFn);
-    try setNative(a, rs, sig_ctor, "timeout", 1, abortSignalStaticTimeoutFn);
-    try setNative(a, rs, sig_ctor, "any", 1, abortSignalStaticAnyFn);
-    try env.put("AbortSignal", Value.obj(sig_ctor));
-
-    // AbortController.
-    const ac_proto = try gc_mod.allocObj(a);
-    ac_proto.* = .{ .proto = object_proto };
-    try setNativeGetter(a, rs, ac_proto, "signal", abortControllerSignalGet);
-    try ac_proto.setAttr(a, "signal", .{ .enumerable = true, .configurable = true });
-    try setNative(a, rs, ac_proto, "abort", 0, abortControllerAbortFn);
-    if (symKey(env, "toStringTag")) |k| {
-        try ac_proto.setOwn(a, rs, k, Value.str("AbortController"));
-        try ac_proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const ac_ctor = try gc_mod.allocObj(a);
-    ac_ctor.* = .{ .native = abortControllerConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, ac_ctor, "AbortController", 0);
-    try ac_ctor.setOwn(a, rs, "prototype", Value.obj(ac_proto));
-    try ac_ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, ac_proto, ac_ctor);
-    try env.put("AbortController", Value.obj(ac_ctor));
-}
+// ===== Event, EventTarget, AbortController, AbortSignal ==============
+pub const makeAbortSignal = web_events.makeAbortSignal;
+pub const signalAbort = web_events.signalAbort;
+pub const abortSignalAborted = web_events.abortSignalAborted;
+pub const abortSignalReason = web_events.abortSignalReason;
+pub const abortSignalObservationChanged = web_events.abortSignalObservationChanged;
 
 /// Web IDL operations are enumerable.
 pub fn setWebMethod(a: std.mem.Allocator, rs: *Shape, obj: *value.Object, name: []const u8, len: usize, f: value.NativeFn) EvalError!void {
@@ -61939,7 +61181,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         referrer_policy = try requestStoredStringIn(tmp, src, "\x00QreferrerPolicy", "");
         priority = try requestStoredStringIn(tmp, src, "\x00Qpriority", "auto");
         if (src.getOwn("\x00Qsignal")) |stored| {
-            if (abortIsSignal(stored)) signal_source = stored.asObj();
+            if (web_events.isAbortSignal(stored)) signal_source = stored.asObj();
         }
         if (src.getOwn("\x00Qheaders")) |h| headers_init = h;
         inherited_body = fetchBodyValue(src);
@@ -62045,7 +61287,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
             init_nonempty = true;
             if (sv.isNull()) {
                 signal_source = null;
-            } else if (abortIsSignal(sv)) {
+            } else if (web_events.isAbortSignal(sv)) {
                 signal_source = sv.asObj();
             } else {
                 return self.throwError("TypeError", "RequestInit signal must be an AbortSignal");
@@ -62077,7 +61319,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (std.mem.eql(u8, cache, "only-if-cached") and !std.mem.eql(u8, mode, "same-origin"))
         return self.throwError("TypeError", "only-if-cached requires same-origin mode");
     method = try requestValidateMethod(self, method);
-    const signal = try makeDependentAbortSignal(self, signal_source);
+    const signal = try web_events.makeDependentAbortSignal(self, signal_source);
     if (std.mem.eql(u8, mode, "no-cors") and
         !std.mem.eql(u8, method, "GET") and
         !std.mem.eql(u8, method, "HEAD") and
@@ -62162,10 +61404,10 @@ fn requestCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
         if (constructor.asObj().getOwn("prototype")) |proto| if (proto.isObject()) obj.setProtoAtomic(proto.asObj());
     };
     const source_signal: ?*value.Object = if (source.getOwn("\x00Qsignal")) |stored|
-        if (abortIsSignal(stored)) stored.asObj() else null
+        if (web_events.isAbortSignal(stored)) stored.asObj() else null
     else
         null;
-    const cloned_signal = try makeDependentAbortSignal(self, source_signal);
+    const cloned_signal = try web_events.makeDependentAbortSignal(self, source_signal);
     inline for (.{
         "\x00Qurl",
         "\x00Qmethod",

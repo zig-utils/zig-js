@@ -4619,6 +4619,12 @@ pub const Context = struct {
     /// How the host reports positions in stacks (`ZJSContextSetStackFrameMapper`).
     stack_frame_mapper: ?interp.StackFrameMapper = null,
     stack_frame_mapper_ctx: ?*anyopaque = null,
+    /// Who hears of errors that no caller can catch (`ZJSContextSetUncaughtExceptionHandler`).
+    uncaught_exception_handler: ?*const fn (?*anyopaque, *interp.Interpreter, Value) interp.EvalError!void = null,
+    uncaught_exception_ctx: ?*anyopaque = null,
+    /// The embedder's callback and argument, for the handler of the C API.
+    uncaught_exception_callback: ?*const anyopaque = null,
+    uncaught_exception_user_data: ?*anyopaque = null,
     /// What `Date` takes for the current time, or NaN for the system clock.
     date_now_override: f64 = std.math.nan(f64),
     /// FinalizationRegistry cleanup jobs made ready by a quiescent GC cycle.
@@ -6229,6 +6235,8 @@ pub const Context = struct {
             .debug_registry_stats = if (self.runtime_attribution_profiler) |profile| &profile.debug_registry else null,
             .stack_frame_mapper = self.stack_frame_mapper,
             .stack_frame_mapper_ctx = self.stack_frame_mapper_ctx,
+            .uncaught_exception_handler = self.uncaught_exception_handler,
+            .uncaught_exception_ctx = self.uncaught_exception_ctx,
             .date_now_override = &self.date_now_override,
             .array_join_active_memory_stats = if (self.runtime_attribution_profiler) |profile|
                 &profile.array_join_active

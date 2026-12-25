@@ -18643,6 +18643,29 @@ export fn ZJSContextSetStackFrameMapper(ctx: JSContextRef, mapper: ?interp.Stack
     c.stack_frame_mapper_ctx = user_data;
 }
 
+const UncaughtExceptionHandler = *const fn (ctx: JSContextRef, exception: JSValueRef, user_data: ?*anyopaque) callconv(.c) void;
+
+export fn ZJSContextSetUncaughtExceptionHandler(ctx: JSContextRef, handler: ?UncaughtExceptionHandler, user_data: ?*anyopaque) callconv(.c) void {
+    const c = ctxFrom(ctx) orelse return;
+    c.uncaught_exception_callback = @ptrCast(handler);
+    c.uncaught_exception_user_data = user_data;
+    c.uncaught_exception_ctx = c;
+    c.uncaught_exception_handler = if (handler != null) callUncaughtExceptionHandler else null;
+}
+
+fn callUncaughtExceptionHandler(raw: ?*anyopaque, machine: *interp.Interpreter, exception: Value) interp.EvalError!void {
+    const c: *Context = @ptrCast(@alignCast(raw.?));
+    const handler: UncaughtExceptionHandler = @ptrCast(@alignCast(c.uncaught_exception_callback orelse return));
+    const async_scope = machine.enterAsyncContextScope();
+    defer async_scope.leave();
+    const scope = try HandleScope.enter(c);
+    defer scope.leave();
+    const exception_ref = box(c, exception) orelse return error.OutOfMemory;
+    try protectCallbackRef(c, exception_ref);
+    defer unprotectCallbackRef(c, exception_ref);
+    handler(@ptrCast(c), exception_ref, c.uncaught_exception_user_data);
+}
+
 /// zig-js extension: what the realm's `Date` takes for the current time, in
 /// milliseconds since the epoch, for hosts that mock it. NaN goes back to the
 /// system clock.
@@ -38048,6 +38071,49 @@ test "private structured serialization owns bytes and preserves clone semantics"
         privateSerializeJSValue(context, EncodedValue.fromInt32(323), 0, failing.allocator()),
         context,
     );
+}
+
+test "an embedder hears of errors that event listeners throw, between the listeners" {
+    const Host = struct {
+        fn uncaught(ctx: JSContextRef, exception: JSValueRef, user_data: ?*anyopaque) callconv(.c) void {
+            const count: *usize = @ptrCast(@alignCast(user_data.?));
+            count.* += 1;
+            const name = JSStringCreateWithUTF8CString("record") orelse return;
+            defer JSStringRelease(name);
+            const record = JSObjectGetProperty(ctx, JSContextGetGlobalObject(ctx), name, null);
+            _ = JSObjectCallAsFunction(ctx, JSValueToObject(ctx, record, null), null, 1, &[_]JSValueRef{exception}, null);
+        }
+    };
+    const context = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(context);
+    const run = struct {
+        fn run(ctx: JSContextRef) !void {
+            const source = JSStringCreateWithUTF8CString(
+                \\globalThis.log = []; globalThis.record = e => { log.push("uncaught " + e); if (e === "nested") target.dispatchEvent(new Event("y")); };
+                \\var target = new EventTarget();
+                \\target.addEventListener("x", () => { throw new Error("one"); });
+                \\target.addEventListener("x", () => { log.push("second"); throw "nested"; });
+                \\target.addEventListener("x", () => log.push("third"));
+                \\target.addEventListener("y", () => log.push("inner"));
+                \\log.push(target.dispatchEvent(new Event("x"))); log.join();
+            ) orelse return error.StringCreateFailed;
+            defer JSStringRelease(source);
+            const result = JSEvaluateScript(ctx, source, null, null, 1, null) orelse return error.EvaluateFailed;
+            const text = JSValueToStringCopy(ctx, result, null) orelse return error.EvaluateFailed;
+            defer JSStringRelease(text);
+            if (!JSStringIsEqualToUTF8CString(text, expected)) return error.UnexpectedLog;
+        }
+        var expected: [*:0]const u8 = undefined;
+    };
+    var count: usize = 0;
+    ZJSContextSetUncaughtExceptionHandler(context, Host.uncaught, &count);
+    run.expected = "uncaught Error: one,second,uncaught nested,inner,third,true";
+    try run.run(context);
+    try std.testing.expectEqual(@as(usize, 2), count);
+    ZJSContextSetUncaughtExceptionHandler(context, null, null);
+    run.expected = "second,third,true";
+    try run.run(context);
+    try std.testing.expectEqual(@as(usize, 2), count);
 }
 
 test "private custom inspect invokes exact receiver options and helper" {

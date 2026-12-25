@@ -16,6 +16,14 @@ Scheduling returns immediately; callbacks run only on the event loop that create
 the timer. Handles are stable objects with `ref()`, `unref()`, `hasRef()`, and
 `refresh()`. Full details: [Timers](/timers).
 
+## Events
+
+`Event`, `CustomEvent`, `MessageEvent`, `CloseEvent`, `ErrorEvent`,
+`EventTarget`, `AbortController` and `AbortSignal` (`web_events.zig`). What a
+listener throws goes to the handler that the embedder sets with
+`ZJSContextSetUncaughtExceptionHandler` (`include/zig-js/Extensions.h`), and
+then the next listener runs.
+
 ## URLs
 
 `URL` and `URLSearchParams`, including origin/host/port parsing, percent

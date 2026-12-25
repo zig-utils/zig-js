@@ -178,7 +178,7 @@
     "ZJSContextCreateHeapSnapshot", "ZJSContextCreateProtectedTypeCounts",
     "ZJSContextCollectGarbage", "ZJSEvaluateScriptUTF8",
     "ZJSContextDrainMicrotasks", "ZJSReadableStreamIsDisturbed", "ZJSWeakCollectionGetSize",
-    "ZJSContextSetStackFrameMapper", "ZJSContextSetDateNow", "ZJSErrorCopyStackFrames", "ZJSErrorCaptureStackFrames",
+    "ZJSContextSetStackFrameMapper", "ZJSContextSetUncaughtExceptionHandler", "ZJSContextSetDateNow", "ZJSErrorCopyStackFrames", "ZJSErrorCaptureStackFrames",
     "ZJSSetAsyncWaitWake", "ZJSContextPollAsyncWaits", "ZJSValueDeserialize",
     "ZJSWasmStreamingCompilerCreate", "ZJSWasmStreamingCompilerFinalize",
     "ZJSWasmStreamingCompilerRelease",
