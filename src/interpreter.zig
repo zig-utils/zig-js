@@ -66336,7 +66336,7 @@ test "String indexed access publishes one bounded immutable cell index" {
     machine.arena = unavailable.allocator();
     try std.testing.expectError(
         error.OutOfMemory,
-        machine.stringMethod(failing_bytes, "charCodeAt", &.{Value.num(100)}, false, failing_string.asStringCell(), null, false),
+        machine.stringMethod(failing_bytes, "charCodeAt", &.{Value.num(100)}, failing_string.asStringCell(), false),
     );
     try std.testing.expect(!failing_string.asStringCell().hasUtf16Index());
     machine.arena = a;
