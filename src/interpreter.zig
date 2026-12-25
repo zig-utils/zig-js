@@ -62839,251 +62839,21 @@ fn symbolProto(self: *Interpreter) ?*value.Object {
     return if (p.isObject()) p.asObj() else null;
 }
 
-/// Parse an ECMAScript date string in the process default zone. Date-only ISO
-/// strings denote UTC, while a date-time without a UTC designator or numeric
-/// offset denotes local time.
-pub fn parseDateString(s_in: []const u8) f64 {
-    const nan = std.math.nan(f64);
-    const s = std.mem.trim(u8, s_in, " \t\n\r\x0c\x0b");
-    if (s.len == 0) return nan;
-    if (s[0] < '0' or s[0] > '9') {
-        if (s[0] != '+' and s[0] != '-') return dateParseLegacyUTC(s);
-    }
-    // 1. Strict ECMA-262 21.4.1.32 Date Time String Format via DateIsoCodec
-    //    (validates daysInMonth, hour-24 before offset & fractional digits,
-    //    offset bounds oh<=23/om<=59, and date-only vs time+tz).
-    if (intl_tz_cache.DateIsoCodec.parseIsoDateTime(s)) |iso| {
-        const wall: f64 = @floatFromInt(iso.epoch_ms);
-        if (!iso.is_local) return wall;
-        const local_ns = @as(i128, iso.epoch_ms) * 1_000_000;
-        const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), local_ns);
-        return Interpreter.dateTimeClip(wall - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
-    }
-    // 2. Browser-compatible W3C NOTE-datetime space-separated extension.
-    if (dateParseW3CNote(s)) |w3c| {
-        const wall: f64 = @floatFromInt(w3c.epoch_ms);
-        if (!w3c.is_local) return Interpreter.dateTimeClip(wall);
-        const local_ns = @as(i128, w3c.epoch_ms) * 1_000_000;
-        const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), local_ns);
-        return Interpreter.dateTimeClip(wall - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
-    }
-    return nan;
-}
-
-/// Browser-compatible W3C NOTE-datetime extension used by SpiderMonkey staging:
-/// `YYYY-M-D HH:mm[:ss[.sss]][Z|±HH[:mm]|±HHmm]`. The relaxed one/two-digit
-/// fields apply only to the space separator form; the ISO `T` form remains strict.
-fn dateParseW3CNote(s: []const u8) ?intl_tz_cache.DateIsoCodec.ParsedIsoDateTime {
-    if (std.mem.indexOfScalar(u8, s, ' ') == null) return null;
-    var i: usize = 0;
-    const readFixed = struct {
-        fn f(str: []const u8, idx: *usize, count: usize) ?i64 {
-            if (idx.* + count > str.len) return null;
-            var v: i64 = 0;
-            for (str[idx.* .. idx.* + count]) |c| {
-                if (c < '0' or c > '9') return null;
-                v = v * 10 + (c - '0');
-            }
-            idx.* += count;
-            return v;
-        }
-    }.f;
-    const readOneOrTwo = struct {
-        fn f(str: []const u8, idx: *usize) ?i64 {
-            if (idx.* >= str.len or str[idx.*] < '0' or str[idx.*] > '9') return null;
-            var v: i64 = str[idx.*] - '0';
-            idx.* += 1;
-            if (idx.* < str.len and str[idx.*] >= '0' and str[idx.*] <= '9') {
-                v = v * 10 + (str[idx.*] - '0');
-                idx.* += 1;
-            }
-            return v;
-        }
-    }.f;
-
-    var ysign: i64 = 1;
-    var ylen: usize = 4;
-    if (s[0] == '+') {
-        i += 1;
-        ylen = 6;
-    } else if (s[0] == '-') {
-        ysign = -1;
-        i += 1;
-        ylen = 6;
-    }
-    const yv = readFixed(s, &i, ylen) orelse return null;
-    if (ysign < 0 and yv == 0) return null;
-    const year = ysign * yv;
-    if (year < -271822 or year > 275761) return null;
-    if (i >= s.len or s[i] != '-') return null;
-    i += 1;
-    const month = readOneOrTwo(s, &i) orelse return null;
-    if (i >= s.len or s[i] != '-') return null;
-    i += 1;
-    const day = readOneOrTwo(s, &i) orelse return null;
-    if (i >= s.len or s[i] != ' ') return null;
-    i += 1;
-
-    const hour = readOneOrTwo(s, &i) orelse return null;
-    if (i >= s.len or s[i] != ':') return null;
-    i += 1;
-    const minute = readOneOrTwo(s, &i) orelse return null;
-    if (minute > 59) return null;
-    var sec: i64 = 0;
-    var ms: i64 = 0;
-    var any_nonzero_frac = false;
-    if (i < s.len and s[i] == ':') {
-        i += 1;
-        sec = readOneOrTwo(s, &i) orelse return null;
-        if (sec > 59) return null;
-        if (i < s.len and s[i] == '.') {
-            i += 1;
-            var fcount: usize = 0;
-            while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
-                if (s[i] != '0') any_nonzero_frac = true;
-                if (fcount < 3) {
-                    ms = ms * 10 + (s[i] - '0');
-                    fcount += 1;
-                }
-            }
-            if (fcount == 0) return null;
-            while (fcount < 3) : (fcount += 1) ms *= 10;
-        }
-    }
-
-    if (month < 1 or month > 12) return null;
-    if (day < 1 or day > isoDaysInMonth(year, @intCast(month))) return null;
-    if (hour > 24) return null;
-    // Validate 24:00:00.000 BEFORE applying any timezone offset.
-    if (hour == 24 and (minute != 0 or sec != 0 or ms != 0 or any_nonzero_frac)) return null;
-
-    var is_local = true;
-    var tz_offset_ms: i64 = 0;
-    if (i < s.len and (s[i] == 'Z' or s[i] == 'z')) {
-        is_local = false;
-        i += 1;
-    } else if (i < s.len and (s[i] == '+' or s[i] == '-')) {
-        is_local = false;
-        const osign: i64 = if (s[i] == '-') -1 else 1;
-        i += 1;
-        const oh = readFixed(s, &i, 2) orelse return null;
-        var om: i64 = 0;
-        if (i < s.len and s[i] == ':') {
-            i += 1;
-            om = readFixed(s, &i, 2) orelse return null;
-        } else if (i < s.len and s[i] >= '0' and s[i] <= '9') {
-            om = readFixed(s, &i, 2) orelse return null;
-        }
-        if (oh > 23 or om > 59) return null;
-        tz_offset_ms = osign * (oh * 3_600_000 + om * 60_000);
-    }
-
-    if (i != s.len) return null;
-    const days = Interpreter.daysFromCivil(year, month, day);
-    const day_ms = std.math.mul(i64, days, 86_400_000) catch return null;
-    const tod_ms = hour * 3_600_000 + minute * 60_000 + sec * 1000 + ms;
-    const with_time = std.math.add(i64, day_ms, tod_ms) catch return null;
-    const epoch_ms = std.math.sub(i64, with_time, tz_offset_ms) catch return null;
-    return .{ .epoch_ms = epoch_ms, .is_local = is_local };
-}
-
-fn dateMonthIndex(s: []const u8) ?i64 {
-    inline for (Interpreter.month_names, 0..) |m, i| {
-        if (std.mem.eql(u8, s, m)) return @intCast(i + 1);
-    }
-    return null;
-}
-
-fn dateParseTime(s: []const u8, hour: *i64, minute: *i64, sec: *i64) bool {
-    if (s.len != 8 or s[2] != ':' or s[5] != ':') return false;
-    const read2 = struct {
-        fn f(x: []const u8) ?i64 {
-            if (x.len != 2 or x[0] < '0' or x[0] > '9' or x[1] < '0' or x[1] > '9') return null;
-            return (x[0] - '0') * 10 + (x[1] - '0');
-        }
-    }.f;
-    hour.* = read2(s[0..2]) orelse return false;
-    minute.* = read2(s[3..5]) orelse return false;
-    sec.* = read2(s[6..8]) orelse return false;
-    return hour.* <= 24 and minute.* <= 59 and sec.* <= 59;
-}
-
-fn dateParseLegacyUTC(s: []const u8) f64 {
-    const nan = std.math.nan(f64);
-    var toks: [8][]const u8 = undefined;
-    var n: usize = 0;
-    var it = std.mem.tokenizeScalar(u8, s, ' ');
-    while (it.next()) |tok| {
-        if (n == toks.len) break;
-        toks[n] = tok;
-        n += 1;
-    }
-    if (n < 6) return nan;
-
-    var day_tok: []const u8 = "";
-    var month_tok: []const u8 = "";
-    var year_tok: []const u8 = "";
-    var time_tok: []const u8 = "";
-    if (dateMonthIndex(toks[1]) != null) {
-        day_tok = toks[2];
-        month_tok = toks[1];
-        year_tok = toks[3];
-        time_tok = toks[4];
-    } else if (dateMonthIndex(toks[2]) != null) {
-        day_tok = toks[1];
-        month_tok = toks[2];
-        year_tok = toks[3];
-        time_tok = toks[4];
-    } else return nan;
-
-    const month = dateMonthIndex(month_tok) orelse return nan;
-    const day = std.fmt.parseInt(i64, day_tok, 10) catch return nan;
-    const year = std.fmt.parseInt(i64, year_tok, 10) catch return nan;
-    if (year < -271822 or year > 275761) return nan;
-    var hour: i64 = 0;
-    var minute: i64 = 0;
-    var sec: i64 = 0;
-    if (!dateParseTime(time_tok, &hour, &minute, &sec)) return nan;
-    if (hour == 24 and (minute != 0 or sec != 0)) return nan;
-    if (day < 1 or day > isoDaysInMonth(year, @intCast(month))) return nan;
-
-    // Date.prototype.toString uses `GMT±HHMM`; Date.parse must round-trip that
-    // implementation-produced representation. UTC/GMT without a suffix has a
-    // zero offset. Other legacy abbreviations retain the historical UTC
-    // interpretation until their grammar is implemented explicitly.
-    const zone = toks[5];
-    if ((std.mem.startsWith(u8, zone, "GMT") or std.mem.startsWith(u8, zone, "UTC")) and zone.len > 3) {
-        if (zone[3] != '+' and zone[3] != '-') return nan;
-        const sign: i64 = if (zone[3] == '-') -1 else 1;
-        var digits: [4]u8 = undefined;
-        var count: usize = 0;
-        for (zone[4..]) |c| {
-            if (c == ':') continue;
-            if (!std.ascii.isDigit(c) or count == digits.len) return nan;
-            digits[count] = c;
-            count += 1;
-        }
-        if (count != 4) return nan;
-        const offset_hour = @as(i64, digits[0] - '0') * 10 + (digits[1] - '0');
-        const offset_minute = @as(i64, digits[2] - '0') * 10 + (digits[3] - '0');
-        if (offset_hour > 23 or offset_minute > 59) return nan;
-        minute -= sign * (offset_hour * 60 + offset_minute);
-    }
-
-    const days = Interpreter.daysFromCivil(year, month, day);
-    const day_ms = std.math.mul(i64, days, 86_400_000) catch return nan;
-    const tod_ms = hour * 3_600_000 + minute * 60_000 + sec * 1000;
-    const total = std.math.add(i64, day_ms, tod_ms) catch return nan;
-    const f: f64 = @floatFromInt(total);
-    if (std.math.isNan(f) or @abs(f) > 8.64e15) return nan;
-    return f;
+/// The time value of a date as text, WTF-8; one without a zone is of the process's zone.
+pub fn parseDateString(text: []const u8) f64 {
+    const parsed = @import("date_parse.zig").parse(text) orelse return std.math.nan(f64);
+    if (!parsed.is_local) return Interpreter.dateTimeClip(parsed.ms);
+    // Beyond the range of a Date and any offset, there is nothing to ask the zone.
+    if (@abs(parsed.ms) > 8.64e15 + 172_800_000) return std.math.nan(f64);
+    const offset_ns = zdtActualOffsetForLocal(nowTimeZone(), @as(i128, @intFromFloat(parsed.ms)) * 1_000_000);
+    return Interpreter.dateTimeClip(parsed.ms - @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
 }
 
 fn dateParseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const s = try self.toStringV(if (args.len > 0) args[0] else Value.undef());
-    return Value.num(parseDateString(s));
+    const text = try self.toStringValue(if (args.len > 0) args[0] else Value.undef());
+    return Value.num(try self.parseDateValue(text));
 }
 
 fn dateConstructor(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -63110,7 +62880,7 @@ fn dateConstructor(ctx: *anyopaque, this: Value, args: []const Value) value.Host
         if (args[0].isObject() and args[0].asObj().behavior.is_date)
             return self.makeDate(args[0].asObj().dateMs());
         const prim = try self.toPrimitive(args[0], .default);
-        if (prim.isString()) return self.makeDate(parseDateString(prim.asStr()));
+        if (prim.isString()) return self.makeDate(try self.parseDateValue(prim));
         // ToNumber(prim): a Symbol or BigInt primitive throws a TypeError.
         return self.makeDate(try self.toNumberV(prim));
     }
