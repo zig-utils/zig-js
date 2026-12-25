@@ -350,9 +350,16 @@ pub const LockedArena = struct {
 
     inner: std.mem.Allocator,
     lock: std.atomic.Value(u32) = .init(0),
+    /// Globally unique monotonic owner ID assigned on first TLS slab refill so
+    /// a newly created Context reusing a freed `LockedArena` address never
+    /// aliases another thread's stale `local_owner` pointer (ABA UAF).
+    id: std.atomic.Value(u64) = .init(0),
     local_chunks: std.ArrayListUnmanaged(LocalChunk) = .empty,
 
+    var next_id: std.atomic.Value(u64) = .init(1);
+
     threadlocal var local_owner: ?*LockedArena = null;
+    threadlocal var local_owner_id: u64 = 0;
     threadlocal var local_start: usize = 0;
     threadlocal var local_cursor: usize = 0;
     threadlocal var local_end: usize = 0;
@@ -373,8 +380,10 @@ pub const LockedArena = struct {
     }
 
     inline fn resetLocalFor(self: *LockedArena) void {
-        if (local_owner == self) {
+        const my_id = self.id.load(.acquire);
+        if (local_owner == self and my_id != 0 and local_owner_id == my_id) {
             local_owner = null;
+            local_owner_id = 0;
             local_start = 0;
             local_cursor = 0;
             local_end = 0;
@@ -383,7 +392,8 @@ pub const LockedArena = struct {
 
     fn allocLocalExisting(self: *LockedArena, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
         if (!canUseLocal(len, alignment)) return null;
-        if (local_owner != self) return null;
+        const my_id = self.id.load(.acquire);
+        if (my_id == 0 or local_owner != self or local_owner_id != my_id) return null;
         const aligned = alignment.forward(local_cursor);
         if (aligned > local_end or len > local_end - aligned) return null;
         local_cursor = aligned + len;
@@ -391,7 +401,8 @@ pub const LockedArena = struct {
     }
 
     fn ownsCurrentLocal(self: *LockedArena, ptr: [*]u8) bool {
-        if (local_owner != self) return false;
+        const my_id = self.id.load(.acquire);
+        if (my_id == 0 or local_owner != self or local_owner_id != my_id) return false;
         const addr = @intFromPtr(ptr);
         return addr >= local_start and addr < local_end;
     }
@@ -409,11 +420,17 @@ pub const LockedArena = struct {
         self.acquire();
         defer self.unlock();
 
+        var my_id = self.id.load(.monotonic);
+        if (my_id == 0) {
+            my_id = next_id.fetchAdd(1, .monotonic);
+            self.id.store(my_id, .release);
+        }
         const raw = self.inner.vtable.alloc(self.inner.ptr, local_chunk_bytes, local_chunk_alignment, ret_addr) orelse return null;
         const start = @intFromPtr(raw);
         const end = start + local_chunk_bytes;
         self.local_chunks.append(self.inner, .{ .start = start, .end = end }) catch return null;
         local_owner = self;
+        local_owner_id = my_id;
         local_start = start;
         local_cursor = start;
         local_end = end;
@@ -5868,6 +5885,10 @@ pub const Context = struct {
             .promise_state_locking = options.concurrent_gc or options.parallel_gc or options.parallel_js,
             .wasm_features = options.wasm_features,
         };
+        errdefer {
+            self.sab_retains.deinit();
+            self.jit_owner.deinit();
+        }
         self.env.useRealmHashKeys(self.root_shape);
         self.gc_par_enabled = options.parallel_midscript_gc;
         self.gc_cooperative_enabled = options.enable_gc and options.parallel_js and !options.parallel_midscript_gc;
@@ -5989,7 +6010,8 @@ pub const Context = struct {
         tdz.* = .{};
         self.tdz_marker = tdz;
 
-        try interp.installGlobals(&self.env, self.root_shape);
+        const parent_symbol: ?Value = if (shared_owner) |owner| owner.env.get("Symbol") else null;
+        try interp.installGlobalsInner(&self.env, self.root_shape, parent_symbol);
         if (shared_owner) |owner| try self.shareSymbolRegistry(owner);
         if (engine_options.enable_wasm and options.wasm_spec_bit_exact)
             try wasm_api.installSpecHarness(&self.env, self.root_shape);
@@ -6030,6 +6052,13 @@ pub const Context = struct {
         if (options.heap_limit_bytes != null) {
             self.reserved_thread_oom_error = try self.createReservedThreadOomError();
         }
+        var created_gil: ?*gil_mod.Gil = null;
+        errdefer if (created_gil) |g| {
+            g.unregisterPark(stack_scan.parkRecord());
+            g.park_records.deinit(context_gpa);
+            context_gpa.destroy(g);
+            self.gil = null;
+        };
         if (options.enable_threads) {
             // `locked_arena` (the thread-safe arena, #1) was installed before any
             // create-time allocation above, so shapes/env/etc. already use it.
@@ -6038,6 +6067,7 @@ pub const Context = struct {
             g.park_alloc = context_gpa;
             g.prop_alloc = context_gpa;
             self.gil = g;
+            created_gil = g;
             g.acquire();
             defer g.release();
             // Register the main thread's park record (this thread). A spawned
@@ -7171,6 +7201,7 @@ pub const Context = struct {
         };
         const saved = gc_mod.setActiveContext(owner);
         owner.collectGarbage();
+        self.runDeferredPostSweepCallbacks();
         gc_mod.restoreActiveContext(saved);
         try state.realms.releaseRetired(self);
 
@@ -7458,10 +7489,8 @@ pub const Context = struct {
         }
     }
 
-    fn refreshAbortSignalTimeoutRoot(owner: *AbortSignalOwner) bool {
+    fn refreshAbortSignalTimeoutRootLocked(owner: *AbortSignalOwner) bool {
         const self = owner.context;
-        spinLockMutex(&self.abort_signal_timeout_lock);
-        defer self.abort_signal_timeout_lock.unlock();
         const should_root = owner.timeout != null and (owner.js_observed or owner.native_observed);
         if (should_root == owner.rooted) return true;
         self.realmLock();
@@ -7481,16 +7510,29 @@ pub const Context = struct {
         return true;
     }
 
+    fn refreshAbortSignalTimeoutRoot(owner: *AbortSignalOwner) bool {
+        const self = owner.context;
+        spinLockMutex(&self.abort_signal_timeout_lock);
+        defer self.abort_signal_timeout_lock.unlock();
+        return refreshAbortSignalTimeoutRootLocked(owner);
+    }
+
     fn setAbortSignalJsObserved(native: *value.AbortSignalNativeState, observed: bool) bool {
         const owner = abortSignalOwnerFromNative(native);
+        const self = owner.context;
+        spinLockMutex(&self.abort_signal_timeout_lock);
+        defer self.abort_signal_timeout_lock.unlock();
         owner.js_observed = observed;
-        return refreshAbortSignalTimeoutRoot(owner);
+        return refreshAbortSignalTimeoutRootLocked(owner);
     }
 
     fn setAbortSignalNativeObserved(native: *value.AbortSignalNativeState, observed: bool) bool {
         const owner = abortSignalOwnerFromNative(native);
+        const self = owner.context;
+        spinLockMutex(&self.abort_signal_timeout_lock);
+        defer self.abort_signal_timeout_lock.unlock();
         owner.native_observed = observed;
-        return refreshAbortSignalTimeoutRoot(owner);
+        return refreshAbortSignalTimeoutRootLocked(owner);
     }
 
     fn cancelAbortSignalTimeout(owner: *AbortSignalOwner) void {
@@ -7559,7 +7601,13 @@ pub const Context = struct {
     ) error{OutOfMemory}!*value.AbortSignalNativeState {
         if (!object.behavior.is_abort_signal) return error.OutOfMemory;
         if (object.private_data_tag == .abort_signal) {
-            return @ptrCast(@alignCast(object.private_data orelse return error.OutOfMemory));
+            const native: *value.AbortSignalNativeState = @ptrCast(@alignCast(object.private_data orelse return error.OutOfMemory));
+            const existing = abortSignalOwnerFromNative(native);
+            spinLockMutex(&self.abort_signal_timeout_lock);
+            existing.object = object;
+            existing.root.value = value.Value.obj(object);
+            self.abort_signal_timeout_lock.unlock();
+            return native;
         }
         if (object.private_data_tag != .none or object.private_data != null or object.cApiObjectOwner() != null)
             return error.OutOfMemory;
@@ -7627,6 +7675,7 @@ pub const Context = struct {
         owner.timeout = timeout;
         owner.deadline_ns = deadline;
         native.timeout_handle = @ptrCast(timeout);
+        _ = refreshAbortSignalTimeoutRootLocked(owner);
         self.abort_signal_timeout_lock.unlock();
     }
 
@@ -7680,7 +7729,8 @@ pub const Context = struct {
                 defer self.gpa.destroy(timeout);
                 if (!stale) {
                     const reason = try machine.makeDOMException("TimeoutError", "The operation timed out.");
-                    try interp.signalAbort(machine, owner.object, reason);
+                    const live_signal = machine.tempRoot(root_mark.?, value.Value.obj(owner.object)).asObj();
+                    try interp.signalAbort(machine, live_signal, reason);
                     // Each fired timeout is its own task. Finish the microtask
                     // checkpoint it created before selecting another due timer;
                     // the interpreter's polling guard prevents recursive timer
@@ -11140,7 +11190,7 @@ pub const Context = struct {
     const ExportKind = union(enum) {
         local: []const u8, // a binding name in this module's environment
         indirect: struct { module: *Module, name: []const u8 }, // re-export
-        namespace: *Module, // `export * as ns from "m"`
+        namespace: struct { target: *Module, key: []const u8 }, // `export * as ns from "m"`
     };
 
     fn isSourceImport(entry: ast.ImportEntry) bool {
@@ -11391,15 +11441,23 @@ pub const Context = struct {
 
         const namespace = self.namespaceObject(root) catch |err|
             return self.rejectedModuleLoaderPromise(&machine, err);
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const ns_root = try machine.pushTempRoot(Value.obj(namespace));
         if (!root.evaluated)
-            return self.moduleNamespaceAfterCompletion(&machine, root, namespace) catch |err|
+            return self.moduleNamespaceAfterCompletion(&machine, root, machine.tempRoot(ns_root, Value.obj(namespace)).asObj()) catch |err|
                 return self.rejectedModuleLoaderPromise(&machine, err);
         if (root.eval_error) |reason|
             return Value.obj(try promise.newRejectedPromise(&machine, reason));
-        try self.fillNamespace(&machine, root, namespace);
+        try self.fillNamespace(&machine, root, machine.tempRoot(ns_root, Value.obj(namespace)).asObj());
         const result = try promise.newPromise(&machine);
-        try promise.resolve(&machine, promise.promiseOf(Value.obj(result)).?, Value.obj(namespace));
-        return Value.obj(result);
+        const res_root = try machine.pushTempRoot(Value.obj(result));
+        try promise.resolve(
+            &machine,
+            promise.promiseOf(machine.tempRoot(res_root, Value.obj(result))).?,
+            machine.tempRoot(ns_root, Value.obj(namespace)),
+        );
+        return machine.tempRoot(res_root, Value.obj(result));
     }
 
     /// Remove one exact loader key from this realm. Module graph tracing takes
@@ -11576,8 +11634,25 @@ pub const Context = struct {
                 break :blk false;
             },
             .spread => |s| try nodeHasTopLevelAwait(s, depth + 1),
-            .var_decl => |d| d.init != null and (try nodeHasTopLevelAwait(d.init.?, depth + 1)),
-            .destructure_decl => |d| try nodeHasTopLevelAwait(d.init, depth + 1),
+            .var_decl => |d| d.dispose == 2 or (d.init != null and (try nodeHasTopLevelAwait(d.init.?, depth + 1))),
+            .destructure_decl => |d| (try nodeHasTopLevelAwait(d.pattern, depth + 1)) or (try nodeHasTopLevelAwait(d.init, depth + 1)),
+            .obj_pattern => |op| blk: {
+                for (op.props) |prop| {
+                    if (prop.key_expr) |ke| if (try nodeHasTopLevelAwait(ke, depth + 1)) break :blk true;
+                    if (try nodeHasTopLevelAwait(prop.target, depth + 1)) break :blk true;
+                    if (prop.default) |def| if (try nodeHasTopLevelAwait(def, depth + 1)) break :blk true;
+                }
+                if (op.rest) |r| if (try nodeHasTopLevelAwait(r, depth + 1)) break :blk true;
+                break :blk false;
+            },
+            .arr_pattern => |ap| blk: {
+                for (ap.elems) |el| {
+                    if (el.target) |t| if (try nodeHasTopLevelAwait(t, depth + 1)) break :blk true;
+                    if (el.default) |def| if (try nodeHasTopLevelAwait(def, depth + 1)) break :blk true;
+                }
+                if (ap.rest) |r| if (try nodeHasTopLevelAwait(r, depth + 1)) break :blk true;
+                break :blk false;
+            },
             .return_stmt => |r| r != null and (try nodeHasTopLevelAwait(r.?, depth + 1)),
             .throw_stmt => |t| try nodeHasTopLevelAwait(t, depth + 1),
             .expr_stmt => |e| try nodeHasTopLevelAwait(e, depth + 1),
@@ -11587,7 +11662,7 @@ pub const Context = struct {
             .while_stmt => |w| (try nodeHasTopLevelAwait(w.cond, depth + 1)) or (try nodeHasTopLevelAwait(w.body, depth + 1)),
             .do_while_stmt => |d| (try nodeHasTopLevelAwait(d.body, depth + 1)) or (try nodeHasTopLevelAwait(d.cond, depth + 1)),
             .for_stmt => |f| (f.init != null and (try nodeHasTopLevelAwait(f.init.?, depth + 1))) or (f.cond != null and (try nodeHasTopLevelAwait(f.cond.?, depth + 1))) or (f.update != null and (try nodeHasTopLevelAwait(f.update.?, depth + 1))) or (try nodeHasTopLevelAwait(f.body, depth + 1)),
-            .for_in => |f| (try nodeHasTopLevelAwait(f.target, depth + 1)) or (f.var_init != null and (try nodeHasTopLevelAwait(f.var_init.?, depth + 1))) or (try nodeHasTopLevelAwait(f.iterable, depth + 1)) or (try nodeHasTopLevelAwait(f.body, depth + 1)),
+            .for_in => |f| f.is_await or f.dispose == 2 or (try nodeHasTopLevelAwait(f.target, depth + 1)) or (f.var_init != null and (try nodeHasTopLevelAwait(f.var_init.?, depth + 1))) or (try nodeHasTopLevelAwait(f.iterable, depth + 1)) or (try nodeHasTopLevelAwait(f.body, depth + 1)),
             .switch_stmt => |sw| blk: {
                 if (try nodeHasTopLevelAwait(sw.disc, depth + 1)) break :blk true;
                 for (sw.cases) |case| {
@@ -11685,7 +11760,10 @@ pub const Context = struct {
             const dep = m.deps.get(try self.depKey(e.from, e.attr_type)).?;
             if (e.star_as.len > 0) {
                 // `export * as ns from "m"` — explicit namespace re-export.
-                try m.exports.put(a, self.root_shape, e.star_as, .{ .namespace = dep });
+                // Store under a hidden internal binding key so it never
+                // collides with or leaks into local module bindings.
+                const hidden_key = try std.fmt.allocPrint(a, "\x00export_ns:{s}", .{e.star_as});
+                try m.exports.put(a, self.root_shape, e.star_as, .{ .namespace = .{ .target = dep, .key = hidden_key } });
             } else {
                 try m.star_sources.append(a, dep); // `export * from "m"`
             }
@@ -11788,7 +11866,7 @@ pub const Context = struct {
                     return .{ .found = .{ .env = alias.env, .name = alias.name } };
                 return .{ .found = .{ .env = module.env, .name = local } };
             },
-            .namespace => |target| return .{ .found = .{ .env = module.env, .name = name, .namespace_target = target } },
+            .namespace => |ns_exp| return .{ .found = .{ .env = module.env, .name = ns_exp.key, .namespace_target = ns_exp.target } },
             .indirect => |ind| {
                 if (std.mem.eql(u8, ind.name, "*namespace*")) return .not_found; // namespace handled separately
                 return self.resolveExportSet(ind.module, ind.name, set);
@@ -11820,6 +11898,7 @@ pub const Context = struct {
     fn linkModule(self: *Context, m: *Module) RunError!void {
         if (m.linked) return;
         m.linked = true;
+        errdefer m.linked = false;
         // Source-phase imports do not instantiate the target as an ordinary
         // module. Reject unsupported host source records before dependency
         // linking so their host-defined failure is not masked by unrelated
@@ -11870,10 +11949,16 @@ pub const Context = struct {
                 }
             },
             .export_decl => |e| {
-                // `export * as ns from "m"` needs a namespace object for `m`.
+                // `export * as ns from "m"` binds the namespace under its
+                // hidden internal key so local bindings with the same name
+                // remain isolated and unaffected.
                 if (e.star and e.star_as.len > 0) {
                     const dep = m.deps.get(try self.depKey(e.from, e.attr_type)).?;
-                    try m.env.put(e.star_as, Value.obj(try self.namespaceObject(dep)));
+                    const exp_key = switch (m.exports.get(e.star_as).?) {
+                        .namespace => |ns_exp| ns_exp.key,
+                        else => unreachable,
+                    };
+                    try m.env.put(exp_key, Value.obj(try self.namespaceObject(dep)));
                 }
             },
             else => {},
@@ -11975,15 +12060,11 @@ pub const Context = struct {
         }
         if (m.eval_started) return;
         m.eval_started = true;
-        self.evalModuleDependencies(machine, m) catch |err| {
-            if (err == error.Throw) {
-                m.eval_error = machine.exception;
-                self.exception = machine.exception;
-                m.evaluated = true;
-            }
-            return err;
-        };
-        if (!try self.waitModuleDependencies(machine, m)) return;
+        self.evalModuleDependencies(machine, m) catch |err|
+            return self.finishModuleError(machine, m, err);
+        const ready = self.waitModuleDependencies(machine, m) catch |err|
+            return self.finishModuleError(machine, m, err);
+        if (!ready) return;
         try self.evalModuleBody(machine, m);
     }
 
@@ -12109,6 +12190,13 @@ pub const Context = struct {
         const saved_import_meta_slot = machine.call_state.import_meta_slot;
         const saved_import_meta_obj = machine.call_state.import_meta_obj;
         const saved_stack_trace_call_frame = machine.stack_trace_call_frame;
+        const saved_env_root = try machine.pushTempEnvRoot(saved_env);
+        defer machine.restoreTempEnvRoots(saved_env_root);
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const saved_this_root = try machine.pushTempRoot(saved_this);
+        const saved_meta_val = if (saved_import_meta_obj) |o| Value.obj(o) else Value.undef();
+        const saved_meta_root = try machine.pushTempRoot(saved_meta_val);
         var stack_trace_call_frame = interp.StackTraceCallFrame{
             .function_identity = @intFromPtr(m),
             .code_type = .module,
@@ -12121,11 +12209,12 @@ pub const Context = struct {
         machine.call_state.import_meta_obj = m.import_meta_slot.load();
         machine.stack_trace_call_frame = &stack_trace_call_frame;
         defer {
-            machine.env = saved_env;
-            machine.this_value = saved_this;
+            machine.env = machine.tempEnvRoot(saved_env_root, saved_env);
+            machine.this_value = machine.tempRoot(saved_this_root, saved_this);
             machine.call_state.cur_module = saved_mod;
             machine.call_state.import_meta_slot = saved_import_meta_slot;
-            machine.call_state.import_meta_obj = saved_import_meta_obj;
+            const live_meta = machine.tempRoot(saved_meta_root, saved_meta_val);
+            machine.call_state.import_meta_obj = if (live_meta.isObject()) live_meta.asObj() else null;
             machine.stack_trace_call_frame = saved_stack_trace_call_frame;
         }
         if (!m.body_hoisted) {
@@ -12180,20 +12269,30 @@ pub const Context = struct {
         // the first one was told "Cannot parse module" (#933 item 1j).
         const awaited_value = machine.eval(arg) catch |err| return self.finishModuleError(machine, m, err);
         const wrapped = interp.promiseResolveValue(machine, awaited_value) catch |err| return self.finishModuleError(machine, m, err);
-        const p = promise.promiseOf(wrapped).?;
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const wrapped_root = try machine.pushTempRoot(wrapped);
         const onf = try gc_mod.allocObj(self.arena());
+        const onf_root = try machine.pushTempRoot(Value.obj(onf));
         const fdata = try self.arena().create(ModuleAwaitResume);
         fdata.* = .{ .ctx = self, .module = m, .rejected = false };
         onf.* = .{ .native = moduleAwaitResume, .private_data = @ptrCast(fdata) };
-        try interp.installNativeProps(self.arena(), machine.root_shape, onf, "", 1);
+        try interp.installNativeProps(self.arena(), machine.root_shape, machine.tempRoot(onf_root, Value.obj(onf)).asObj(), "", 1);
         const onr = try gc_mod.allocObj(self.arena());
+        const onr_root = try machine.pushTempRoot(Value.obj(onr));
         const rdata = try self.arena().create(ModuleAwaitResume);
         rdata.* = .{ .ctx = self, .module = m, .rejected = true };
         onr.* = .{ .native = moduleAwaitResume, .private_data = @ptrCast(rdata) };
-        try interp.installNativeProps(self.arena(), machine.root_shape, onr, "", 1);
+        try interp.installNativeProps(self.arena(), machine.root_shape, machine.tempRoot(onr_root, Value.obj(onr)).asObj(), "", 1);
         m.pending_await = kind;
         m.async_suspended = true;
-        _ = try promise.then(machine, p, Value.obj(onf), Value.obj(onr));
+        const p = promise.promiseOf(machine.tempRoot(wrapped_root, wrapped)).?;
+        _ = try promise.then(
+            machine,
+            p,
+            machine.tempRoot(onf_root, Value.obj(onf)),
+            machine.tempRoot(onr_root, Value.obj(onr)),
+        );
     }
 
     fn moduleAwaitResume(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -12451,21 +12550,51 @@ pub const Context = struct {
     }
 
     fn moduleNamespaceAfterCompletion(self: *Context, machine: *interp.Interpreter, m: *Module, ns: *value.Object) interp.EvalError!Value {
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const ns_root = try machine.pushTempRoot(Value.obj(ns));
         const p = try self.ensureModuleCompletionPromise(machine, m);
+        const p_val = if (p.wrapper) |w| Value.obj(w) else Value.undef();
+        const p_root = try machine.pushTempRoot(p_val);
         const onf = try gc_mod.allocObj(self.arena());
+        const onf_root = try machine.pushTempRoot(Value.obj(onf));
         onf.* = .{ .native = moduleNamespaceResume };
-        try interp.installNativeProps(self.arena(), machine.root_shape, onf, "", 0);
-        try onf.setOwn(self.arena(), machine.root_shape, "\x00moduleNamespace", Value.obj(ns));
-        return try promise.then(machine, p, Value.obj(onf), Value.undef());
+        try interp.installNativeProps(self.arena(), machine.root_shape, machine.tempRoot(onf_root, Value.obj(onf)).asObj(), "", 0);
+        try machine.tempRoot(onf_root, Value.obj(onf)).asObj().setOwn(
+            self.arena(),
+            machine.root_shape,
+            "\x00moduleNamespace",
+            machine.tempRoot(ns_root, Value.obj(ns)),
+        );
+        const live_p_val = machine.tempRoot(p_root, p_val);
+        const live_p = if (live_p_val.isObject()) promise.promiseOf(live_p_val).? else m.completion_promise.?;
+        return try promise.then(machine, live_p, machine.tempRoot(onf_root, Value.obj(onf)), Value.undef());
     }
 
     fn resolveModuleNamespaceAfterCompletion(self: *Context, machine: *interp.Interpreter, m: *Module, ns: *value.Object, capability: *promise.Promise) interp.EvalError!void {
+        const root_mark = machine.gc_temp_roots.items.len;
+        defer machine.restoreTempRoots(root_mark);
+        const ns_root = try machine.pushTempRoot(Value.obj(ns));
+        const cap_val = if (capability.wrapper) |w| Value.obj(w) else Value.undef();
+        const cap_root = try machine.pushTempRoot(cap_val);
         const p = try self.ensureModuleCompletionPromise(machine, m);
+        const p_val = if (p.wrapper) |w| Value.obj(w) else Value.undef();
+        const p_root = try machine.pushTempRoot(p_val);
         const onf = try gc_mod.allocObj(self.arena());
+        const onf_root = try machine.pushTempRoot(Value.obj(onf));
         onf.* = .{ .native = moduleNamespaceResume };
-        try interp.installNativeProps(self.arena(), machine.root_shape, onf, "", 0);
-        try onf.setOwn(self.arena(), machine.root_shape, "\x00moduleNamespace", Value.obj(ns));
-        try promise.performThenResult(machine, p, Value.obj(onf), Value.undef(), capability);
+        try interp.installNativeProps(self.arena(), machine.root_shape, machine.tempRoot(onf_root, Value.obj(onf)).asObj(), "", 0);
+        try machine.tempRoot(onf_root, Value.obj(onf)).asObj().setOwn(
+            self.arena(),
+            machine.root_shape,
+            "\x00moduleNamespace",
+            machine.tempRoot(ns_root, Value.obj(ns)),
+        );
+        const live_p_val = machine.tempRoot(p_root, p_val);
+        const live_p = if (live_p_val.isObject()) promise.promiseOf(live_p_val).? else m.completion_promise.?;
+        const live_cap_val = machine.tempRoot(cap_root, cap_val);
+        const live_cap = if (live_cap_val.isObject()) promise.promiseOf(live_cap_val).? else capability;
+        try promise.performThenResult(machine, live_p, machine.tempRoot(onf_root, Value.obj(onf)), Value.undef(), live_cap);
     }
 
     fn drainDeferredAsyncWork(self: *Context, machine: *interp.Interpreter) interp.EvalError!void {
@@ -12703,13 +12832,23 @@ pub const Context = struct {
         names.items.len = write_i;
         envs.items.len = write_i;
         locals.items.len = write_i;
-        // [[OwnPropertyKeys]] returns the string names sorted by code unit.
+        // [[OwnPropertyKeys]] returns the string names sorted by UTF-16 code unit
+        // (ECMA-262 §10.4.6.11): U+E000..U+FFFF must sort AFTER astral U+10000..
+        // whose UTF-16 lead surrogates are U+D800..U+DBFF.
         const N = names.items.len;
         var order = try a.alloc(usize, N);
         for (0..N) |i| order[i] = i;
         std.sort.block(usize, order, names.items, struct {
             fn lt(ctx: []const []const u8, x: usize, y: usize) bool {
-                return std.mem.lessThan(u8, ctx[x], ctx[y]);
+                var ix = strcell.Utf16CodeUnitIterator.init(ctx[x], false);
+                var iy = strcell.Utf16CodeUnitIterator.init(ctx[y], false);
+                while (true) {
+                    const ux = ix.next();
+                    const uy = iy.next();
+                    if (ux == null) return uy != null;
+                    if (uy == null) return false;
+                    if (ux.?.unit != uy.?.unit) return ux.?.unit < uy.?.unit;
+                }
             }
         }.lt);
         const sorted_names = try a.alloc([]const u8, N);

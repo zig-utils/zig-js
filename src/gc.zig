@@ -4450,6 +4450,7 @@ pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) vo
 pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     gc_relocation.rewriteRequiredSlot(v, Object, &ctx.global_object);
     gc_relocation.rewriteRequiredSlot(v, Object, &ctx.tdz_marker);
+    gc_relocation.rewriteOptionalSlot(v, Object, &ctx.module_source_object);
     for (&ctx.c_api_builtin_constructors) |*constructor|
         gc_relocation.rewriteValueSlot(v, constructor);
     gc_relocation.rewriteOptionalValueSlot(v, &ctx.reserved_thread_oom_error);
@@ -4501,6 +4502,17 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         gc_relocation.rewriteValueSlot(v, &handle.value);
     for (ctx.private_strong_roots.items) |root|
         gc_relocation.rewriteValueSlot(v, &root.value);
+    for (ctx.abort_signal_timeout_owners.items) |owner| {
+        gc_relocation.rewriteRequiredSlot(v, Object, &owner.object);
+        if (!owner.rooted) gc_relocation.rewriteValueSlot(v, &owner.root.value);
+        if (owner.timeout) |timeout| {
+            if (timeout.signal) |sig_raw| {
+                var sig_obj: *Object = @ptrCast(@alignCast(sig_raw));
+                gc_relocation.rewriteRequiredSlot(v, Object, &sig_obj);
+                timeout.signal = @ptrCast(sig_obj);
+            }
+        }
+    }
     for (ctx.private_weak_roots.items) |root|
         gc_relocation.rewriteAtomicPointerSlot(v, &root.target);
 
@@ -4851,6 +4863,7 @@ pub const Binding = struct {
         // insertion barrier (see `Context.driveParallelCollection`).
         v.mark(ctx.global_object);
         v.mark(ctx.tdz_marker);
+        if (ctx.module_source_object) |mso| v.mark(mso);
         for (ctx.c_api_builtin_constructors) |constructor| markValue(v, constructor);
         if (ctx.reserved_thread_oom_error) |err| markValue(v, err);
         markValue(v, ctx.private_async_context);
