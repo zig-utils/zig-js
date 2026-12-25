@@ -1040,7 +1040,7 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, init: std.process.Init, spec_di
                 std.debug.print("  CRASH   {s}: timeout after 120s\n", .{file.file});
                 continue;
             },
-            error.StdoutStreamTooLong, error.StderrStreamTooLong => {
+            error.StreamTooLong => {
                 report = try crashReport(gpa, file.file, @errorName(err), "");
                 try reports.append(gpa, report);
                 totals.files += 1;
