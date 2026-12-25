@@ -176,7 +176,7 @@ fn constantArrayIndex(nodes: []const optimizer.ValueNode, id: optimizer.ValueId)
     const v = RuntimeValue.fromRawBits(node.immediate);
     if (v.kind() != .number) return null;
     const f = v.asNum();
-    if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f > @as(f64, @floatFromInt(std.math.maxInt(u32))))
+    if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f >= @as(f64, @floatFromInt(std.math.maxInt(u32))))
         return null;
     return @intFromFloat(f);
 }
@@ -354,7 +354,24 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
             }
         }
     }
-    // Mirror canonical allocation state onto chained `init_prop`/`array_append` nodes.
+    // Mirror canonical allocation state onto chained `init_prop`/`array_append` nodes,
+    // and disqualify any allocation that flows through a `block_argument` phi mutated
+    // via `set_prop`/`set_index`/`array_append` (whose mutations cannot be tracked in
+    // Step 6's `MaterializationDescriptor`).
+    for (nodes) |use_node| {
+        if (use_node.kind == .set_prop or use_node.kind == .set_index or use_node.kind == .array_append) {
+            if (use_node.lhs < n_nodes and nodes[use_node.lhs].kind == .block_argument) {
+                for (dep_edges.items) |edge| {
+                    if (edge.from == use_node.lhs and edge.to < n_nodes) {
+                        scalar_ok[canonical_id[edge.to]] = false;
+                    }
+                    if (edge.to == use_node.lhs and edge.from < n_nodes) {
+                        scalar_ok[canonical_id[edge.from]] = false;
+                    }
+                }
+            }
+        }
+    }
     for (0..n_nodes) |i| {
         if (canonical_id[i] != i) states[i] = states[canonical_id[i]];
     }

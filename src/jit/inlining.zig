@@ -328,6 +328,9 @@ pub fn analyzeCallee(
 
     for (nodes) |node| {
         if (!isMarkerNode(node.kind)) op_count += 1;
+        if (node.may_have_effect and node.kind != .new_object and node.kind != .new_array and node.kind != .make_closure) {
+            throws = true;
+        }
         switch (node.kind) {
             .new_object, .new_array, .make_closure, .eval_class => {
                 allocates = true;
@@ -421,17 +424,50 @@ pub fn analyzeCallee(
                 returns_fresh_alloc = false;
                 break;
             }
-            // Verify the returned allocation is not stored into another container.
+            // Verify the returned allocation never escapes via ANY non-local
+            // consumer (store_var, store_capture, store_binding_ref, init_proto,
+            // init_spread, comparisons, phi aliases, or storage as another
+            // container's property/element value).
             for (nodes) |n| {
-                if ((n.kind == .set_prop or n.kind == .init_prop or n.kind == .array_append) and
-                    n.rhs < n_nodes and escape_analysis.originAlloc(nodes, n.rhs) == alloc_id)
-                {
-                    returns_fresh_alloc = false;
-                    break;
+                const uses_lhs = n.lhs < n_nodes and escape_analysis.originAlloc(nodes, n.lhs) == alloc_id;
+                const uses_rhs = n.rhs < n_nodes and escape_analysis.originAlloc(nodes, n.rhs) == alloc_id;
+                const uses_third = n.third < n_nodes and escape_analysis.originAlloc(nodes, n.third) == alloc_id;
+                if (!uses_lhs and !uses_rhs and !uses_third) continue;
+                switch (n.kind) {
+                    .init_prop, .set_prop, .array_append => {
+                        if (uses_rhs or uses_third) {
+                            returns_fresh_alloc = false;
+                            break;
+                        }
+                    },
+                    .set_index => {
+                        if (uses_rhs or uses_third) {
+                            returns_fresh_alloc = false;
+                            break;
+                        }
+                    },
+                    .get_prop, .get_index => {
+                        if (uses_rhs or uses_third) {
+                            returns_fresh_alloc = false;
+                            break;
+                        }
+                    },
+                    .branch_predicate => {},
+                    else => {
+                        returns_fresh_alloc = false;
+                        break;
+                    },
                 }
-                if (n.kind == .set_index and n.third < n_nodes and escape_analysis.originAlloc(nodes, n.third) == alloc_id) {
-                    returns_fresh_alloc = false;
-                    break;
+            }
+            if (returns_fresh_alloc) {
+                for (graph.edges) |edge| {
+                    for (graph.edge_arguments[edge.first_argument .. edge.first_argument + edge.argument_count]) |arg| {
+                        if (arg < n_nodes and escape_analysis.originAlloc(nodes, arg) == alloc_id) {
+                            returns_fresh_alloc = false;
+                            break;
+                        }
+                    }
+                    if (!returns_fresh_alloc) break;
                 }
             }
             if (!returns_fresh_alloc) break;

@@ -175,6 +175,11 @@ fn binaryOperandsProvenNumeric(entries: []const ValueEntry, node: optimizer.Valu
         entries[node.lhs].fact.isNumber() and entries[node.rhs].fact.isNumber();
 }
 
+fn binaryOperandsCannotBeBigInt(entries: []const ValueEntry, node: optimizer.ValueNode) bool {
+    return node.lhs < entries.len and node.rhs < entries.len and
+        (entries[node.lhs].fact != .unknown or entries[node.rhs].fact != .unknown);
+}
+
 fn mayProduceManaged(entries: []const ValueEntry, node: optimizer.ValueNode) bool {
     return switch (node.kind) {
         .argument,
@@ -207,6 +212,8 @@ fn mayProduceManaged(entries: []const ValueEntry, node: optimizer.ValueNode) boo
         .interpreter_value,
         => true,
         .add => node.may_have_effect and !binaryOperandsProvenNumeric(entries, node),
+        .sub, .mul, .div, .mod, .pow, .bit_and, .bit_or, .bit_xor, .shl, .shr => node.may_have_effect and !binaryOperandsCannotBeBigInt(entries, node),
+        .neg, .inc, .dec, .bit_not => node.may_have_effect and (node.lhs >= entries.len or entries[node.lhs].fact == .unknown),
         else => false,
     };
 }

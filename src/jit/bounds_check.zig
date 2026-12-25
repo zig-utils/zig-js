@@ -208,6 +208,9 @@ fn nodeTaintsLoop(kind: optimizer.ValueKind) bool {
         .construct,
         .construct_spread,
         .set_prop,
+        .del_prop,
+        .del_index,
+        .del_var,
         .store_var,
         .store_capture,
         .store_binding_ref,
@@ -243,6 +246,66 @@ fn nodeTaintsLoop(kind: optimizer.ValueKind) bool {
         => true,
         else => false,
     };
+}
+
+fn isSafeLoopBinaryOperand(
+    plan: *const optimizer.Plan,
+    chunk: *const bc.Chunk,
+    members: []const bool,
+    header: u32,
+    recv_canon: optimizer.ValueId,
+    iv_phi: optimizer.ValueId,
+    id: optimizer.ValueId,
+) bool {
+    if (id == optimizer.ValueNode.none or id >= plan.graph.nodes.len) return true;
+    const canon = resolveAlias(plan, members, header, id);
+    if (canon == iv_phi) return true;
+    const n = plan.graph.nodes[canon];
+    return switch (n.kind) {
+        .constant, .undefined, .null, .true, .false, .block_argument => true,
+        .get_prop => isLengthPropNode(chunk, n) and resolveAlias(plan, members, header, n.lhs) == recv_canon,
+        .get_index => resolveAlias(plan, members, header, n.lhs) == recv_canon and
+            (resolveAlias(plan, members, header, n.rhs) == iv_phi or exactSafeIntOfNode(plan.graph.nodes[n.rhs]) != null),
+        .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .not, .neg, .pos, .inc, .dec, .bit_not, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => true,
+        else => !n.may_have_effect,
+    };
+}
+
+fn isLengthPropNode(chunk: *const bc.Chunk, node: optimizer.ValueNode) bool {
+    if (node.kind != .get_prop or node.immediate >= chunk.names.items.len) return false;
+    return std.mem.eql(u8, chunk.names.items[@intCast(node.immediate)], "length");
+}
+
+fn loopHasUnsafeAccessEffects(
+    plan: *const optimizer.Plan,
+    chunk: *const bc.Chunk,
+    members: []const bool,
+    header: u32,
+    recv_canon: optimizer.ValueId,
+    iv_phi: optimizer.ValueId,
+) bool {
+    const nodes = plan.graph.nodes;
+    for (nodes) |node| {
+        if (node.block >= members.len or !members[node.block]) continue;
+        if (!node.may_have_effect) continue;
+        switch (node.kind) {
+            .get_prop => {
+                if (!isLengthPropNode(chunk, node)) return true;
+                if (resolveAlias(plan, members, header, node.lhs) != recv_canon) return true;
+            },
+            .get_index, .set_index => {
+                if (resolveAlias(plan, members, header, node.lhs) != recv_canon) return true;
+                const idx = resolveAlias(plan, members, header, node.rhs);
+                if (idx != iv_phi and exactSafeIntOfNode(nodes[idx]) == null) return true;
+            },
+            .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .eq, .neq, .neg, .pos, .inc, .dec, .bit_not, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => {
+                if (!isSafeLoopBinaryOperand(plan, chunk, members, header, recv_canon, iv_phi, node.lhs)) return true;
+                if (!isSafeLoopBinaryOperand(plan, chunk, members, header, recv_canon, iv_phi, node.rhs)) return true;
+            },
+            else => return true,
+        }
+    }
+    return false;
 }
 
 const DomContext = struct {
@@ -882,6 +945,13 @@ pub fn analyze(
             // Receiver must be loop-invariant.
             if (!isLoopInvariant(&dom, plan, members, header, acc.receiver)) continue;
             const recv_canon = resolveAlias(plan, members, header, acc.receiver);
+
+            // Fail-closed per-receiver effect check: reject if any node inside
+            // the loop could invoke getters/proxies/valueOf/toString or mutate
+            // `recv_canon.length` (e.g. arbitrary `.get_prop`, dynamic-key
+            // `.set_index` / `.get_index`, or effectful ops with unknown object
+            // operands).
+            if (loopHasUnsafeAccessEffects(plan, chunk, members, header, recv_canon, iv.phi_id)) continue;
 
             const base_guards = GuardFlags{
                 .packed_elements_or_typed = true,

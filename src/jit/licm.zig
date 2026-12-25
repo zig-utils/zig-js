@@ -784,6 +784,7 @@ fn loopHasEffectBarrier(
     rep: *const representation.RepresentationPlan,
     bce: *const bounds_check.BoundsCheckPlan,
     loop: *const NaturalLoop,
+    target_receiver: optimizer.ValueId,
 ) bool {
     for (plan.graph.exceptional_targets) |et| {
         if (loop.contains(et.block)) return true;
@@ -793,16 +794,23 @@ fn loopHasEffectBarrier(
         if (!node.may_have_effect) continue;
         switch (node.kind) {
             .get_prop => {
-                if (!isLengthPropertyRead(node, chunk)) return true;
+                // Only `.length` on the exact guarded receiver is barrier-free;
+                // `.length` on any other receiver may run an arbitrary getter.
+                if (!isLengthPropertyRead(node, chunk) or node.lhs != target_receiver) return true;
             },
-            .get_index => {},
+            .get_index => {
+                // Only guarded index reads on the exact guarded receiver with a
+                // proven non-managed index avoid Proxy/ToPropertyKey barriers.
+                if (node.lhs != target_receiver or !isProvenNonManagedOperand(rep, bce, plan, node.rhs))
+                    return true;
+            },
             .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {
                 // Allow binary ops whose operands are proven non-managed primitives OR
-                // guarded `.length` loads (which yield an unboxed uint32 under clean_prototype).
+                // guarded `.length` loads on `target_receiver`.
                 const lhs_ok = isProvenNonManagedOperand(rep, bce, plan, node.lhs) or
-                    (node.lhs < plan.graph.nodes.len and isLengthPropertyRead(plan.graph.nodes[node.lhs], chunk));
+                    (node.lhs < plan.graph.nodes.len and isLengthPropertyRead(plan.graph.nodes[node.lhs], chunk) and plan.graph.nodes[node.lhs].lhs == target_receiver);
                 const rhs_ok = isProvenNonManagedOperand(rep, bce, plan, node.rhs) or
-                    (node.rhs < plan.graph.nodes.len and isLengthPropertyRead(plan.graph.nodes[node.rhs], chunk));
+                    (node.rhs < plan.graph.nodes.len and isLengthPropertyRead(plan.graph.nodes[node.rhs], chunk) and plan.graph.nodes[node.rhs].lhs == target_receiver);
                 if (!lhs_ok or !rhs_ok) return true;
             },
             .not => {},
@@ -812,9 +820,24 @@ fn loopHasEffectBarrier(
     return false;
 }
 
+fn blockHasEarlierEffect(
+    plan: *const optimizer.Plan,
+    chunk: *const bc.Chunk,
+    target_node: optimizer.ValueNode,
+) bool {
+    for (plan.graph.nodes) |earlier| {
+        if (earlier.id >= target_node.id) break;
+        if (earlier.block != target_node.block) continue;
+        if (!earlier.may_have_effect) continue;
+        if (isLengthPropertyRead(earlier, chunk) and earlier.lhs == target_node.lhs) continue;
+        return true;
+    }
+    return false;
+}
+
 /// Returns true iff `block` is inside `loop`, the loop has at least one exit
 /// block, and `block` dominates EVERY exit block of `loop` (including blocks
-/// with a `return` or an edge/exceptional-target leaving `loop`).
+/// with a `return`, uncaught `throw_op`, or an edge/exceptional-target leaving `loop`).
 fn blockDominatesAllLoopExits(
     cfg: *const CfgAnalysis,
     plan: *const optimizer.Plan,
@@ -837,6 +860,14 @@ fn blockDominatesAllLoopExits(
         if (!is_exit) {
             for (plan.graph.returns) |ret| {
                 if (ret.block == b) {
+                    is_exit = true;
+                    break;
+                }
+            }
+        }
+        if (!is_exit) {
+            for (plan.graph.frame_states) |fs| {
+                if (fs.block == b and fs.kind == .throw_) {
                     is_exit = true;
                     break;
                 }
@@ -915,8 +946,12 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
             continue;
         }
         stats.loops_with_preheader += 1;
-        const tainted = loopHasEffectBarrier(plan, chunk, &rep, &bce, loop);
-        if (tainted) stats.loops_tainted += 1;
+        var loop_tainted = false;
+        // Quick check whether the loop has an unconditional barrier (independent
+        // of receiver) for accurate `loops_tainted` stats.
+        if (loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, optimizer.ValueNode.none)) {
+            loop_tainted = true;
+        }
 
         var changed = true;
         while (changed) {
@@ -929,11 +964,15 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                 const hoist_kind: HoistKind = if (isPureHoistableBinary(node.kind) and
                     isNodeProvenPureBinary(&rep, &bce, plan, node))
                     .pure_op
-                else if (!tainted and isLengthPropertyRead(node, chunk) and
-                    blockDominatesAllLoopExits(&cfg, plan, loop, cur_block))
+                else if (isLengthPropertyRead(node, chunk) and
+                    !loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs) and
+                    blockDominatesAllLoopExits(&cfg, plan, loop, cur_block) and
+                    !blockHasEarlierEffect(plan, chunk, node))
                     .invariant_length_guard
                 else
                     continue;
+
+                if (hoist_kind == .invariant_length_guard) loop_tainted = false;
 
                 // All operands must be leaves or available at `loop.preheader`.
                 if (!isAvailableAtBlock(plan, &cfg, nodes, effective_block, loop, node.lhs, loop.preheader)) continue;
@@ -970,6 +1009,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                 }
             }
         }
+        if (loop_tainted) stats.loops_tainted += 1;
     }
 
     // Affine induction-variable strength reduction (`iv * stride (+ base)`).

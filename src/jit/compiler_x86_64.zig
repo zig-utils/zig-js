@@ -913,7 +913,7 @@ pub fn compileNumericCode(
         .native_pc_map = native_pc_map,
         .frame_slots = chunk.local_count,
         .required_numeric_slots = required_numeric_slots,
-        .required_u32_slots = selection.locals & compiler.lowBits(chunk.param_count),
+        .required_u32_slots = if (selection.locals != 0) compiler.lowBits(chunk.param_count) else 0,
         .max_stack_depth = analysis.max_stack_depth,
         .manages_steps = true,
     };

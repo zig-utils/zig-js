@@ -896,10 +896,10 @@ const GraphBuilder = struct {
     fn isKnownNumeric(node: ValueNode) bool {
         return switch (node.kind) {
             .constant => RuntimeValue.fromRawBits(node.immediate).isNumber(),
-            .sub, .mul, .div, .mod => true,
-            // Pure `.add` only accepts `knownSafePrimitive` operands (no strings
-            // or objects), so its ECMAScript result is always a Number.
-            .add => !node.may_have_effect,
+            // Effectful arithmetic ops can produce a GC-managed BigInt when
+            // both operands are unknown; only proven-pure nodes are guaranteed
+            // Number results.
+            .add, .sub, .mul, .div, .mod => !node.may_have_effect,
             else => false,
         };
     }
@@ -2324,8 +2324,7 @@ pub const ValueFact = union(enum) {
             .null => .null_val,
             .undefined => .undefined_val,
             .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .not, .in_op, .instance_of, .private_in => .{ .boolean = null },
-            .sub, .mul, .div, .mod => .number_any,
-            .add => if (!node.may_have_effect) .number_any else .unknown,
+            .add, .sub, .mul, .div, .mod => if (!node.may_have_effect) .number_any else .unknown,
             else => .unknown,
         };
     }
@@ -2401,7 +2400,8 @@ pub fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFa
                 }
                 return .number_non_nan;
             }
-            return .number_any;
+            if (fl != .unknown or fr != .unknown) return .number_any;
+            return .unknown;
         },
         .mul => {
             if (fl == .int_range and fr == .int_range) {
@@ -2423,7 +2423,8 @@ pub fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFa
                 }
                 return .number_non_nan;
             }
-            return .number_any;
+            if (fl != .unknown or fr != .unknown) return .number_any;
+            return .unknown;
         },
         .mod => {
             if (fl == .int_range and fr == .int_range) {
@@ -2437,9 +2438,10 @@ pub fn transferBinaryFact(kind: ValueKind, fl: ValueFact, fr: ValueFact) ValueFa
                     return .{ .int_range = .{ .min = lo, .max = hi, .may_be_neg_zero = neg_zero } };
                 }
             }
-            return .number_any;
+            if (fl != .unknown or fr != .unknown) return .number_any;
+            return .unknown;
         },
-        .div => return .number_any,
+        .div => return if (fl != .unknown or fr != .unknown) .number_any else .unknown,
         else => return .unknown,
     }
 }
