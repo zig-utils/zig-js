@@ -4067,7 +4067,7 @@ test "GC cell backing reserves chunk metadata capacity chunks" {
     const first_min_capacity = @min(first_chunks_capacity, @min(first_offsets_capacity, @min(first_live_capacity, @min(first_bitmap_capacity, first_addr_capacity))));
 
     while (backing.bucket_chunks[idx].items.len < first_min_capacity) {
-        try std.testing.expect(backing.addChunk(idx));
+        try std.testing.expect(backing.addChunk(idx, 1));
         try std.testing.expectEqual(first_chunks_capacity, backing.bucket_chunks[idx].capacity);
         try std.testing.expectEqual(first_offsets_capacity, backing.bucket_next_offsets[idx].capacity);
         try std.testing.expectEqual(first_live_capacity, backing.bucket_live_counts[idx].capacity);
@@ -4075,7 +4075,7 @@ test "GC cell backing reserves chunk metadata capacity chunks" {
         try std.testing.expectEqual(first_addr_capacity, backing.bucket_addr_index[idx].capacity);
     }
 
-    try std.testing.expect(backing.addChunk(idx));
+    try std.testing.expect(backing.addChunk(idx, 1));
     try std.testing.expect(backing.bucket_chunks[idx].capacity > first_chunks_capacity or
         backing.bucket_next_offsets[idx].capacity > first_offsets_capacity or
         backing.bucket_live_counts[idx].capacity > first_live_capacity or

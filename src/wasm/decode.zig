@@ -1662,7 +1662,7 @@ test "wasm.decode malformed declarations" {
         const mod = try decode(std.testing.allocator, case.bytes, &diag);
         defer destroyModule(std.testing.allocator, mod);
         try std.testing.expectError(error.Invalid, validate_mod.validate(mod, &diag));
-        try std.testing.expect(std.mem.indexOf(u8, diag.slice(), case.msg) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), case.msg) != null);
     }
     // Non-UTF-8 import module name.
     try expectMalformed(hdr ++ "\x02\x07\x01\x01\xFF\x01\x62\x00\x00", 11, "invalid UTF-8 encoding");
@@ -1763,7 +1763,7 @@ test "wasm.decode memory64 feature gates and malformed u64 limits" {
         const mod = try decodeWithFeatures(std.testing.allocator, too_many_pages, .{ .memory64 = true }, &diag);
         defer destroyModule(std.testing.allocator, mod);
         try std.testing.expectError(error.Invalid, @import("validate.zig").validate(mod, &diag));
-        try std.testing.expect(std.mem.indexOf(u8, diag.slice(), "memory size exceeds address type limit") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "memory size exceeds address type limit") != null);
     }
 
     const too_large = comptime (hdr ++ testSection(
