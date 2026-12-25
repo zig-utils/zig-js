@@ -3344,14 +3344,23 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     const root_mark = self.gc_temp_roots.items.len;
     defer self.restoreTempRoots(root_mark);
     const val0_arg = arg(args, 0);
-    const val0_root = try self.pushTempRoot(val0_arg);
+    const val0_root: ?usize = if (val0_arg.isObject() or val0_arg.isString())
+        try self.pushTempRoot(val0_arg)
+    else
+        null;
     const replacer_arg = arg(args, 1);
-    const replacer_root = try self.pushTempRoot(replacer_arg);
+    const replacer_root: ?usize = if (replacer_arg.isObject() or replacer_arg.isString())
+        try self.pushTempRoot(replacer_arg)
+    else
+        null;
     const space_arg = arg(args, 2);
-    const space_root = try self.pushTempRoot(space_arg);
+    const space_root: ?usize = if (space_arg.isObject() or space_arg.isString())
+        try self.pushTempRoot(space_arg)
+    else
+        null;
 
     // arg 1 — replacer: a callable (transform) or an array (property allowlist).
-    const replacer = self.tempRoot(replacer_root, replacer_arg);
+    const replacer = if (replacer_root) |r| self.tempRoot(r, replacer_arg) else replacer_arg;
     if (replacer.isObject()) {
         if (replacer.asObj().isCallableObject()) {
             st.replacer_fn = replacer;
@@ -3365,12 +3374,12 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
             var allow_seen: JsonPropertyListIndex = .empty;
             defer allow_seen.deinit(membership_allocator);
             var allow_hash_context: ?JsonStringHashContext = null;
-            const rlen = interpreter.toLen(try self.toNumberV(try self.getProperty(self.tempRoot(replacer_root, replacer_arg), "length")));
+            const rlen = interpreter.toLen(try self.toNumberV(try self.getProperty(self.tempRoot(replacer_root.?, replacer_arg), "length")));
             var idx: usize = 0;
             while (idx < rlen) : (idx += 1) {
                 var ikey_buf: [32]u8 = undefined;
                 const ikey = std.fmt.bufPrint(&ikey_buf, "{d}", .{idx}) catch unreachable;
-                const item = try self.getProperty(self.tempRoot(replacer_root, replacer_arg), ikey);
+                const item = try self.getProperty(self.tempRoot(replacer_root.?, replacer_arg), ikey);
                 const item_root = try self.pushTempRoot(item);
                 defer self.restoreTempRoots(item_root);
                 // Items are property keys: strings as-is, numbers ToString'd,
@@ -3414,7 +3423,7 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     // arg 2 — space: up to 10 spaces (number) or the first 10 chars (string);
     // a Number wrapper is ToNumber'd and a String wrapper ToString'd (running
     // any overridden valueOf/toString), not unwrapped raw.
-    var space = self.tempRoot(space_root, space_arg);
+    var space = if (space_root) |r| self.tempRoot(r, space_arg) else space_arg;
     if (space.isObject()) if (space.asObj().boxedPrimitive()) |p| {
         // Compute into a temp first (result-location aliasing — see serialize).
         switch (p.kind()) {
@@ -3457,15 +3466,17 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
 
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(temporary_allocator);
+    const live_val0 = if (val0_root) |r| self.tempRoot(r, val0_arg) else val0_arg;
     if (st.replacer_fn == null) {
         // SerializeJSONProperty's root holder is observable only as the `this`
         // value of a callable replacer. Without one, its own "" data property
         // can be supplied directly while preserving toJSON's key and receiver.
-        if (!try st.serializeRoot(&buf, self.tempRoot(val0_root, val0_arg))) return Value.undef();
+        if (!try st.serializeRoot(&buf, live_val0)) return Value.undef();
     } else {
         const holder = (try self.newObject()).asObj();
         const holder_root = try self.pushTempRoot(Value.obj(holder));
-        try self.tempRoot(holder_root, Value.obj(holder)).asObj().setOwn(self.arena, self.root_shape, "", self.tempRoot(val0_root, val0_arg));
+        const live_val0_after = if (val0_root) |r| self.tempRoot(r, val0_arg) else val0_arg;
+        try self.tempRoot(holder_root, Value.obj(holder)).asObj().setOwn(self.arena, self.root_shape, "", live_val0_after);
         if (!try st.serialize(&buf, self.tempRoot(holder_root, Value.obj(holder)), "")) return Value.undef();
     }
     // The precise heap's temporary allocator is also the managed string

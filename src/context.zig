@@ -380,8 +380,9 @@ pub const LockedArena = struct {
     }
 
     inline fn resetLocalFor(self: *LockedArena) void {
-        const my_id = self.id.load(.acquire);
-        if (local_owner == self and my_id != 0 and local_owner_id == my_id) {
+        if (local_owner != self) return;
+        const my_id = self.id.load(.monotonic);
+        if (my_id != 0 and local_owner_id == my_id) {
             local_owner = null;
             local_owner_id = 0;
             local_start = 0;
@@ -392,8 +393,9 @@ pub const LockedArena = struct {
 
     fn allocLocalExisting(self: *LockedArena, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
         if (!canUseLocal(len, alignment)) return null;
-        const my_id = self.id.load(.acquire);
-        if (my_id == 0 or local_owner != self or local_owner_id != my_id) return null;
+        if (local_owner != self) return null;
+        const my_id = self.id.load(.monotonic);
+        if (my_id == 0 or local_owner_id != my_id) return null;
         const aligned = alignment.forward(local_cursor);
         if (aligned > local_end or len > local_end - aligned) return null;
         local_cursor = aligned + len;
@@ -401,8 +403,9 @@ pub const LockedArena = struct {
     }
 
     fn ownsCurrentLocal(self: *LockedArena, ptr: [*]u8) bool {
-        const my_id = self.id.load(.acquire);
-        if (my_id == 0 or local_owner != self or local_owner_id != my_id) return false;
+        if (local_owner != self) return false;
+        const my_id = self.id.load(.monotonic);
+        if (my_id == 0 or local_owner_id != my_id) return false;
         const addr = @intFromPtr(ptr);
         return addr >= local_start and addr < local_end;
     }

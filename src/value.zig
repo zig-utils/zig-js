@@ -3002,17 +3002,28 @@ pub const ObjectStorageState = struct {
     c_api_object_owner: std.atomic.Value(?*CApiObjectOwner) = .init(null),
 
     pub inline fn loadBackingFlags(self: *const ObjectStorageState) ObjectBackingFlags {
+        if (!Object.element_locks_enabled.load(.monotonic)) {
+            return @bitCast(@constCast(&self.backing_flags_bits).load(.monotonic));
+        }
         return @bitCast(@constCast(&self.backing_flags_bits).load(.acquire));
     }
 
+    pub inline fn loadBackingFlagsLocked(self: *const ObjectStorageState) ObjectBackingFlags {
+        return @bitCast(@constCast(&self.backing_flags_bits).load(.monotonic));
+    }
+
     pub inline fn storeBackingFlags(self: *ObjectStorageState, flags: ObjectBackingFlags) void {
+        if (!Object.element_locks_enabled.load(.monotonic)) {
+            self.backing_flags_bits.store(@bitCast(flags), .monotonic);
+            return;
+        }
         self.backing_flags_bits.store(@bitCast(flags), .release);
     }
 
     pub inline fn setBackingFlagLocked(self: *ObjectStorageState, comptime field: []const u8, val: bool) void {
         var flags: ObjectBackingFlags = @bitCast(self.backing_flags_bits.load(.monotonic));
         @field(flags, field) = val;
-        self.backing_flags_bits.store(@bitCast(flags), .release);
+        self.storeBackingFlags(flags);
     }
 };
 
@@ -3249,7 +3260,7 @@ pub const Object = struct {
         if (active) |tracking| {
             state.backing_allocator = tracking.allocator;
             state.stores_live = tracking.stores_live;
-            state.storeBackingFlags(.{ .allocator_active = true, .storage_state = true });
+            state.backing_flags_bits.store(@bitCast(ObjectBackingFlags{ .allocator_active = true, .storage_state = true }), .monotonic);
             if (tracking.stores_live) |live| _ = @atomicRmw(usize, live, .Add, 1, .monotonic);
         }
         self.storage.store(state, .release);
@@ -3265,7 +3276,7 @@ pub const Object = struct {
         std.debug.assert(state.slots.load(.monotonic) == null);
         std.debug.assert(state.elements.load(.monotonic) == null);
         std.debug.assert(state.c_api_object_owner.load(.monotonic) == null);
-        if (state.loadBackingFlags().storage_state) {
+        if (state.loadBackingFlagsLocked().storage_state) {
             if (state.stores_live) |live| _ = @atomicRmw(usize, live, .Sub, 1, .monotonic);
         }
         self.storage.store(null, .release);
@@ -3290,7 +3301,7 @@ pub const Object = struct {
     fn activateBacking(self: *Object, comptime field: []const u8) ?std.mem.Allocator {
         const tracking = gc_runtime.activeObjectBacking() orelse return null;
         const storage = self.storageState().?;
-        var flags = storage.loadBackingFlags();
+        var flags = storage.loadBackingFlagsLocked();
         if (!flags.allocator_active) {
             storage.backing_allocator = tracking.allocator;
             storage.stores_live = tracking.stores_live;
@@ -3312,7 +3323,7 @@ pub const Object = struct {
     // Assumes `backing_lock` held when object-side locks are enabled.
     fn deactivateBackingLocked(self: *Object, comptime field: []const u8) void {
         const storage = self.storageState() orelse return;
-        var flags = storage.loadBackingFlags();
+        var flags = storage.loadBackingFlagsLocked();
         if (!@field(flags, field)) return;
         @field(flags, field) = false;
         storage.storeBackingFlags(flags);
@@ -3353,7 +3364,7 @@ pub const Object = struct {
     // Assumes `backing_lock` held when object-side locks are enabled.
     fn backingForTrackedLocked(self: *Object, fallback: std.mem.Allocator, comptime field: []const u8) BackingSelection {
         const storage = self.storageState().?;
-        const flags = storage.loadBackingFlags();
+        const flags = storage.loadBackingFlagsLocked();
         if (flags.allocator_active) {
             const a = storage.backing_allocator;
             if (!@field(flags, field)) {
@@ -3369,7 +3380,7 @@ pub const Object = struct {
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
         const storage = self.storageState() orelse return null;
-        const flags = storage.loadBackingFlags();
+        const flags = storage.loadBackingFlagsLocked();
         if (!@field(flags, field)) return null;
         if (!flags.allocator_active) return null;
         return storage.backing_allocator;
@@ -5392,6 +5403,16 @@ pub const Object = struct {
         return true;
     }
 
+    inline fn markIndexedOwnSeen(self: *Object) void {
+        if (!self.indexed_own_seen.load(.monotonic)) {
+            if (element_locks_enabled.load(.monotonic)) {
+                self.indexed_own_seen.store(true, .release);
+            } else {
+                self.indexed_own_seen.store(true, .monotonic);
+            }
+        }
+    }
+
     pub fn appendElement(self: *Object, arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error!void {
         const elements_locked_5 = self.lockElements();
         defer self.unlockElements(elements_locked_5);
@@ -5399,7 +5420,7 @@ pub const Object = struct {
         try elements.ensureUnusedCapacity(self.elementsAllocator(arena), 1);
         const idx = elements.items.len;
         gcBarrier(self, v);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         elements.appendAssumeCapacity(v);
         self.clearHoleUnlocked(idx);
     }
@@ -5418,7 +5439,7 @@ pub const Object = struct {
         pub fn append(appender: *@This(), v: Value) std.mem.Allocator.Error!void {
             try appender.elements.ensureUnusedCapacity(appender.allocator, 1);
             gcBarrier(appender.owner, v);
-            appender.owner.indexed_own_seen.store(true, .release);
+            // `beginUnpublishedElementAppend` already marked `indexed_own_seen`.
             appender.elements.appendAssumeCapacity(v);
         }
     };
@@ -5434,7 +5455,7 @@ pub const Object = struct {
         };
         try appender.elements.ensureUnusedCapacity(appender.allocator, 1);
         gcBarrier(self, first);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         appender.elements.appendAssumeCapacity(first);
         return appender;
     }
@@ -5446,7 +5467,7 @@ pub const Object = struct {
         const elements = try self.ensureElementsList(arena);
         try elements.ensureUnusedCapacity(self.elementsAllocator(arena), 1);
         gcBarrier(self, v);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         elements.appendAssumeCapacity(v);
         self.clearHoleUnlocked(expected_len);
         return true;

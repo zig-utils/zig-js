@@ -110,6 +110,7 @@ pub fn snapshot() ObjectLockStats {
 }
 
 pub inline fn recordBackingLockAcquire(spins: usize) void {
+    if (!enabled.load(.monotonic)) return;
     if (!enabled.load(.acquire)) return;
     const c = currentStripe();
     _ = c.object_backing_lock_acquires.fetchAdd(1, .monotonic);
@@ -127,6 +128,7 @@ pub const PropertyLockReason = enum {
 };
 
 pub inline fn recordPropertyLockAcquire(spins: usize, reason: PropertyLockReason) void {
+    if (!enabled.load(.monotonic)) return;
     if (!enabled.load(.acquire)) return;
     const c = currentStripe();
     _ = c.object_property_lock_acquires.fetchAdd(1, .monotonic);
@@ -143,6 +145,7 @@ pub inline fn recordPropertyLockAcquire(spins: usize, reason: PropertyLockReason
 }
 
 pub inline fn recordElementLockAcquire(spins: usize) void {
+    if (!enabled.load(.monotonic)) return;
     if (!enabled.load(.acquire)) return;
     const c = currentStripe();
     _ = c.object_element_lock_acquires.fetchAdd(1, .monotonic);

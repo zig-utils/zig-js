@@ -11481,6 +11481,14 @@ pub const Interpreter = struct {
 
         pub fn copyFrom(buf: *RootedArgBuffer, self: *Interpreter, values: []const Value) EvalError![]const Value {
             if (values.len == 0) return &.{};
+            if (values.len <= buf.stack.len) {
+                const dest = buf.stack[0..values.len];
+                @memcpy(dest, values);
+                buf.roots = .{ .values = dest, .previous = self.gc_operand_roots };
+                self.gc_operand_roots = &buf.roots;
+                buf.registered = true;
+                return dest;
+            }
             const dest = try buf.prepare(self, values.len);
             @memcpy(dest, values);
             return dest;
