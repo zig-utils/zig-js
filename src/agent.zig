@@ -942,7 +942,10 @@ pub fn notify(storage: *SharedBufferStorage, offset: usize, count: usize) usize 
         if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
         removeListIfEmptyLocked(shard, key, list);
     }
-    if (any_async) signalAsyncHarvesters(io);
+    if (any_async) {
+        signalAsyncHarvesters(io);
+        if (async_wake.load(.acquire)) |wake| wake();
+    }
     return n;
 }
 
@@ -1120,6 +1123,18 @@ pub fn harvestAsync(owner: *const anyopaque, out: []Settled) usize {
     return harvestAsyncInterruptible(owner, out, false, null);
 }
 
+/// What one pass over an owner's async tickets found.
+pub const AsyncScan = struct {
+    settled: usize = 0,
+    outstanding: usize = 0,
+    /// The nearest deadline of those that are left.
+    deadline_ns: ?i96 = null,
+};
+
+/// Called when a ticket of some owner was woken: an embedder with its own event
+/// loop looks at its realms then, with `scanAsync`, and never blocks in here.
+pub var async_wake: std.atomic.Value(?*const fn () callconv(.c) void) = .init(null);
+
 /// A spawned shared-realm Thread that returns a waitAsync-derived Promise must
 /// keep its infinite native ticket live until a peer notifies it or the owning
 /// Context requests termination. Ordinary host checkpoints pass false and keep
@@ -1137,45 +1152,9 @@ pub fn harvestAsyncInterruptible(
         // interruption that lands while we scan prevents a missed wakeup.
         const start_epoch = async_epoch.load(.acquire);
         const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
-        var n: usize = 0;
-        var outstanding: usize = 0;
-        var nearest: ?i96 = null;
-        for (&waiter_shards) |*shard| {
-            if (shard.async_tickets.load(.acquire) == 0) continue;
-            shard.mutex.lockUncancelable(io);
-            defer shard.mutex.unlock(io);
-            var removed_async: usize = 0;
-            var it = shard.table.valueIterator();
-            while (it.next()) |listp| {
-                const list = listp.*;
-                var write: usize = 0;
-                for (list.tickets.items, 0..) |t, read| {
-                    var keep = true;
-                    if (t.is_async and t.owner == owner) {
-                        const expired = t.deadline_ns != null and t.deadline_ns.? <= now;
-                        if ((t.woken or expired or group.stopping.load(.acquire)) and n < out.len) {
-                            out[n] = .{ .id = t.async_id, .outcome = if (t.woken) .ok else .timed_out };
-                            n += 1;
-                            t.linked = false;
-                            alloc.destroy(t);
-                            removed_async += 1;
-                            keep = false;
-                        } else {
-                            outstanding += 1;
-                            if (t.deadline_ns) |d| nearest = if (nearest) |m| @min(m, d) else d;
-                        }
-                    }
-                    if (keep) {
-                        if (write != read) list.tickets.items[write] = t;
-                        write += 1;
-                    }
-                }
-                if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
-            }
-            if (removed_async > 0) _ = shard.async_tickets.fetchSub(removed_async, .release);
-            removeEmptyListsLocked(shard);
-        }
-        if (n > 0 or outstanding == 0) return n;
+        const scan = scanAsync(owner, out, now);
+        const nearest = scan.deadline_ns;
+        if (scan.settled > 0 or scan.outstanding == 0) return scan.settled;
         if (interrupt) |i| if (i.is_interrupted(i.ctx)) return 0;
         if (!wait_for_infinite and !group.stopping.load(.acquire) and nearest == null and live_agents.load(.acquire) == 0) return 0;
         const wait_timeout: std.Io.Timeout = if (nearest) |d| .{ .duration = .{
@@ -1193,6 +1172,49 @@ pub fn harvestAsyncInterruptible(
         }
         async_notify_mutex.unlock(io);
     }
+}
+
+/// Collects what is settled now, without waiting.
+pub fn scanAsync(owner: *const anyopaque, out: []Settled, now: i96) AsyncScan {
+    var result: AsyncScan = .{};
+    if (!waiters_used.load(.acquire)) return result;
+    const io = engineIo();
+    for (&waiter_shards) |*shard| {
+        if (shard.async_tickets.load(.acquire) == 0) continue;
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        var removed_async: usize = 0;
+        var it = shard.table.valueIterator();
+        while (it.next()) |listp| {
+            const list = listp.*;
+            var write: usize = 0;
+            for (list.tickets.items, 0..) |t, read| {
+                var keep = true;
+                if (t.is_async and t.owner == owner) {
+                    const expired = t.deadline_ns != null and t.deadline_ns.? <= now;
+                    if ((t.woken or expired or group.stopping.load(.acquire)) and result.settled < out.len) {
+                        out[result.settled] = .{ .id = t.async_id, .outcome = if (t.woken) .ok else .timed_out };
+                        result.settled += 1;
+                        t.linked = false;
+                        alloc.destroy(t);
+                        removed_async += 1;
+                        keep = false;
+                    } else {
+                        result.outstanding += 1;
+                        if (t.deadline_ns) |d| result.deadline_ns = if (result.deadline_ns) |m| @min(m, d) else d;
+                    }
+                }
+                if (keep) {
+                    if (write != read) list.tickets.items[write] = t;
+                    write += 1;
+                }
+            }
+            if (write != list.tickets.items.len) list.tickets.shrinkRetainingCapacity(write);
+        }
+        if (removed_async > 0) _ = shard.async_tickets.fetchSub(removed_async, .release);
+        removeEmptyListsLocked(shard);
+    }
+    return result;
 }
 
 /// Drop every async ticket belonging to `owner` (its realm is done; the

@@ -6924,6 +6924,12 @@ pub const Interpreter = struct {
             return self.throwError("Error", "worker terminated");
     }
 
+    /// The host asked this VM to end: no `catch` and no `finally` may keep a script going.
+    pub fn isTerminating(self: *const Interpreter) bool {
+        const requested = self.termination_request_flag orelse return false;
+        return requested.load(.acquire);
+    }
+
     /// Every AST node evaluation crosses the same debugger, budget, trap, GIL,
     /// and GC checkpoint boundary. Specialized Reference evaluators must call
     /// this before bypassing `eval`; otherwise a tier-local fast path can delay
@@ -14570,6 +14576,11 @@ pub const Interpreter = struct {
             try self.keepaliveTimers();
             const waiters = self.async_waiters orelse return;
             if (self.asyncWaiterCount(waiters) == 0) return;
+            if (!wait_for_infinite and agent.async_wake.load(.acquire) != null) {
+                // What is left waits for the embedder's event loop.
+                if ((try self.pollAsyncWaiters()).settled == 0) return;
+                continue;
+            }
             try self.settleAsyncWaitersMode(wait_for_infinite);
         }
     }
@@ -15354,6 +15365,11 @@ pub const Interpreter = struct {
                 .is_interrupted = asyncWaitInterrupted,
             };
         } else null;
+        // The embedder's event loop polls, and its thread has other work than to wait here.
+        if (!wait_for_infinite and agent.async_wake.load(.acquire) != null) {
+            _ = try self.pollAsyncWaiters();
+            return;
+        }
         var buf: [16]agent.Settled = undefined;
         // Stop at an empty list without abandoning a new host wait that a
         // peer can publish after the check.
@@ -15372,16 +15388,40 @@ pub const Interpreter = struct {
                 if (self.abandonAsyncWaitersIfCount(pending)) return;
                 continue;
             }
-            for (buf[0..n]) |s| {
-                if (self.takeAsyncWaiter(listp, s.id)) |e| {
-                    defer self.async_waiter_completion = null;
-                    const pp = promise.promiseOf(e.promise).?;
-                    const outcome: Value = if (s.outcome == .ok) Value.str("ok") else Value.str("timed-out");
-                    e.completion.fulfillPrimitive(self, pp, outcome);
-                }
-            }
+            self.settleWaiters(listp, buf[0..n]);
             try self.drainHostMicrotasks();
         }
+    }
+
+    fn settleWaiters(self: *Interpreter, listp: *std.ArrayListUnmanaged(AsyncWaiterEntry), settled: []const agent.Settled) void {
+        for (settled) |s| {
+            if (self.takeAsyncWaiter(listp, s.id)) |e| {
+                defer self.async_waiter_completion = null;
+                const pp = promise.promiseOf(e.promise).?;
+                const outcome: Value = if (s.outcome == .ok) Value.str("ok") else Value.str("timed-out");
+                e.completion.fulfillPrimitive(self, pp, outcome);
+            }
+        }
+    }
+
+    /// Settles the async waits that were notified or timed out, and runs what
+    /// that queued. Never waits; the result says how many it settled and what is left.
+    pub fn pollAsyncWaiters(self: *Interpreter) EvalError!agent.AsyncScan {
+        const listp = self.async_waiters orelse return .{};
+        var buf: [16]agent.Settled = undefined;
+        var settled: usize = 0;
+        while (self.asyncWaiterCount(listp) > 0) {
+            const now = std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds;
+            var scan = agent.scanAsync(@ptrCast(listp), &buf, now);
+            if (scan.settled == 0) {
+                scan.settled = settled;
+                return scan;
+            }
+            settled += scan.settled;
+            self.settleWaiters(listp, buf[0..scan.settled]);
+            try self.drainHostMicrotasks();
+        }
+        return .{ .settled = settled };
     }
 
     fn evalAwait(self: *Interpreter, arg_node: *Node) EvalError!Value {
@@ -26229,6 +26269,7 @@ pub const Interpreter = struct {
             self.setTempRoot(result_root, result);
         } else |err| {
             const abrupt = self.catchableOutOfMemory(err);
+            if (abrupt == error.Throw and self.isTerminating()) return abrupt;
             if (abrupt == error.Throw and t.catch_block != null) {
                 if (!self.debug_exception_origin_notified) try self.notifyDebuggerException(false);
                 const exc = self.exception;

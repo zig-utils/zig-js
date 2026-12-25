@@ -16164,6 +16164,8 @@ export fn JSGlobalObject__requestTermination(global: JSContextRef) callconv(.c) 
     const context = ctxForHandleInspection(global) orelse return;
     const group = privatePropertyBoundaryGroup(context) orelse return;
     group.termination_requested.store(true, .release);
+    // A thread that is blocked in `Atomics.wait` has to see it as well.
+    agent.interruptWaiters();
 }
 
 export fn JSGlobalObject__clearTerminationException(global: JSContextRef) callconv(.c) void {
@@ -16243,6 +16245,8 @@ export fn JSC__VM__hasTerminationRequest(vm_ref: ?*anyopaque) callconv(.c) bool 
 export fn JSC__VM__notifyNeedTermination(vm_ref: ?*anyopaque) callconv(.c) void {
     const group = privateGroupFromVM(vm_ref) orelse return;
     group.termination_requested.store(true, .release);
+    // A thread that is blocked in `Atomics.wait` has to see it as well.
+    agent.interruptWaiters();
 }
 
 export fn JSC__VM__executionForbidden(vm_ref: ?*anyopaque) callconv(.c) bool {
@@ -21691,6 +21695,69 @@ export fn ZJSContextDrainMicrotasks(ctx: JSContextRef, exception: ExceptionRef) 
     c.pushActiveInterpreter(&machine) catch |err| return setException(c, exception, @errorName(err));
     defer c.popActiveInterpreter(&machine);
     machine.drainNestedCheckpoint() catch |err| setException(c, exception, @errorName(err));
+}
+
+/// For an embedder with an event loop. `wake` is called, on whatever thread that
+/// happens, when an `Atomics.waitAsync` of any context was notified. From then
+/// on no evaluation blocks for such waits: the embedder settles them itself with
+/// `ZJSContextPollAsyncWaits`. Null brings the blocking checkpoint back.
+export fn ZJSSetAsyncWaitWake(wake: ?*const fn () callconv(.c) void) callconv(.c) void {
+    agent.async_wake.store(wake, .release);
+}
+
+/// Settles the async waits of `ctx` that were notified or timed out, with the
+/// jobs that follow. Returns the milliseconds until the next one times out,
+/// infinity if those that are left have no time limit, and -1 if none is left.
+export fn ZJSContextPollAsyncWaits(ctx: JSContextRef, exception: ExceptionRef) callconv(.c) f64 {
+    const c = ctxFrom(ctx) orelse return -1;
+    if (c.async_waiters.items.len == 0) return -1;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch |err| {
+        setException(c, exception, @errorName(err));
+        return -1;
+    };
+    defer c.popActiveInterpreter(&machine);
+    const left = machine.pollAsyncWaiters() catch |err| {
+        setException(c, exception, @errorName(err));
+        return 0;
+    };
+    if (left.outstanding == 0) return -1;
+    const deadline = left.deadline_ns orelse return std.math.inf(f64);
+    const now = std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds;
+    return @as(f64, @floatFromInt(@max(0, deadline - now))) / std.time.ns_per_ms;
+}
+
+/// `Bun__JSValue__deserialize` with a result that is an ordinary handle. That
+/// one keeps a private cell for each root for as long as the VM lives, which
+/// for a program that exchanges messages is one for each message.
+export fn ZJSValueDeserialize(ctx: JSContextRef, data: [*c]const u8, size: usize, exception: ExceptionRef) callconv(.c) JSValueRef {
+    const c = ctxFrom(ctx) orelse return null;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch |err| {
+        setException(c, exception, @errorName(err));
+        return null;
+    };
+    defer c.popActiveInterpreter(&machine);
+    if (data == null and size != 0) {
+        setException(c, exception, "TypeError: Invalid serialized byte span");
+        return null;
+    }
+    const bytes: []const u8 = if (size == 0) "" else data[0..size];
+    const result = structured_clone.deserialize(&machine, bytes) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = boxResult(c, null, machine.exception);
+        } else setException(c, exception, @errorName(err));
+        return null;
+    };
+    return boxResult(c, exception, result);
 }
 
 /// Opt-in host checkpoint over the existing rejection tracker. Reserve both
@@ -39723,6 +39790,101 @@ test "private VM termination observes asynchronous requests published during a h
             "counter = 0; while (counter < 4096) counter++; counter",
         )).asNum());
     }
+}
+
+test "private VM termination is not caught by catch or finally" {
+    const Request = struct {
+        fn host(raw: *anyopaque, _: Value, _: []const Value) value.HostError!Value {
+            const machine: *interp.Interpreter = @ptrCast(@alignCast(raw));
+            JSC__VM__notifyNeedTermination(machine.active_native.?.private_data.?);
+            return Value.undef();
+        }
+    };
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        const primary = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        const group_ref = createContextGroupForPrimary(primary, gpa) orelse return error.GroupCreateFailed;
+        defer JSContextGroupRelease(group_ref);
+        const global = JSGlobalContextCreateInGroup(group_ref, null) orelse return error.ContextCreateFailed;
+        defer JSGlobalContextRelease(global);
+        const context = ctxForEvaluation(global).?;
+        try interp.setNative(context.arena(), context.root_shape, context.global_object, "hostRequest", 0, Request.host);
+        context.global_object.getOwn("hostRequest").?.asObj().private_data = group_ref;
+        _ = try context.evaluate("var seen = ''; var ordinary = ''; try { throw 1 } catch { ordinary += 'c' } finally { ordinary += 'f' }");
+        inline for (.{
+            "try { hostRequest(); for (var i = 0; i < 1e6; i++); seen += 'end' } catch (e) { seen += 'catch' } finally { seen += 'finally' }",
+            "function inner() { hostRequest(); for (var i = 0; i < 1e6; i++); } function outer() { try { inner(); seen += 'end' } catch (e) { seen += 'catch' } finally { seen += 'finally' } } outer()",
+        }) |source| {
+            try std.testing.expectError(error.Throw, context.evaluate(source));
+            JSC__VM__clearHasTerminationRequest(group_ref);
+        }
+        try std.testing.expectEqualStrings("", (try context.evaluate("seen")).asStr());
+        try std.testing.expectEqualStrings("cf", (try context.evaluate("ordinary")).asStr());
+    }
+}
+
+test "C-API: an embedder with an event loop settles Atomics.waitAsync itself" {
+    const Wake = struct {
+        var count: std.atomic.Value(usize) = .init(0);
+        fn wake() callconv(.c) void {
+            _ = count.fetchAdd(1, .acq_rel);
+        }
+    };
+    const global = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(global);
+    defer agent.reset();
+    ZJSSetAsyncWaitWake(Wake.wake);
+    defer ZJSSetAsyncWaitWake(null);
+    const context = ctxForEvaluation(global).?;
+    var exception: JSValueRef = null;
+    try std.testing.expectEqual(@as(f64, -1), ZJSContextPollAsyncWaits(global, &exception));
+
+    // Without the wake function this evaluation would not come back.
+    _ = try context.evaluate(
+        \\var view = new Int32Array(new SharedArrayBuffer(8)), log = '';
+        \\Atomics.waitAsync(view, 0, 0).value.then(v => { log += v + ';' });
+    );
+    try std.testing.expect(std.math.isInf(ZJSContextPollAsyncWaits(global, &exception)));
+    try std.testing.expectEqual(@as(usize, 0), Wake.count.load(.acquire));
+    try std.testing.expectEqual(@as(f64, 1), (try context.evaluate("Atomics.notify(view, 0)")).asNum());
+    try std.testing.expectEqual(@as(usize, 1), Wake.count.load(.acquire));
+    try std.testing.expectEqual(@as(f64, -1), ZJSContextPollAsyncWaits(global, &exception));
+    try std.testing.expectEqualStrings("ok;", (try context.evaluate("log")).asStr());
+
+    _ = try context.evaluate("log = ''; Atomics.waitAsync(view, 1, 0, 40).value.then(v => { log += v + ';' });");
+    const first = ZJSContextPollAsyncWaits(global, &exception);
+    try std.testing.expect(first <= 40);
+    var rounds: usize = 0;
+    while (ZJSContextPollAsyncWaits(global, &exception) >= 0) : (rounds += 1) {
+        if (rounds == 10_000) return error.NeverTimedOut;
+        std.Io.sleep(agent.engineIo(), .fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqualStrings("timed-out;", (try context.evaluate("log")).asStr());
+    try std.testing.expect(exception == null);
+}
+
+test "C-API: ZJSValueDeserialize returns an ordinary handle or reports the error" {
+    const global = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(global);
+    const context = ctxForEvaluation(global).?;
+    const source = privateEncodedFromValue(context, try context.evaluate("({ list: [1, 'zwei', null], when: new Date(5) })"));
+    const external = Bun__serializeJSValue(context, source, 0);
+    defer Bun__SerializedScriptSlice__free(external.handle.?);
+    var exception: JSValueRef = null;
+    const restored = ZJSValueDeserialize(global, external.bytes.?, external.size, &exception);
+    try std.testing.expect(exception == null);
+    const json = JSValueCreateJSONString(global, restored, 0, &exception) orelse return error.JSONFailed;
+    defer JSStringRelease(json);
+    try std.testing.expect(JSStringIsEqualToUTF8CString(json, "{\"list\":[1,\"zwei\",null],\"when\":\"1970-01-01T00:00:00.005Z\"}"));
+
+    const malformed = [_]u8{ 0x5a, 0x4a, 0x53, 0x43 };
+    try std.testing.expect(ZJSValueDeserialize(global, &malformed, malformed.len, &exception) == null);
+    try std.testing.expect(exception != null);
+    exception = null;
+    try std.testing.expect(ZJSValueDeserialize(global, null, 1, &exception) == null);
+    try std.testing.expect(exception != null);
 }
 
 test "private VM watchdog group teardown exits while its start is scheduler-paused" {

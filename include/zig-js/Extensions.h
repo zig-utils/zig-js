@@ -173,6 +173,19 @@ JS_EXPORT JSStringRef ZJSErrorCopyStackFrames(JSContextRef ctx, JSValueRef value
  * is not running. False when `value` is not an error. */
 JS_EXPORT bool ZJSErrorCaptureStackFrames(JSContextRef ctx, JSValueRef value, JSValueRef caller, JSValueRef* exception);
 
+/* For an embedder with an event loop. `wake` is called, on whatever thread that
+ * happens, when an Atomics.waitAsync of any context was notified. From then on
+ * no evaluation blocks for such waits: settle them with
+ * ZJSContextPollAsyncWaits. NULL brings the blocking checkpoint back. */
+JS_EXPORT void ZJSSetAsyncWaitWake(void (*wake)(void));
+/* Settle the async waits of `ctx` that were notified or timed out, with the
+ * jobs that follow. Returns the milliseconds until the next one times out,
+ * infinity if those that are left have no time limit, and -1 if none is left. */
+JS_EXPORT double ZJSContextPollAsyncWaits(JSContextRef ctx, JSValueRef* exception);
+/* The value of serialized structured-clone bytes. NULL, with `exception` set,
+ * when they are not valid. */
+JS_EXPORT JSValueRef ZJSValueDeserialize(JSContextRef ctx, const uint8_t* data, size_t size, JSValueRef* exception);
+
 /* JSEvaluateScript for a script held as `length` bytes of UTF-8, without a
  * JSString (which keeps UTF-8 and UTF-16 copies of a large bundle). */
 JS_EXPORT JSValueRef ZJSEvaluateScriptUTF8(JSContextRef ctx, const char* utf8, size_t length,

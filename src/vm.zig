@@ -6148,7 +6148,7 @@ fn resumeNativeFinallyDispatch(
         },
         .throw => {
             vm.exception = completion_value;
-            if (exec.handlers.items.len > 0) {
+            if (exec.handlers.items.len > 0 and !vm.isTerminating()) {
                 const handler = exec.handlers.pop().?;
                 restoreHandlerEnvironment(vm, null, exec, handler);
                 exec.stack.shrinkRetainingCapacity(handler.stack_depth);
@@ -8958,7 +8958,7 @@ fn execLoop(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, gen: ?
             // exactly as on the tree-walker. A host entry reports the uncaught
             // reserved error as `error.OutOfMemory` (Context.escapedHostError).
             const abrupt = if (exec.handlers.items.len > 0) vm.catchableOutOfMemory(e) else e;
-            if (abrupt == error.Throw and exec.handlers.items.len > 0) {
+            if (abrupt == error.Throw and exec.handlers.items.len > 0 and !vm.isTerminating()) {
                 const stack_alloc = generatorStackAllocator(vm, gen, exec);
                 const h = exec.handlers.pop().?;
                 restoreHandlerEnvironment(vm, gen, exec, h);
@@ -12125,7 +12125,7 @@ test "generator native resume root allocation failure preserves suspended owners
 /// jump to its catch block (pushing `e`), or run its finally with a "throw"
 /// completion. Returns false when there's no handler (the caller propagates).
 fn injectThrowAt(vm: *Interpreter, g: *Generator, e: Value) EvalError!bool {
-    if (g.exec.handlers.items.len == 0) return false;
+    if (g.exec.handlers.items.len == 0 or vm.isTerminating()) return false;
     const h = g.exec.handlers.pop().?;
     restoreSuspendedGeneratorHandlerEnvironment(g, h);
     g.exec.stack.shrinkRetainingCapacity(h.stack_depth);
@@ -15293,9 +15293,10 @@ const ActivationStack = struct {
 };
 
 fn unwindThrow(vm: *Interpreter, acts: *ActivationStack) EvalError!bool {
+    const terminating = vm.isTerminating();
     while (acts.items.len > 0) {
         const cur = acts.items[acts.items.len - 1];
-        if (cur.exec.handlers.items.len > 0) {
+        if (cur.exec.handlers.items.len > 0 and !terminating) {
             const h = cur.exec.handlers.pop().?;
             restoreHandlerEnvironment(vm, null, &cur.exec, h);
             cur.exec.stack.shrinkRetainingCapacity(h.stack_depth);

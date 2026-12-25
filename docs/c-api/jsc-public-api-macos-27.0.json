@@ -179,6 +179,7 @@
     "ZJSContextCollectGarbage", "ZJSEvaluateScriptUTF8",
     "ZJSContextDrainMicrotasks", "ZJSReadableStreamIsDisturbed", "ZJSWeakCollectionGetSize",
     "ZJSContextSetStackFrameMapper", "ZJSContextSetDateNow", "ZJSErrorCopyStackFrames", "ZJSErrorCaptureStackFrames",
+    "ZJSSetAsyncWaitWake", "ZJSContextPollAsyncWaits", "ZJSValueDeserialize",
     "ZJSWasmStreamingCompilerCreate", "ZJSWasmStreamingCompilerFinalize",
     "ZJSWasmStreamingCompilerRelease",
     "ScriptExecutionContextIdentifier__getGlobalObject",
