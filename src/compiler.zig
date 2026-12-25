@@ -7385,9 +7385,11 @@ pub const Compiler = struct {
         _ = try ch.emit(.get_prop, try ch.addName("return"));
         try self.emitDefineActivationTemp(m);
         const to_has_return = try self.emitJumpIfNotStrictlyNullish(m);
-        // No `return` method: the delegating generator itself returns the
-        // already-unwrapped recv_v, running any enclosing finally.
+        // No `return` method: ECMA-262 15.5.5 step 7.c.iii awaits
+        // `received.[[Value]]` in an async generator before returning it
+        // (running any enclosing finally).
         try self.emitLoadActivationTemp(recv_v);
+        if (async_d) _ = try ch.emit(.await_op, 0);
         _ = try ch.emit(.abrupt_return, 0);
         // has a `return` method: r = m.call(it, recv_v)
         ch.patchToHere(to_has_return);
