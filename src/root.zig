@@ -129,6 +129,7 @@ test {
     _ = @import("parser.zig");
     _ = @import("interpreter.zig");
     _ = @import("webidl.zig");
+    _ = @import("web_encoding.zig");
     _ = @import("web_events.zig");
     _ = @import("web_headers.zig");
     _ = @import("builtins.zig");

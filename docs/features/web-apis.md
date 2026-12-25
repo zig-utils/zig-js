@@ -32,7 +32,7 @@ encoding, and IDNA handling via the checked-in `unicode_idna_data.zig` tables.
 ## Text encoding
 
 `TextEncoder` and `TextDecoder` over the generated codec tables
-(`text_codec.zig`, `text_codec_tables.zig`, `encoding_multibyte*.zig`,
+(`web_encoding.zig`, `text_codec.zig`, `text_codec_tables.zig`,
 `encoding_singlebyte_data.zig`), covering the single-byte and multi-byte legacy
 encodings alongside UTF-8, with the standard streaming and fatal/replacement
 behaviours.

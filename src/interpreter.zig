@@ -39,8 +39,6 @@ const unicode_normalize = @import("unicode_normalize.zig");
 const unicode_normalize_data = @import("unicode_normalize_data.zig");
 const intl_tz_cache = @import("intl_tz_cache.zig");
 const whatwg_url = @import("whatwg_url.zig");
-const enc_data = @import("encoding_singlebyte_data.zig");
-const enc_mb = @import("encoding_multibyte.zig");
 const cldr_numbers = @import("cldr_numbers.zig");
 const numbering_systems = @import("numbering_systems.zig");
 const cldr_locale = @import("cldr_locale.zig");
@@ -51,6 +49,7 @@ const cldr_tzalias = @import("cldr_tzalias.zig");
 const wasm_api = @import("wasm/api.zig");
 const fetch_headers = @import("fetch_headers.zig");
 const webidl = @import("webidl.zig");
+const web_encoding = @import("web_encoding.zig");
 const web_events = @import("web_events.zig");
 const web_headers = @import("web_headers.zig");
 const strcell = @import("strcell.zig");
@@ -47753,8 +47752,7 @@ fn installTypedArrays(env: *Environment, rs: *Shape) EvalError!void {
     try installDisposableStacks(env, rs, object_proto);
     try installSharedArrayBufferAndAtomics(env, rs, object_proto);
     try installDOMException(env, rs);
-    try installTextEncoder(env, rs, object_proto);
-    try installTextDecoder(env, rs, object_proto);
+    try web_encoding.install(env, rs, object_proto);
     try installCrypto(env, rs, object_proto);
     try installURLSearchParams(env, rs, object_proto);
     try installURL(env, rs, object_proto);
@@ -56979,7 +56977,7 @@ fn installDOMException(env: *Environment, rs: *Shape) EvalError!void {
     try class.tag("DOMException");
 }
 
-// ===== TextEncoder (Encoding standard) ================================
+// ===== Text encoding ================================
 /// Convert a WTF-8 JS string to valid UTF-8 bytes: combine a surrogate pair into
 /// its scalar, and replace every LONE surrogate with U+FFFD.
 pub fn wtf8ToUtf8Bytes(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
@@ -57053,146 +57051,6 @@ test "UTF-8 egress borrows valid input and transforms WTF-8 with one bounded all
     try std.testing.expectError(error.OutOfMemory, wtf8ToUtf8Bytes(exhausted.allocator(), "\xED\xA0\x80"));
 }
 
-fn textEncoderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    _ = args;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'TextEncoder': Please use the 'new' operator");
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
-    if (self.env.get("TextEncoder")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
-    };
-    return forNewTarget(self, Value.obj(obj));
-}
-fn textEncoderEncodingGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = ctx;
-    _ = this;
-    _ = args;
-    return Value.str("utf-8");
-}
-fn textEncoderEncodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var slot: Value = Value.undef();
-    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &slot) else "";
-    const bytes = try wtf8ToUtf8Bytes(tmp, s);
-    const o = try newTypedArray(self, .u8, bytes.len);
-    if (bytes.len > 0) @memcpy(o.typedArray().?.buffer.arrayBuffer().?.bytes()[0..bytes.len], bytes);
-    return Value.obj(o);
-}
-/// `encodeInto(source, destination)` — encode as much of `source` as fits in the
-/// Uint8Array `destination`, never splitting a character, and report
-/// `{ read, written }` (read = source UTF-16 code units consumed).
-fn textEncoderEncodeIntoFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var slot: Value = Value.undef();
-    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &slot) else "";
-    const dv = if (args.len > 1) args[1] else Value.undef();
-    if (!dv.isObject() or dv.asObj().typedArray() == null or dv.asObj().typedArray().?.kind != .u8)
-        return self.throwError("TypeError", "TextEncoder.encodeInto destination must be a Uint8Array");
-    const ta = dv.asObj().typedArray().?;
-    const dest_buf = ta.buffer.arrayBuffer().?;
-    const locked = dest_buf.needsElementLock();
-    if (locked) dest_buf.lockBuffer();
-    const dest = dest_buf.bytes()[ta.byte_offset .. ta.byte_offset + (ta.currentLength() orelse 0)];
-    var read: usize = 0;
-    var written: usize = 0;
-    var i: usize = 0;
-    var b: [4]u8 = undefined;
-    while (i < s.len) {
-        var cp: u21 = undefined;
-        var byte_adv: usize = undefined;
-        var cu: usize = undefined;
-        if (wtf8SurrogateAt(s, i)) |first| {
-            var handled_pair = false;
-            if (isHighSurrogate(first)) {
-                if (wtf8SurrogateAt(s, i + 3)) |second| {
-                    if (isLowSurrogate(second)) {
-                        cp = 0x10000 + ((@as(u21, first - 0xD800) << 10) | (second - 0xDC00));
-                        byte_adv = 6;
-                        cu = 2;
-                        handled_pair = true;
-                    }
-                }
-            }
-            if (!handled_pair) {
-                cp = 0xFFFD;
-                byte_adv = 3;
-                cu = 1;
-            }
-        } else {
-            const n = utf8SeqLen(s, i);
-            cp = std.unicode.utf8Decode(s[i .. i + n]) catch 0xFFFD;
-            byte_adv = n;
-            cu = if (cp >= 0x10000) 2 else 1;
-        }
-        const enc_n = std.unicode.utf8Encode(cp, &b) catch unreachable;
-        if (written + enc_n > dest.len) break;
-        value.writeArrayBufferBytes(dest_buf, dest, written, b[0..enc_n]);
-        written += enc_n;
-        read += cu;
-        i += byte_adv;
-    }
-    if (locked) dest_buf.unlockBuffer();
-    const res = (try self.newObject()).asObj();
-    try self.setProp(res, "read", Value.num(@floatFromInt(read)));
-    try self.setProp(res, "written", Value.num(@floatFromInt(written)));
-    return Value.obj(res);
-}
-
-fn installTextEncoder(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
-    const a = env.arena;
-    const sym_tag: ?[]const u8 = blk: {
-        if (env.get("Symbol")) |sym| if (sym.isObject()) {
-            if (sym.asObj().getOwn("toStringTag")) |t| if (t.isObject() and t.asObj().is_symbol) break :blk t.asObj().symbolKey();
-        };
-        break :blk null;
-    };
-    const proto = try gc_mod.allocObj(a);
-    proto.* = .{ .proto = object_proto };
-    try setNativeGetter(a, rs, proto, "encoding", textEncoderEncodingGet);
-    try proto.setAttr(a, "encoding", .{ .enumerable = true, .configurable = true });
-    try setNative(a, rs, proto, "encode", 0, textEncoderEncodeFn);
-    try setNative(a, rs, proto, "encodeInto", 2, textEncoderEncodeIntoFn);
-    if (sym_tag) |k| {
-        try proto.setOwn(a, rs, k, Value.str("TextEncoder"));
-        try proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const ctor = try gc_mod.allocObj(a);
-    ctor.* = .{ .native = textEncoderConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, ctor, "TextEncoder", 0);
-    try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
-    try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, proto, ctor);
-    try env.put("TextEncoder", Value.obj(ctor));
-}
-
-// ===== TextDecoder (Encoding standard, common encodings) ==============
-/// Map an encoding label (trimmed, case-insensitive) to its canonical name, or
-/// null for an unsupported/unknown label (→ RangeError).
-fn textDecoderEncoding(label: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, label, " \t\n\r\x0c");
-    if (!engine_options.enable_legacy_encodings) {
-        if (std.ascii.eqlIgnoreCase(trimmed, "utf-8") or std.ascii.eqlIgnoreCase(trimmed, "utf8") or std.ascii.eqlIgnoreCase(trimmed, "unicode-1-1-utf-8")) return "utf-8";
-        if (std.ascii.eqlIgnoreCase(trimmed, "utf-16") or std.ascii.eqlIgnoreCase(trimmed, "utf-16le")) return "utf-16le";
-        if (std.ascii.eqlIgnoreCase(trimmed, "utf-16be")) return "utf-16be";
-        if (std.ascii.eqlIgnoreCase(trimmed, "windows-1252") or std.ascii.eqlIgnoreCase(trimmed, "iso-8859-1") or std.ascii.eqlIgnoreCase(trimmed, "latin1") or std.ascii.eqlIgnoreCase(trimmed, "ascii") or std.ascii.eqlIgnoreCase(trimmed, "us-ascii")) return "windows-1252";
-        return null;
-    }
-    // The full WHATWG label→name map (utf-8/utf-16le/utf-16be + all single-byte
-    // encodings). Multi-byte (big5/gbk/gb18030/shift_jis/euc-*) is not yet
-    // supported, so their labels are absent → RangeError.
-    return enc_data.labelToName(trimmed);
-}
-
 /// The bytes a BufferSource (ArrayBuffer/SharedArrayBuffer/TypedArray/DataView)
 /// currently views, or null if `v` is not a buffer source.
 pub fn bufferSourceBytes(v: Value) ?[]const u8 {
@@ -57216,176 +57074,7 @@ pub fn bufferSourceBytes(v: Value) ?[]const u8 {
     return null;
 }
 
-fn tdEmit(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), cp: u21) std.mem.Allocator.Error!void {
-    var b: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(cp, &b) catch {
-        try out.appendSlice(allocator, "\u{FFFD}");
-        return;
-    };
-    try out.appendSlice(allocator, b[0..n]);
-}
-
-fn textDecoderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'TextDecoder': Please use the 'new' operator");
-    const label = if (args.len > 0 and !args[0].isUndefined()) try self.toStringV(args[0]) else "utf-8";
-    const enc = textDecoderEncoding(label) orelse return self.throwError("RangeError", "The encoding label provided is invalid.");
-    var fatal = false;
-    var ignore_bom = false;
-    if (args.len > 1 and args[1].isObject()) {
-        fatal = (try self.getProperty(args[1], "fatal")).toBoolean();
-        ignore_bom = (try self.getProperty(args[1], "ignoreBOM")).toBoolean();
-    }
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
-    if (self.env.get("TextDecoder")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
-    };
-    try obj.setOwn(self.arena, self.root_shape, "\x00tdenc", try Value.strAlloc(self.arena, enc));
-    try obj.setOwn(self.arena, self.root_shape, "\x00tdfatal", Value.boolVal(fatal));
-    try obj.setOwn(self.arena, self.root_shape, "\x00tdbom", Value.boolVal(ignore_bom));
-    return forNewTarget(self, Value.obj(obj));
-}
-fn tdSlotStr(this: Value, key: []const u8, dflt: []const u8) []const u8 {
-    if (this.isObject()) if (this.asObj().getOwn(key)) |v| if (v.isString()) return v.asStr();
-    return dflt;
-}
-fn tdSlotBool(this: Value, key: []const u8) bool {
-    if (this.isObject()) if (this.asObj().getOwn(key)) |v| return v.toBoolean();
-    return false;
-}
-fn textDecoderEncodingGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = ctx;
-    _ = args;
-    if (this.isObject()) if (this.asObj().getOwn("\x00tdenc")) |v| return v;
-    return Value.str("utf-8");
-}
-fn textDecoderFatalGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = ctx;
-    _ = args;
-    return Value.boolVal(tdSlotBool(this, "\x00tdfatal"));
-}
-fn textDecoderIgnoreBomGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = ctx;
-    _ = args;
-    return Value.boolVal(tdSlotBool(this, "\x00tdbom"));
-}
-fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "TextDecoder.decode called on non-object");
-    const enc = tdSlotStr(this, "\x00tdenc", "utf-8");
-    const fatal = tdSlotBool(this, "\x00tdfatal");
-    const ignore_bom = tdSlotBool(this, "\x00tdbom");
-    var bytes: []const u8 = "";
-    if (args.len > 0 and !args[0].isUndefined()) {
-        bytes = bufferSourceBytes(args[0]) orelse return self.throwError("TypeError", "TextDecoder.decode input must be a BufferSource");
-    }
-    const out_alloc = gc_mod.temporaryAllocator(self.arena);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(out_alloc);
-    if (std.mem.eql(u8, enc, "utf-8")) {
-        var i: usize = 0;
-        if (!ignore_bom and bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF) i = 3;
-        while (i < bytes.len) {
-            const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
-                if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try out.appendSlice(out_alloc, "\u{FFFD}");
-                i += 1;
-                continue;
-            };
-            if (i + n > bytes.len or (std.unicode.utf8Decode(bytes[i .. i + n]) catch null) == null) {
-                if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try out.appendSlice(out_alloc, "\u{FFFD}");
-                i += 1;
-                continue;
-            }
-            try out.appendSlice(out_alloc, bytes[i .. i + n]);
-            i += n;
-        }
-    } else if (std.mem.eql(u8, enc, "windows-1252")) {
-        // node/V8 decodes windows-1252 (and its iso-8859-1/latin1/ascii aliases)
-        // as latin1 — a raw byte→code-point map, not the WHATWG index.
-        for (bytes) |b| try tdEmit(out_alloc, &out, b);
-    } else if (engine_options.enable_legacy_encodings and enc_mb.isMultibyte(enc)) {
-        enc_mb.decode(out_alloc, &out, enc, bytes, fatal) catch |e| switch (e) {
-            error.DecodeInvalid => return self.throwError("TypeError", "The encoded data was not valid."),
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-    } else if (engine_options.enable_legacy_encodings and enc_data.singleByteTable(enc) != null) {
-        const tbl = enc_data.singleByteTable(enc).?;
-        // WHATWG single-byte decoder: 0x00–0x7F is ASCII; a high byte indexes the
-        // table, and a 0xFFFD entry is an unmapped byte (error / U+FFFD).
-        for (bytes) |b| {
-            if (b < 0x80) {
-                try tdEmit(out_alloc, &out, b);
-            } else {
-                const cp = tbl[b - 0x80];
-                if (cp == 0xFFFD and fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try tdEmit(out_alloc, &out, cp);
-            }
-        }
-    } else { // utf-16le / utf-16be
-        const le = std.mem.eql(u8, enc, "utf-16le");
-        var i: usize = 0;
-        if (!ignore_bom and bytes.len >= 2) {
-            if (le and bytes[0] == 0xFF and bytes[1] == 0xFE) i = 2 else if (!le and bytes[0] == 0xFE and bytes[1] == 0xFF) i = 2;
-        }
-        while (i + 1 < bytes.len) : (i += 2) {
-            const unit: u16 = if (le) @as(u16, bytes[i]) | (@as(u16, bytes[i + 1]) << 8) else (@as(u16, bytes[i]) << 8) | bytes[i + 1];
-            if (unit >= 0xD800 and unit <= 0xDBFF and i + 3 < bytes.len) {
-                const lo: u16 = if (le) @as(u16, bytes[i + 2]) | (@as(u16, bytes[i + 3]) << 8) else (@as(u16, bytes[i + 2]) << 8) | bytes[i + 3];
-                if (lo >= 0xDC00 and lo <= 0xDFFF) {
-                    const cp: u21 = 0x10000 + ((@as(u21, unit - 0xD800) << 10) | (lo - 0xDC00));
-                    try tdEmit(out_alloc, &out, cp);
-                    i += 2;
-                    continue;
-                }
-            }
-            if (unit >= 0xD800 and unit <= 0xDFFF) {
-                if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-                try out.appendSlice(out_alloc, "\u{FFFD}");
-            } else try tdEmit(out_alloc, &out, unit);
-        }
-        if (i < bytes.len) { // dangling odd byte
-            if (fatal) return self.throwError("TypeError", "The encoded data was not valid.");
-            try out.appendSlice(out_alloc, "\u{FFFD}");
-        }
-    }
-    return try Value.strOwned(out_alloc, try out.toOwnedSlice(out_alloc));
-}
-
-fn installTextDecoder(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
-    const a = env.arena;
-    const sym_tag: ?[]const u8 = blk: {
-        if (env.get("Symbol")) |sym| if (sym.isObject()) {
-            if (sym.asObj().getOwn("toStringTag")) |t| if (t.isObject() and t.asObj().is_symbol) break :blk t.asObj().symbolKey();
-        };
-        break :blk null;
-    };
-    const proto = try gc_mod.allocObj(a);
-    proto.* = .{ .proto = object_proto };
-    inline for (.{ .{ "encoding", textDecoderEncodingGet }, .{ "fatal", textDecoderFatalGet }, .{ "ignoreBOM", textDecoderIgnoreBomGet } }) |g| {
-        try setNativeGetter(a, rs, proto, g[0], g[1]);
-        try proto.setAttr(a, g[0], .{ .enumerable = true, .configurable = true });
-    }
-    try setNative(a, rs, proto, "decode", 0, textDecoderDecodeFn);
-    if (sym_tag) |k| {
-        try proto.setOwn(a, rs, k, Value.str("TextDecoder"));
-        try proto.setAttr(a, k, .{ .writable = false, .enumerable = false, .configurable = true });
-    }
-    const ctor = try gc_mod.allocObj(a);
-    ctor.* = .{ .native = textDecoderConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, ctor, "TextDecoder", 0);
-    try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
-    try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
-    try setConstructor(a, rs, proto, ctor);
-    try env.put("TextDecoder", Value.obj(ctor));
-}
-
-// ===== URL ===========================================================
-// The parser is `whatwg_url.zig`. A URL object keeps the serialization in one
-// hidden slot and the offsets of its components, packed, in four more.
+// ===== URL, URLSearchParams ==========================================
 pub const Url = whatwg_url.Url;
 pub const urlParse = whatwg_url.parse;
 pub const urlPercentEncode = whatwg_url.percentEncode;
