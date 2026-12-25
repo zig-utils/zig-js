@@ -83,13 +83,19 @@ fn scanClassAtom(pattern: []const u8, start: usize) ClassAtom {
         if (next == 'u' and start + 5 < pattern.len and isHexDigit(pattern[start + 2]) and isHexDigit(pattern[start + 3]) and isHexDigit(pattern[start + 4]) and isHexDigit(pattern[start + 5])) {
             return .{ .start = start, .end = start + 6, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
         }
-        if (next == 'c' and start + 2 < pattern.len and
-            ((pattern[start + 2] >= 'a' and pattern[start + 2] <= 'z') or
-                (pattern[start + 2] >= 'A' and pattern[start + 2] <= 'Z') or
-                (pattern[start + 2] >= '0' and pattern[start + 2] <= '9') or
-                pattern[start + 2] == '_'))
-        {
-            return .{ .start = start, .end = start + 3, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
+        if (next == 'c') {
+            if (start + 2 < pattern.len and
+                ((pattern[start + 2] >= 'a' and pattern[start + 2] <= 'z') or
+                    (pattern[start + 2] >= 'A' and pattern[start + 2] <= 'Z') or
+                    (pattern[start + 2] >= '0' and pattern[start + 2] <= '9') or
+                    pattern[start + 2] == '_'))
+            {
+                return .{ .start = start, .end = start + 3, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
+            }
+            // Annex B B.1.4: `\c` not followed by ClassControlLetter parses as
+            // a lone literal `\` atom, leaving `c` as the next atom (so e.g.
+            // `[\d-\c-z]` preserves the valid `c-z` range).
+            return .{ .start = start, .end = start + 1, .is_class_escape = false, .is_escaped_hyphen = false, .is_raw_hyphen = false };
         }
         // Annex B B.1.4 LegacyOctalEscapeSequence inside CharacterClass:
         // \0..\377 (0..3 followed by up to 2 octal digits, or 4..7 followed by up to 1).
@@ -170,6 +176,9 @@ fn runAnnexBClassPass(pattern: []const u8, out_opt: ?[]u8) error{OutOfMemory}!No
                     if (atom1.is_escaped_hyphen or (atom1.is_raw_hyphen and prev_ended_pseudo_range)) {
                         try emit(out_opt, &written, "\\x2d");
                         changed = true;
+                    } else if (atom1.end == atom1.start + 1 and pattern[atom1.start] == '\\') {
+                        try emit(out_opt, &written, "\\\\");
+                        changed = true;
                     } else {
                         try emit(out_opt, &written, pattern[atom1.start..atom1.end]);
                     }
@@ -177,6 +186,9 @@ fn runAnnexBClassPass(pattern: []const u8, out_opt: ?[]u8) error{OutOfMemory}!No
                     changed = true;
                     if (atom2.is_escaped_hyphen or atom2.is_raw_hyphen) {
                         try emit(out_opt, &written, "\\x2d");
+                        changed = true;
+                    } else if (atom2.end == atom2.start + 1 and pattern[atom2.start] == '\\') {
+                        try emit(out_opt, &written, "\\\\");
                         changed = true;
                     } else {
                         try emit(out_opt, &written, pattern[atom2.start..atom2.end]);
@@ -186,12 +198,18 @@ fn runAnnexBClassPass(pattern: []const u8, out_opt: ?[]u8) error{OutOfMemory}!No
                     if (atom1.is_escaped_hyphen or (atom1.is_raw_hyphen and prev_ended_pseudo_range)) {
                         try emit(out_opt, &written, "\\x2d");
                         changed = true;
+                    } else if (atom1.end == atom1.start + 1 and pattern[atom1.start] == '\\') {
+                        try emit(out_opt, &written, "\\\\");
+                        changed = true;
                     } else {
                         try emit(out_opt, &written, pattern[atom1.start..atom1.end]);
                     }
                     try emit(out_opt, &written, "-");
                     if (atom2.is_escaped_hyphen) {
                         try emit(out_opt, &written, "\\x2d");
+                        changed = true;
+                    } else if (atom2.end == atom2.start + 1 and pattern[atom2.start] == '\\') {
+                        try emit(out_opt, &written, "\\\\");
                         changed = true;
                     } else {
                         try emit(out_opt, &written, pattern[atom2.start..atom2.end]);
@@ -206,6 +224,9 @@ fn runAnnexBClassPass(pattern: []const u8, out_opt: ?[]u8) error{OutOfMemory}!No
                     isLegacyClassEscape(pattern[atom1.end + 1]);
                 if (atom1.is_escaped_hyphen or (atom1.is_raw_hyphen and (prev_ended_pseudo_range or followed_by_class_escape))) {
                     try emit(out_opt, &written, "\\x2d");
+                    changed = true;
+                } else if (atom1.end == atom1.start + 1 and pattern[atom1.start] == '\\') {
+                    try emit(out_opt, &written, "\\\\");
                     changed = true;
                 } else {
                     try emit(out_opt, &written, pattern[atom1.start..atom1.end]);

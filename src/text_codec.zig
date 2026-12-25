@@ -495,6 +495,10 @@ pub const Codec = struct {
         if ((err or saw_error.*) and stop_on_error) {
             self.lead = 0;
             self.jis0212 = false;
+            self.prepended = null;
+            self.gb_first = 0;
+            self.gb_second = 0;
+            self.gb_third = 0;
             return true;
         }
         return false;

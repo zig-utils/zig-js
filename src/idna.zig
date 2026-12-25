@@ -294,16 +294,31 @@ fn punyDecode(arena: std.mem.Allocator, input: []const u8) !?[]const u21 {
     return result;
 }
 
-/// Validate an `xn--` label: it must be canonical Punycode — decode it, then
-/// re-encode and require a case-insensitive round-trip match (node/ICU reject a
-/// non-canonical or malformed Punycode label).
-fn validXnLabel(arena: std.mem.Allocator, puny: []const u8, is_bidi: bool) !bool {
-    const cps = (try punyDecode(arena, puny)) orelse return false;
-    if (cps.len == 0) return false;
-    if (!validateLabel(cps)) return false;
-    if (is_bidi and !checkBidiLabel(cps)) return false;
-    const re = (try punyEncode(arena, cps)) orelse return false;
-    return std.ascii.eqlIgnoreCase(re, puny);
+/// Decode and validate an `xn--` label (without CheckBidi, which requires
+/// whole-domain bidi classification after all `xn--` labels are decoded).
+/// Rejects empty, all-ASCII, non-NFC, non-canonical, or invalid labels.
+fn decodeValidXnLabel(arena: std.mem.Allocator, puny: []const u8) !?[]u21 {
+    const cps = (try punyDecode(arena, puny)) orelse return null;
+    if (cps.len == 0) return null;
+    // RFC 5891 / UTS-46: a Punycode A-label must contain at least one non-ASCII
+    // code point (rejects all-ASCII Punycode such as `xn--abc-`).
+    var has_non_ascii = false;
+    var utf8_buf: std.ArrayListUnmanaged(u8) = .empty;
+    try utf8_buf.ensureTotalCapacity(arena, cps.len * 2);
+    for (cps) |cp| {
+        if (cp >= 0x80) has_non_ascii = true;
+        var enc_buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &enc_buf) catch return null;
+        try utf8_buf.appendSlice(arena, enc_buf[0..n]);
+    }
+    if (!has_non_ascii) return null;
+    // UTS-46 Validity Criterion 1: decoded U-label must already be in NFC.
+    const nfc = try unicode_normalize.normalize(arena, utf8_buf.items, .nfc);
+    if (!std.mem.eql(u8, utf8_buf.items, nfc)) return null;
+    if (!validateLabel(cps)) return null;
+    const re = (try punyEncode(arena, cps)) orelse return null;
+    if (!std.ascii.eqlIgnoreCase(re, puny)) return null;
+    return cps;
 }
 
 fn isMark(cp: u21) bool {
@@ -556,49 +571,78 @@ pub fn domainToAscii(arena: std.mem.Allocator, input: []const u8) !?[]const u8 {
     }
     // 2. NFC-normalize the mapped string.
     const norm = try unicode_normalize.normalize(arena, mapped.items, .nfc);
-    // A "bidi domain" (any R/AL/AN code point) triggers CheckBidi on every label.
+
+    // 3. Split labels, decode ALL `xn--` Punycode labels and Unicode labels
+    // BEFORE determining `is_bidi`, so CheckBidi applies to ASCII Punycode
+    // domains as well as Unicode domains (UTS-46 §4 / RFC 5893).
+    const DecodedLabel = struct {
+        raw: []const u8,
+        cps: []const u21,
+        needs_puny_encode: bool,
+    };
+    var labels: std.ArrayListUnmanaged(DecodedLabel) = .empty;
     var is_bidi = false;
-    {
-        var k: usize = 0;
-        while (k < norm.len) {
-            const cp = decodeUtf8(norm, &k) orelse return null;
-            switch (bidiClass(cp)) {
-                .r, .al, .an => is_bidi = true,
-                else => {},
-            }
-            if (is_bidi) break;
-        }
-    }
-    // 3. Punycode-encode each label that still has non-ASCII.
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    try out.ensureTotalCapacity(arena, norm.len);
-    var first = true;
     var it = std.mem.splitScalar(u8, norm, '.');
     while (it.next()) |label| {
-        if (!first) try out.append(arena, '.');
-        first = false;
         var has_unicode = false;
         for (label) |c| if (c >= 0x80) {
             has_unicode = true;
             break;
         };
         if (!has_unicode) {
-            // A pure-ASCII `xn--` label must be canonical Punycode (a bare
-            // `xn--` with no payload is invalid).
             if (label.len >= 4 and std.ascii.eqlIgnoreCase(label[0..4], "xn--")) {
-                if (!try validXnLabel(arena, label[4..], is_bidi)) return null;
+                const cps = (try decodeValidXnLabel(arena, label[4..])) orelse return null;
+                if (!is_bidi) {
+                    for (cps) |cp| switch (bidiClass(cp)) {
+                        .r, .al, .an => {
+                            is_bidi = true;
+                            break;
+                        },
+                        else => {},
+                    };
+                }
+                try labels.append(arena, .{ .raw = label, .cps = cps, .needs_puny_encode = false });
+            } else {
+                try labels.append(arena, .{ .raw = label, .cps = &.{}, .needs_puny_encode = false });
             }
-            try out.appendSlice(arena, label);
             continue;
         }
         var cps: std.ArrayListUnmanaged(u21) = .empty;
         var j: usize = 0;
-        while (j < label.len) try cps.append(arena, decodeUtf8(label, &j) orelse return null);
+        while (j < label.len) {
+            const cp = decodeUtf8(label, &j) orelse return null;
+            if (!is_bidi) switch (bidiClass(cp)) {
+                .r, .al, .an => is_bidi = true,
+                else => {},
+            };
+            try cps.append(arena, cp);
+        }
         if (!validateLabel(cps.items)) return null;
-        if (is_bidi and !checkBidiLabel(cps.items)) return null;
-        const enc = (try punyEncode(arena, cps.items)) orelse return null;
-        try out.appendSlice(arena, "xn--");
-        try out.appendSlice(arena, enc);
+        try labels.append(arena, .{ .raw = label, .cps = cps.items, .needs_puny_encode = true });
+    }
+
+    // 4. If ANY label (including decoded `xn--`) made this a bidi domain, run
+    // CheckBidi across EVERY label, then Punycode-encode non-ASCII labels.
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.ensureTotalCapacity(arena, norm.len);
+    for (labels.items, 0..) |entry, idx| {
+        if (idx != 0) try out.append(arena, '.');
+        if (is_bidi) {
+            if (entry.cps.len > 0) {
+                if (!checkBidiLabel(entry.cps)) return null;
+            } else if (entry.raw.len > 0) {
+                const ascii_cps = try arena.alloc(u21, entry.raw.len);
+                for (entry.raw, 0..) |b, k| ascii_cps[k] = b;
+                if (!checkBidiLabel(ascii_cps)) return null;
+            }
+        }
+        if (entry.needs_puny_encode) {
+            const enc = (try punyEncode(arena, entry.cps)) orelse return null;
+            try out.appendSlice(arena, "xn--");
+            try out.appendSlice(arena, enc);
+        } else {
+            try out.appendSlice(arena, entry.raw);
+        }
     }
     // The ToASCII result must contain no forbidden domain code point.
     for (out.items) |c| if (isForbiddenDomainCodePoint(c)) return null;

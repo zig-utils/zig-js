@@ -251,17 +251,18 @@ pub fn normalize(alloc: std.mem.Allocator, s: []const u8, form: Form) ![]u8 {
             continue;
         }
         const seq = std.unicode.utf8ByteSequenceLength(b0) catch {
-            try decomposed.append(alloc, b0);
+            // Never coerce invalid non-WTF-8 bytes >= 0x80 into Latin-1 code points.
+            try decomposed.append(alloc, 0xFFFD);
             i += 1;
             continue;
         };
         if (i + seq > tail.len) {
-            try decomposed.append(alloc, b0);
+            try decomposed.append(alloc, 0xFFFD);
             i += 1;
             continue;
         }
         const cp = std.unicode.utf8Decode(tail[i .. i + seq]) catch {
-            try decomposed.append(alloc, b0);
+            try decomposed.append(alloc, 0xFFFD);
             i += 1;
             continue;
         };
