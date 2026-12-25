@@ -4520,7 +4520,30 @@ pub const Compiler = struct {
             _ = try self.chunk.emit(.load_undefined, 0);
             _ = try self.chunk.emitAB(.def_var, try self.chunk.addName(name), 0);
         }
+        // Wrap generator/async bodies with top-level `using`/`await using` in a
+        // disposal finally handler so normal exit, throw, return, and suspended
+        // `.return()`/`.throw()` all execute sync or async DisposeResources.
+        const disposable_scope = try stmtListHasDisposableDecl(stmts, self.stack_floor);
+        const await_using_count = if (disposable_scope and self.in_async) try stmtListAwaitUsingDeclCount(stmts, self.stack_floor) else 0;
+        const none = std.math.maxInt(u32);
+        var dispose_handler: ?usize = null;
+        if (disposable_scope) {
+            dispose_handler = try self.emitPushHandler(.push_handler, none, none);
+            self.finally_depth += 1;
+        }
         try self.compileHoistedStmtList(stmts);
+        if (dispose_handler) |handler| {
+            self.finally_depth -= 1;
+            try self.emitPopHandler();
+            _ = try self.chunk.emit(.push_completion, 0);
+            self.chunk.code.items[handler].b = @intCast(self.chunk.here());
+            if (await_using_count == 0) {
+                _ = try self.chunk.emit(.dispose_scope_completion, 0);
+            } else {
+                try self.emitAsyncDisposeRegion(await_using_count);
+            }
+            _ = try self.chunk.emit(.end_finally, 0);
+        }
     }
 
     /// BlockDeclarationInstantiation runs before source-order evaluation. A
@@ -7349,15 +7372,22 @@ pub const Compiler = struct {
 
         // --- return branch ---
         ch.patchToHere(to_return);
+        // ECMA-262 27.6.3.8 AsyncGeneratorUnwrapYieldResumption awaits the
+        // resumption value ONLY for `return` (before GetMethod(it, "return")),
+        // never for `next` or `throw`.
+        if (async_d) {
+            try self.emitLoadActivationTemp(recv_v);
+            _ = try ch.emit(.await_op, 0);
+            try self.emitStoreActivationTempDiscard(recv_v);
+        }
         // m = GetMethod(it, "return")
         try self.emitLoadActivationTemp(it);
         _ = try ch.emit(.get_prop, try ch.addName("return"));
         try self.emitDefineActivationTemp(m);
         const to_has_return = try self.emitJumpIfNotStrictlyNullish(m);
-        // No `return` method: the delegating generator itself returns recv_v
-        // (Await it first in an async generator), running any enclosing finally.
+        // No `return` method: the delegating generator itself returns the
+        // already-unwrapped recv_v, running any enclosing finally.
         try self.emitLoadActivationTemp(recv_v);
-        if (async_d) _ = try ch.emit(.await_op, 0);
         _ = try ch.emit(.abrupt_return, 0);
         // has a `return` method: r = m.call(it, recv_v)
         ch.patchToHere(to_has_return);
@@ -7407,14 +7437,6 @@ pub const Compiler = struct {
         _ = try ch.emit(.gen_yield_star, 0); // resume pushes [value, kind] (kind on top)
         try self.emitStoreActivationTempDiscard(recv_k);
         try self.emitStoreActivationTempDiscard(recv_v);
-        if (async_d) {
-            // AsyncGeneratorYield resumes through
-            // AsyncGeneratorUnwrapYieldResumption, which awaits the completion
-            // value before yield* forwards it to next/throw/return handling.
-            try self.emitLoadActivationTemp(recv_v);
-            _ = try ch.emit(.await_op, 0);
-            try self.emitStoreActivationTempDiscard(recv_v);
-        }
         _ = try ch.emit(.jump, @intCast(top));
 
         // yield* evaluates to the final `r.value` when the inner iterator is done.

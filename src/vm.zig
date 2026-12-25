@@ -637,6 +637,9 @@ pub const Generator = struct {
     started: bool = false,
     done: bool = false,
     suspended: bool = false,
+    /// Set by `agReturnFinallyFulfill` after AsyncGeneratorUnwrapYieldResumption
+    /// has already awaited a `.return(v)` value before entering a `finally`.
+    return_value_unwrapped: bool = false,
     resume_mutex: std.Io.Mutex = .init,
     /// A synchronous native resume borrows this payload and its inline Exec.
     /// The GC may rewrite its edges but must retain its address until unlock.
@@ -1567,7 +1570,7 @@ pub inline fn getPropAtSite(
             if (parallel_sync and o.is_array) o.unlockProperties();
             defer if (parallel_sync and !o.is_array) o.unlockProperties();
             if (observed_shape) |shape| optimizer_delta.observeShape(@intFromPtr(shape));
-            if (o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked and
+            if (o.is_array and !o.is_arguments and o.c_api_object_owner == null and o.proxyHandler() == null and !o.proxy_revoked and
                 std.mem.eql(u8, name, "length"))
             {
                 const length = if (parallel_sync) o.arrayLength() else @max(o.elementsItems().len, o.arrayLengthFloor());
@@ -1581,7 +1584,7 @@ pub inline fn getPropAtSite(
             // retaining the observable own-property and accessor
             // checks. A replaced method value is read from the live
             // slot, and any shape transition invalidates the cache.
-            if (o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked) {
+            if (o.is_array and !o.is_arguments and o.c_api_object_owner == null and o.proxyHandler() == null and !o.proxy_revoked) {
                 if (quickArrayPrototypeData(chunk, instruction, o, name, parallel_sync)) |data| {
                     result = data;
                     if (builtin.is_test) _ = quick_array_prototype_data_hits.fetchAdd(1, .monotonic);
@@ -1590,7 +1593,9 @@ pub inline fn getPropAtSite(
             }
             if (parallel_sync and o.is_array) o.lockProperties();
             defer if (parallel_sync and o.is_array) o.unlockProperties();
-            if (!o.is_array and !parallel_sync) {
+            const plain_ordinary = !o.is_array and !o.is_arguments and o.c_api_object_owner == null and
+                o.proxyHandler() == null and !o.proxy_revoked and o.moduleNs() == null;
+            if (plain_ordinary and !parallel_sync) {
                 // Isolated realms: an own-data hit stays valid on an
                 // object with accessors once the bloom-guarded
                 // probe rules out an own accessor `name`; misses
@@ -1612,7 +1617,7 @@ pub inline fn getPropAtSite(
                         break :fast;
                     }
                 }
-            } else if (!o.is_array and o.accessorsMap() == null) {
+            } else if (plain_ordinary and o.accessorsMap() == null) {
                 if (chunk.icAt(instruction)) |ic| {
                     if (ic.lookupSlotMode(o.shape, parallel_sync)) |sl| {
                         result = o.slotsItems()[sl];
@@ -3210,6 +3215,8 @@ fn nativeSetPropertyAtSite(
         if (parallel) object.lockProperties();
         defer if (parallel) object.unlockProperties();
         if (!object.is_array and !object.is_arguments and !object.is_symbol and !object.is_bigint and
+            object.c_api_object_owner == null and object.moduleNs() == null and
+            (vm.global_object == null or object != vm.global_object.?) and
             object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null and
             object.attrsMap() == null)
         {
@@ -9290,16 +9297,18 @@ fn storeStaticBindingFallback(
             if (fallback.b != 0) return vm.throwError("TypeError", "Attempted to assign to readonly property.");
         },
         .store_upval, .store_upval_mapped, .store_upval_lexical => {
-            var target = frame.?;
+            var target = frame orelse return vm.throwError("InternalError", "missing frame for binding-reference fallback");
             var depth = fallback.a;
-            while (depth > 0) : (depth -= 1) target = target.parent.?;
+            while (depth > 0) : (depth -= 1) target = target.parent orelse return vm.throwError("InternalError", "invalid upvalue depth in binding-reference fallback");
             if (fallback.op == .store_upval_mapped) {
+                if (fallback.b >= target.slots.len) return vm.throwError("InternalError", "invalid upvalue slot in binding-reference fallback");
                 target.writeSlot(fallback.b, stored, parallel);
                 gc_mod.barrierFrameStore(target, stored);
                 return;
             }
             const immutable_mask: u32 = @as(u32, 1) << 31;
             const slot = if (fallback.op == .store_upval_lexical) fallback.b & ~immutable_mask else fallback.b;
+            if (slot >= target.slots.len) return vm.throwError("InternalError", "invalid upvalue slot in binding-reference fallback");
             const immutable = fallback.op == .store_upval_lexical and (fallback.b & immutable_mask) != 0;
             const held = target.lockSlots(parallel);
             const in_tdz = fallback.op == .store_upval_lexical and vm.isTdz(target.slots[slot]);
@@ -9329,11 +9338,12 @@ fn loadStaticBindingFallback(
             break :blk value_word;
         },
         .store_upval, .store_upval_mapped, .store_upval_lexical => blk: {
-            var target = frame.?;
+            var target = frame orelse return vm.throwError("InternalError", "missing frame for binding-reference fallback");
             var depth = fallback.a;
-            while (depth > 0) : (depth -= 1) target = target.parent.?;
+            while (depth > 0) : (depth -= 1) target = target.parent orelse return vm.throwError("InternalError", "invalid upvalue depth in binding-reference fallback");
             const immutable_mask: u32 = @as(u32, 1) << 31;
             const slot = if (fallback.op == .store_upval_lexical) fallback.b & ~immutable_mask else fallback.b;
+            if (slot >= target.slots.len) return vm.throwError("InternalError", "invalid upvalue slot in binding-reference fallback");
             const value_word = target.readSlot(slot, parallel);
             if (fallback.op == .store_upval_lexical and vm.isTdz(value_word))
                 return vm.throwUninitializedBinding(name);
@@ -10363,7 +10373,11 @@ fn runChunk(
                         if (parallel_sync) o.lockProperties();
                         defer if (parallel_sync) o.unlockProperties();
                         const plain_metadata = o.accessorsMap() == null and o.attrsMap() == null;
-                        if (!o.is_array and (vm.global_object == null or o != vm.global_object.?) and (plain_metadata or !parallel_sync)) {
+                        if (!o.is_array and !o.is_arguments and !o.is_symbol and !o.is_bigint and
+                            o.c_api_object_owner == null and o.moduleNs() == null and
+                            o.proxyHandler() == null and !o.proxy_revoked and
+                            (vm.global_object == null or o != vm.global_object.?) and (plain_metadata or !parallel_sync))
+                        {
                             if (chunk.icAt(ip - 1)) |ic| {
                                 const slot = ic.lookupSlotMode(o.shape, parallel_sync) orelse resolved: {
                                     const sh = o.shape orelse break :resolved null;
@@ -12677,7 +12691,7 @@ pub fn asyncGenRequest(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKin
     return vm.tempRoot(roots + 2, Value.obj(rp));
 }
 
-const AgStep = union(enum) { awaited: Value, yielded: Value, returned: Value, returned_await: Value, threw: Value };
+const AgStep = union(enum) { awaited: Value, yielded: Value, returned: Value, returned_await: Value, return_await_finally: Value, threw: Value };
 
 /// Resume the async-generator body once and report why it stopped.
 fn agResume(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalError!AgStep {
@@ -12714,6 +12728,11 @@ fn agResume(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalE
                     }
                 }
                 if (fin) |fpc| {
+                    // ECMA-262 27.6.3.8 AsyncGeneratorUnwrapYieldResumption:
+                    // await the `.return(v)` argument BEFORE entering `finally`
+                    // so `finally`/`catch` observe the unwrapped value or rejection.
+                    if (!g.return_value_unwrapped) return .{ .return_await_finally = val };
+                    g.return_value_unwrapped = false;
                     restoreSuspendedGeneratorHandlerEnvironment(g, g.exec.handlers.items[keep_handlers]);
                     g.exec.handlers.shrinkRetainingCapacity(keep_handlers);
                     g.exec.stack.shrinkRetainingCapacity(stack_depth);
@@ -12817,6 +12836,7 @@ fn agStep(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalErr
         .yielded => |value_v| value_v,
         .returned => |value_v| value_v,
         .returned_await => |value_v| value_v,
+        .return_await_finally => |value_v| value_v,
         .threw => |value_v| value_v,
     };
     vm.setTempRoot(roots + 1, step_value);
@@ -12899,6 +12919,38 @@ fn agStep(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalErr
                 vm.tempRoot(roots + 4, Value.obj(onf)),
                 vm.tempRoot(roots + 5, Value.obj(onr)),
             );
+        },
+        .return_await_finally => {
+            // Await `.return(v)` before entering enclosing `finally` blocks:
+            // fulfillment resumes `.return_` with the unwrapped value; rejection
+            // resumes `.throw_` so enclosing `try/catch/finally` can observe it.
+            const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots + 1, step_value)) catch |err| {
+                if (err != error.Throw) return err;
+                const reason = vm.exception;
+                vm.setTempRoot(roots + 3, reason);
+                vm.exception = Value.undef();
+                return agStep(vm, g, .throw_, vm.tempRoot(roots + 3, reason));
+            };
+            vm.setTempRoot(roots + 3, wrapped);
+            const parent_object = vm.tempRoot(roots + 2, Value.obj(front_req.result)).asObj();
+            const parent: *promise.Promise = @ptrCast(@alignCast(parent_object.promiseData().?));
+            gc_mod.barrierCellFrom(g, parent);
+            g.async_parent_promise = parent;
+            const onf = try gc_mod.allocObj(vm.arena);
+            onf.* = .{ .native = agReturnFinallyFulfill, .private_data = @ptrCast(g) };
+            vm.setTempRoot(roots + 4, Value.obj(onf));
+            const onr = try gc_mod.allocObj(vm.arena);
+            onr.* = .{ .native = agOnReject, .private_data = @ptrCast(g) };
+            vm.setTempRoot(roots + 5, Value.obj(onr));
+            const current_awaited: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 3, wrapped).asObj().promiseData().?));
+            _ = try promise.thenRetainingAsyncActivation(
+                vm,
+                current_awaited,
+                vm.tempRoot(roots + 4, Value.obj(onf)),
+                vm.tempRoot(roots + 5, Value.obj(onr)),
+                @ptrCast(g),
+            );
+            promise.linkAwaitingAsyncActivation(current_awaited, @ptrCast(g));
         },
         .threw => {
             g.done = true;
@@ -13089,6 +13141,23 @@ fn agReturnReject(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     _ = g.popRequest();
     g.unlockRequests();
     try agDrainDone(vm, g);
+    return Value.undef();
+}
+
+fn agReturnFinallyFulfill(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const vm: *Interpreter = @ptrCast(@alignCast(ctx));
+    const g: *Generator = @ptrCast(@alignCast(vm.active_native.?.private_data.?));
+    g.retainAsyncAddress();
+    defer g.releaseAsyncAddress();
+    var active_generator_root: interp.ActiveGeneratorRoot = undefined;
+    publishActiveGenerator(vm, g, &active_generator_root);
+    defer unpublishActiveGenerator(vm, &active_generator_root);
+    claimActiveAsyncResume(g, &active_generator_root);
+    defer releaseActiveAsyncResume(vm, g, &active_generator_root);
+    const fulfilled = if (args.len > 0) args[0] else Value.undef();
+    g.return_value_unwrapped = true;
+    try agStep(vm, g, .return_, fulfilled);
     return Value.undef();
 }
 
@@ -14295,9 +14364,18 @@ fn constructSuper(vm: *Interpreter, super_constructor: Value, args: []const Valu
     vm.this_initialized = true;
 
     const function = activeFunction(vm) orelse return vm.throwError("InternalError", "derived constructor activation has no function");
-    for (function.private_brand_names) |brand|
-        try vm.addPrivateMethodOrAccessorChecked(result.asObj(), function.home_object, brand);
-    return result;
+    const roots = try vm.pushTempRootSlice(&.{
+        result,
+        if (function.home_object) |home| Value.obj(home) else Value.undef(),
+    });
+    defer vm.restoreTempRoots(roots);
+    for (function.private_brand_names) |brand| {
+        const current_result = vm.tempRoot(roots, result).asObj();
+        const current_home_v = vm.tempRoot(roots + 1, if (function.home_object) |home| Value.obj(home) else Value.undef());
+        const current_home: ?*value.Object = if (current_home_v.isObject()) current_home_v.asObj() else null;
+        try vm.addPrivateMethodOrAccessorChecked(current_result, current_home, brand);
+    }
+    return vm.tempRoot(roots, result);
 }
 
 /// [[Construct]] (ECMA-262 10.2.2) removes the callee context and restores the

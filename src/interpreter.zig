@@ -6706,6 +6706,20 @@ pub const Interpreter = struct {
         }
     }
 
+    fn initializedThis(self: *Interpreter) EvalError!Value {
+        if (self.this_cell) |cell| {
+            if (!cell.isInitialized())
+                return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+            const bound = cell.value();
+            self.this_value = bound;
+            self.this_initialized = true;
+            return bound;
+        }
+        if (!self.this_initialized)
+            return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+        return self.this_value;
+    }
+
     pub fn eval(self: *Interpreter, node: *const Node) EvalError!Value {
         try self.beginNodeEvaluation(node);
         return switch (node.*) {
@@ -6750,7 +6764,7 @@ pub const Interpreter = struct {
                 // SuperReference. So `delete super[{toString(){throw}}]` yields the
                 // ReferenceError, not the toString error.
                 if (target.* == .super_member) {
-                    if (!self.this_initialized) return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+                    _ = try self.initializedThis();
                     if (target.super_member.computed) |c| _ = try self.eval(c);
                     return self.throwError("ReferenceError", "Cannot delete a super property");
                 }
@@ -7049,14 +7063,14 @@ pub const Interpreter = struct {
                 // GetThisBinding (SuperProperty step 2) precedes evaluating the
                 // property key (step 3): in a derived constructor before `super()`,
                 // `super[expr]` / `super.x` is a ReferenceError and `expr` never runs.
-                if (!self.this_initialized) return self.throwError("ReferenceError", "'super()' must be called in derived constructor before accessing |this| or returning non-object.");
+                const this_val = try self.initializedThis();
                 const key_val: ?Value = if (m.computed) |ce| try self.eval(ce) else null;
                 // Computed SuperProperty evaluates the key expression before
                 // MakeSuperPropertyReference checks the current super base, but
                 // ToPropertyKey is deferred until GetValue below.
                 const parent = home.protoAtomic() orelse return self.throwError("TypeError", "null is not an object");
                 const key = if (key_val) |kv| try self.keyOf(kv) else m.property;
-                break :blk try self.getPropertyWithReceiver(Value.obj(parent), key, self.this_value);
+                break :blk try self.getPropertyWithReceiver(Value.obj(parent), key, this_val);
             },
 
             .call => |c| try self.evalCall(c.callee, c.args, c.optional, .{ .source = .{ .text = c.source, .callee_len = c.callee_len } }, false),
@@ -7106,8 +7120,9 @@ pub const Interpreter = struct {
                 // whose initializer seals `this` (`#g = (preventExtensions(this),
                 // …)`) makes its own add throw, and a field cannot reference itself.
                 const fv = try self.eval(d.value);
-                if (self.this_value.isObject())
-                    try self.initializePrivateClassField(self.this_value.asObj(), d.name, fv);
+                if (!builtins.isRealObject(self.this_value))
+                    return self.throwError("TypeError", "Class field receiver is not an object");
+                try self.initializePrivateClassField(self.this_value.asObj(), d.name, fv);
                 break :blk Value.undef();
             },
             .object_lit => |props| try self.evalObjectLit(props),

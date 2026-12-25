@@ -341,6 +341,9 @@ const Decoder = struct {
     source: []const u8,
     objects: std.ArrayListUnmanaged(Object) = .empty,
     max_objects: usize = default_policy.max_objects,
+    decoded_references: usize = 0,
+    max_references: usize = default_policy.max_objects,
+    allow_node_backrefs: bool = false,
     stack_floor: usize,
 
     const Object = struct { address: usize, type_index: u32, complete: bool = false };
@@ -472,8 +475,16 @@ const Decoder = struct {
     fn pointer(self: *Decoder, comptime Ptr: type, comptime Child: type) DecodeError!Ptr {
         const type_index = comptime pointeeIndex(Child);
         if (stack_scan.stackAddress() <= self.stack_floor) return error.Corrupt;
+        // Count every decoded pointer (including DAG back-references) against a
+        // strict budget so a tiny cached DAG cannot cause exponential AST
+        // amplification, and disallow back-references to AST nodes that own
+        // mutable RuntimeSlot metadata.
+        if (self.decoded_references >= self.max_references) return error.Corrupt;
+        self.decoded_references += 1;
         const reference = try self.varint();
         if (reference != 0) {
+            if (!self.allow_node_backrefs and (Child == ast.Node or Child == ast.FunctionNode or Child == ast.ClassExpr))
+                return error.Corrupt;
             const index = std.math.cast(usize, reference - 1) orelse return error.Corrupt;
             if (index >= self.objects.items.len) return error.Corrupt;
             const object = self.objects.items[index];
@@ -525,6 +536,7 @@ pub fn decodeWithPolicy(
         .gpa = gpa,
         .source = source,
         .max_objects = policy.max_objects,
+        .max_references = std.math.mul(usize, policy.max_objects, 4) catch std.math.maxInt(usize),
         .stack_floor = stack_scan.nestingStackFloor(),
     };
     defer decoder.objects.deinit(gpa);
@@ -539,6 +551,7 @@ pub fn decodeWithPolicy(
 fn decodeParts(decoder: *Decoder) DecodeError!Parsed {
     const program = try decoder.pointer(*Node, Node);
     const strict = try decoder.value(bool);
+    decoder.allow_node_backrefs = true;
     const locations = try decoder.value([]const StatementLocation);
     return .{ .program = program, .statement_locations = locations, .strict = strict };
 }

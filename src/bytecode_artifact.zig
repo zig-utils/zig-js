@@ -422,7 +422,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
     const binding_plan_len = chunk.binding_reference_plans.items.len;
     const eval_plan_len = chunk.direct_eval_plans.items.len;
 
-    if (chunk.param_count > local_count and local_count != 0) return error.InvalidSlotMetadata;
+    if (chunk.param_count > local_count) return error.InvalidSlotMetadata;
     if (chunk.rest_parameter_index) |ri| {
         if (ri >= chunk.parameter_slots.len) return error.InvalidSlotMetadata;
     }
@@ -444,6 +444,38 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
 
     for (chunk.binding_reference_plans.items) |plan| {
         if (plan.name_index >= name_len) return error.InvalidOperandIndex;
+        switch (plan.fallback.op) {
+            .load_local,
+            .load_local_mapped,
+            .load_local_lexical,
+            .store_local,
+            .store_local_mapped,
+            .store_local_lexical,
+            => if (plan.fallback.a >= local_count) return error.InvalidOperandIndex,
+            .load_upval,
+            .load_upval_mapped,
+            .load_upval_lexical,
+            .store_upval,
+            .store_upval_mapped,
+            .store_upval_lexical,
+            => {
+                const slot = if (plan.fallback.op == .store_upval_lexical)
+                    plan.fallback.b & ~(@as(u32, 1) << 31)
+                else
+                    plan.fallback.b;
+                if (plan.fallback.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
+            },
+            else => return error.InvalidOperandIndex,
+        }
+    }
+    for (chunk.direct_eval_plans.items) |plan| {
+        for (plan.scopes) |scope| {
+            if (scope.frame_depth == 0) {
+                for (scope.bindings) |binding| {
+                    if (binding.slot >= local_count) return error.InvalidSlotMetadata;
+                }
+            }
+        }
     }
 
     // Verify call_sites & evaluation_sites are strictly sorted and in-bounds.
@@ -480,6 +512,8 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .def_lex,
             .name_anon,
             .init_prop,
+            .init_class_field,
+            .init_private_field,
             .get_prop,
             .get_private_name,
             .super_get,
@@ -528,6 +562,24 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .collect_rest_parameter,
             .super_construct_default,
             => if (inst.a >= local_count) return error.InvalidOperandIndex,
+
+            .load_upval,
+            .load_upval_mapped,
+            .load_upval_lexical,
+            .store_upval,
+            .store_upval_mapped,
+            .store_upval_lexical,
+            => {
+                const slot = if (inst.op == .store_upval_lexical)
+                    inst.b & ~(@as(u32, 1) << 31)
+                else
+                    inst.b;
+                if (inst.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
+            },
+
+            .require_object_coercible => {
+                if (inst.b != 0 and inst.b - 1 >= name_len) return error.InvalidOperandIndex;
+            },
 
             .scratch_store,
             .scratch_load,
