@@ -201,6 +201,10 @@ pub fn main(init: std.process.Init.Minimal) void {
         }
         const logged_errs = log_err_count.load(.acquire);
         if (logged_errs != 0) {
+            if (status == .ok) {
+                ok_count -= 1;
+                fail_count += 1;
+            }
             std.debug.print("{d} errors were logged by {s}\n", .{ logged_errs, test_fn.name });
         }
         if (leaks != 0) {

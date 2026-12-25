@@ -52,6 +52,21 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(source);
 
     const profile = init.environ_map.get("WASM_SPEC_PROFILE") orelse "";
+    const known_profile = profile.len == 0 or
+        std.mem.eql(u8, profile, "mvp") or
+        std.mem.eql(u8, profile, "core-2-structural") or
+        std.mem.eql(u8, profile, "core-3") or
+        std.mem.eql(u8, profile, "simd") or
+        std.mem.eql(u8, profile, "threads") or
+        std.mem.eql(u8, profile, "tail-calls") or
+        std.mem.eql(u8, profile, "exception-handling") or
+        std.mem.eql(u8, profile, "multi-memory") or
+        std.mem.eql(u8, profile, "memory64") or
+        std.mem.eql(u8, profile, "gc");
+    if (!known_profile) {
+        std.debug.print("wasm-spec-eval: unknown WASM_SPEC_PROFILE '{s}'\n", .{profile});
+        return error.UnknownWasmSpecProfile;
+    }
     const structural = std.mem.eql(u8, profile, "core-2-structural") or
         std.mem.eql(u8, profile, "core-3") or
         std.mem.eql(u8, profile, "simd") or
@@ -98,6 +113,8 @@ pub fn main(init: std.process.Init) !void {
         return error.EvaluationFailed;
     };
     if (!result.isString()) return error.NonStringResult;
-    try std.Io.File.stdout().writeStreamingAll(io, result.asStr());
+    const output = try result.asWtf8Owned(gpa);
+    defer gpa.free(output);
+    try std.Io.File.stdout().writeStreamingAll(io, output);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");
 }

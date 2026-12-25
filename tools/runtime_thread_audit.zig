@@ -96,6 +96,14 @@ fn classifyDirectSpawns(gpa: std.mem.Allocator, source: []const u8) !DirectScope
         {
             if (test_depth == null) result.production += 1 else result.test_only += 1;
         }
+        // Also reject aliasing `= std.Thread;` in production code so direct
+        // spawns cannot bypass the audit via a local alias (#321).
+        if (test_depth == null and std.mem.eql(u8, text, ";") and
+            std.mem.eql(u8, prior[0], "=") and std.mem.eql(u8, prior[1], "std") and
+            std.mem.eql(u8, prior[2], ".") and std.mem.eql(u8, prior[3], "Thread"))
+        {
+            result.production += 1;
+        }
 
         if (token.tag == .keyword_test and depth == 0) pending_test = true;
         if (token.tag == .l_brace) {

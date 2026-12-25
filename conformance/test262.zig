@@ -233,14 +233,33 @@ const Meta = struct {
     }
 };
 
+/// Locate a top-level YAML frontmatter key anchored at the start of a line
+/// (optionally after leading horizontal whitespace for nested keys), so prose
+/// in `description:`/`info:` cannot trigger false matches (#318).
+fn findFrontmatterKey(front: []const u8, key: []const u8, allow_indent: bool) ?usize {
+    var pos: usize = 0;
+    while (pos < front.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, front, pos, '\n') orelse front.len;
+        const line = front[pos..line_end];
+        const offset: usize = if (allow_indent) blk: {
+            var i: usize = 0;
+            while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+            break :blk i;
+        } else 0;
+        if (std.mem.startsWith(u8, line[offset..], key)) return pos + offset;
+        pos = if (line_end < front.len) line_end + 1 else front.len;
+    }
+    return null;
+}
+
 fn parseMeta(gpa: std.mem.Allocator, src: []const u8) Meta {
     var meta: Meta = .{};
     const start = std.mem.indexOf(u8, src, "/*---") orelse return meta;
     const end_rel = std.mem.indexOf(u8, src[start..], "---*/") orelse return meta;
     const front = src[start .. start + end_rel];
 
-    if (std.mem.indexOf(u8, front, "includes:")) |ii| parseIncludes(gpa, &meta, front[ii + "includes:".len ..]);
-    if (std.mem.indexOf(u8, front, "flags:")) |fi| {
+    if (findFrontmatterKey(front, "includes:", false)) |ii| parseIncludes(gpa, &meta, front[ii + "includes:".len ..]);
+    if (findFrontmatterKey(front, "flags:", false)) |fi| {
         const flags = flagsRegion(front, fi);
         if (std.mem.indexOf(u8, flags, "raw")) |_| meta.raw = true;
         if (std.mem.indexOf(u8, flags, "onlyStrict")) |_| meta.only_strict = true;
@@ -251,16 +270,16 @@ fn parseMeta(gpa: std.mem.Allocator, src: []const u8) Meta {
         if (std.mem.indexOf(u8, flags, "CanBlockIsFalse") != null)
             meta.can_block_false = true;
     }
-    if (std.mem.indexOf(u8, front, "negative:")) |ni| {
+    if (findFrontmatterKey(front, "negative:", false)) |ni| {
         meta.negative = true;
         const region = front[ni..];
-        if (std.mem.indexOf(u8, region, "phase: parse") != null or
-            std.mem.indexOf(u8, region, "phase:parse") != null)
+        if (findFrontmatterKey(region, "phase: parse", true) != null or
+            findFrontmatterKey(region, "phase:parse", true) != null)
             meta.negative_parse = true;
-        if (std.mem.indexOf(u8, region, "phase: resolution") != null or
-            std.mem.indexOf(u8, region, "phase:resolution") != null)
+        if (findFrontmatterKey(region, "phase: resolution", true) != null or
+            findFrontmatterKey(region, "phase:resolution", true) != null)
             meta.negative_resolution = true;
-        if (std.mem.indexOf(u8, region, "type:")) |ti| {
+        if (findFrontmatterKey(region, "type:", true)) |ti| {
             const after = region[ti + "type:".len ..];
             const line_end = std.mem.indexOfScalar(u8, after, '\n') orelse after.len;
             const trimmed = std.mem.trim(u8, after[0..line_end], " \t\r\"'");
@@ -379,8 +398,15 @@ const Harness = struct {
         if (self.cache.get(name)) |c| return c;
         const dir = self.dir orelse return null;
         const data = dir.readFileAlloc(self.io, name, self.gpa, .limited(1 << 20)) catch return null;
-        const key = self.gpa.dupe(u8, name) catch return null;
-        self.cache.put(self.gpa, key, data) catch return null;
+        const key = self.gpa.dupe(u8, name) catch {
+            self.gpa.free(data);
+            return null;
+        };
+        self.cache.put(self.gpa, key, data) catch {
+            self.gpa.free(key);
+            self.gpa.free(data);
+            return null;
+        };
         return data;
     }
 
@@ -1732,9 +1758,9 @@ fn emit(out: std.Io.File, io: std.Io, buf: []u8, idx: usize, o: Outcome) void {
 
 /// Parent: orchestrate per-subtree workers, recovering across crashes.
 fn runParent(gpa: std.mem.Allocator, io: std.Io, root: []const u8) !void {
-    const exe = std.process.executablePathAlloc(io, gpa) catch {
-        std.debug.print("test262: could not resolve own executable path; cannot spawn workers.\n", .{});
-        return;
+    const exe = std.process.executablePathAlloc(io, gpa) catch |err| {
+        std.debug.print("test262: could not resolve own executable path ({s}); cannot spawn workers.\n", .{@errorName(err)});
+        return err;
     };
     defer gpa.free(exe);
 
@@ -1838,11 +1864,55 @@ fn driveSubtreeIsolated(gpa: std.mem.Allocator, io: std.Io, exe: []const u8, sub
     return stats;
 }
 
+fn collectSubtreeSlice(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8) ?std.ArrayListUnmanaged([]const u8) {
+    const spec = subtreeSpec(sub);
+    const scan_sub = spec.scan_sub;
+    const shallow = spec.shallow;
+    const path = resolveUnderRoot(gpa, root, scan_sub) orelse return null;
+    defer gpa.free(path);
+
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer freeRelPaths(gpa, &out);
+
+    if (std.mem.endsWith(u8, scan_sub, ".js")) {
+        if (shouldRemovePathFromConfiguredCorpus(scan_sub, scan_sub)) return out;
+        if (shouldExcludePath(scan_sub, scan_sub)) return out;
+        const duped = gpa.dupe(u8, scan_sub) catch return null;
+        out.append(gpa, duped) catch {
+            gpa.free(duped);
+            return null;
+        };
+        return out;
+    }
+
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+
+    var rel_paths = collectSubtreeRelPaths(gpa, io, dir, scan_sub, shallow) catch return null;
+    defer freeRelPaths(gpa, &rel_paths);
+
+    for (rel_paths.items, 0..) |rel_path, current_global_idx| {
+        if (current_global_idx < spec.shard_start) continue;
+        if (spec.shard_limit != 0 and current_global_idx >= spec.shard_start + spec.shard_limit) break;
+        const duped = gpa.dupe(u8, rel_path) catch return null;
+        out.append(gpa, duped) catch {
+            gpa.free(duped);
+            return null;
+        };
+    }
+    return out;
+}
+
 /// Run one subtree to completion across worker (re)spawns. Each worker streams
 /// `index:outcome` lines and a final `DONE`; a worker that dies without `DONE`
 /// crashed on the next unreported test, which is recorded as a host failure
 /// before respawning just past it.
 fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []const u8, sub: []const u8, stats: *Stats) void {
+    // Pre-collect subtree paths once instead of re-walking the directory on
+    // every single worker invocation (O(N log N) vs O(N^2 log N)) (#318).
+    var precollected = collectSubtreeSlice(gpa, io, root, sub);
+    defer if (precollected) |*list| freeRelPaths(gpa, list);
+
     var next: usize = 0;
     while (true) {
         var start_buf: [24]u8 = undefined;
@@ -1851,8 +1921,12 @@ fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []con
         const worker_limit = workerLimitForSubtree(sub);
         const limit_str = std.fmt.bufPrint(&limit_buf, "{d}", .{worker_limit}) catch return;
         const argv = [_][]const u8{ exe, "--worker", sub, start_str, limit_str };
-        const next_path_for_timeout = if (worker_limit == 1) pathAtIndex(gpa, io, root, sub, next) else null;
-        defer if (next_path_for_timeout) |path| gpa.free(path);
+        const next_path_for_timeout: ?[]const u8 = if (worker_limit == 1) blk: {
+            if (precollected) |list| {
+                break :blk if (next < list.items.len) list.items[next] else null;
+            }
+            break :blk null;
+        } else null;
         // The engine's step budget handles normal execution, but malformed
         // semantics can still wedge one test. Treat no-output stalls like
         // crashes so one pathological case cannot block the whole corpus.
@@ -1863,11 +1937,12 @@ fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []con
             .timeout = workerTimeoutForSubtreePath(sub, next_path_for_timeout),
         }) catch |err| switch (err) {
             error.Timeout => {
-                if (next_path_for_timeout) |timed_path| {
-                    std.debug.print("  (worker timed out for {s} at {d}: {s})\n", .{ sub, next, timed_path });
-                } else if (pathAtIndex(gpa, io, root, sub, next)) |timed_path| {
-                    defer gpa.free(timed_path);
-                    std.debug.print("  (worker timed out for {s} at {d}: {s})\n", .{ sub, next, timed_path });
+                const timed_path: ?[]const u8 = next_path_for_timeout orelse if (precollected) |list|
+                    (if (next < list.items.len) list.items[next] else null)
+                else
+                    null;
+                if (timed_path) |p| {
+                    std.debug.print("  (worker timed out for {s} at {d}: {s})\n", .{ sub, next, p });
                 } else {
                     std.debug.print("  (worker timed out for {s} at {d})\n", .{ sub, next });
                 }
@@ -1929,9 +2004,12 @@ fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []con
 
         // The worker crashed (or timed out). Blame the next unreported test.
         const crasher = if (max_idx) |m| m + 1 else next;
-        if (pathAtIndex(gpa, io, root, sub, crasher)) |crash_path| {
-            defer gpa.free(crash_path);
-            std.debug.print("  (worker crashed for {s} at {d}: {s})\n", .{ sub, crasher, crash_path });
+        const crash_path: ?[]const u8 = if (precollected) |list|
+            (if (crasher < list.items.len) list.items[crasher] else null)
+        else
+            null;
+        if (crash_path) |p| {
+            std.debug.print("  (worker crashed for {s} at {d}: {s})\n", .{ sub, crasher, p });
         } else {
             std.debug.print("  (worker crashed for {s} at {d})\n", .{ sub, crasher });
         }
@@ -1993,34 +2071,4 @@ fn workerTimeoutForSubtreePath(sub: []const u8, path: ?[]const u8) std.Io.Timeou
         std.mem.startsWith(u8, sub, "test/built-ins/RegExp/property-escapes/generated/.#"))
         return slow_worker_timeout;
     return worker_timeout;
-}
-
-fn pathAtIndex(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8, target: usize) ?[]const u8 {
-    const spec = subtreeSpec(sub);
-    const scan_sub = spec.scan_sub;
-    const shallow = spec.shallow;
-    const path = resolveUnderRoot(gpa, root, scan_sub) orelse return null;
-    defer gpa.free(path);
-
-    if (std.mem.endsWith(u8, scan_sub, ".js")) {
-        if (shouldRemovePathFromConfiguredCorpus(scan_sub, scan_sub)) return null;
-        if (shouldExcludePath(scan_sub, scan_sub)) return null;
-        if (target == 0) return gpa.dupe(u8, scan_sub) catch null;
-        return null;
-    }
-
-    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return null;
-    defer dir.close(io);
-
-    var rel_paths = collectSubtreeRelPaths(gpa, io, dir, scan_sub, shallow) catch return null;
-    defer freeRelPaths(gpa, &rel_paths);
-
-    var idx: usize = 0;
-    for (rel_paths.items, 0..) |rel_path, current_global_idx| {
-        if (current_global_idx < spec.shard_start) continue;
-        if (spec.shard_limit != 0 and current_global_idx >= spec.shard_start + spec.shard_limit) break;
-        if (idx == target) return gpa.dupe(u8, rel_path) catch null;
-        idx += 1;
-    }
-    return null;
 }

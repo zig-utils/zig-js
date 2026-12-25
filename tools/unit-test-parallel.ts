@@ -24,7 +24,7 @@ export function aggregate(logs: string[], codes: number[]): Aggregate {
   };
   logs.forEach((text, index) => {
     const summary =
-      /summary: (\d+) passed; (\d+) skipped; (\d+) failed; (\d+) leaked(?:; (\d+) ms)?/.exec(
+      /^(?:zig-js unit tests: shard \d+\/\d+ )?summary: (\d+) passed; (\d+) skipped; (\d+) failed; (\d+) leaked(?:; (\d+) ms)?$/m.exec(
         text,
       );
     if (summary) {
@@ -213,8 +213,9 @@ function main(): void {
       slowest: 10,
     };
   for (let index = 1; index < args.length; index += 1) {
-    const name = args[index],
-      value = args[++index];
+    const name = args[index];
+    requireValue(index + 1 < args.length, `missing value for ${name}`);
+    const value = args[++index];
     if (name === "--jobs") options.jobs = Number(value);
     else if (name === "--log-dir") options.logDir = value;
     else if (name === "--slowest") options.slowest = Number(value);
@@ -270,7 +271,7 @@ function main(): void {
   const commands: string[] = [
     "set +e",
     'pids=""',
-    'cleanup() { for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }',
+    'cleanup() { for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done; sleep 1; for p in $pids; do kill -KILL "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }',
     "trap cleanup INT TERM EXIT",
   ];
   for (let index = 0; index < options.jobs; index += 1) {

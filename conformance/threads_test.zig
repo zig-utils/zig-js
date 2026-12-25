@@ -1338,6 +1338,7 @@ pub fn main(init: std.process.Init) !void {
     var case_optimizer_invalidations: u64 = 0;
     var shard_started_ns: i96 = 0;
     var slowest = [_]CaseTiming{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var inventory_oom = false;
     if (shard_count != null) shard_started_ns = nowNs(io);
     for (names.items, 0..) |name, case_index| {
         if (shard_assignments[case_index] != shard_i) continue;
@@ -1365,7 +1366,9 @@ pub fn main(init: std.process.Init) !void {
                 .ms = elapsedMs(case_started_ns, nowNs(io)),
                 .optimizer_publications = case_optimizer_publications,
                 .optimizer_invalidations = case_optimizer_invalidations,
-            }) catch {};
+            }) catch {
+                inventory_oom = true;
+            };
             case_optimizer_publications = 0;
             case_optimizer_invalidations = 0;
         };
@@ -1542,7 +1545,17 @@ pub fn main(init: std.process.Init) !void {
                         flag.store(true, .release);
                     }
                 };
-                watchdog = std.Thread.spawn(.{}, Dog.run, .{&stop}) catch null;
+                watchdog = std.Thread.spawn(.{}, Dog.run, .{&stop}) catch |spawn_err| {
+                    // Fail closed if the termination watchdog cannot spawn so
+                    // an infinite-loop termination case cannot hang forever (#319).
+                    const case_ms = elapsedMs(case_started_ns, nowNs(io));
+                    recordSlowCase(&slowest, name, case_ms);
+                    failed += 1;
+                    std.debug.print("  FAIL  {s} ({d} ms): watchdog spawn failed ({s})\n", .{
+                        name, case_ms, @errorName(spawn_err),
+                    });
+                    continue;
+                };
             }
             defer if (watchdog) |w| w.join();
             if (ctx.evaluate(case_source)) |_| {
@@ -1680,6 +1693,8 @@ pub fn main(init: std.process.Init) !void {
                 if (ctx.exception) |e| {
                     const gc_saved = js.gc.setActiveContext(ctx);
                     defer js.gc.restoreActiveContext(gc_saved);
+                    const sa_saved = js.strcell.setActiveArena(ctx.arena());
+                    defer _ = js.strcell.setActiveArena(sa_saved);
                     var machine = ctx.interpreter();
                     const pushed = if (ctx.pushActiveInterpreter(&machine)) |_| true else |_| false;
                     defer if (pushed) ctx.popActiveInterpreter(&machine);
@@ -1717,6 +1732,10 @@ pub fn main(init: std.process.Init) !void {
             if (entry.name.len == 0) break;
             std.debug.print("  {d} ms  {s}\n", .{ entry.ms, entry.name });
         }
+    }
+    if (inventory_oom) {
+        std.debug.print("threads-test: out of memory recording execution inventory\n", .{});
+        return error.OutOfMemory;
     }
     if (inventory_path) |path| {
         writeExecutionInventory(io, path, execution_records.items, parallel_js) catch |err| {

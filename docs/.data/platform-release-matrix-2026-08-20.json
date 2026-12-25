@@ -1,7 +1,7 @@
 {
   "generated_at": "2026-08-20",
   "inputs": {
-    ".github/workflows/ci.yml": "ef9fc55304f4aa0f21cfb270efa775dcfc85a295085fbabac014eb06ad29d284",
+    ".github/workflows/ci.yml": "82da88cfed6453912cdc945d750e56b34807fbbb90ce6934a315c37806617bae",
     "docs/.data/benchmark-comparison-2026-07-29-precise-nursery.md": "b57fda6a0d69537a7fb8d4f6398654990a636a6e91ce08bfb39bab693f7a52ef",
     "docs/.data/benchmark-comparison-2026-07-29-precise-nursery.tsv": "2cb69ec0559748664ae78cf9035a5882c874a4711ed13f00cb7e09da2f2e1547",
     "docs/.data/optimizer-release-inventory.json": "8f08ef2d89508d288539066cd1b8a88414cf38cb6ed75ff233cdaf92a140e5ae",

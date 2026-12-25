@@ -99,6 +99,7 @@ pub const c_api = @import("c_api.zig");
 // cells through it; see docs/threads/P7-gc-design.md.
 pub const gc = @import("gc.zig");
 pub const gc_relocation = @import("gc_relocation.zig");
+pub const strcell = @import("strcell.zig");
 
 /// Convenience: evaluate a snippet in a throwaway context, returning the
 /// completion value. The caller owns nothing — the context is destroyed, so
