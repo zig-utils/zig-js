@@ -66320,7 +66320,7 @@ test "String indexed access publishes one bounded immutable cell index" {
     const string = try Value.strAlloc(a, source.items);
     try std.testing.expect(!string.asStringCell().hasUtf16Index());
     const bytes = try string.asWtf8(a);
-    const char_code = (try machine.stringMethod(bytes, "charCodeAt", &.{Value.num(100)}, false, string.asStringCell(), null, false)).?;
+    const char_code = (try machine.stringMethod(bytes, "charCodeAt", &.{Value.num(100)}, string.asStringCell(), false)).?;
     try std.testing.expect(char_code.isNumber());
     try std.testing.expect(string.asStringCell().hasUtf16Index());
     const primitive = try machine.getPrimitiveMember(string, "100", null);
