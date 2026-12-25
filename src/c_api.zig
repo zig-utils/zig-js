@@ -13030,10 +13030,13 @@ export fn WebCore__FetchHeaders__createFromPicoHeaders_(raw_headers: ?*const any
         if (row.name.len != 0) _ = std.math.add(usize, @intFromPtr(row.name.ptr), row.name.len) catch return headers;
         if (row.value.len != 0) _ = std.math.add(usize, @intFromPtr(row.value.ptr), row.value.len) catch return headers;
     }
+    // Match Bun's pinned `FetchHeaders::createFromPicoHeaders_` ABI contract
+    // (verified by `tests/abi/bun_private_fetch_headers.zig`): empty-name and
+    // empty-value PicoHeaders rows are skipped, unlike the UWS bridge which
+    // preserves empty parsed values.
     for (rows) |row| {
-        if (row.name.len == 0) continue;
-        const val_bytes: []const u8 = if (row.value.len == 0) "" else row.value.ptr[0..row.value.len];
-        headers.putParsed(row.name.ptr[0..row.name.len], val_bytes) catch {
+        if (row.name.len == 0 or row.value.len == 0) continue;
+        headers.putParsed(row.name.ptr[0..row.name.len], row.value.ptr[0..row.value.len]) catch {
             headers.release();
             @panic("FetchHeaders allocation failed");
         };
