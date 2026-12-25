@@ -1358,6 +1358,16 @@ fn CPrivateStringMapUnmanaged(comptime ValueType: type) type {
             return self.index.getContext(key, context);
         }
 
+        fn getEntry(self: *const Self, key: []const u8) ?Index.Entry {
+            const context = self.context orelse return null;
+            return self.index.getEntryContext(key, context);
+        }
+
+        fn fetchRemove(self: *Self, key: []const u8) ?Index.KV {
+            const context = self.context orelse return null;
+            return self.index.fetchRemoveContext(key, context);
+        }
+
         fn contains(self: *const Self, key: []const u8) bool {
             const context = self.context orelse return false;
             return self.index.containsContext(key, context);
@@ -1410,6 +1420,7 @@ const CContextGroup = struct {
     /// publishing the same object twice must return the same encoded handle.
     /// Keep one canonical Boxed cell per VM-owned object across sibling realms.
     private_object_boxes: CPrivateIdentityMapUnmanaged(*Boxed) = .{},
+    private_object_boxes_gc_epoch: u64 = 0,
     /// Stable encoded snapshots returned by the private JSArray iterator fast
     /// path. There is no consumer release hook, so vectors live with the VM;
     /// each pointer remains independently revalidatable until group teardown.
@@ -1572,11 +1583,27 @@ const CContextGroup = struct {
         return false;
     }
 
+    fn currentGcEpoch(self: *const CContextGroup) u64 {
+        if (self.primary.gc) |heap| {
+            return heap.collections +% heap.accounting().minor_collections +% 1;
+        }
+        return 0;
+    }
+
+    fn maybeReconcilePrivateObjectBoxes(self: *CContextGroup) void {
+        const epoch = self.currentGcEpoch();
+        if (epoch != 0 and self.private_object_boxes_gc_epoch != epoch) {
+            self.reconcilePrivateObjectBoxes();
+            self.private_object_boxes_gc_epoch = epoch;
+        }
+    }
+
     /// The canonical private handle map is weak: only explicit handle tables
     /// root its Boxed values. Rebuild it after a precise collection so dead
     /// cells disappear and moved protected cells are keyed by their rewritten
     /// address rather than the pre-compaction pointer.
     fn reconcilePrivateObjectBoxes(self: *CContextGroup) void {
+        self.private_object_boxes_gc_epoch = self.currentGcEpoch();
         const backing = self.primary.gc_cell_backing orelse return;
         const count = self.private_object_boxes.count();
         if (count == 0) return;
@@ -2781,10 +2808,10 @@ const CInspectorSession = struct {
     attached: bool = true,
     runtime_enabled: bool = false,
     debugger_enabled: bool = false,
-    lifecycle_reporter_enabled: bool = false,
-    lifecycle_preventing_exit: bool = false,
-    test_reporter_enabled: bool = false,
-    http_server_enabled: bool = false,
+    lifecycle_reporter_enabled: std.atomic.Value(bool) = .init(false),
+    lifecycle_preventing_exit: std.atomic.Value(bool) = .init(false),
+    test_reporter_enabled: std.atomic.Value(bool) = .init(false),
+    http_server_enabled: std.atomic.Value(bool) = .init(false),
     release_requested: bool = false,
     /// Process-wide broadcasts and capability-dispatched operations retain a
     /// session across arbitrary frontend callbacks. A callback may release this
@@ -3381,33 +3408,41 @@ fn classSet(
     new_value: Value,
 ) value.HostError!value.HostClassSetResult {
     const machine: *interp.Interpreter = @ptrCast(@alignCast(raw_machine));
+    // Root `new_value` and own `key` across reentrant JS/C callbacks (#288).
+    var roots_buf = [_]Value{new_value};
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+    const owned_key = gpa.dupe(u8, key) catch return error.OutOfMemory;
+    defer gpa.free(owned_key);
+
     const target = try classCallbackTarget(machine, object);
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         var has_static_value = false;
         for (item.static_values) |entry| {
             const name = entry.name orelse continue;
-            if (std.mem.eql(u8, std.mem.span(name), key)) {
+            if (std.mem.eql(u8, std.mem.span(name), owned_key)) {
                 has_static_value = true;
                 break;
             }
         }
         if (!has_static_value) {
             if (item.definition.has_property) |has|
-                _ = try callHasPropertyCallback(target, key, has);
+                _ = try callHasPropertyCallback(target, owned_key, has);
         }
         if (item.definition.set_property) |set| {
-            if (try callSetPropertyCallback(machine, target, key, new_value, set))
+            if (try callSetPropertyCallback(machine, target, owned_key, roots_buf[0], set))
                 return .{ .accepted = true };
         }
         for (item.static_values) |entry| {
             const name = entry.name orelse continue;
-            if (!std.mem.eql(u8, std.mem.span(name), key)) continue;
+            if (!std.mem.eql(u8, std.mem.span(name), owned_key)) continue;
             const setter = entry.set_property orelse return if ((entry.attributes & kJSPropertyAttributeReadOnly) != 0)
                 .{ .accepted = false }
             else
                 .unhandled;
-            const handled = try callSetPropertyCallback(machine, target, key, new_value, setter);
+            const handled = try callSetPropertyCallback(machine, target, owned_key, roots_buf[0], setter);
             return if (handled) .{ .accepted = true } else .declined;
         }
     }
@@ -3515,8 +3550,13 @@ fn classOwnKeys(
         }
     }
     const result = try result_allocator.alloc([]const u8, accumulator.names.items.len);
-    for (accumulator.names.items, result) |name, *slot|
-        slot.* = try result_allocator.dupe(u8, name.bytes);
+    var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer wtf8_scratch.deinit(gpa);
+    for (accumulator.names.items, result) |name, *slot| {
+        wtf8_scratch.clearRetainingCapacity();
+        const key_wtf8 = try jsStringAsWtf8(name, &wtf8_scratch);
+        slot.* = try result_allocator.dupe(u8, key_wtf8);
+    }
     return result;
 }
 
@@ -3963,10 +4003,16 @@ fn privateEncodedFromValue(context: *Context, internal: Value) EncodedValue {
             const opaque_group = context.c_api_group orelse
                 break :object privateEncodedFromRef(box(context, internal));
             const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+            // Reconcile stale pre-GC addresses automatically and verify exact
+            // pointer equality on hits so moving-GC address reuse cannot alias (#279).
+            group.maybeReconcilePrivateObjectBoxes();
             const object_ptr = internal.asObj();
             const object_key = @intFromPtr(object_ptr);
-            if (group.private_object_boxes.get(object_key)) |existing|
-                break :object privateEncodedFromRef(@ptrCast(existing));
+            if (group.private_object_boxes.get(object_key)) |existing| {
+                if (existing.value.isObject() and existing.value.asObj() == object_ptr)
+                    break :object privateEncodedFromRef(@ptrCast(existing));
+                _ = group.private_object_boxes.remove(object_key);
+            }
             const first_entry = group.private_object_boxes.count() == 0;
             group.private_object_boxes.ensureUnusedCapacitySecure(gpa, 1) catch break :object .empty;
             // Private EncodedJSValues are VM cells, not realm handles. Store
@@ -3997,9 +4043,14 @@ fn privateEncodedFromThrownValue(context: *Context, group: *CContextGroup, inter
             break :string privateEncodedFromRef(@ptrCast(boxed));
         },
         .object => object: {
-            const object_key = @intFromPtr(internal.asObj());
-            if (group.private_object_boxes.get(object_key)) |existing|
-                break :object privateEncodedFromRef(@ptrCast(existing));
+            group.maybeReconcilePrivateObjectBoxes();
+            const object_ptr = internal.asObj();
+            const object_key = @intFromPtr(object_ptr);
+            if (group.private_object_boxes.get(object_key)) |existing| {
+                if (existing.value.isObject() and existing.value.asObj() == object_ptr)
+                    break :object privateEncodedFromRef(@ptrCast(existing));
+                _ = group.private_object_boxes.remove(object_key);
+            }
             const boxed = group.exception_value_reserve orelse break :object .empty;
             group.exception_value_reserve = null;
             boxed.* = .{ .value = internal, .owner = context, .storage_owner = group.primary };
@@ -4145,13 +4196,19 @@ export fn AsyncContextFrame__withAsyncContextIfNeeded(
         return .empty;
     };
     defer context.popActiveInterpreter(&machine);
+    // Root `callback` across `machine.newObject()` under moving GC (#280).
+    var roots_buf = [_]Value{callback};
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
     const frame_value = machine.newObject() catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
     const frame = frame_value.asObj();
     frame.proto = null;
-    frame.setAsyncContextFrame(context.arena(), callback, context.private_async_context) catch |err| {
+    frame.setAsyncContextFrame(context.arena(), roots_buf[0], context.private_async_context) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -4885,7 +4942,11 @@ fn privateCommonAbortReasonToJS(
         .timeout => .{ "TimeoutError", "The operation timed out." },
         .user_abort => .{ "AbortError", "The operation was aborted." },
         .connection_closed => .{ "AbortError", "The connection was closed." },
-        else => @panic("invalid CommonAbortReason"),
+        else => {
+            const err = machine.throwError("RangeError", "invalid CommonAbortReason");
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        },
     };
     const result = machine.makeDOMException(contract[0], contract[1]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
@@ -5416,14 +5477,31 @@ fn privateDestroyWTFStringImpl(impl: *PrivateWTFStringImpl) void {
 export fn Bun__WTFStringImpl__ref(impl: ?*PrivateWTFStringImpl) callconv(.c) void {
     const string = impl orelse return;
     if (string.private_magic != private_wtf_magic) return;
-    _ = @atomicRmw(u32, &string.m_ref_count, .Add, private_wtf_ref_increment, .monotonic);
+    var current = @atomicLoad(u32, &string.m_ref_count, .monotonic);
+    while (true) {
+        if (current < private_wtf_ref_increment or current > std.math.maxInt(u32) - private_wtf_ref_increment) return;
+        if (@cmpxchgWeak(u32, &string.m_ref_count, current, current + private_wtf_ref_increment, .monotonic, .monotonic)) |observed| {
+            current = observed;
+            continue;
+        }
+        return;
+    }
 }
 
 export fn Bun__WTFStringImpl__deref(impl: ?*PrivateWTFStringImpl) callconv(.c) void {
     const string = impl orelse return;
     if (string.private_magic != private_wtf_magic) return;
-    const previous = @atomicRmw(u32, &string.m_ref_count, .Sub, private_wtf_ref_increment, .acq_rel);
-    if (previous == private_wtf_ref_increment) privateDestroyWTFStringImpl(string);
+    var current = @atomicLoad(u32, &string.m_ref_count, .acquire);
+    while (true) {
+        if (current < private_wtf_ref_increment) return;
+        const next = current - private_wtf_ref_increment;
+        if (@cmpxchgWeak(u32, &string.m_ref_count, current, next, .acq_rel, .acquire)) |observed| {
+            current = observed;
+            continue;
+        }
+        if (next == 0) privateDestroyWTFStringImpl(string);
+        return;
+    }
 }
 
 /// Rust-side Bun strings use an inline atomic decrement and call this cold
@@ -5434,14 +5512,15 @@ export fn Bun__WTFStringImpl__destroy(impl: ?*PrivateWTFStringImpl) callconv(.c)
     privateDestroyWTFStringImpl(string);
 }
 
-fn privateOwnedLatin1String(bytes: []const u8) error{OutOfMemory}!PrivateBunString {
+fn privateOwnedLatin1String(bytes: []const u8) PrivateBunStringError!PrivateBunString {
     if (bytes.len == 0) return PrivateBunString.empty();
+    const len_u32 = std.math.cast(u32, bytes.len) orelse return error.StringTooLong;
     const owned = try private_string_allocator.dupe(u8, bytes);
     errdefer private_string_allocator.free(owned);
     const impl = try private_string_allocator.create(PrivateWTFStringImpl);
     impl.* = .{
         .m_ref_count = private_wtf_ref_increment,
-        .m_length = @intCast(owned.len),
+        .m_length = len_u32,
         .m_ptr = owned.ptr,
         .m_hash_and_flags = private_wtf_flag_8_bit_buffer,
         .private_magic = private_wtf_magic,
@@ -5452,6 +5531,10 @@ fn privateOwnedLatin1String(bytes: []const u8) error{OutOfMemory}!PrivateBunStri
 fn privateOwnedWTF8String(bytes: []const u8) PrivateBunStringError!PrivateBunString {
     if (bytes.len == 0) return PrivateBunString.empty();
     const units = try privateWTF8ToUTF16(private_string_allocator, bytes);
+    const unit_len_u32 = std.math.cast(u32, units.len) orelse {
+        private_string_allocator.free(units);
+        return error.StringTooLong;
+    };
     if (interp.Interpreter.jsStringIs8Bit(bytes)) {
         const latin1 = private_string_allocator.alloc(u8, units.len) catch {
             private_string_allocator.free(units);
@@ -5479,7 +5562,7 @@ fn privateOwnedWTF8String(bytes: []const u8) PrivateBunStringError!PrivateBunStr
     };
     impl.* = .{
         .m_ref_count = private_wtf_ref_increment,
-        .m_length = @intCast(byte_length / @sizeOf(u16)),
+        .m_length = unit_len_u32,
         .m_ptr = owned.ptr,
         .m_hash_and_flags = 0,
         .private_magic = private_wtf_magic,
@@ -5643,7 +5726,10 @@ fn privateUTF8PrefixAsWTF8(
     bytes: []const u8,
     max_utf16_units: ?usize,
 ) PrivateBunStringError![]u8 {
-    if (max_utf16_units == null) return allocator.dupe(u8, bytes);
+    if (max_utf16_units == null) {
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidString;
+        return allocator.dupe(u8, bytes);
+    }
     const limit = max_utf16_units.?;
     const capacity = std.math.add(usize, bytes.len, 3) catch return error.OutOfMemory;
     const out = try allocator.alloc(u8, capacity);
@@ -5794,15 +5880,53 @@ export fn BunString__createArray(
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     if (group.pending_exception != null or (strings == null and len != 0)) return .empty;
     if (len == 0) return JSArray__constructEmptyArray(global, 0);
-    const encoded = context.arena().alloc(EncodedValue, len) catch {
-        privatePublishBunStringError(context, error.OutOfMemory);
+    if (len > std.math.maxInt(u32)) {
+        privatePublishBunStringError(context, error.StringTooLong);
+        return .empty;
+    }
+
+    const gc_saved = gc_mod.setActiveContext(context);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(context.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    for (strings[0..len], encoded) |*string, *slot| {
-        slot.* = privateBunStringToEncoded(global, string, null);
-        if (slot.* == .empty) return .empty;
+    defer context.popActiveInterpreter(&machine);
+
+    // Root every decoded StringCell in `machine.gc_temp_roots` across subsequent
+    // allocations so moving GC cannot collect or stale-alias earlier elements (#284).
+    const values_root = machine.gc_temp_roots.items.len;
+    defer machine.restoreTempRoots(values_root);
+    for (strings[0..len]) |*string| {
+        const val = privateBunStringValue(context, string, null) catch |err| {
+            privatePublishBunStringError(context, err);
+            return .empty;
+        };
+        _ = machine.pushTempRoot(val) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
     }
-    return JSArray__constructArray(global, encoded.ptr, encoded.len);
+    const array = machine.newArray() catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    const array_root = machine.pushTempRoot(array) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(array_root);
+    for (0..len) |index| {
+        const item = machine.tempRoot(values_root + index, Value.undef());
+        machine.tempRoot(array_root, array).asObj().appendElement(context.arena(), item) catch |err| {
+            privateSetPendingAbrupt(context, &machine, err);
+            return .empty;
+        };
+    }
+    return privateEncodeResult(context, &machine, machine.tempRoot(array_root, array));
 }
 
 fn privateZigStringValue(context: *Context, string: *const PrivateZigString) PrivateBunStringError!Value {
@@ -7865,21 +7989,72 @@ fn privateBorrowedZigStringView(
     return privateInternZigStringView(&group.zig_string_views, bytes);
 }
 
-/// Process-global borrowed-view store for the context-free `WebCore__DOMURL__*`
-/// getters: Bun's ZigString views borrow the DOMURL's own WTF strings, so the
-/// bytes must outlive the call without a free hook. Same latin1/UTF-16
-/// conversion as the group-level store, mutex-guarded because it is not
-/// thread-affine.
+/// Process-global borrowed-view store for context-free getters that have no
+/// VM/group handle (such as `WebCore__FetchHeaders__fastGet_`). Bounded with
+/// FIFO eviction so long-lived processes cannot leak unbounded memory (#301).
+const private_global_zig_string_views_max_entries: usize = 4096;
+const private_global_zig_string_views_max_bytes: usize = 4 * 1024 * 1024;
 var private_global_zig_string_views: CPrivateStringMapUnmanaged(PrivateZigStringView) = .{};
+var private_global_zig_string_views_order: std.ArrayListUnmanaged([]const u8) = .empty;
+var private_global_zig_string_views_head: usize = 0;
+var private_global_zig_string_views_bytes: usize = 0;
 var private_global_zig_string_views_mutex: std.atomic.Mutex = .unlocked;
 
+fn privateGlobalZigStringViewByteSize(view: PrivateZigStringView) usize {
+    return switch (view.storage) {
+        .latin1 => |s| s.len,
+        .utf16 => |s| s.len * @sizeOf(u16),
+    };
+}
+
+fn privateGlobalZigStringViewEvictOldestLocked() void {
+    while (private_global_zig_string_views_head < private_global_zig_string_views_order.items.len and
+        (private_global_zig_string_views.count() >= private_global_zig_string_views_max_entries or
+        private_global_zig_string_views_bytes >= private_global_zig_string_views_max_bytes))
+    {
+        const key = private_global_zig_string_views_order.items[private_global_zig_string_views_head];
+        private_global_zig_string_views_head += 1;
+        if (private_global_zig_string_views.fetchRemove(key)) |removed| {
+            private_global_zig_string_views_bytes -|= removed.key.len + privateGlobalZigStringViewByteSize(removed.value);
+            gpa.free(removed.key);
+            switch (removed.value.storage) {
+                .latin1 => |s| gpa.free(s),
+                .utf16 => |s| gpa.free(s),
+            }
+        }
+    }
+    if (private_global_zig_string_views_head >= 1024 and
+        private_global_zig_string_views_head * 2 >= private_global_zig_string_views_order.items.len)
+    {
+        const remaining = private_global_zig_string_views_order.items.len - private_global_zig_string_views_head;
+        if (remaining > 0) {
+            std.mem.copyForwards(
+                []const u8,
+                private_global_zig_string_views_order.items[0..remaining],
+                private_global_zig_string_views_order.items[private_global_zig_string_views_head..],
+            );
+        }
+        private_global_zig_string_views_order.items.len = remaining;
+        private_global_zig_string_views_head = 0;
+    }
+}
+
 fn privateGlobalZigStringView(bytes: []const u8) PrivateBunStringError!PrivateZigString {
+    if (bytes.len == 0) return .{ .tagged_ptr = @intFromPtr("".ptr), .len = 0 };
     var spins: usize = 0;
     while (!private_global_zig_string_views_mutex.tryLock()) : (spins += 1) {
         if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
     }
     defer private_global_zig_string_views_mutex.unlock();
-    return privateInternZigStringView(&private_global_zig_string_views, bytes);
+    if (private_global_zig_string_views.get(bytes)) |existing| return existing.result;
+    privateGlobalZigStringViewEvictOldestLocked();
+    const result = try privateInternZigStringView(&private_global_zig_string_views, bytes);
+    if (private_global_zig_string_views.getEntry(bytes)) |entry| {
+        const entry_bytes = entry.key_ptr.*.len + privateGlobalZigStringViewByteSize(entry.value_ptr.*);
+        private_global_zig_string_views_bytes +|= entry_bytes;
+        private_global_zig_string_views_order.append(gpa, entry.key_ptr.*) catch {};
+    }
+    return result;
 }
 
 export fn JSC__JSString__toZigString(
@@ -8731,26 +8906,26 @@ fn privatePropertyBoundaryGroup(context: *Context) ?*CContextGroup {
     return group;
 }
 
-fn privateZigStringPropertyKey(context: *Context, key: *const PrivateZigString) ?[]const u8 {
-    const string = privateZigStringValue(context, key) catch |err| {
-        privatePublishBunStringError(context, err);
+/// Decode a PrivateBunString property key directly into non-GC `context.arena()`
+/// bytes so moving GC can never relocate or free the returned slice (#285).
+fn privateBunStringPropertyKey(context: *Context, key: *const PrivateBunString) ?[]const u8 {
+    if (key.tag == .dead) {
+        privatePublishBunStringError(context, error.StringTooLong);
         return null;
-    };
-    return privateCanonicalStringBytes(context, string) catch {
-        privatePublishBunStringError(context, error.OutOfMemory);
+    }
+    if (key.tag == .empty) return "";
+    return privateBunStringWTF8Alloc(context.arena(), key) catch |err| {
+        privatePublishBunStringError(context, err);
         return null;
     };
 }
 
-fn privateBunStringPropertyKey(context: *Context, key: *const PrivateBunString) ?[]const u8 {
-    const string = privateBunStringValue(context, key, null) catch |err| {
-        privatePublishBunStringError(context, err);
-        return null;
+fn privateZigStringPropertyKey(context: *Context, key: *const PrivateZigString) ?[]const u8 {
+    const bun_string = PrivateBunString{
+        .tag = .zig_string,
+        .value = .{ .zig_string = key.* },
     };
-    return privateCanonicalStringBytes(context, string) catch {
-        privatePublishBunStringError(context, error.OutOfMemory);
-        return null;
-    };
+    return privateBunStringPropertyKey(context, &bun_string);
 }
 
 fn privateLatin1PropertyKey(context: *Context, bytes: [*]const u8, len: u32) ?[]const u8 {
@@ -8838,21 +9013,28 @@ export fn JSC__JSValue__createObject2(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
+    // Root both values and the created object across allocations (#286).
+    var roots_buf = [_]Value{ first_value, second_value, Value.undef() };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
     const result = machine.newObject() catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
+    roots_buf[2] = result;
     // The pinned C++ boundary intentionally defines key 2 first.  For duplicate
     // keys that preserves key 2's insertion position while key 1 wins the value.
-    machine.setProp(result.asObj(), second_key, second_value) catch |err| {
+    machine.setProp(roots_buf[2].asObj(), second_key, roots_buf[1]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    machine.setProp(result.asObj(), first_key, first_value) catch |err| {
+    machine.setProp(roots_buf[2].asObj(), first_key, roots_buf[0]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    return privateEncodeResult(context, &machine, result);
+    return privateEncodeResult(context, &machine, roots_buf[2]);
 }
 
 fn privateRecordString(context: *Context, string: *const PrivateZigString) ?Value {
@@ -9254,11 +9436,21 @@ export fn JSC__JSValue__hasOwnPropertyValue(
         privateSetPendingAbrupt(context, &machine, err);
         return false;
     }
-    const property = machine.keyOf(key_value) catch |err| {
+    var roots_buf = [_]Value{ target, key_value };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    const property_raw = machine.keyOf(roots_buf[1]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return false;
     };
-    return machine.hasOwnPropertyResult(target.asObj(), property) catch |err| {
+    const property = gpa.dupe(u8, property_raw) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return false;
+    };
+    defer gpa.free(property);
+    return machine.hasOwnPropertyResult(roots_buf[0].asObj(), property) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return false;
     };
@@ -9287,20 +9479,30 @@ export fn JSC__JSValue__putToPropertyKey(
         return;
     };
     defer context.popActiveInterpreter(&machine);
-    const property = machine.keyOf(key_value) catch |err| {
+    var roots_buf = [_]Value{ target, key_value, stored };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    const property_raw = machine.keyOf(roots_buf[1]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
-    if (target.asObj().is_array) {
+    const property = gpa.dupe(u8, property_raw) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return;
+    };
+    defer gpa.free(property);
+    if (roots_buf[0].asObj().is_array) {
         if (interp.Interpreter.arrayIndex(property)) |index| {
             if (index < std.math.maxInt(u32)) {
-                machine.putArrayDirectIndex(target.asObj(), @intCast(index), stored) catch |err|
+                machine.putArrayDirectIndex(roots_buf[0].asObj(), @intCast(index), roots_buf[2]) catch |err|
                     privateSetPendingAbrupt(context, &machine, err);
                 return;
             }
         }
     }
-    machine.setProp(target.asObj(), property, stored) catch |err|
+    machine.setProp(roots_buf[0].asObj(), property, roots_buf[2]) catch |err|
         privateSetPendingAbrupt(context, &machine, err);
 }
 
@@ -9438,11 +9640,21 @@ export fn JSC__JSValue__getOwnByValue(
         return .empty;
     };
     defer context.popActiveInterpreter(&machine);
-    const property = machine.keyOf(key_value) catch |err| {
+    var roots_buf = [_]Value{ target, key_value };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    const property_raw = machine.keyOf(roots_buf[1]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const result = machine.getOwnPropertyValue(target.asObj(), property, target) catch |err| {
+    const property = gpa.dupe(u8, property_raw) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return .empty;
+    };
+    defer gpa.free(property);
+    const result = machine.getOwnPropertyValue(roots_buf[0].asObj(), property, roots_buf[0]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     } orelse return .empty;
@@ -9486,17 +9698,30 @@ fn privateFastBuiltinGet(
         return .empty;
     };
     defer context.popActiveInterpreter(&machine);
-    const property = (privateBuiltinProperty(&machine, builtin_id) catch |err| {
+    var roots_buf = [_]Value{target};
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    const property_raw = (privateBuiltinProperty(&machine, builtin_id) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     }) orelse return if (mode == .mitigated) .deleted else .empty;
+    const owned_property = if (builtin_id == 9) gpa.dupe(u8, property_raw) catch {
+        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+        return .empty;
+    } else null;
+    defer if (owned_property) |buf| gpa.free(buf);
+    const property = owned_property orelse property_raw;
+
+    const live_target = roots_buf[0];
     const result: ?Value = switch (mode) {
-        .direct => target.asObj().getOwn(property),
-        .own => machine.getOwnPropertyValue(target.asObj(), property, target) catch |err| {
+        .direct => live_target.asObj().getOwn(property),
+        .own => machine.getOwnPropertyValue(live_target.asObj(), property, live_target) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         },
-        .mitigated => privateGetBeforeObjectPrototype(&machine, target.asObj(), property) catch |err| {
+        .mitigated => privateGetBeforeObjectPrototype(&machine, live_target.asObj(), property) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         },
@@ -9564,14 +9789,18 @@ fn privatePropertyIteratorKeys(
     const scratch = snapshot.arena.allocator();
     var result: std.ArrayListUnmanaged([]const u8) = .empty;
     var seen: CPropertyNameMembership = .{};
-    var current: ?*Object = start;
+    // Root `current` across `ownEnumerablePropertyKeys` and `getPrototypeOfObject` (#289).
+    var roots_buf = [_]Value{Value.obj(start)};
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
     var prototype_count: usize = 0;
 
-    while (current) |object| {
+    while (roots_buf[0].isObject()) {
         // JSC's PropertyNameArrayBuilder de-duplicates names that were actually
         // added. A non-enumerable own name therefore does not hide an enumerable
         // name on a prototype for this private API (unlike language `for-in`).
-        var key_snapshot = try builtins.ownEnumerablePropertyKeys(machine, object, true);
+        var key_snapshot = try builtins.ownEnumerablePropertyKeys(machine, roots_buf[0].asObj(), true);
         defer key_snapshot.deinit();
         for (key_snapshot.items) |key| {
             if (value.isPrivateKey(key)) continue;
@@ -9586,11 +9815,11 @@ fn privatePropertyIteratorKeys(
         prototype_count += 1;
         if (prototype_count > 10_000)
             return machine.throwError("RangeError", "Maximum prototype chain depth exceeded");
-        const prototype = try machine.getPrototypeOfObject(object);
+        const prototype = try machine.getPrototypeOfObject(roots_buf[0].asObj());
         if (prototype.isNull()) break;
         if (!prototype.isObject() or prototype.asObj().is_symbol or prototype.asObj().is_bigint)
             return machine.throwError("TypeError", "Object prototype is neither an object nor null");
-        current = prototype.asObj();
+        roots_buf[0] = prototype;
     }
     snapshot.items = result.items;
     return snapshot;
@@ -11844,12 +12073,18 @@ export fn JSC__JSValue__forEach(
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
+    // Root [iterable, iterator, next, result, item] across JS & host callbacks (#281).
+    var roots_buf = [_]Value{ iterable, Value.undef(), Value.undef(), Value.undef(), Value.undef() };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
     const iterator_key = machine.wellKnownSymbolKey("iterator") orelse {
         const err = machine.throwError("TypeError", "Symbol.iterator is unavailable");
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
-    const iterator_method = machine.getProperty(iterable, iterator_key) catch |err| {
+    const iterator_method = machine.getProperty(roots_buf[0], iterator_key) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
@@ -11858,52 +12093,63 @@ export fn JSC__JSValue__forEach(
         privateSetPendingAbrupt(context, &machine, err);
         return;
     }
-    const iterator = machine.callValueWithThis(iterator_method, &.{}, iterable) catch |err| {
+    roots_buf[1] = machine.callValueWithThis(iterator_method, &.{}, roots_buf[0]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
-    if (!iterator.isObject() or iterator.asObj().is_symbol or iterator.asObj().is_bigint) {
+    if (!roots_buf[1].isObject() or roots_buf[1].asObj().is_symbol or roots_buf[1].asObj().is_bigint) {
         const err = machine.throwError("TypeError", "iterator is not an object");
         privateSetPendingAbrupt(context, &machine, err);
         return;
     }
-    const next = machine.getProperty(iterator, "next") catch |err| {
+    roots_buf[2] = machine.getProperty(roots_buf[1], "next") catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
-    if (!next.isCallable()) {
+    if (!roots_buf[2].isCallable()) {
         const err = machine.throwError("TypeError", "iterator next method is not callable");
         privateSetPendingAbrupt(context, &machine, err);
         return;
     }
     while (true) {
-        const result = machine.callValueWithThis(next, &.{}, iterator) catch |err| {
+        roots_buf[3] = machine.callValueWithThis(roots_buf[2], &.{}, roots_buf[1]) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return;
         };
-        if (!result.isObject() or result.asObj().is_symbol or result.asObj().is_bigint) {
+        if (!roots_buf[3].isObject() or roots_buf[3].asObj().is_symbol or roots_buf[3].asObj().is_bigint) {
             const err = machine.throwError("TypeError", "iterator result is not an object");
             privateSetPendingAbrupt(context, &machine, err);
             return;
         }
-        const done = machine.getProperty(result, "done") catch |err| {
+        const done = machine.getProperty(roots_buf[3], "done") catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return;
         };
         if (done.toBoolean()) return;
-        const item = machine.getProperty(result, "value") catch |err| {
+        roots_buf[4] = machine.getProperty(roots_buf[3], "value") catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return;
         };
-        const item_encoded = privateEncodedFromValue(context, item);
+        const item_encoded = privateEncodedFromValue(context, roots_buf[4]);
         if (item_encoded == .empty) {
             privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
-            machine.iteratorClose(iterator) catch {};
+            machine.iteratorClose(roots_buf[1]) catch {};
             return;
         }
+        const item_box = if (item_encoded.isCell()) privateBoxedFrom(item_encoded) else null;
+        if (item_box) |boxed| {
+            if (!valueProtectInContext(context, boxed, @ptrCast(boxed))) {
+                privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
+                machine.iteratorClose(roots_buf[1]) catch {};
+                return;
+            }
+        }
+        defer if (item_box) |boxed| {
+            _ = valueUnprotectInContext(context, boxed, @ptrCast(boxed));
+        };
         emit(@ptrCast(group), global, callback_context, item_encoded);
         if (group.pending_exception != null) {
-            machine.iteratorClose(iterator) catch {};
+            machine.iteratorClose(roots_buf[1]) catch {};
             return;
         }
     }
@@ -11932,8 +12178,10 @@ export fn Bun__ProxyObject__getInternalField(
 }
 
 const PrivateDeepPair = struct {
-    left: *Object,
-    right: *Object,
+    // Indices into `machine.gc_temp_roots` so moving GC relocates ancestor
+    // identities without breaking cycle detection (#287).
+    left_root: usize,
+    right_root: usize,
 };
 
 const PrivateDeepMapEntry = struct {
@@ -11996,10 +12244,15 @@ fn privateDeepCompareEnumerable(
     symbols_only: bool,
     skip_error_stack: bool,
 ) interp.EvalError!bool {
-    var left_all_snapshot = try builtins.ownEnumerablePropertyKeys(machine, left, true);
+    var roots_buf = [_]Value{ Value.obj(left), Value.obj(right), Value.undef(), Value.undef() };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    var left_all_snapshot = try builtins.ownEnumerablePropertyKeys(machine, roots_buf[0].asObj(), true);
     defer left_all_snapshot.deinit();
     const left_all = left_all_snapshot.items;
-    var right_all_snapshot = try builtins.ownEnumerablePropertyKeys(machine, right, true);
+    var right_all_snapshot = try builtins.ownEnumerablePropertyKeys(machine, roots_buf[1].asObj(), true);
     defer right_all_snapshot.deinit();
     const right_all = right_all_snapshot.items;
     var left_keys: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -12017,7 +12270,7 @@ fn privateDeepCompareEnumerable(
     if (strict and left_keys.items.len != right_keys.items.len) return false;
 
     for (left_keys.items) |key| {
-        const left_value = try machine.getProperty(Value.obj(left), key);
+        roots_buf[2] = try machine.getProperty(roots_buf[0], key);
         var present = false;
         for (right_keys.items) |right_key| {
             if (std.mem.eql(u8, key, right_key)) {
@@ -12026,11 +12279,11 @@ fn privateDeepCompareEnumerable(
             }
         }
         if (!present) {
-            if (!strict and left_value.isUndefined()) continue;
+            if (!strict and roots_buf[2].isUndefined()) continue;
             return false;
         }
-        const right_value = try machine.getProperty(Value.obj(right), key);
-        if (!try privateDeepCompare(machine, left_value, right_value, strict, enable_asymmetric, stack, true)) return false;
+        roots_buf[3] = try machine.getProperty(roots_buf[1], key);
+        if (!try privateDeepCompare(machine, roots_buf[2], roots_buf[3], strict, enable_asymmetric, stack, true)) return false;
     }
     for (right_keys.items) |key| {
         var present = false;
@@ -12042,7 +12295,7 @@ fn privateDeepCompareEnumerable(
         }
         if (present) continue;
         if (strict) return false;
-        if (!(try machine.getProperty(Value.obj(right), key)).isUndefined()) return false;
+        if (!(try machine.getProperty(roots_buf[1], key)).isUndefined()) return false;
     }
     return true;
 }
@@ -12055,19 +12308,46 @@ fn privateDeepCompareMap(
     enable_asymmetric: bool,
     stack: *std.ArrayListUnmanaged(PrivateDeepPair),
 ) interp.EvalError!bool {
-    const left_raw = try privateDeepElementSnapshot(machine, left);
-    const right_raw = try privateDeepElementSnapshot(machine, right);
-    var left_entries: std.ArrayListUnmanaged(PrivateDeepMapEntry) = .empty;
-    var right_entries: std.ArrayListUnmanaged(PrivateDeepMapEntry) = .empty;
-    for (left_raw) |item| if (privateDeepMapEntry(item)) |entry| try left_entries.append(machine.arena, entry);
-    for (right_raw) |item| if (privateDeepMapEntry(item)) |entry| try right_entries.append(machine.arena, entry);
-    if (left_entries.items.len != right_entries.items.len) return false;
-    for (left_entries.items) |left_entry| {
-        var right_value = Value.undef();
+    var roots_buf = [_]Value{ Value.obj(left), Value.obj(right) };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    const left_raw = try privateDeepElementSnapshot(machine, roots_buf[0].asObj());
+    const right_raw = try privateDeepElementSnapshot(machine, roots_buf[1].asObj());
+
+    // Store all snapshotted Map keys/values in `gc_temp_roots` so moving GC
+    // relocates every entry across recursive `privateDeepCompare` calls (#287).
+    const mark = machine.gc_temp_roots.items.len;
+    defer machine.restoreTempRoots(mark);
+    const left_base = mark;
+    var left_count: usize = 0;
+    for (left_raw) |item| {
+        if (privateDeepMapEntry(item)) |entry| {
+            _ = try machine.pushTempRoot(entry.key);
+            _ = try machine.pushTempRoot(entry.value_);
+            left_count += 1;
+        }
+    }
+    const right_base = machine.gc_temp_roots.items.len;
+    var right_count: usize = 0;
+    for (right_raw) |item| {
+        if (privateDeepMapEntry(item)) |entry| {
+            _ = try machine.pushTempRoot(entry.key);
+            _ = try machine.pushTempRoot(entry.value_);
+            right_count += 1;
+        }
+    }
+    if (left_count != right_count) return false;
+    for (0..left_count) |li| {
+        const lkey_idx = left_base + li * 2;
+        const lval_idx = lkey_idx + 1;
+        var right_val_idx: ?usize = null;
         var found_direct = false;
-        for (right_entries.items) |right_entry| {
-            if (value.sameValueZero(left_entry.key, right_entry.key)) {
-                right_value = right_entry.value_;
+        for (0..right_count) |ri| {
+            const rkey_idx = right_base + ri * 2;
+            if (value.sameValueZero(machine.tempRoot(lkey_idx, Value.undef()), machine.tempRoot(rkey_idx, Value.undef()))) {
+                right_val_idx = rkey_idx + 1;
                 found_direct = true;
                 break;
             }
@@ -12075,18 +12355,35 @@ fn privateDeepCompareMap(
         // Bun falls back to a linear structural-key search when Map#get yields
         // undefined, including when the direct key exists with an undefined
         // value. Preserve that observable candidate-selection order.
-        if (!found_direct or right_value.isUndefined()) {
+        if (!found_direct or machine.tempRoot(right_val_idx.?, Value.undef()).isUndefined()) {
             var found_structural = false;
-            for (right_entries.items) |right_entry| {
-                if (try privateDeepCompare(machine, left_entry.key, right_entry.key, strict, enable_asymmetric, stack, false)) {
-                    right_value = right_entry.value_;
+            for (0..right_count) |ri| {
+                const rkey_idx = right_base + ri * 2;
+                if (try privateDeepCompare(
+                    machine,
+                    machine.tempRoot(lkey_idx, Value.undef()),
+                    machine.tempRoot(rkey_idx, Value.undef()),
+                    strict,
+                    enable_asymmetric,
+                    stack,
+                    false,
+                )) {
+                    right_val_idx = rkey_idx + 1;
                     found_structural = true;
                     break;
                 }
             }
             if (!found_structural) return false;
         }
-        if (!try privateDeepCompare(machine, left_entry.value_, right_value, strict, enable_asymmetric, stack, false)) return false;
+        if (!try privateDeepCompare(
+            machine,
+            machine.tempRoot(lval_idx, Value.undef()),
+            machine.tempRoot(right_val_idx.?, Value.undef()),
+            strict,
+            enable_asymmetric,
+            stack,
+            false,
+        )) return false;
     }
     return true;
 }
@@ -12099,24 +12396,53 @@ fn privateDeepCompareSet(
     enable_asymmetric: bool,
     stack: *std.ArrayListUnmanaged(PrivateDeepPair),
 ) interp.EvalError!bool {
-    const left_raw = try privateDeepElementSnapshot(machine, left);
-    const right_raw = try privateDeepElementSnapshot(machine, right);
-    var left_entries: std.ArrayListUnmanaged(Value) = .empty;
-    var right_entries: std.ArrayListUnmanaged(Value) = .empty;
-    for (left_raw) |item| if (privateDeepSetEntry(item)) |entry| try left_entries.append(machine.arena, entry);
-    for (right_raw) |item| if (privateDeepSetEntry(item)) |entry| try right_entries.append(machine.arena, entry);
-    if (left_entries.items.len != right_entries.items.len) return false;
-    for (left_entries.items) |left_entry| {
+    var roots_buf = [_]Value{ Value.obj(left), Value.obj(right) };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    const left_raw = try privateDeepElementSnapshot(machine, roots_buf[0].asObj());
+    const right_raw = try privateDeepElementSnapshot(machine, roots_buf[1].asObj());
+
+    const mark = machine.gc_temp_roots.items.len;
+    defer machine.restoreTempRoots(mark);
+    const left_base = mark;
+    var left_count: usize = 0;
+    for (left_raw) |item| {
+        if (privateDeepSetEntry(item)) |entry| {
+            _ = try machine.pushTempRoot(entry);
+            left_count += 1;
+        }
+    }
+    const right_base = machine.gc_temp_roots.items.len;
+    var right_count: usize = 0;
+    for (right_raw) |item| {
+        if (privateDeepSetEntry(item)) |entry| {
+            _ = try machine.pushTempRoot(entry);
+            right_count += 1;
+        }
+    }
+    if (left_count != right_count) return false;
+    for (0..left_count) |li| {
+        const l_idx = left_base + li;
         var found = false;
-        for (right_entries.items) |right_entry| {
-            if (value.sameValueZero(left_entry, right_entry)) {
+        for (0..right_count) |ri| {
+            if (value.sameValueZero(machine.tempRoot(l_idx, Value.undef()), machine.tempRoot(right_base + ri, Value.undef()))) {
                 found = true;
                 break;
             }
         }
         if (found) continue;
-        for (right_entries.items) |right_entry| {
-            if (try privateDeepCompare(machine, left_entry, right_entry, strict, enable_asymmetric, stack, false)) {
+        for (0..right_count) |ri| {
+            if (try privateDeepCompare(
+                machine,
+                machine.tempRoot(l_idx, Value.undef()),
+                machine.tempRoot(right_base + ri, Value.undef()),
+                strict,
+                enable_asymmetric,
+                stack,
+                false,
+            )) {
                 found = true;
                 break;
             }
@@ -12126,6 +12452,30 @@ fn privateDeepCompareSet(
     return true;
 }
 
+fn privateLockArrayBufferPair(a: *value.ArrayBufferData, b: *value.ArrayBufferData) void {
+    if (a == b) {
+        a.lockBuffer();
+    } else if (@intFromPtr(a) < @intFromPtr(b)) {
+        a.lockBuffer();
+        b.lockBuffer();
+    } else {
+        b.lockBuffer();
+        a.lockBuffer();
+    }
+}
+
+fn privateUnlockArrayBufferPair(a: *value.ArrayBufferData, b: *value.ArrayBufferData) void {
+    if (a == b) {
+        a.unlockBuffer();
+    } else if (@intFromPtr(a) < @intFromPtr(b)) {
+        b.unlockBuffer();
+        a.unlockBuffer();
+    } else {
+        a.unlockBuffer();
+        b.unlockBuffer();
+    }
+}
+
 fn privateDeepCompareTypedArray(
     machine: *interp.Interpreter,
     left: *const value.TypedArrayData,
@@ -12133,27 +12483,37 @@ fn privateDeepCompareTypedArray(
     strict: bool,
 ) !bool {
     if (left.kind != right.kind) return false;
-    // JSC reports a detached or out-of-bounds view's byteLength as zero and
-    // accepts two zero-byte views before consulting the detached bit.
-    const left_len = left.currentLength() orelse 0;
-    const right_len = right.currentLength() orelse 0;
-    if (left_len != right_len) return false;
-    if (left_len == 0) return true;
     const left_buffer = left.buffer.arrayBuffer() orelse return false;
     const right_buffer = right.buffer.arrayBuffer() orelse return false;
-    if (left_buffer.isDetached() or right_buffer.isDetached()) return false;
-    if (!strict and (left.kind == .f16 or left.kind == .f32 or left.kind == .f64)) {
-        for (0..left_len) |index| {
-            const a = (try machine.taLoad(left, index)).asNum();
-            const b = (try machine.taLoad(right, index)).asNum();
-            if (a != b) return false;
+    // Lock both buffers in canonical pointer order before inspecting detached
+    // status, current length, or backing bytes (#295).
+    const float_len: ?usize = blk: {
+        privateLockArrayBufferPair(left_buffer, right_buffer);
+        defer privateUnlockArrayBufferPair(left_buffer, right_buffer);
+        // JSC reports a detached or out-of-bounds view's byteLength as zero and
+        // accepts two zero-byte views before consulting the detached bit.
+        const left_len = left.currentLength() orelse 0;
+        const right_len = right.currentLength() orelse 0;
+        if (left_len != right_len) return false;
+        if (left_len == 0) return true;
+        if (left_buffer.isDetached() or right_buffer.isDetached()) return false;
+        if (!strict and (left.kind == .f16 or left.kind == .f32 or left.kind == .f64)) {
+            break :blk left_len;
         }
-        return true;
+        const byte_len = std.math.mul(usize, left_len, left.kind.byteSize()) catch return false;
+        const lb = left_buffer.bytes();
+        const rb = right_buffer.bytes();
+        if (left.byte_offset > lb.len or byte_len > lb.len - left.byte_offset) return false;
+        if (right.byte_offset > rb.len or byte_len > rb.len - right.byte_offset) return false;
+        return std.mem.eql(u8, lb[left.byte_offset .. left.byte_offset + byte_len], rb[right.byte_offset .. right.byte_offset + byte_len]);
+    };
+    // `machine.taLoad` acquires the buffer lock itself; run outside the pair lock.
+    for (0..float_len.?) |index| {
+        const a = (try machine.taLoad(left, index)).asNum();
+        const b = (try machine.taLoad(right, index)).asNum();
+        if (a != b) return false;
     }
-    const byte_len = left_len * left.kind.byteSize();
-    const left_bytes = left.buffer.arrayBuffer().?.bytes()[left.byte_offset .. left.byte_offset + byte_len];
-    const right_bytes = right.buffer.arrayBuffer().?.bytes()[right.byte_offset .. right.byte_offset + byte_len];
-    return std.mem.eql(u8, left_bytes, right_bytes);
+    return true;
 }
 
 const PrivateAsymmetricKind = enum {
@@ -12170,15 +12530,21 @@ const PrivateAsymmetricKind = enum {
 const PrivateAsymmetricPromise = enum { none, resolves, rejects };
 
 const PrivateAsymmetricMatcher = struct {
-    object: *Object,
     kind: PrivateAsymmetricKind,
     inverse: bool = false,
     promise_mode: PrivateAsymmetricPromise = .none,
 };
 
 const PrivateDeepVisited = struct {
-    objects: std.ArrayListUnmanaged(*Object) = .empty,
-    subsets: std.ArrayListUnmanaged(*Object) = .empty,
+    // Indices into `machine.gc_temp_roots` so visited identities survive moving GC (#287).
+    object_roots: std.ArrayListUnmanaged(usize) = .empty,
+    subset_roots: std.ArrayListUnmanaged(usize) = .empty,
+
+    fn deinit(self: *PrivateDeepVisited) void {
+        self.object_roots.deinit(gpa);
+        self.subset_roots.deinit(gpa);
+        self.* = .{};
+    }
 };
 
 fn privateAsymmetricKind(name: []const u8) ?PrivateAsymmetricKind {
@@ -12204,24 +12570,30 @@ fn privateAsymmetricMatcher(
     machine: *interp.Interpreter,
     input: Value,
 ) interp.EvalError!?PrivateAsymmetricMatcher {
-    const object = privateDeepObject(input) orelse return null;
+    if (privateDeepObject(input) == null) return null;
+    var roots_buf = [_]Value{ input, Value.undef() };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
     var kind: ?PrivateAsymmetricKind = null;
-    if (privateMatcherData(object, &.{"__zig_js_asymmetric_matcher__"})) |explicit| {
+    if (privateMatcherData(roots_buf[0].asObj(), &.{"__zig_js_asymmetric_matcher__"})) |explicit| {
         if (explicit.isString()) kind = privateAsymmetricKind(explicit.asStr());
     }
 
     if (kind == null) {
-        const marker = privateMatcherData(object, &.{"$$typeof"}) orelse return null;
+        roots_buf[1] = privateMatcherData(roots_buf[0].asObj(), &.{"$$typeof"}) orelse return null;
         const expected = try interp.symbolForKey(machine, "jest.asymmetricMatcher");
-        if (!value.strictEquals(marker, expected)) return null;
-        kind = privateAsymmetricKind(try privateDeepClassName(machine, object));
+        if (!value.strictEquals(roots_buf[1], expected)) return null;
+        kind = privateAsymmetricKind(try privateDeepClassName(machine, roots_buf[0].asObj()));
         if (kind == null) {
-            const method = privateMatcherData(object, &.{"asymmetricMatch"}) orelse return null;
+            const method = privateMatcherData(roots_buf[0].asObj(), &.{"asymmetricMatch"}) orelse return null;
             if (!method.isCallable()) return machine.throwError("TypeError", "asymmetricMatch is not callable");
             kind = .custom;
         }
     }
 
+    const object = roots_buf[0].asObj();
     var inverse = false;
     var promise_mode: PrivateAsymmetricPromise = .none;
     if (privateMatcherData(object, &.{ "inverse", "isNot" })) |inverse_value|
@@ -12238,7 +12610,7 @@ fn privateAsymmetricMatcher(
             if (std.mem.eql(u8, mode.asStr(), "resolves")) promise_mode = .resolves;
             if (std.mem.eql(u8, mode.asStr(), "rejects")) promise_mode = .rejects;
         };
-    return .{ .object = object, .kind = kind.?, .inverse = inverse, .promise_mode = promise_mode };
+    return .{ .kind = kind.?, .inverse = inverse, .promise_mode = promise_mode };
 }
 
 fn privateAsymmetricInput(matcher: PrivateAsymmetricMatcher, other: Value) ?Value {
@@ -12263,128 +12635,147 @@ fn privateAsymmetricCompare(
     matcher_value: Value,
     other_value: Value,
 ) interp.EvalError!?bool {
-    const matcher = (try privateAsymmetricMatcher(machine, matcher_value)) orelse return null;
-    const processed = privateAsymmetricInput(matcher, other_value);
+    // Root [matcher_value, other_value, processed/other, expected/sample, aux1, aux2] (#287).
+    var roots_buf = [_]Value{ matcher_value, other_value, Value.undef(), Value.undef(), Value.undef(), Value.undef() };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    const matcher = (try privateAsymmetricMatcher(machine, roots_buf[0])) orelse return null;
+    const processed = privateAsymmetricInput(matcher, roots_buf[1]);
     var allow_inverse = true;
     var raw = false;
-    if (processed) |other| switch (matcher.kind) {
-        .anything => raw = !other.isUndefined() and !other.isNull(),
-        .any => any_match: {
-            const constructor = privateMatcherSample(matcher.object, &.{"constructorValue"}) orelse Value.undef();
-            if (constructor.isObject()) {
-                const explicit_type = privateMatcherData(matcher.object, &.{"constructorType"});
-                const constructor_name = if (explicit_type != null and explicit_type.?.isString())
-                    explicit_type.?.asStr()
-                else
-                    try privateCalculatedDisplayName(machine.arena, constructor.asObj());
-                if ((machine.env.get("Symbol") != null and value.strictEquals(constructor, machine.env.get("Symbol").?)) or std.mem.eql(u8, constructor_name, "Symbol")) {
-                    raw = other.isObject() and other.asObj().is_symbol;
-                    break :any_match;
+    if (processed) |other_init| {
+        roots_buf[2] = other_init;
+        switch (matcher.kind) {
+            .anything => raw = !roots_buf[2].isUndefined() and !roots_buf[2].isNull(),
+            .any => any_match: {
+                roots_buf[3] = privateMatcherSample(roots_buf[0].asObj(), &.{"constructorValue"}) orelse Value.undef();
+                if (roots_buf[3].isObject()) {
+                    const explicit_type = privateMatcherData(roots_buf[0].asObj(), &.{"constructorType"});
+                    const constructor_name = if (explicit_type != null and explicit_type.?.isString())
+                        explicit_type.?.asStr()
+                    else
+                        try privateCalculatedDisplayName(machine.arena, roots_buf[3].asObj());
+                    const constructor = roots_buf[3];
+                    const other = roots_buf[2];
+                    if ((machine.env.get("Symbol") != null and value.strictEquals(constructor, machine.env.get("Symbol").?)) or std.mem.eql(u8, constructor_name, "Symbol")) {
+                        raw = other.isObject() and other.asObj().is_symbol;
+                        break :any_match;
+                    }
+                    if ((machine.env.get("String") != null and value.strictEquals(constructor, machine.env.get("String").?)) or std.mem.eql(u8, constructor_name, "String")) {
+                        raw = other.isString() or (other.isObject() and if (other.asObj().boxedPrimitive()) |boxed| boxed.isString() else false);
+                        break :any_match;
+                    }
+                    if ((machine.env.get("BigInt") != null and value.strictEquals(constructor, machine.env.get("BigInt").?)) or std.mem.eql(u8, constructor_name, "BigInt")) {
+                        raw = other.isObject() and other.asObj().is_bigint;
+                        break :any_match;
+                    }
+                    if ((machine.env.get("Boolean") != null and value.strictEquals(constructor, machine.env.get("Boolean").?)) or std.mem.eql(u8, constructor_name, "Boolean")) {
+                        raw = other.isBoolean() or (other.isObject() and if (other.asObj().boxedPrimitive()) |boxed| boxed.isBoolean() else false);
+                        break :any_match;
+                    }
+                    if ((machine.env.get("Number") != null and value.strictEquals(constructor, machine.env.get("Number").?)) or std.mem.eql(u8, constructor_name, "Number")) {
+                        raw = other.isNumber() or (other.isObject() and if (other.asObj().boxedPrimitive()) |boxed| boxed.isNumber() else false);
+                        break :any_match;
+                    }
+                    if ((machine.env.get("Promise") != null and value.strictEquals(constructor, machine.env.get("Promise").?)) or std.mem.eql(u8, constructor_name, "Promise")) {
+                        raw = promise.promiseOf(other) != null;
+                        break :any_match;
+                    }
+                    if ((machine.env.get("Array") != null and value.strictEquals(constructor, machine.env.get("Array").?)) or std.mem.eql(u8, constructor_name, "Array")) {
+                        raw = try builtins.isArrayValue(machine, other);
+                        break :any_match;
+                    }
+                    if ((machine.env.get("Object") != null and value.strictEquals(constructor, machine.env.get("Object").?)) or std.mem.eql(u8, constructor_name, "Object")) {
+                        raw = privateDeepObject(other) != null;
+                        break :any_match;
+                    }
+                    raw = try machine.instanceOf(roots_buf[2], roots_buf[3]);
                 }
-                if ((machine.env.get("String") != null and value.strictEquals(constructor, machine.env.get("String").?)) or std.mem.eql(u8, constructor_name, "String")) {
-                    raw = other.isString() or (other.isObject() and if (other.asObj().boxedPrimitive()) |boxed| boxed.isString() else false);
-                    break :any_match;
-                }
-                if ((machine.env.get("BigInt") != null and value.strictEquals(constructor, machine.env.get("BigInt").?)) or std.mem.eql(u8, constructor_name, "BigInt")) {
-                    raw = other.isObject() and other.asObj().is_bigint;
-                    break :any_match;
-                }
-                if ((machine.env.get("Boolean") != null and value.strictEquals(constructor, machine.env.get("Boolean").?)) or std.mem.eql(u8, constructor_name, "Boolean")) {
-                    raw = other.isBoolean() or (other.isObject() and if (other.asObj().boxedPrimitive()) |boxed| boxed.isBoolean() else false);
-                    break :any_match;
-                }
-                if ((machine.env.get("Number") != null and value.strictEquals(constructor, machine.env.get("Number").?)) or std.mem.eql(u8, constructor_name, "Number")) {
-                    raw = other.isNumber() or (other.isObject() and if (other.asObj().boxedPrimitive()) |boxed| boxed.isNumber() else false);
-                    break :any_match;
-                }
-                if ((machine.env.get("Promise") != null and value.strictEquals(constructor, machine.env.get("Promise").?)) or std.mem.eql(u8, constructor_name, "Promise")) {
-                    raw = promise.promiseOf(other) != null;
-                    break :any_match;
-                }
-                if ((machine.env.get("Array") != null and value.strictEquals(constructor, machine.env.get("Array").?)) or std.mem.eql(u8, constructor_name, "Array")) {
-                    raw = try builtins.isArrayValue(machine, other);
-                    break :any_match;
-                }
-                if ((machine.env.get("Object") != null and value.strictEquals(constructor, machine.env.get("Object").?)) or std.mem.eql(u8, constructor_name, "Object")) {
-                    raw = privateDeepObject(other) != null;
-                    break :any_match;
-                }
-                raw = try machine.instanceOf(other, constructor);
-            }
-        },
-        .string_containing => {
-            const expected = privateMatcherSample(matcher.object, &.{"stringValue"}) orelse Value.undef();
-            if (other.isString() and expected.isString())
-                raw = try machine.stringIncludesUtf16(try other.asWtf8(machine.arena), try expected.asWtf8(machine.arena));
-        },
-        .string_matching => {
-            const expected = privateMatcherSample(matcher.object, &.{"testValue"}) orelse Value.undef();
-            if (other.isString() and expected.isString())
-                raw = try machine.stringIncludesUtf16(try other.asWtf8(machine.arena), try expected.asWtf8(machine.arena))
-            else if (other.isString() and expected.isObject() and expected.asObj().behavior.is_regex)
-                raw = try machine.regexpTestBuiltin(expected.asObj(), other);
-        },
-        .array_containing => {
-            const expected = privateMatcherSample(matcher.object, &.{"arrayValue"}) orelse Value.undef();
-            if (expected.isObject() and other.isObject() and expected.asObj().is_array and other.asObj().is_array and
-                expected.asObj().proxyHandler() == null and other.asObj().proxyHandler() == null)
-            {
-                raw = true;
-                for (0..expected.asObj().arrayLength()) |expected_index| {
-                    const key = try std.fmt.allocPrint(machine.arena, "{d}", .{expected_index});
-                    const expected_item = try machine.getProperty(expected, key);
-                    var found = false;
-                    for (0..other.asObj().arrayLength()) |other_index| {
-                        const other_key = try std.fmt.allocPrint(machine.arena, "{d}", .{other_index});
-                        const other_item = try machine.getProperty(other, other_key);
-                        var stack: std.ArrayListUnmanaged(PrivateDeepPair) = .empty;
-                        if (try privateDeepCompare(machine, expected_item, other_item, false, true, &stack, true)) {
-                            found = true;
+            },
+            .string_containing => {
+                roots_buf[3] = privateMatcherSample(roots_buf[0].asObj(), &.{"stringValue"}) orelse Value.undef();
+                if (roots_buf[2].isString() and roots_buf[3].isString())
+                    raw = try machine.stringIncludesUtf16(try roots_buf[2].asWtf8(machine.arena), try roots_buf[3].asWtf8(machine.arena));
+            },
+            .string_matching => {
+                roots_buf[3] = privateMatcherSample(roots_buf[0].asObj(), &.{"testValue"}) orelse Value.undef();
+                if (roots_buf[2].isString() and roots_buf[3].isString())
+                    raw = try machine.stringIncludesUtf16(try roots_buf[2].asWtf8(machine.arena), try roots_buf[3].asWtf8(machine.arena))
+                else if (roots_buf[2].isString() and roots_buf[3].isObject() and roots_buf[3].asObj().behavior.is_regex)
+                    raw = try machine.regexpTestBuiltin(roots_buf[3].asObj(), roots_buf[2]);
+            },
+            .array_containing => {
+                roots_buf[3] = privateMatcherSample(roots_buf[0].asObj(), &.{"arrayValue"}) orelse Value.undef();
+                if (roots_buf[3].isObject() and roots_buf[2].isObject() and roots_buf[3].asObj().is_array and roots_buf[2].asObj().is_array and
+                    roots_buf[3].asObj().proxyHandler() == null and roots_buf[2].asObj().proxyHandler() == null)
+                {
+                    raw = true;
+                    const expected_len = roots_buf[3].asObj().arrayLength();
+                    var key_buf: [32]u8 = undefined;
+                    var other_key_buf: [32]u8 = undefined;
+                    for (0..expected_len) |expected_index| {
+                        const key = std.fmt.bufPrint(&key_buf, "{d}", .{expected_index}) catch unreachable;
+                        roots_buf[4] = try machine.getProperty(roots_buf[3], key);
+                        var found = false;
+                        const other_len = roots_buf[2].asObj().arrayLength();
+                        for (0..other_len) |other_index| {
+                            const other_key = std.fmt.bufPrint(&other_key_buf, "{d}", .{other_index}) catch unreachable;
+                            roots_buf[5] = try machine.getProperty(roots_buf[2], other_key);
+                            var stack: std.ArrayListUnmanaged(PrivateDeepPair) = .empty;
+                            defer stack.deinit(gpa);
+                            if (try privateDeepCompare(machine, roots_buf[4], roots_buf[5], false, true, &stack, true)) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            raw = false;
                             break;
                         }
                     }
-                    if (!found) {
-                        raw = false;
-                        break;
-                    }
                 }
-            }
-        },
-        .object_containing => {
-            const expected = privateMatcherSample(matcher.object, &.{"objectValue"}) orelse Value.undef();
-            if (privateDeepObject(other)) |object| if (privateDeepObject(expected)) |subset| {
-                var visited: PrivateDeepVisited = .{};
-                raw = try privateDeepMatch(machine, object, subset, false, true, &visited);
-            };
-        },
-        .close_to => {
-            const expected = privateMatcherSample(matcher.object, &.{"numberValue"}) orelse Value.undef();
-            const digits = privateMatcherSample(matcher.object, &.{ "digitsValue", "precision" }) orelse Value.num(2);
-            if (!other.isNumber()) {
+            },
+            .object_containing => {
+                roots_buf[3] = privateMatcherSample(roots_buf[0].asObj(), &.{"objectValue"}) orelse Value.undef();
+                if (privateDeepObject(roots_buf[2])) |object| if (privateDeepObject(roots_buf[3])) |subset| {
+                    var visited: PrivateDeepVisited = .{};
+                    defer visited.deinit();
+                    const vmark = machine.gc_temp_roots.items.len;
+                    defer machine.restoreTempRoots(vmark);
+                    raw = try privateDeepMatch(machine, object, subset, false, true, &visited);
+                };
+            },
+            .close_to => {
+                const expected = privateMatcherSample(roots_buf[0].asObj(), &.{"numberValue"}) orelse Value.undef();
+                const digits = privateMatcherSample(roots_buf[0].asObj(), &.{ "digitsValue", "precision" }) orelse Value.num(2);
+                if (!roots_buf[2].isNumber()) {
+                    allow_inverse = false;
+                } else if (expected.isNumber() and digits.isNumber()) {
+                    const received_number = roots_buf[2].asNum();
+                    const expected_number = expected.asNum();
+                    raw = (std.math.isPositiveInf(received_number) and std.math.isPositiveInf(expected_number)) or
+                        (std.math.isNegativeInf(received_number) and std.math.isNegativeInf(expected_number)) or
+                        @abs(expected_number - received_number) < 0.5 * std.math.pow(f64, 10.0, -@as(f64, @floatFromInt(digits.toInt32())));
+                }
+            },
+            .custom => {
                 allow_inverse = false;
-            } else if (expected.isNumber() and digits.isNumber()) {
-                const received_number = other.asNum();
-                const expected_number = expected.asNum();
-                raw = (std.math.isPositiveInf(received_number) and std.math.isPositiveInf(expected_number)) or
-                    (std.math.isNegativeInf(received_number) and std.math.isNegativeInf(expected_number)) or
-                    @abs(expected_number - received_number) < 0.5 * std.math.pow(f64, 10.0, -@as(f64, @floatFromInt(digits.toInt32())));
-            }
-        },
-        .custom => {
-            allow_inverse = false;
-            const method = privateMatcherData(matcher.object, &.{"asymmetricMatch"}) orelse
-                return machine.throwError("TypeError", "asymmetric matcher is missing asymmetricMatch");
-            if (!method.isCallable()) return machine.throwError("TypeError", "asymmetricMatch is not callable");
-            raw = (try machine.callValueWithThis(method, &.{other}, matcher_value)).toBoolean();
-        },
-    };
+                const method = privateMatcherData(roots_buf[0].asObj(), &.{"asymmetricMatch"}) orelse
+                    return machine.throwError("TypeError", "asymmetric matcher is missing asymmetricMatch");
+                if (!method.isCallable()) return machine.throwError("TypeError", "asymmetricMatch is not callable");
+                raw = (try machine.callValueWithThis(method, &.{roots_buf[2]}, roots_buf[0])).toBoolean();
+            },
+        }
+    }
     return if (allow_inverse and matcher.inverse) !raw else raw;
 }
 
 fn privateDeepCompare(
     machine: *interp.Interpreter,
-    left_value: Value,
-    right_value: Value,
+    left_value_in: Value,
+    right_value_in: Value,
     strict: bool,
     enable_asymmetric: bool,
     stack: *std.ArrayListUnmanaged(PrivateDeepPair),
@@ -12393,50 +12784,87 @@ fn privateDeepCompare(
     try machine.stackGuard();
     machine.depth += 1;
     defer machine.depth -= 1;
+
+    // Push both operands to `gc_temp_roots` so moving GC keeps them live and
+    // updates cycle-stack entries to their current relocated addresses (#287).
+    const pair_base = try machine.pushTempRootSlice(&.{ left_value_in, right_value_in });
+    defer machine.restoreTempRoots(pair_base);
+    const left_root_idx = pair_base;
+    const right_root_idx = pair_base + 1;
+
     if (enable_asymmetric) {
-        if (try privateAsymmetricCompare(machine, right_value, left_value)) |matched| return matched;
-        if (try privateAsymmetricCompare(machine, left_value, right_value)) |matched| return matched;
+        if (try privateAsymmetricCompare(
+            machine,
+            machine.tempRoot(right_root_idx, right_value_in),
+            machine.tempRoot(left_root_idx, left_value_in),
+        )) |matched| return matched;
+        if (try privateAsymmetricCompare(
+            machine,
+            machine.tempRoot(left_root_idx, left_value_in),
+            machine.tempRoot(right_root_idx, right_value_in),
+        )) |matched| return matched;
     }
-    if (value.sameValue(left_value, right_value)) return true;
-    const left = privateDeepObject(left_value) orelse return false;
-    const right = privateDeepObject(right_value) orelse return false;
+    const left_val0 = machine.tempRoot(left_root_idx, left_value_in);
+    const right_val0 = machine.tempRoot(right_root_idx, right_value_in);
+    if (value.sameValue(left_val0, right_val0)) return true;
+    const left0 = privateDeepObject(left_val0) orelse return false;
+    const right0 = privateDeepObject(right_val0) orelse return false;
 
     for (stack.items) |pair| {
-        if (pair.left == left) return pair.right == right;
-        if (pair.right == right) return false;
+        const pair_left = machine.tempRoot(pair.left_root, Value.undef()).asObj();
+        const pair_right = machine.tempRoot(pair.right_root, Value.undef()).asObj();
+        if (pair_left == left0) return pair_right == right0;
+        if (pair_right == right0) return false;
     }
-    if (add_to_stack) try stack.append(machine.arena, .{ .left = left, .right = right });
+    if (add_to_stack) try stack.append(gpa, .{ .left_root = left_root_idx, .right_root = right_root_idx });
     defer {
         if (add_to_stack) _ = stack.pop();
     }
 
-    if (privateObjectJSType(left) == .JSFunction or privateObjectJSType(right) == .JSFunction) return false;
+    if (privateObjectJSType(left0) == .JSFunction or privateObjectJSType(right0) == .JSFunction) return false;
 
-    const left_is_array = try builtins.isArrayValue(machine, left_value);
-    const right_is_array = try builtins.isArrayValue(machine, right_value);
+    const left_is_array = try builtins.isArrayValue(machine, machine.tempRoot(left_root_idx, left_val0));
+    const right_is_array = try builtins.isArrayValue(machine, machine.tempRoot(right_root_idx, right_val0));
     if (left_is_array != right_is_array) return false;
+    var left = machine.tempRoot(left_root_idx, left_val0).asObj();
+    var right = machine.tempRoot(right_root_idx, right_val0).asObj();
     if (left_is_array and left.proxyHandler() == null and right.proxyHandler() == null) {
         const left_len = left.arrayLength();
         const right_len = right.arrayLength();
         if (strict and left_len != right_len) return false;
+        var elem_roots = [_]Value{ Value.undef(), Value.undef() };
+        var elem_frame: interp.Interpreter.OperandFrame = .{ .values = &elem_roots, .previous = machine.gc_operand_roots };
+        machine.gc_operand_roots = &elem_frame;
+        defer machine.gc_operand_roots = elem_frame.previous;
         for (0..left_len) |index| {
-            const a = try privateDeepArrayIndex(machine, left, index);
-            const b = try privateDeepArrayIndex(machine, right, index);
+            const a = try privateDeepArrayIndex(machine, machine.tempRoot(left_root_idx, left_val0).asObj(), index);
+            elem_roots[0] = a orelse Value.undef();
+            const b = try privateDeepArrayIndex(machine, machine.tempRoot(right_root_idx, right_val0).asObj(), index);
+            elem_roots[1] = b orelse Value.undef();
             if (strict) {
                 if (a == null and b == null) continue;
                 if (a == null or b == null) return false;
             } else {
                 if (a == null and b == null) continue;
-                if ((a == null and b.?.isUndefined()) or (b == null and a.?.isUndefined())) continue;
+                if ((a == null and elem_roots[1].isUndefined()) or (b == null and elem_roots[0].isUndefined())) continue;
                 if (a == null or b == null) return false;
             }
-            if (!try privateDeepCompare(machine, a.?, b.?, strict, enable_asymmetric, stack, true)) return false;
+            if (!try privateDeepCompare(machine, elem_roots[0], elem_roots[1], strict, enable_asymmetric, stack, true)) return false;
         }
         if (right_len > left_len) for (left_len..right_len) |index| {
-            const item = try privateDeepArrayIndex(machine, right, index);
+            const item = try privateDeepArrayIndex(machine, machine.tempRoot(right_root_idx, right_val0).asObj(), index);
             if (item != null and !item.?.isUndefined()) return false;
         };
-        return privateDeepCompareEnumerable(machine, left, right, strict, enable_asymmetric, stack, true, false);
+        return privateDeepCompareEnumerable(
+            machine,
+            machine.tempRoot(left_root_idx, left_val0).asObj(),
+            machine.tempRoot(right_root_idx, right_val0).asObj(),
+            strict,
+            enable_asymmetric,
+            stack,
+            true,
+            false,
+        );
     }
 
     if (left.is_set or right.is_set) {
@@ -12454,6 +12882,8 @@ fn privateDeepCompare(
         if (left_buffer == null or right_buffer == null) return false;
         const a = left_buffer.?;
         const b = right_buffer.?;
+        privateLockArrayBufferPair(a, b);
+        defer privateUnlockArrayBufferPair(a, b);
         const a_bytes = if (a.isDetached()) a.bytes()[0..0] else a.bytes();
         const b_bytes = if (b.isDetached()) b.bytes()[0..0] else b.bytes();
         if (a_bytes.len != b_bytes.len or a.is_shared != b.is_shared) return false;
@@ -12477,41 +12907,87 @@ fn privateDeepCompare(
     if (left.behavior.is_error or right.behavior.is_error) {
         if (!left.behavior.is_error or !right.behavior.is_error) return false;
         if (!std.mem.eql(u8, left.errorName(), right.errorName())) return false;
+        var err_roots = [_]Value{ Value.undef(), Value.undef() };
+        var err_frame: interp.Interpreter.OperandFrame = .{ .values = &err_roots, .previous = machine.gc_operand_roots };
+        machine.gc_operand_roots = &err_frame;
+        defer machine.gc_operand_roots = err_frame.previous;
         for ([_][]const u8{ "name", "message" }) |key| {
-            if (!try privateDeepCompare(machine, try machine.getProperty(left_value, key), try machine.getProperty(right_value, key), strict, enable_asymmetric, stack, true)) return false;
+            err_roots[0] = try machine.getProperty(machine.tempRoot(left_root_idx, left_val0), key);
+            err_roots[1] = try machine.getProperty(machine.tempRoot(right_root_idx, right_val0), key);
+            if (!try privateDeepCompare(machine, err_roots[0], err_roots[1], strict, enable_asymmetric, stack, true)) return false;
         }
-        if (strict and (try machine.hasPropertyResult(left, "cause")) != (try machine.hasPropertyResult(right, "cause"))) return false;
-        if (!try privateDeepCompare(machine, try machine.getProperty(left_value, "cause"), try machine.getProperty(right_value, "cause"), strict, enable_asymmetric, stack, true)) return false;
-        return privateDeepCompareEnumerable(machine, left, right, strict, enable_asymmetric, stack, false, true);
+        if (strict) {
+            const left_has = try machine.hasPropertyResult(machine.tempRoot(left_root_idx, left_val0).asObj(), "cause");
+            const right_has = try machine.hasPropertyResult(machine.tempRoot(right_root_idx, right_val0).asObj(), "cause");
+            if (left_has != right_has) return false;
+        }
+        err_roots[0] = try machine.getProperty(machine.tempRoot(left_root_idx, left_val0), "cause");
+        err_roots[1] = try machine.getProperty(machine.tempRoot(right_root_idx, right_val0), "cause");
+        if (!try privateDeepCompare(machine, err_roots[0], err_roots[1], strict, enable_asymmetric, stack, true)) return false;
+        return privateDeepCompareEnumerable(
+            machine,
+            machine.tempRoot(left_root_idx, left_val0).asObj(),
+            machine.tempRoot(right_root_idx, right_val0).asObj(),
+            strict,
+            enable_asymmetric,
+            stack,
+            false,
+            true,
+        );
     }
     if (left.boxedPrimitive()) |boxed_left| {
         if (boxed_left.isString()) {
             const boxed_right = right.boxedPrimitive() orelse return false;
-            return boxed_right.isString() and
-                std.mem.eql(u8, try privateDeepClassName(machine, left), try privateDeepClassName(machine, right)) and
-                value.strictEquals(boxed_left, boxed_right);
+            if (!boxed_right.isString()) return false;
+            const left_class = try privateDeepClassName(machine, machine.tempRoot(left_root_idx, left_val0).asObj());
+            const right_class = try privateDeepClassName(machine, machine.tempRoot(right_root_idx, right_val0).asObj());
+            left = machine.tempRoot(left_root_idx, left_val0).asObj();
+            right = machine.tempRoot(right_root_idx, right_val0).asObj();
+            const bl = left.boxedPrimitive() orelse return false;
+            const br = right.boxedPrimitive() orelse return false;
+            return std.mem.eql(u8, left_class, right_class) and value.strictEquals(bl, br);
         }
     }
 
-    if (strict and !std.mem.eql(u8, try privateDeepClassName(machine, left), try privateDeepClassName(machine, right))) return false;
-    return privateDeepCompareEnumerable(machine, left, right, strict, enable_asymmetric, stack, false, false);
+    if (strict) {
+        const left_class = try privateDeepClassName(machine, machine.tempRoot(left_root_idx, left_val0).asObj());
+        const right_class = try privateDeepClassName(machine, machine.tempRoot(right_root_idx, right_val0).asObj());
+        if (!std.mem.eql(u8, left_class, right_class)) return false;
+    }
+    return privateDeepCompareEnumerable(
+        machine,
+        machine.tempRoot(left_root_idx, left_val0).asObj(),
+        machine.tempRoot(right_root_idx, right_val0).asObj(),
+        strict,
+        enable_asymmetric,
+        stack,
+        false,
+        false,
+    );
 }
 
-fn privateDeepSeen(items: []const *Object, needle: *Object) bool {
-    for (items) |item| if (item == needle) return true;
+fn privateDeepSeen(machine: *const interp.Interpreter, roots: []const usize, needle: *Object) bool {
+    for (roots) |root_idx| {
+        if (machine.tempRoot(root_idx, Value.undef()).asObj() == needle) return true;
+    }
     return false;
 }
 
 fn privateDeepReplace(machine: *interp.Interpreter, target: *Object, key: []const u8, replacement: Value) interp.EvalError!void {
-    switch (try target.deleteAccessorOwnPreserveOrder(machine.arena, key)) {
+    var roots_buf = [_]Value{ Value.obj(target), replacement };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    switch (try roots_buf[0].asObj().deleteAccessorOwnPreserveOrder(machine.arena, key)) {
         .blocked => return machine.throwError("TypeError", "Cannot replace non-configurable asymmetric-matcher property"),
         else => {},
     }
-    if (target.is_array) if (value.canonicalIndex(key)) |index| {
-        try machine.putArrayDirectIndex(target, index, replacement);
+    if (roots_buf[0].asObj().is_array) if (value.canonicalIndex(key)) |index| {
+        try machine.putArrayDirectIndex(roots_buf[0].asObj(), index, roots_buf[1]);
         return;
     };
-    try machine.setProp(target, key, replacement);
+    try machine.setProp(roots_buf[0].asObj(), key, roots_buf[1]);
 }
 
 fn privateDeepMatch(
@@ -12527,58 +13003,68 @@ fn privateDeepMatch(
     defer machine.depth -= 1;
     if (object == subset) return true;
 
-    var subset_keys_snapshot = try builtins.ownEnumerablePropertyKeys(machine, subset, true);
+    var roots_buf = [_]Value{ Value.obj(object), Value.obj(subset), Value.undef(), Value.undef() };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
+
+    var subset_keys_snapshot = try builtins.ownEnumerablePropertyKeys(machine, roots_buf[1].asObj(), true);
     defer subset_keys_snapshot.deinit();
     const subset_keys = subset_keys_snapshot.items;
-    const object_value = Value.obj(object);
-    const subset_value = Value.obj(subset);
-    const object_is_array = try builtins.isArrayValue(machine, object_value);
-    const subset_is_array = try builtins.isArrayValue(machine, subset_value);
+    const object_is_array = try builtins.isArrayValue(machine, roots_buf[0]);
+    const subset_is_array = try builtins.isArrayValue(machine, roots_buf[1]);
     if (object_is_array and subset_is_array) {
-        if (object.arrayLength() != subset.arrayLength()) return false;
-        var object_keys_snapshot = try builtins.ownEnumerablePropertyKeys(machine, object, true);
+        if (roots_buf[0].asObj().arrayLength() != roots_buf[1].asObj().arrayLength()) return false;
+        var object_keys_snapshot = try builtins.ownEnumerablePropertyKeys(machine, roots_buf[0].asObj(), true);
         defer object_keys_snapshot.deinit();
         const object_keys = object_keys_snapshot.items;
         if (object_keys.len != subset_keys.len) return false;
     }
 
     for (subset_keys) |key| {
-        const object_property = (try machine.getPropertyIfExists(object_value, key)) orelse return false;
-        const subset_property = try machine.getProperty(subset_value, key);
+        roots_buf[2] = (try machine.getPropertyIfExists(roots_buf[0], key)) orelse return false;
+        roots_buf[3] = try machine.getProperty(roots_buf[1], key);
 
-        if (try privateAsymmetricCompare(machine, subset_property, object_property)) |matched| {
+        if (try privateAsymmetricCompare(machine, roots_buf[3], roots_buf[2])) |matched| {
             if (!matched) return false;
-            if (replace_props_with_asymmetric) try privateDeepReplace(machine, object, key, subset_property);
+            if (replace_props_with_asymmetric) try privateDeepReplace(machine, roots_buf[0].asObj(), key, roots_buf[3]);
             continue;
         }
-        if (try privateAsymmetricCompare(machine, object_property, subset_property)) |matched| {
+        if (try privateAsymmetricCompare(machine, roots_buf[2], roots_buf[3])) |matched| {
             if (!matched) return false;
-            if (replace_props_with_asymmetric) try privateDeepReplace(machine, subset, key, object_property);
+            if (replace_props_with_asymmetric) try privateDeepReplace(machine, roots_buf[1].asObj(), key, roots_buf[2]);
             continue;
         }
 
-        const nested_object = privateDeepObject(object_property);
-        const nested_subset = privateDeepObject(subset_property);
+        const nested_object = privateDeepObject(roots_buf[2]);
+        const nested_subset = privateDeepObject(roots_buf[3]);
         if (nested_object != null and nested_subset != null) {
             if (is_matching_object_containing) {
                 var stack: std.ArrayListUnmanaged(PrivateDeepPair) = .empty;
-                if (!try privateDeepCompare(machine, object_property, subset_property, false, true, &stack, true)) return false;
+                defer stack.deinit(gpa);
+                if (!try privateDeepCompare(machine, roots_buf[2], roots_buf[3], false, true, &stack, true)) return false;
             } else {
-                const object_seen = privateDeepSeen(visited.objects.items, nested_object.?);
-                const subset_seen = privateDeepSeen(visited.subsets.items, nested_subset.?);
-                if (!object_seen) try visited.objects.append(machine.arena, nested_object.?);
-                if (!subset_seen) try visited.subsets.append(machine.arena, nested_subset.?);
+                const object_seen = privateDeepSeen(machine, visited.object_roots.items, nested_object.?);
+                const subset_seen = privateDeepSeen(machine, visited.subset_roots.items, nested_subset.?);
+                if (!object_seen) {
+                    const obj_root = try machine.pushTempRoot(roots_buf[2]);
+                    try visited.object_roots.append(gpa, obj_root);
+                }
+                if (!subset_seen) {
+                    const sub_root = try machine.pushTempRoot(roots_buf[3]);
+                    try visited.subset_roots.append(gpa, sub_root);
+                }
                 if (object_seen or subset_seen) continue;
                 if (!try privateDeepMatch(
                     machine,
-                    nested_object.?,
-                    nested_subset.?,
+                    roots_buf[2].asObj(),
+                    roots_buf[3].asObj(),
                     replace_props_with_asymmetric,
                     is_matching_object_containing,
                     visited,
                 )) return false;
             }
-        } else if (!value.sameValue(object_property, subset_property)) return false;
+        } else if (!value.sameValue(roots_buf[2], roots_buf[3])) return false;
     }
     return true;
 }
@@ -12614,6 +13100,7 @@ fn privateDeepEqualsBoundary(
         return false;
     };
     var stack: std.ArrayListUnmanaged(PrivateDeepPair) = .empty;
+    defer stack.deinit(gpa);
     return privateDeepCompare(&machine, left, right, strict, enable_asymmetric, &stack, true) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return false;
@@ -12684,6 +13171,9 @@ export fn JSC__JSValue__jestDeepMatch(
     const object = privateDeepObject(object_value) orelse return false;
     const subset = privateDeepObject(subset_value) orelse return false;
     var visited: PrivateDeepVisited = .{};
+    defer visited.deinit();
+    const visited_mark = machine.gc_temp_roots.items.len;
+    defer machine.restoreTempRoots(visited_mark);
     return privateDeepMatch(&machine, object, subset, replace_props_with_asymmetric, false, &visited) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return false;
@@ -12744,14 +13234,46 @@ export fn JSC__JSCell__toObject(cell: ?*anyopaque, global: JSContextRef) callcon
 
 export fn JSC__JSValue__createEmptyObject(global: JSContextRef, initial_capacity: usize) callconv(.c) EncodedValue {
     _ = initial_capacity;
-    return privateEncodedFromRef(JSObjectMake(global, null, null));
+    const context = ctxForEvaluation(global) orelse return .empty;
+    const group = privatePropertyBoundaryGroup(context) orelse return .empty;
+    if (group.pending_exception != null) return .empty;
+    const gc_saved = gc_mod.setActiveContext(context);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(context.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer context.popActiveInterpreter(&machine);
+    const created = machine.newObject() catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    return privateEncodeResult(context, &machine, created);
 }
 
 export fn JSC__JSValue__createEmptyObjectWithNullPrototype(global: JSContextRef) callconv(.c) EncodedValue {
-    const object = JSObjectMake(global, null, null) orelse return .empty;
-    const null_value = JSValueMakeNull(global) orelse return .empty;
-    JSObjectSetPrototype(global, object, null_value);
-    return privateEncodedFromRef(object);
+    const context = ctxForEvaluation(global) orelse return .empty;
+    const group = privatePropertyBoundaryGroup(context) orelse return .empty;
+    if (group.pending_exception != null) return .empty;
+    const gc_saved = gc_mod.setActiveContext(context);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(context.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer context.popActiveInterpreter(&machine);
+    const created = machine.newObject() catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    created.asObj().proto = null;
+    return privateEncodeResult(context, &machine, created);
 }
 
 /// Exact pinned `JSFinalObject::maxInlineCapacity` for Bun's WebKit JSC64
@@ -12787,15 +13309,7 @@ export fn JSC__createStructure(
         names_ptr[0..capacity];
     for (entries) |*entry| {
         if (entry.tag == 2) {
-            const name_value = privateBunStringValue(context, &entry.value.name, null) catch |err| {
-                privatePublishBunStringError(context, err);
-                return .empty;
-            };
-            if (!name_value.isString()) return .empty;
-            const name = privateCanonicalStringBytes(context, name_value) catch {
-                privateSetPendingOutOfMemory(context);
-                return .empty;
-            };
+            const name = privateBunStringPropertyKey(context, &entry.value.name) orelse return .empty;
             var duplicate = false;
             for (collected.items) |existing| {
                 if (std.mem.eql(u8, existing, name)) {
@@ -12940,10 +13454,13 @@ export fn JSC__JSObject__create(global: JSContextRef, initial_capacity: usize, c
     if (encoded == .empty) return .empty;
     const boxed = privateBoxedFrom(encoded) orelse return .empty;
     const raw_ref: *anyopaque = @ptrCast(boxed);
-    const protected = valueProtectInContext(context, boxed, raw_ref);
-    defer if (protected) {
-        _ = valueUnprotectInContext(context, boxed, raw_ref);
-    };
+    // Fail closed if handle protection fails so `initializer` never receives an
+    // unrooted object across moving GC (#297).
+    if (!valueProtectInContext(context, boxed, raw_ref)) {
+        privateSetPendingOutOfMemory(context);
+        return .empty;
+    }
+    defer _ = valueUnprotectInContext(context, boxed, raw_ref);
     if (initializer) |init| init(ctx, @ptrCast(boxed), global);
     return encoded;
 }
@@ -12965,15 +13482,7 @@ export fn URLSearchParams__create(global: JSContextRef, input: ?*const PrivateZi
         return .empty;
     };
     defer context.popActiveInterpreter(&machine);
-    const init = privateZigStringValue(context, input orelse return .empty) catch |err| {
-        privatePublishBunStringError(context, err);
-        return .empty;
-    };
-    if (!init.isString()) return .empty;
-    const canonical = privateCanonicalStringBytes(context, init) catch {
-        privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
-        return .empty;
-    };
+    const canonical = privateZigStringPropertyKey(context, input orelse return .empty) orelse return .empty;
     const created = interp.urlSearchParamsCreateFromString(&machine, canonical) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
@@ -14348,7 +14857,7 @@ export fn URL__pathFromFileURL(input: ?*const PrivateBunString) callconv(.c) Pri
     const arena = arena_state.allocator();
     const input_bytes = privateBunStringWTF8Alloc(arena, string) catch return PrivateBunString.dead();
     const parts = (interp.urlParse(arena, input_bytes, null) catch return PrivateBunString.dead()) orelse return PrivateBunString.dead();
-    if (parts.scheme.len == 0) return PrivateBunString.dead();
+    if (!std.mem.eql(u8, parts.scheme, "file")) return PrivateBunString.dead();
     const decoded = interp.urlPercentDecode(arena, parts.path) catch return PrivateBunString.dead();
     return privateUrlOwnedString(decoded);
 }
@@ -14473,30 +14982,42 @@ export fn WebCore__DOMURL__cast_(encoded: EncodedValue, vm_handle: ?*anyopaque) 
 }
 
 /// `domURL->href().string()` (bindings.cpp:2137): the full serialization as a
-/// borrowed ZigString view interned in the process-global store. Null/stale
-/// input zeroes the out-param.
+/// borrowed ZigString view scoped to the URL's owning VM/group (#301).
 export fn WebCore__DOMURL__href_(raw: ?*anyopaque, output: ?*PrivateZigString) callconv(.c) void {
     const out = output orelse return;
     out.* = .{};
-    const object = privateDomUrlObjectFromOpaque(raw) orelse return;
+    const boxed = privateBoxFromCell(raw) orelse return;
+    if (boxed.private_kind != .value) return;
+    const object = privateDomUrlFromValue(boxed.value) orelse return;
     const parts = interp.urlLoad(object);
     if (parts.scheme.len == 0) return;
     var arena_state = std.heap.ArenaAllocator.init(private_string_allocator);
     defer arena_state.deinit();
     const href = interp.urlSerialize(arena_state.allocator(), parts, false) catch return;
-    out.* = privateGlobalZigStringView(href) catch return;
+    if (boxed.owner.c_api_group) |opaque_group| {
+        const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+        out.* = privateBorrowedZigStringView(group, href) catch return;
+    } else {
+        out.* = privateGlobalZigStringView(href) catch return;
+    }
 }
 
 /// `domURL->href().path()` (bindings.cpp:2142): the serialized path as a
-/// borrowed ZigString view interned in the process-global store. Null/stale
-/// input zeroes the out-param.
+/// borrowed ZigString view scoped to the URL's owning VM/group (#301).
 export fn WebCore__DOMURL__pathname_(raw: ?*anyopaque, output: ?*PrivateZigString) callconv(.c) void {
     const out = output orelse return;
     out.* = .{};
-    const object = privateDomUrlObjectFromOpaque(raw) orelse return;
+    const boxed = privateBoxFromCell(raw) orelse return;
+    if (boxed.private_kind != .value) return;
+    const object = privateDomUrlFromValue(boxed.value) orelse return;
     const parts = interp.urlLoad(object);
     if (parts.scheme.len == 0) return;
-    out.* = privateGlobalZigStringView(parts.path) catch return;
+    if (boxed.owner.c_api_group) |opaque_group| {
+        const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+        out.* = privateBorrowedZigStringView(group, parts.path) catch return;
+    } else {
+        out.* = privateGlobalZigStringView(parts.path) catch return;
+    }
 }
 
 /// `domURL->href().fileSystemPath()` (bindings.cpp:2149): percent-decoded path
@@ -17024,14 +17545,21 @@ export fn Bun__WeakRef__new(
 export fn Bun__WeakRef__get(ref: ?*PrivateWeakRef) callconv(.c) EncodedValue {
     const weak = ref orelse return .empty;
     const primary = weak.group.primary;
-    const target: ?*anyopaque = blk: {
+    primary.assertOwnerThread();
+    const gc_saved = gc_mod.setActiveContext(primary);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const target: ?*Object = blk: {
         primary.realmLock();
         defer primary.realmUnlock();
         if (!weak.alive) return .empty;
-        break :blk weak.root.target.load(.acquire);
+        const raw = weak.root.target.load(.acquire) orelse break :blk null;
+        const obj: *Object = @ptrCast(@alignCast(raw));
+        // Shade resurrected weak target under active incremental/concurrent marking (#302).
+        gc_mod.barrierObject(obj);
+        break :blk obj;
     };
-    const raw = target orelse return .empty;
-    return privateEncodedFromValue(primary, Value.obj(@ptrCast(@alignCast(raw))));
+    const obj = target orelse return .empty;
+    return privateEncodedFromValue(primary, Value.obj(obj));
 }
 
 export fn Bun__WeakRef__clear(ref: ?*PrivateWeakRef) callconv(.c) void {
@@ -17072,6 +17600,8 @@ fn privateMarkedArgumentBufferCleanup(buffer: *PrivateMarkedArgumentBuffer) void
         for (buffer.roots.items) |root| privateRemoveStrongRootLocked(primary, root);
         primary.realmUnlock();
         for (buffer.roots.items) |root| primary.gpa.destroy(root);
+        // Release the group reference retained when this buffer first bound (#291).
+        group.releaseHostReference();
     }
     buffer.values.deinit(gpa);
     buffer.roots.deinit(gpa);
@@ -17103,19 +17633,33 @@ export fn MarkedArgumentBuffer__append(raw: ?*anyopaque, encoded: EncodedValue) 
     if (boxed.private_kind != .value) return;
     const erased_group = boxed.owner.c_api_group orelse return;
     const group: *CContextGroup = @ptrCast(@alignCast(erased_group));
+    var retained_new_group = false;
     if (buffer.group) |existing| {
         if (existing != group) return;
+    } else {
+        if (!group.retain()) return;
+        retained_new_group = true;
     }
 
-    buffer.values.ensureUnusedCapacity(gpa, 1) catch return;
-    buffer.roots.ensureUnusedCapacity(gpa, 1) catch return;
-    const root = group.primary.gpa.create(Context.PrivateStrongRoot) catch return;
+    buffer.values.ensureUnusedCapacity(gpa, 1) catch {
+        if (retained_new_group) group.releaseHostReference();
+        return;
+    };
+    buffer.roots.ensureUnusedCapacity(gpa, 1) catch {
+        if (retained_new_group) group.releaseHostReference();
+        return;
+    };
+    const root = group.primary.gpa.create(Context.PrivateStrongRoot) catch {
+        if (retained_new_group) group.releaseHostReference();
+        return;
+    };
     root.* = .{ .value = boxed.value, .boxed_slot = &boxed.value };
     const primary = group.primary;
     primary.realmLock();
     primary.private_strong_roots.ensureUnusedCapacity(primary.gpa, 1) catch {
         primary.realmUnlock();
         primary.gpa.destroy(root);
+        if (retained_new_group) group.releaseHostReference();
         return;
     };
     gc_mod.barrierValue(boxed.value);
@@ -17563,7 +18107,7 @@ export fn ZigException__collectSourceLines(
     privateReleaseProjectedSourceLines(&destination.stack, true);
     const storage_cap = @min(destination.stack.source_lines_len, destination.stack.source_lines_to_collect);
     destination.stack.source_lines_len = 0;
-    if (storage_cap == 0 or destination.stack.source_lines_ptr == null or destination.stack.source_lines_numbers == null or destination.stack.frames_len == 0) return;
+    if (storage_cap == 0 or destination.stack.source_lines_ptr == null or destination.stack.source_lines_numbers == null or destination.stack.frames_len == 0 or destination.stack.frames_ptr == null) return;
 
     const input = privateExceptionInput(global, encoded) orelse return;
     if (!input.value.isObject() or !input.value.asObj().behavior.is_error) return;
@@ -17587,7 +18131,9 @@ export fn ZigException__collectSourceLines(
         if (bounds.start == 0) break;
         var previous_end = bounds.start - 1;
         if (previous_end > 0 and provider.source[previous_end - 1] == '\r') previous_end -= 1;
-        bounds = privateLineBounds(provider.source, previous_end -| 1);
+        // Pass `previous_end` directly so an immediately preceding empty line
+        // is preserved instead of skipped by an off-by-one decrement (#293).
+        bounds = privateLineBounds(provider.source, previous_end);
         line -= 1;
     }
 }
@@ -17686,10 +18232,28 @@ export fn JSC__JSValue___then(
 
     const promise_box = privateBoxedFrom(encoded_promise) orelse return;
     if (promise_box.private_kind != .value or promise_box.owner.c_api_group != opaque_group) return;
-    const native_promise = promise.promiseOf(promise_box.value) orelse return;
+    if (promise.promiseOf(promise_box.value) == null) return;
     const retained_context = privateValueFrom(global, encoded_context) orelse return;
     const resolve_callback = resolve orelse return;
     const reject_callback = reject orelse return;
+
+    const gc_saved = gc_mod.setActiveContext(context);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(context.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return;
+    };
+    defer context.popActiveInterpreter(&machine);
+
+    // Root promise, context, resolve, and reject across `JSFunction__createFromZig`
+    // allocations so moving GC cannot collect or stale-alias them (#282).
+    var roots_buf = [_]Value{ promise_box.value, retained_context, Value.undef(), Value.undef() };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
 
     const empty_name = PrivateBunString.empty();
     const resolve_encoded = JSFunction__createFromZig(
@@ -17702,6 +18266,7 @@ export fn JSC__JSValue___then(
         null,
     );
     if (resolve_encoded == .empty) return;
+    roots_buf[2] = privateValueFrom(global, resolve_encoded) orelse return;
     const reject_encoded = JSFunction__createFromZig(
         global,
         empty_name,
@@ -17712,25 +18277,15 @@ export fn JSC__JSValue___then(
         null,
     );
     if (reject_encoded == .empty) return;
-    const resolve_value = privateValueFrom(global, resolve_encoded) orelse return;
-    const reject_value = privateValueFrom(global, reject_encoded) orelse return;
+    roots_buf[3] = privateValueFrom(global, reject_encoded) orelse return;
 
-    const gc_saved = gc_mod.setActiveContext(context);
-    defer gc_mod.restoreActiveContext(gc_saved);
-    const sa_saved = strcell.setActiveArena(context.arena());
-    defer _ = strcell.setActiveArena(sa_saved);
-    var machine = context.interpreter();
-    context.pushActiveInterpreter(&machine) catch |err| {
-        privateSetPendingAbrupt(context, &machine, err);
-        return;
-    };
-    defer context.popActiveInterpreter(&machine);
+    const live_promise = promise.promiseOf(roots_buf[0]) orelse return;
     promise.performThenDetached(
         &machine,
-        native_promise,
-        resolve_value,
-        reject_value,
-        retained_context,
+        live_promise,
+        roots_buf[2],
+        roots_buf[3],
+        roots_buf[1],
     ) catch |err| privateSetPendingAbrupt(context, &machine, err);
 }
 
@@ -17850,15 +18405,22 @@ export fn JSC__AnyPromise__wrap(
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
-    const target = promise.promiseOf(target_value) orelse {
+    if (promise.promiseOf(target_value) == null) {
         const err = machine.throwError("TypeError", "AnyPromise target is not a native Promise");
         privateSetPendingAbrupt(context, &machine, err);
         return;
-    };
+    }
+    // Root `target_value` and outcome across host `callback`/`makeError` (#283).
+    var roots_buf = [_]Value{ target_value, Value.undef() };
+    var op_roots: interp.Interpreter.OperandFrame = .{ .values = &roots_buf, .previous = machine.gc_operand_roots };
+    machine.gc_operand_roots = &op_roots;
+    defer machine.gc_operand_roots = op_roots.previous;
 
     const callback_result = callback(callback_context, global);
     if (privateTakePendingExceptionValue(context)) |thrown| {
-        promise.reject(&machine, target, thrown) catch |err|
+        roots_buf[1] = thrown;
+        const live_target = promise.promiseOf(roots_buf[0]) orelse return;
+        promise.reject(&machine, live_target, roots_buf[1]) catch |err|
             privateSetPendingAbrupt(context, &machine, err);
         return;
     }
@@ -17867,16 +18429,20 @@ export fn JSC__AnyPromise__wrap(
             privateSetPendingAbrupt(context, &machine, err);
             return;
         };
-        promise.reject(&machine, target, invalid) catch |err|
+        roots_buf[1] = invalid;
+        const live_target = promise.promiseOf(roots_buf[0]) orelse return;
+        promise.reject(&machine, live_target, roots_buf[1]) catch |err|
             privateSetPendingAbrupt(context, &machine, err);
         return;
     };
-    if (internal.isObject() and internal.asObj().behavior.is_error) {
-        promise.reject(&machine, target, internal) catch |err|
+    roots_buf[1] = internal;
+    const live_target = promise.promiseOf(roots_buf[0]) orelse return;
+    if (roots_buf[1].isObject() and roots_buf[1].asObj().behavior.is_error) {
+        promise.reject(&machine, live_target, roots_buf[1]) catch |err|
             privateSetPendingAbrupt(context, &machine, err);
         return;
     }
-    promise.resolve(&machine, target, internal) catch |err|
+    promise.resolve(&machine, live_target, roots_buf[1]) catch |err|
         privateSetPendingAbrupt(context, &machine, err);
 }
 
@@ -17927,11 +18493,24 @@ fn finishPrivateAbortSignal(raw: ?*anyopaque) void {
 fn privateAbortRunNativeSteps(raw: ?*anyopaque, reason: Value) void {
     const signal: *PrivateAbortSignal = @ptrCast(@alignCast(raw orelse return));
     if (!signal.alive) return;
-    const encoded = privateEncodedFromValue(signal.context, reason);
+    // Cache context/allocator, pin `signal`, and protect `encoded` across native
+    // listener callbacks so GC or reentrant teardown cannot UAF them (#290).
+    const context = signal.context;
+    const alloc = context.gpa;
+    const pinned = privateAbortBeginOperation(signal);
+    defer if (pinned) privateAbortEndOperation(signal);
+
+    const encoded = privateEncodedFromValue(context, reason);
+    const reason_box = if (encoded.isCell()) privateBoxedFrom(encoded) else null;
+    const reason_protected = if (reason_box) |boxed| valueProtectInContext(context, boxed, @ptrCast(boxed)) else false;
+    defer if (reason_protected) {
+        _ = valueUnprotectInContext(context, reason_box.?, @ptrCast(reason_box.?));
+    };
+
     var callbacks = signal.listeners;
     signal.listeners = .empty;
     if (signal.native.set_native_observed) |update| _ = update(signal.native, false);
-    defer callbacks.deinit(signal.context.gpa);
+    defer callbacks.deinit(alloc);
     for (callbacks.items) |listener| listener.callback(listener.context, encoded);
 }
 
@@ -19195,7 +19774,8 @@ fn acquirePrivateInspectorAgent(agent_ref: ?*anyopaque) ?*CInspectorSession {
         .context => |entry| entry,
         .worker => return null,
     };
-    if (!session.attached or session.release_requested) return null;
+    if (!session.state.context.isOwnerThread() or !session.attached or session.release_requested)
+        return null;
     session.broadcast_refs += 1;
     return session;
 }
@@ -19329,7 +19909,7 @@ fn privateLifecycleErrorPayload(
 export fn Bun__LifecycleAgentReportReload(agent_ref: ?*anyopaque) callconv(.c) void {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return;
     defer releasePrivateInspectorBroadcastRef(session);
-    if (!session.lifecycle_reporter_enabled) return;
+    if (!session.lifecycle_reporter_enabled.load(.acquire)) return;
     _ = sendInspectorJson(session, .{ .method = "LifecycleReporter.reload", .params = .{} });
 }
 
@@ -19339,7 +19919,7 @@ export fn Bun__LifecycleAgentReportError(
 ) callconv(.c) void {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return;
     defer releasePrivateInspectorBroadcastRef(session);
-    if (!session.lifecycle_reporter_enabled) return;
+    if (!session.lifecycle_reporter_enabled.load(.acquire)) return;
     const source = exception orelse return;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -19354,13 +19934,13 @@ export fn Bun__LifecycleAgentReportError(
 export fn Bun__LifecycleAgentPreventExit(agent_ref: ?*anyopaque) callconv(.c) void {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return;
     defer releasePrivateInspectorBroadcastRef(session);
-    session.lifecycle_preventing_exit = true;
+    session.lifecycle_preventing_exit.store(true, .release);
 }
 
 export fn Bun__LifecycleAgentStopPreventingExit(agent_ref: ?*anyopaque) callconv(.c) void {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return;
     defer releasePrivateInspectorBroadcastRef(session);
-    session.lifecycle_preventing_exit = false;
+    session.lifecycle_preventing_exit.store(false, .release);
 }
 
 fn privateTestReporterFound(
@@ -19373,7 +19953,7 @@ fn privateTestReporterFound(
     script_id: []const u8,
     line: c_int,
 ) void {
-    if (!session.test_reporter_enabled) return;
+    if (!session.test_reporter_enabled.load(.acquire)) return;
     const type_name = privateTestReporterTypeName(item_type) orelse return;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -19458,7 +20038,7 @@ export fn Bun__TestReporterAgentReportTestFound(
 ) callconv(.c) void {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return;
     defer releasePrivateInspectorBroadcastRef(session);
-    if (!session.test_reporter_enabled) return;
+    if (!session.test_reporter_enabled.load(.acquire)) return;
 
     const active = privateActiveCallFrame(call_frame);
     const location = if (active) |frame| frame.caller_location else null;
@@ -19486,7 +20066,7 @@ export fn Bun__TestReporterAgentReportTestFoundWithLocation(
 ) callconv(.c) void {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return;
     defer releasePrivateInspectorBroadcastRef(session);
-    if (!session.test_reporter_enabled) return;
+    if (!session.test_reporter_enabled.load(.acquire)) return;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const source_url = privateInspectorAgentString(arena_state.allocator(), source_url_string) catch return;
@@ -19496,7 +20076,7 @@ export fn Bun__TestReporterAgentReportTestFoundWithLocation(
 export fn Bun__TestReporterAgentReportTestStart(agent_ref: ?*anyopaque, test_id: c_int) callconv(.c) void {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return;
     defer releasePrivateInspectorBroadcastRef(session);
-    if (!session.test_reporter_enabled) return;
+    if (!session.test_reporter_enabled.load(.acquire)) return;
     _ = sendInspectorJson(session, .{ .method = "TestReporter.start", .params = .{ .id = test_id } });
 }
 
@@ -19508,11 +20088,13 @@ export fn Bun__TestReporterAgentReportTestEnd(
 ) callconv(.c) void {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return;
     defer releasePrivateInspectorBroadcastRef(session);
-    if (!session.test_reporter_enabled) return;
+    if (!session.test_reporter_enabled.load(.acquire)) return;
     const status_name = privateTestReporterStatusName(status) orelse return;
+    // JSON does not support NaN/Infinity; clamp non-finite elapsed to 0.0 (#306).
+    const safe_elapsed = if (std.math.isFinite(elapsed)) elapsed else 0.0;
     _ = sendInspectorJson(session, .{
         .method = "TestReporter.end",
-        .params = .{ .id = test_id, .status = status_name, .elapsed = elapsed },
+        .params = .{ .id = test_id, .status = status_name, .elapsed = safe_elapsed },
     });
 }
 
@@ -19540,7 +20122,7 @@ fn privateHTTPJsonStringArray(
 
 fn privateHTTPServerEventSession(agent_ref: ?*anyopaque) ?*CInspectorSession {
     const session = acquirePrivateInspectorAgent(agent_ref) orelse return null;
-    if (!session.http_server_enabled) {
+    if (!session.http_server_enabled.load(.acquire)) {
         releasePrivateInspectorBroadcastRef(session);
         return null;
     }
@@ -20981,10 +21563,10 @@ export fn ZJSInspectorSessionRelease(session_ref: ZJSInspectorSessionRef) callco
     const state = session.state;
     session.release_requested = true;
     session.attached = false;
-    session.lifecycle_reporter_enabled = false;
-    session.lifecycle_preventing_exit = false;
-    session.test_reporter_enabled = false;
-    session.http_server_enabled = false;
+    session.lifecycle_reporter_enabled.store(false, .release);
+    session.lifecycle_preventing_exit.store(false, .release);
+    session.test_reporter_enabled.store(false, .release);
+    session.http_server_enabled.store(false, .release);
     const defer_release = state.operation_depth > 0 or state.callback_depth > 0 or session.broadcast_refs != 0;
     private_inspector_sessions_lock.unlock();
     if (defer_release) {
@@ -21052,36 +21634,36 @@ export fn ZJSInspectorSessionDispatch(
         });
     }
     if (std.mem.eql(u8, method, "LifecycleReporter.enable")) {
-        session.lifecycle_reporter_enabled = true;
+        session.lifecycle_reporter_enabled.store(true, .release);
         return sendInspectorJson(session, .{ .id = id, .result = .{} });
     }
     if (std.mem.eql(u8, method, "LifecycleReporter.disable")) {
-        session.lifecycle_reporter_enabled = false;
-        session.lifecycle_preventing_exit = false;
+        session.lifecycle_reporter_enabled.store(false, .release);
+        session.lifecycle_preventing_exit.store(false, .release);
         return sendInspectorJson(session, .{ .id = id, .result = .{} });
     }
     if (std.mem.eql(u8, method, "LifecycleReporter.preventExit")) {
-        session.lifecycle_preventing_exit = true;
+        session.lifecycle_preventing_exit.store(true, .release);
         return sendInspectorJson(session, .{ .id = id, .result = .{} });
     }
     if (std.mem.eql(u8, method, "LifecycleReporter.stopPreventingExit")) {
-        session.lifecycle_preventing_exit = false;
+        session.lifecycle_preventing_exit.store(false, .release);
         return sendInspectorJson(session, .{ .id = id, .result = .{} });
     }
     if (std.mem.eql(u8, method, "TestReporter.enable")) {
-        session.test_reporter_enabled = true;
+        session.test_reporter_enabled.store(true, .release);
         return sendInspectorJson(session, .{ .id = id, .result = .{} });
     }
     if (std.mem.eql(u8, method, "TestReporter.disable")) {
-        session.test_reporter_enabled = false;
+        session.test_reporter_enabled.store(false, .release);
         return sendInspectorJson(session, .{ .id = id, .result = .{} });
     }
     if (std.mem.eql(u8, method, "HTTPServer.enable")) {
-        session.http_server_enabled = true;
+        session.http_server_enabled.store(true, .release);
         return sendInspectorJson(session, .{ .id = id, .result = .{} });
     }
     if (std.mem.eql(u8, method, "HTTPServer.disable")) {
-        session.http_server_enabled = false;
+        session.http_server_enabled.store(false, .release);
         return sendInspectorJson(session, .{ .id = id, .result = .{} });
     }
     if (std.mem.eql(u8, method, "Runtime.enable")) {
@@ -23617,6 +24199,11 @@ export fn Bun__makeTypedArrayWithBytesNoCopy(
         privateReleaseTransferredInput(bytes, deallocator, deallocator_context);
         return privateRejectUint8Array(context, "TypeError", "invalid external TypedArray type");
     };
+    // Reject unaligned byte lengths before adopting external memory (#296).
+    if (byte_length % kind.byteSize() != 0) {
+        privateReleaseTransferredInput(bytes, deallocator, deallocator_context);
+        return privateRejectUint8Array(context, "RangeError", "external byte length is not a multiple of the element size");
+    }
     return privateMakeExternalBufferValue(context, bytes, byte_length, deallocator, deallocator_context, kind);
 }
 
@@ -23640,6 +24227,8 @@ export fn JSC__JSValue__asArrayBuffer(
         result.cell_type = private_jstype.selectedTag(privateObjectJSType(object));
         result.shared = backing.is_shared;
         result.resizable = backing.max_byte_length != null;
+        backing.lockBuffer();
+        defer backing.unlockBuffer();
         const length = typed.currentLength() orelse {
             output.* = result;
             return true;
@@ -23647,7 +24236,7 @@ export fn JSC__JSValue__asArrayBuffer(
         const byte_length = std.math.mul(usize, length, typed.kind.byteSize()) catch return false;
         const bytes = backing.bytes();
         if (typed.byte_offset > bytes.len or byte_length > bytes.len - typed.byte_offset) return false;
-        result.ptr = bytes.ptr + typed.byte_offset;
+        result.ptr = if (byte_length == 0) null else bytes.ptr + typed.byte_offset;
         result.len = length;
         result.byte_len = byte_length;
     } else if (object.dataView()) |view| {
@@ -23655,22 +24244,26 @@ export fn JSC__JSValue__asArrayBuffer(
         result.cell_type = private_jstype.selectedTag(.DataView);
         result.shared = backing.is_shared;
         result.resizable = backing.max_byte_length != null;
+        backing.lockBuffer();
+        defer backing.unlockBuffer();
         const byte_length = view.currentByteLength() orelse {
             output.* = result;
             return true;
         };
         const bytes = backing.bytes();
         if (view.byte_offset > bytes.len or byte_length > bytes.len - view.byte_offset) return false;
-        result.ptr = bytes.ptr + view.byte_offset;
+        result.ptr = if (byte_length == 0) null else bytes.ptr + view.byte_offset;
         result.len = byte_length;
         result.byte_len = byte_length;
     } else if (object.arrayBuffer()) |buffer| {
         result.cell_type = private_jstype.selectedTag(.ArrayBuffer);
         result.shared = buffer.is_shared;
         result.resizable = buffer.max_byte_length != null;
+        buffer.lockBuffer();
+        defer buffer.unlockBuffer();
         if (!buffer.isDetached()) {
             const bytes = buffer.bytes();
-            result.ptr = bytes.ptr;
+            result.ptr = if (bytes.len == 0) null else bytes.ptr;
             result.len = bytes.len;
             result.byte_len = bytes.len;
         }
@@ -27178,9 +27771,9 @@ test "private lifecycle and test reporter agents are session exact and reentrant
     try std.testing.expect(lifecycle.contains("\"method\":\"LifecycleReporter.reload\""));
     try std.testing.expect(!tests.contains("LifecycleReporter.reload"));
     Bun__LifecycleAgentPreventExit(lifecycle.session);
-    try std.testing.expect(inspectorSession(lifecycle.session).?.lifecycle_preventing_exit);
+    try std.testing.expect(inspectorSession(lifecycle.session).?.lifecycle_preventing_exit.load(.acquire));
     Bun__LifecycleAgentStopPreventingExit(lifecycle.session);
-    try std.testing.expect(!inspectorSession(lifecycle.session).?.lifecycle_preventing_exit);
+    try std.testing.expect(!inspectorSession(lifecycle.session).?.lifecycle_preventing_exit.load(.acquire));
 
     const error_name = Capture.bunString("TypeError");
     const error_message = Capture.bunString("broken <value>");
@@ -27281,8 +27874,8 @@ test "private lifecycle and test reporter agents are session exact and reentrant
 
     const lifecycle_disable = "{\"id\":4,\"method\":\"LifecycleReporter.disable\"}";
     try std.testing.expect(ZJSInspectorSessionDispatch(lifecycle.session, lifecycle_disable, lifecycle_disable.len));
-    try std.testing.expect(!inspectorSession(lifecycle.session).?.lifecycle_reporter_enabled);
-    try std.testing.expect(!inspectorSession(lifecycle.session).?.lifecycle_preventing_exit);
+    try std.testing.expect(!inspectorSession(lifecycle.session).?.lifecycle_reporter_enabled.load(.acquire));
+    try std.testing.expect(!inspectorSession(lifecycle.session).?.lifecycle_preventing_exit.load(.acquire));
 
     var reentrant: Capture = .{ .release_on_reload = true };
     reentrant.session = ZJSInspectorSessionCreate(context, Capture.receive, &reentrant) orelse return error.SessionCreateFailed;
@@ -27341,7 +27934,7 @@ test "private HTTP server inspector events are exact failure atomic and session 
     try std.testing.expectEqual(before_enable, first.len);
     const enable = "{\"id\":1,\"method\":\"HTTPServer.enable\"}";
     try std.testing.expect(ZJSInspectorSessionDispatch(first.session, enable, enable.len));
-    try std.testing.expect(inspectorSession(first.session).?.http_server_enabled);
+    try std.testing.expect(inspectorSession(first.session).?.http_server_enabled.load(.acquire));
 
     const url = Capture.bunString("/users/42?q=yes");
     const full_url = Capture.bunString("https://example.test/users/42?q=yes");
