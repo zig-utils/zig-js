@@ -2204,6 +2204,14 @@ const Compiler = struct {
         for (self.return_branches.items) |br| {
             self.asm_.patchRel32(br, ok_epilogue) catch return error.CodeTooLarge;
         }
+        // Copy function results from operand stack [total_locals..total_locals+result_count]
+        // into the caller-visible return slots [0..result_count] (frame_ptr[0..result_count]).
+        if (self.total_locals > 0 and self.result_count > 0) {
+            var ri: u32 = 0;
+            while (ri < self.result_count) : (ri += 1) {
+                try self.emitCopyFrameSlot(ri, self.total_locals + ri);
+            }
+        }
         try self.asm_.movImm32(.rax, @intFromEnum(TrapCode.ok));
         const ok_to_epilogue: ?usize = if (self.trap_branches.items.len > 0)
             try self.asm_.jmpPlaceholder()

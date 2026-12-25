@@ -1968,6 +1968,7 @@ const Compiler = struct {
             const br = try self.asm_.jmpPlaceholder();
             try self.return_branches.append(self.allocator, br);
         } else if (target.kind == .loop) {
+            try self.emitLoopCheckpoint();
             const br = try self.asm_.jmpPlaceholder();
             self.asm_.patchRel32(br, target.loop_head) catch return error.CodeTooLarge;
         } else {
@@ -1977,6 +1978,13 @@ const Compiler = struct {
     }
 
     fn emitLoopCheckpoint(self: *Compiler) OptError!void {
+        try self.asm_.load32(temp_gpr, ctxMem("checkpoint_countdown"));
+        try self.asm_.aluImm32(.sub, temp_gpr, 1);
+        try self.asm_.store32(ctxMem("checkpoint_countdown"), temp_gpr);
+        const fast_skip = try self.asm_.jccPlaceholder(.ne);
+
+        try self.asm_.movImm32(temp_gpr, 256);
+        try self.asm_.store32(ctxMem("checkpoint_countdown"), temp_gpr);
         try self.asm_.load64(temp_gpr, ctxMem("checkpoint_fn"));
         try self.asm_.testReg64(temp_gpr, temp_gpr);
         const skip = try self.asm_.jccPlaceholder(.e);
@@ -2024,7 +2032,9 @@ const Compiler = struct {
         // Refresh cached mem0_base/len in case a peer thread grew and relocated
         // unshared linear memory while this thread paused at the checkpoint.
         if (!self.mem0_shared) try self.emitReloadMem0();
-        self.asm_.patchRel32(skip, self.asm_.position()) catch return error.CodeTooLarge;
+        const done = self.asm_.position();
+        self.asm_.patchRel32(fast_skip, done) catch return error.CodeTooLarge;
+        self.asm_.patchRel32(skip, done) catch return error.CodeTooLarge;
     }
 
     // ---- Float min/max & trunc helpers ------------------------------------
@@ -2353,7 +2363,6 @@ const Compiler = struct {
                 const ar = self.blockArity(instr.imm);
                 try self.spillAll();
                 const head = self.asm_.position();
-                try self.emitLoopCheckpoint();
                 try self.control.append(self.allocator, .{
                     .kind = .loop,
                     .param_count = ar.params,
