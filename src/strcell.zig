@@ -378,6 +378,9 @@ const InternStringOwner = struct {
 
 pub const utf16_index_stride: usize = 64;
 pub const utf16_index_min_bytes: usize = 128;
+/// `StringCell.eql` compares strings up to this length directly instead of
+/// computing and caching their content hashes.
+const hash_free_compare_bytes: usize = 8;
 
 pub const Utf16CodeUnit = struct {
     unit: u16,
@@ -458,6 +461,32 @@ pub const Utf16CodeUnitIterator = struct {
         const stride: @Vector(utf16_index_stride, u8) = self.bytes[self.byte_index..][0..utf16_index_stride].*;
         if (@reduce(.Or, stride) >= 0x80) return false;
         self.byte_index += utf16_index_stride;
+        return true;
+    }
+
+    /// Pass over `count` code units, eight at a time where they are ASCII.
+    /// False when the string ends first.
+    fn skip(self: *Utf16CodeUnitIterator, count: usize) bool {
+        var remaining = count;
+        while (remaining > 0) {
+            if (self.pending_low == null) {
+                const rest = self.bytes[@min(self.byte_index, self.bytes.len)..];
+                if (remaining >= 8 and rest.len >= 8 and
+                    std.mem.readInt(u64, rest[0..8], .little) & 0x8080808080808080 == 0)
+                {
+                    self.byte_index += 8;
+                    remaining -= 8;
+                    continue;
+                }
+                if (rest.len > 0 and rest[0] < 0x80) {
+                    self.byte_index += 1;
+                    remaining -= 1;
+                    continue;
+                }
+            }
+            _ = self.next() orelse return false;
+            remaining -= 1;
+        }
         return true;
     }
 
@@ -588,8 +617,7 @@ pub const Utf16Index = struct {
         if (checkpoint_index >= self.checkpoints.len) return null;
         if (self.directByte(bytes, index)) |byte| return .{ .unit = bytes[byte] };
         var iterator = Utf16CodeUnitIterator.restore(bytes, self.checkpoints[checkpoint_index]);
-        var remaining = index - checkpoint_index * utf16_index_stride;
-        while (remaining > 0) : (remaining -= 1) _ = iterator.next() orelse return null;
+        if (!iterator.skip(index - checkpoint_index * utf16_index_stride)) return null;
         return iterator.next();
     }
 };
@@ -691,10 +719,17 @@ pub const StringCell = struct {
         var other_hash = other.hashState();
         if ((self_hash ^ other_hash) & classification_mask != 0 or self.bytes.len != other.bytes.len)
             return false;
+        // A few bytes compare faster than one of them hashes.
+        if (self.bytes.len <= hash_free_compare_bytes) return eqlShort(self.bytes, other.bytes);
         if (self_hash & hash_ready_flag == 0) self_hash = self.ensureContentHash(self_hash);
         if (other_hash & hash_ready_flag == 0) other_hash = other.ensureContentHash(other_hash);
         return (self_hash ^ other_hash) & content_hash_mask == 0 and
             std.mem.eql(u8, self.bytes, other.bytes);
+    }
+
+    inline fn eqlShort(a: []const u8, b: []const u8) bool {
+        for (a, b[0..a.len]) |x, y| if (x != y) return false;
+        return true;
     }
 
     pub fn eqlBytes(self: *const StringCell, bytes: []const u8) bool {
@@ -973,14 +1008,26 @@ pub fn staticCell(comptime s: []const u8) *const StringCell {
     }.cell;
 }
 
-/// The one-character ASCII strings. Reading a text character by character asks
-/// for one per position, and there are only 128 of them.
-pub const ascii_unit_cells: [128]*const StringCell = cells: {
-    @setEvalBranchQuota(100_000);
-    var cells: [128]*const StringCell = undefined;
-    for (&cells, 0..) |*cell, unit| cell.* = staticCell(&[_]u8{@intCast(unit)});
-    break :cells cells;
+/// The String of every code unit up to 0xFF as a static cell. Code that walks
+/// text one character at a time asks for these constantly, and an immutable
+/// String needs no fresh cell each time.
+const latin1_unit_cells: [256]*const StringCell = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var cells: [256]*const StringCell = undefined;
+    for (&cells, 0..) |*cell, unit| {
+        const bytes: []const u8 = if (unit < 0x80)
+            &[_]u8{unit}
+        else
+            &[_]u8{ 0xC0 | (unit >> 6), 0x80 | (unit & 0x3F) };
+        cell.* = staticCell(bytes);
+    }
+    break :blk cells;
 };
+
+/// The static one-character cell of the code unit `unit`.
+pub inline fn latin1UnitCell(unit: u8) *const StringCell {
+    return latin1_unit_cells[unit];
+}
 
 /// Compile-time counterpart of `storedImage`: folds a latin1-but-not-ASCII WTF-8
 /// literal to its flat latin1 image in a comptime array; ASCII and non-latin1
@@ -1976,18 +2023,18 @@ test "strcell: makeCell allocates from the active arena and hashes on equality" 
     const prev = setActiveArena(arena_state.allocator());
     defer _ = setActiveArena(prev);
 
-    var buf = [_]u8{ 'a', 'b', 'c' };
+    var buf = "abcdefghi".*;
     const c = makeCell(&buf); // no allocator argument
     buf[0] = 'Z'; // cell kept its own copy
-    try std.testing.expectEqualStrings("abc", c.bytes);
+    try std.testing.expectEqualStrings("abcdefghi", c.bytes);
     try std.testing.expect(!c.hasCachedContentHash());
     // Non-interned: two calls with equal bytes yield distinct cells (equality is
     // by bytes, so this is still correct for the NaN-box value).
-    const d = makeCell("abc");
+    const d = makeCell("abcdefghi");
     try std.testing.expect(c != d);
     try std.testing.expect(c.eql(d));
-    try std.testing.expectEqual(contentHash("abc"), c.hashState());
-    try std.testing.expectEqual(contentHash("abc"), d.hashState());
+    try std.testing.expectEqual(contentHash("abcdefghi"), c.hashState());
+    try std.testing.expectEqual(contentHash("abcdefghi"), d.hashState());
 }
 
 test "strcell: threadlocal active table interns with no per-call allocator" {
@@ -2133,11 +2180,11 @@ test "strcell: static and runtime states converge and hash collisions stay exact
     const a = std.testing.allocator;
     const Case = struct { bytes: []const u8, static: *const StringCell };
     const cases = [_]Case{
-        .{ .bytes = "ascii", .static = staticCell("ascii") },
-        .{ .bytes = "caf\xc3\xa9", .static = staticCell("caf\xc3\xa9") },
-        .{ .bytes = "\xc4\x80", .static = staticCell("\xc4\x80") },
-        .{ .bytes = "\xf0\x9f\x98\x80", .static = staticCell("\xf0\x9f\x98\x80") },
-        .{ .bytes = "\xed\xa0\x80", .static = staticCell("\xed\xa0\x80") },
+        .{ .bytes = "longer ascii", .static = staticCell("longer ascii") },
+        .{ .bytes = "longer caf\xc3\xa9", .static = staticCell("longer caf\xc3\xa9") },
+        .{ .bytes = "longer \xc4\x80", .static = staticCell("longer \xc4\x80") },
+        .{ .bytes = "longer \xf0\x9f\x98\x80", .static = staticCell("longer \xf0\x9f\x98\x80") },
+        .{ .bytes = "longer \xed\xa0\x80", .static = staticCell("longer \xed\xa0\x80") },
     };
     for (cases) |case| {
         const runtime = try createCell(a, case.bytes);
@@ -2157,6 +2204,54 @@ test "strcell: static and runtime states converge and hash collisions stay exact
     const first = StringCell{ .bytes = "first", .hash = collision_hash };
     const second = StringCell{ .bytes = "other", .hash = collision_hash };
     try std.testing.expect(!first.eql(&second));
+}
+
+test "strcell: short strings compare without hashing" {
+    const a = std.testing.allocator;
+    const Case = struct { left: []const u8, right: []const u8, equal: bool };
+    for ([_]Case{
+        .{ .left = "", .right = "", .equal = true },
+        .{ .left = "a", .right = "a", .equal = true },
+        .{ .left = "a", .right = "b", .equal = false },
+        .{ .left = "abcdefgh", .right = "abcdefgh", .equal = true },
+        .{ .left = "abcdefgh", .right = "abcdefgi", .equal = false },
+        .{ .left = "\xc4\x80", .right = "\xc4\x80", .equal = true },
+        .{ .left = "\xc4\x80", .right = "\xc4\x81", .equal = false },
+        .{ .left = "\xed\xa0\x80", .right = "\xed\xb0\x80", .equal = false },
+    }) |case| {
+        const left = try createCell(a, case.left);
+        defer {
+            a.free(left.bytes);
+            a.destroy(left);
+        }
+        const right = try createCell(a, case.right);
+        defer {
+            a.free(right.bytes);
+            a.destroy(right);
+        }
+        try std.testing.expectEqual(case.equal, left.eql(right));
+        try std.testing.expectEqual(case.equal, right.eql(left));
+        try std.testing.expect(!left.hasCachedContentHash());
+        try std.testing.expect(!right.hasCachedContentHash());
+    }
+}
+
+test "strcell: latin1 unit cells equal the runtime strings of their code units" {
+    const a = std.testing.allocator;
+    for (0..256) |unit| {
+        var bytes: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(@intCast(unit), &bytes);
+        const runtime = try createCell(a, bytes[0..len]);
+        defer {
+            a.free(runtime.bytes);
+            a.destroy(runtime);
+        }
+        const cell = latin1UnitCell(@intCast(unit));
+        try std.testing.expect(cell.eql(runtime));
+        try std.testing.expectEqual(@as(usize, 1), cell.utf16Len());
+        try std.testing.expectEqual(runtime.isAscii(), cell.isAscii());
+        try std.testing.expect(cell.isLatin1());
+    }
 }
 
 test "strcell: length and classification mismatches reject without hashing" {
