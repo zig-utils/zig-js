@@ -4534,6 +4534,10 @@ pub const Interpreter = struct {
     /// termination-request word without conflating it with the watchdog bit.
     shell_timeout_check_flag: ?*std.atomic.Value(bool) = null,
     termination_request_flag: ?*std.atomic.Value(bool) = null,
+    /// Realm teardown stop word, checked alongside any embedder `stop_flag` so
+    /// `Context.destroyInternal()` never deadlocks when an external `stop_flag`
+    /// is attached (#266).
+    teardown_stop_flag: ?*std.atomic.Value(bool) = null,
     /// The Context's VM lock when `enable_threads` is on (Phase 6): the step
     /// checkpoints yield it when contended, and blocking operations release
     /// it while parked. Null = no threads, zero cost.
@@ -6865,6 +6869,16 @@ pub const Interpreter = struct {
         self.env = realm;
         defer self.env = self.tempEnvRoot(saved_env_root, saved_env);
         return self.throwParserSyntaxErrorAt(loc, err);
+    }
+
+    /// Check all termination sources (embedder stop_flag, realm teardown_stop,
+    /// and VM termination_request_flag) so park loops and timers always unwind
+    /// promptly (#266).
+    pub inline fn isTerminationRequested(self: *const Interpreter) bool {
+        if (self.stop_flag) |sf| if (sf.load(.acquire)) return true;
+        if (self.teardown_stop_flag) |tf| if (tf.load(.acquire)) return true;
+        if (self.termination_request_flag) |trf| if (trf.load(.acquire)) return true;
+        return false;
     }
 
     /// Consume VM trap bits that require work on the executing thread. This is

@@ -192,6 +192,7 @@ pub const ParkScan = struct {
 };
 
 threadlocal var tl_park: ParkScan = .{};
+threadlocal var tl_park_depth: usize = 0;
 
 /// This thread's park record (stable address for the thread's lifetime).
 pub fn parkRecord() *ParkScan {
@@ -211,6 +212,12 @@ pub fn parkRecord() *ParkScan {
 const sysv_red_zone_bytes: usize = if (builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows) 128 else 0;
 
 pub inline fn beginPark() void {
+    // Nested parks (e.g. a contended `Gil.acquire()` inside an already-parked
+    // waiter) must not overwrite the published `ParkScan` while a collector may
+    // be scanning it or clear `parked` early on inner `endPark()` (#260).
+    const depth = tl_park_depth;
+    tl_park_depth = depth + 1;
+    if (depth > 0) return;
     // Ensure OS stack bounds are populated even for embedder/worker threads
     // that park before entering JS via `enter()`.
     registerThreadBounds();
@@ -227,7 +234,14 @@ pub inline fn beginPark() void {
 
 /// Mark this thread no longer parked, immediately after reacquiring the GIL.
 pub fn endPark() void {
-    @atomicStore(bool, &tl_park.parked, false, .release);
+    if (tl_park_depth == 0) {
+        @atomicStore(bool, &tl_park.parked, false, .release);
+        return;
+    }
+    tl_park_depth -= 1;
+    if (tl_park_depth == 0) {
+        @atomicStore(bool, &tl_park.parked, false, .release);
+    }
 }
 
 /// Whether the given (other thread's) record is currently parked.

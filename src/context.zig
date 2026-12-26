@@ -6512,6 +6512,7 @@ pub const Context = struct {
             .add_kept_object_fn = addKeptObjectHost,
             .clear_kept_objects_fn = clearKeptObjectsHost,
             .stop_flag = self.stop_flag orelse &self.teardown_stop,
+            .teardown_stop_flag = &self.teardown_stop,
             .watchdog_check_flag = self.watchdog_check_flag,
             .watchdog_deadline_ns = self.watchdog_deadline_ns,
             .shell_timeout_check_flag = self.shell_timeout_check_flag,
@@ -8284,12 +8285,21 @@ pub const Context = struct {
     fn pollTimers(raw_context: ?*anyopaque, machine: *interp.Interpreter) interp.EvalError!void {
         const self: *Context = @ptrCast(@alignCast(raw_context orelse return));
         const owner = machine.microtasks orelse return;
+        // Snapshot the current poll cutoff timestamp and sequence so a 0ms
+        // `setInterval` or self-rescheduling `setTimeout(f, 0)` cannot starve
+        // the event loop in an unbounded single-poll spin (#296).
+        const poll_cutoff_ns = timerNowNs();
+        self.realmLock();
+        const cutoff_sequence = self.next_timer_sequence;
+        self.realmUnlock();
         while (true) {
-            const now = timerNowNs();
+            if (machine.isTerminationRequested())
+                return machine.throwError("Error", "worker terminated");
             var selected: ?*TimerRecord = null;
             self.realmLock();
             for (self.timers.items) |timer| {
-                if (timer.owner != owner or timer.running or timer.cancelled or timer.deadline_ns > now) continue;
+                if (timer.owner != owner or timer.running or timer.cancelled) continue;
+                if (timer.deadline_ns > poll_cutoff_ns or timer.sequence >= cutoff_sequence) continue;
                 if (selected == null or timer.deadline_ns < selected.?.deadline_ns or
                     (timer.deadline_ns == selected.?.deadline_ns and timer.sequence < selected.?.sequence))
                 {
@@ -8347,7 +8357,7 @@ pub const Context = struct {
         const self: *Context = @ptrCast(@alignCast(raw_context orelse return));
         const owner = machine.microtasks orelse return;
         while (self.earliestRefedTimerDeadline(owner)) |deadline| {
-            if (machine.stop_flag) |sf| if (sf.load(.acquire))
+            if (machine.isTerminationRequested())
                 return machine.throwError("Error", "worker terminated");
             if (machine.host_checkpoint_error) |err| return err;
             machine.serviceMutatorStopSafepoint();

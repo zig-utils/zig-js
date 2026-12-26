@@ -5105,8 +5105,47 @@ pub const Binding = struct {
 
         if (ctx.gil) |g| jsthread.traceGilTaskRoots(g, v);
 
-        if (par != null) if (ctx.gil) |g| g.lockApi();
-        for (ctx.js_threads.items) |rec| {
+        // Snapshot `ctx.js_threads` under spinlock `g.api_lock`, release
+        // `g.api_lock`, and THEN acquire sleepable `rec.join_mutex` so we
+        // never hold a spinlock across a sleepable mutex (#274).
+        var thread_stack_buf: [64]*jsthread.ThreadRecord = undefined;
+        var thread_heap_buf: ?[]*jsthread.ThreadRecord = null;
+        defer if (thread_heap_buf) |buf| ctx.gpa.free(buf);
+        const thread_snapshot: []const *jsthread.ThreadRecord = blk: {
+            if (par != null) {
+                if (ctx.gil) |g| {
+                    g.lockApi();
+                    defer g.unlockApi();
+                    const n = ctx.js_threads.items.len;
+                    if (n <= thread_stack_buf.len) {
+                        @memcpy(thread_stack_buf[0..n], ctx.js_threads.items);
+                        break :blk thread_stack_buf[0..n];
+                    }
+                    if (ctx.gpa.alloc(*jsthread.ThreadRecord, n)) |buf| {
+                        @memcpy(buf, ctx.js_threads.items);
+                        thread_heap_buf = buf;
+                        break :blk buf;
+                    } else |_| {
+                        // OOM fallback: trace inline under api_lock.
+                        for (ctx.js_threads.items) |rec| {
+                            const io = agent.engineIo();
+                            rec.join_mutex.lockUncancelable(io);
+                            defer rec.join_mutex.unlock(io);
+                            markValue(v, rec.result);
+                            markValue(v, rec.entry_function);
+                            for (rec.entry_args) |arg| markValue(v, arg);
+                            if (rec.js_obj) |o| v.mark(o);
+                            for (rec.pending_joins.items) |pending| v.mark(pending.promise);
+                            for (rec.settling_joins.items) |pending| v.mark(pending.promise);
+                            for (rec.touched_thread_locals.items) |tl| if (tl.owner) |owner| v.mark(owner);
+                        }
+                        break :blk &.{};
+                    }
+                }
+            }
+            break :blk ctx.js_threads.items;
+        };
+        for (thread_snapshot) |rec| {
             const io = agent.engineIo();
             rec.join_mutex.lockUncancelable(io);
             defer rec.join_mutex.unlock(io);
@@ -5118,7 +5157,6 @@ pub const Binding = struct {
             for (rec.settling_joins.items) |pending| v.mark(pending.promise);
             for (rec.touched_thread_locals.items) |tl| if (tl.owner) |owner| v.mark(owner);
         }
-        if (par != null) if (ctx.gil) |g| g.unlockApi();
 
         ctx.lockActiveInterpreters();
         for (ctx.active_interpreters.items) |machine| {

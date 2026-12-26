@@ -63,6 +63,10 @@ pub const Gil = struct {
     /// Lets `pollPropAsync` and `nextPropAsyncDeadline` skip the mutex and
     /// clock syscall completely when zero async property waiters are registered.
     prop_async_count: std.atomic.Value(usize) = .init(0),
+    /// Monotonic arrival sequence shared by sync (`prop_waiters`) and async
+    /// (`prop_async`) property waiters under `prop_mutex` so `Atomics.notify`
+    /// wakes across both queues in strict FIFO order (#269).
+    prop_waiter_seq: u64 = 0,
     /// Allocator for property-mode waiter metadata (`prop_waiters`,
     /// `prop_async`, ticket key copies, and settlement scratch). Threaded
     /// contexts overwrite this with their Context allocator so
@@ -124,8 +128,12 @@ pub const Gil = struct {
     /// it exactly once.
     pub fn lockSymbolRegistry(g: *Gil) void {
         spinLock(&g.symbol_registry_lock);
+        // Prevent parallel GC STW election while holding a non-safepoint
+        // spinlock to avoid AB-BA deadlock with peers spinning here (#257).
+        gc_runtime.enterTraceSensitiveLock();
     }
     pub fn unlockSymbolRegistry(g: *Gil) void {
+        gc_runtime.leaveTraceSensitiveLock();
         g.symbol_registry_lock.unlock();
     }
 
@@ -133,8 +141,10 @@ pub const Gil = struct {
     /// (double-checked locking; non-recursive).
     pub fn lockLazyInit(g: *Gil) void {
         spinLock(&g.lazy_init_lock);
+        gc_runtime.enterTraceSensitiveLock();
     }
     pub fn unlockLazyInit(g: *Gil) void {
+        gc_runtime.leaveTraceSensitiveLock();
         g.lazy_init_lock.unlock();
     }
 
