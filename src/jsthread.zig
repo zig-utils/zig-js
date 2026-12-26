@@ -4039,16 +4039,19 @@ const PropAtomicErr = enum {
     not_number,
 };
 
-fn throwPropAtomicErr(self: *Interpreter, op: []const u8, err: PropAtomicErr) value.HostError {
-    return switch (err) {
+fn throwPropAtomicErr(self: *Interpreter, op_prefix: []const u8, err: PropAtomicErr) value.HostError {
+    var buf: [128]u8 = undefined;
+    const suffix: []const u8 = switch (err) {
         .none => unreachable,
-        .no_own_prop => self.throwError("TypeError", op),
-        .accessor => self.throwError("TypeError", "Atomics: property is an accessor"),
-        .not_writable => self.throwError("TypeError", "Atomics: property is not writable"),
-        .non_extensible => self.throwError("TypeError", "Atomics: cannot add a property to a non-extensible object"),
-        .array_len_not_writable => self.throwError("TypeError", "Atomics: array length is not writable"),
-        .not_number => self.throwError("TypeError", "Atomics RMW: stored value is not a number"),
+        .no_own_prop => "object has no own data property",
+        .accessor => "property is an accessor",
+        .not_writable => "property is not writable",
+        .non_extensible => "cannot add a property to a non-extensible object",
+        .array_len_not_writable => "array length is not writable",
+        .not_number => "stored value is not a number",
     };
+    const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ op_prefix, suffix }) catch suffix;
+    return self.throwError("TypeError", msg);
 }
 
 fn writeOwnDataAtomic(self: *Interpreter, o: *value.Object, key: []const u8, val: Value) value.HostError!void {
@@ -4202,7 +4205,7 @@ pub fn propStore(self: *Interpreter, args: []const Value) value.HostError!Value 
         break :blk v;
     };
     if (stored_opt) |stored| return stored;
-    return throwPropAtomicErr(self, "Atomics.store: object has no own data property", err_tag);
+    return throwPropAtomicErr(self, "Atomics.store", err_tag);
 }
 
 pub fn propExchange(self: *Interpreter, args: []const Value) value.HostError!Value {
@@ -4255,7 +4258,7 @@ pub fn propExchange(self: *Interpreter, args: []const Value) value.HostError!Val
         break :blk old;
     };
     if (old_opt) |old| return old;
-    return throwPropAtomicErr(self, "Atomics.exchange: object has no own data property", err_tag);
+    return throwPropAtomicErr(self, "Atomics.exchange", err_tag);
 }
 
 pub fn propCompareExchange(self: *Interpreter, args: []const Value) value.HostError!Value {
@@ -4312,7 +4315,7 @@ pub fn propCompareExchange(self: *Interpreter, args: []const Value) value.HostEr
         break :blk old;
     };
     if (old_opt) |old| return old;
-    return throwPropAtomicErr(self, "Atomics.compareExchange: object has no own data property", err_tag);
+    return throwPropAtomicErr(self, "Atomics.compareExchange", err_tag);
 }
 
 pub const PropRmwOp = enum { add, sub, and_, or_, xor };
@@ -4398,7 +4401,7 @@ pub fn propRmw(self: *Interpreter, op: PropRmwOp, args: []const Value) value.Hos
         break :blk old;
     };
     if (old_opt) |old| return old;
-    return throwPropAtomicErr(self, "Atomics RMW: object has no own data property", err_tag);
+    return throwPropAtomicErr(self, "Atomics RMW", err_tag);
 }
 
 fn jsInt32(n: f64) i32 {
@@ -5506,11 +5509,32 @@ fn isBuiltinPrototype(self: *Interpreter, o: *value.Object) bool {
         "ThreadLocal",  "Headers",    "EventTarget",   "AbortSignal",    "AbortController",
         "ReadableStream",
     };
+    const obj_proto: ?*value.Object = if (self.env.get("Object")) |v|
+        (if (v.isObject()) (if (v.asObj().getOwn("prototype")) |p| (if (p.isObject()) p.asObj() else null) else null) else null)
+    else
+        null;
+    const fn_proto: ?*value.Object = if (self.env.get("Function")) |v|
+        (if (v.isObject()) (if (v.asObj().getOwn("prototype")) |p| (if (p.isObject()) p.asObj() else null) else null) else null)
+    else
+        null;
     for (builtin_ctors) |name| {
         const ctor_v = self.env.get(name) orelse continue;
         if (!ctor_v.isObject()) continue;
-        if (ctor_v.asObj().getOwn("prototype")) |proto_v| {
-            if (proto_v.isObject() and proto_v.asObj() == o) return true;
+        const ctor_o = ctor_v.asObj();
+        if (ctor_o == o) return true;
+        if (ctor_o.protoAtomic()) |super_ctor| {
+            if (super_ctor != fn_proto and super_ctor != obj_proto and super_ctor == o) return true;
+        }
+        if (ctor_o.getOwn("prototype")) |proto_v| {
+            if (proto_v.isObject()) {
+                const proto_o = proto_v.asObj();
+                if (proto_o == o) return true;
+                // Cover intrinsic super-prototypes like %TypedArray%.prototype
+                // (`Object.getPrototypeOf(Int8Array.prototype)`).
+                if (proto_o.protoAtomic()) |super_proto| {
+                    if (super_proto != obj_proto and super_proto == o) return true;
+                }
+            }
         }
     }
     return false;

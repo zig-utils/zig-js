@@ -1847,14 +1847,11 @@ fn importedFunctionSubtype(imported: ImportFunc, target_mod: *const types.Module
 }
 
 fn importedTagTypeCompatible(tag: *const TagInst, target_mod: *const types.Module, target_index: u32) bool {
-    const declared = target_mod.funcTypeAt(target_index) orelse return false;
     if (tag.nominal_type_owner) |actual_mod| {
         const actual_index = tag.nominal_type_index orelse return false;
-        const actual_ft = actual_mod.funcTypeAt(actual_index) orelse return false;
-        return validate.funcTypesEquivalentAcross(actual_mod, actual_ft, target_mod, declared);
+        return validate.definedTypesEquivalentAcross(actual_mod, actual_index, target_mod, target_index);
     }
-    if (funcTypeHasConcreteHeapType(declared)) return false;
-    return types.funcTypeEql(tag.type, declared);
+    return hostFuncMatchesDeclaredType(tag.type, target_mod, target_index);
 }
 
 fn evalConstExpr(inst: *Instance, ce: types.ConstExpr) error{OutOfMemory}!ValueSlot {

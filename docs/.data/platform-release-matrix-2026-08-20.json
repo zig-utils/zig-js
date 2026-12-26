@@ -5,7 +5,7 @@
     "docs/.data/benchmark-comparison-2026-07-29-precise-nursery.md": "b57fda6a0d69537a7fb8d4f6398654990a636a6e91ce08bfb39bab693f7a52ef",
     "docs/.data/benchmark-comparison-2026-07-29-precise-nursery.tsv": "2cb69ec0559748664ae78cf9035a5882c874a4711ed13f00cb7e09da2f2e1547",
     "docs/.data/optimizer-release-inventory.json": "8f08ef2d89508d288539066cd1b8a88414cf38cb6ed75ff233cdaf92a140e5ae",
-    "src/jit/executable_memory.zig": "cd46785f0de5a82a46f083fd3f287f8137d7e21601f1badad01a1069bc79dc2b"
+    "src/jit/executable_memory.zig": "c0ef81829eefc15d6abc8f0eccf0df96a9ca7b79adba5d3b0f61ac1478c1db91"
   },
   "kind": "zig_js_platform_release_matrix",
   "platforms": [

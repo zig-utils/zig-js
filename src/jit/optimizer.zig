@@ -623,7 +623,7 @@ fn buildWithEntryExit(chunk: *const bc.Chunk, allocator: std.mem.Allocator, entr
     return result;
 }
 
-const DepthEffect = struct {
+pub const DepthEffect = struct {
     required: u32,
     removed: u32,
     added: u32,
@@ -712,6 +712,11 @@ fn depthEffect(inst: bc.Inst) DepthEffect {
             .{ .required = 0, .removed = 0, .added = 0 },
         else => unreachable,
     };
+}
+
+pub fn nativeOperationDepthEffect(inst: bc.Inst) ?DepthEffect {
+    if (nativeOperationInputCount(inst) == null) return null;
+    return depthEffect(inst);
 }
 
 pub fn nativeOperationStackDepth(inst: bc.Inst, before: u32) ?u32 {

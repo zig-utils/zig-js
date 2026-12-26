@@ -693,6 +693,7 @@ pub fn verify(plan: *const ir.Plan, mode: Mode) Error!void {
         const inst = bc.Inst{ .op = instruction.op, .a = instruction.a, .b = instruction.b };
         const expected = ir.nativeOperationStackDepth(inst, previous.stack_count) orelse return error.InvalidFrameState;
         const inputs = ir.nativeOperationInputCount(inst) orelse return error.InvalidFrameState;
+        const effect = ir.nativeOperationDepthEffect(inst) orelse return error.InvalidFrameState;
         if (previous.block != state.block or expected != state.stack_count or inputs > previous.stack_count or
             !sameHandlers(graph, previous.first_handler, previous.handler_count, state.first_handler, state.handler_count))
             return error.InvalidFrameState;
@@ -713,13 +714,22 @@ pub fn verify(plan: *const ir.Plan, mode: Mode) Error!void {
             if (!std.mem.eql(u32, graph.frame_state_values[previous.first_value..][0..prefix], graph.frame_state_values[state.first_value..][0..prefix]))
                 return error.InvalidFrameState;
         }
+        const preserved_inputs_end = previous.stack_count - effect.removed;
         if (!preserved_completion and state.stack_count > previous.stack_count - inputs) {
             const first_result_slot = previous.stack_count - inputs;
             for (first_result_slot..state.stack_count) |slot_idx| {
                 const result = graph.frame_state_values[state.first_value + state.local_count + slot_idx];
+                // Operations with `required > removed` (such as `enum_next`,
+                // `init_prop`, `array_append`, `store_local`, `store_upval`)
+                // retain unchanged input slots below `preserved_inputs_end`.
+                if (slot_idx < preserved_inputs_end and
+                    result == graph.frame_state_values[previous.first_value + previous.local_count + slot_idx])
+                    continue;
                 if (result >= graph.nodes.len) return error.InvalidValue;
                 const producer = graph.nodes[result];
-                if (producer.block != previous.block or producer.origin != previous.origin or !producer.may_have_effect or producer.kind == .interpreter_value)
+                if (producer.block != previous.block or producer.origin != previous.origin or
+                    (!producer.may_have_effect and producer.kind != .binding_base) or
+                    producer.kind == .interpreter_value)
                     return error.InvalidFrameState;
             }
         }

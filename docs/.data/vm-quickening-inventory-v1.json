@@ -126,7 +126,7 @@
         {"path": "src/vm.zig", "text": "inline fn quickArgumentsLoad("},
         {"path": "src/vm.zig", "text": "inline fn quickArgumentsStore("},
         {"path": "src/interpreter.zig", "text": "pub fn taStore("},
-        {"path": "src/vm.zig", "text": "if (quickPropertyArrayIndex(key)) |index| {"},
+        {"path": "src/vm.zig", "text": "if (quickPropertyArrayIndex(stack.items[base + 1])) |index| {"},
         {"path": "src/interpreter.zig", "text": "pub fn tryFastArrayPush("},
         {"path": "src/interpreter.zig", "text": "fn arrayPrototypeAllowsIndexedOwnCreation("}
       ],
