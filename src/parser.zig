@@ -238,6 +238,7 @@ pub const DiagnosticReason = enum {
     regexp_invalid_quantifier,
     regexp_incomplete_quantifier_for_unicode_pattern,
     regexp_unmatched_bracket_for_unicode_pattern,
+    regexp_too_large,
 
     pub fn parseError(reason: DiagnosticReason) ParseError {
         return switch (reason) {
@@ -426,6 +427,7 @@ pub const DiagnosticReason = enum {
             .regexp_invalid_quantifier => "Invalid regular expression: invalid quantifier",
             .regexp_incomplete_quantifier_for_unicode_pattern => "Invalid regular expression: incomplete {} quantifier for Unicode pattern",
             .regexp_unmatched_bracket_for_unicode_pattern => "Invalid regular expression: unmatched ] or } bracket for Unicode pattern",
+            .regexp_too_large => "Invalid regular expression: regular expression too large",
         };
     }
 };
@@ -1182,11 +1184,8 @@ pub const Parser = struct {
         var diagnostic: ?regex.CompileErrorReason = null;
         if (self.regex_validation_arena) |validation_arena| {
             validateRegexLiteralWithArena(validation_arena, pattern, flags, &diagnostic) catch |err| switch (err) {
-                error.InvalidRegexFlags => return self.failWithReasonAt(.invalid_regexp_flags, offset),
-                else => {
-                    if (diagnostic) |reason| return self.failWithReasonAt(regexDiagnosticReason(reason), offset);
-                    return self.fail(@errorCast(err));
-                },
+                error.OutOfMemory => return ParseError.OutOfMemory,
+                else => return self.failRegexLiteral(err, diagnostic, offset),
             };
             return;
         }
@@ -1197,12 +1196,20 @@ pub const Parser = struct {
         var validation_arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
         defer validation_arena.deinit();
         validateRegexLiteralWithArena(&validation_arena, pattern, flags, &diagnostic) catch |err| switch (err) {
-            error.InvalidRegexFlags => return self.failWithReasonAt(.invalid_regexp_flags, offset),
-            else => {
-                if (diagnostic) |reason| return self.failWithReasonAt(regexDiagnosticReason(reason), offset);
-                return self.fail(@errorCast(err));
-            },
+            error.OutOfMemory => return ParseError.OutOfMemory,
+            else => return self.failRegexLiteral(err, diagnostic, offset),
         };
+    }
+
+    /// Report a refused literal where it starts. The parser has read past it
+    /// by now, so the current token would name some later, innocent code.
+    fn failRegexLiteral(self: *Parser, err: RegexValidationError, diagnostic: ?regex.CompileErrorReason, offset: usize) ParseError {
+        if (err == error.InvalidRegexFlags) return self.failWithReasonAt(.invalid_regexp_flags, offset);
+        if (diagnostic) |reason| return self.failWithReasonAt(regexDiagnosticReason(reason), offset);
+        if (err == error.RegexTooLarge) return self.failWithReasonAt(.regexp_too_large, offset);
+        const failure = self.fail(ParseError.UnexpectedToken);
+        self.last_error_offset = offset;
+        return failure;
     }
 
     /// Source slice from the start position of the token at `start_pos` through
@@ -8107,7 +8114,7 @@ pub const Parser = struct {
 /// Validate a regex literal's flags and pattern, returning a parse error for an
 /// invalid one. Mirrors the interpreter's eager compile so the result is the
 /// same whether the literal is rejected at parse or at evaluation.
-const RegexValidationError = ParseError || error{InvalidRegexFlags};
+const RegexValidationError = ParseError || error{ InvalidRegexFlags, RegexTooLarge };
 
 fn validateRegexLiteralWithArena(validation_arena: *std.heap.ArenaAllocator, pattern: []const u8, flags: []const u8, diagnostic: *?regex.CompileErrorReason) RegexValidationError!void {
     _ = validation_arena.reset(.retain_capacity);
@@ -8137,6 +8144,7 @@ fn compileRegexLiteralForValidation(scratch_allocator: std.mem.Allocator, patter
     defer normalized.deinit(scratch_allocator);
     return regex.Regex.compileWithFlagsDiagnostic(scratch_allocator, normalized.bytes, cf, diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooComplex => return error.RegexTooLarge,
         else => return ParseError.UnexpectedToken,
     };
 }
@@ -11617,6 +11625,7 @@ test "parser retains escaped strict literal and regexp flag diagnostics" {
         .{ .source = "/a/gg", .reason = .invalid_regexp_flags, .marker = "/a/gg", .message = "Invalid regular expression: invalid flags" },
         .{ .source = "/a/z", .reason = .invalid_regexp_flags, .marker = "/a/z", .message = "Invalid regular expression: invalid flags" },
         .{ .source = "/a/uv", .reason = .invalid_regexp_flags, .marker = "/a/uv", .message = "Invalid regular expression: invalid flags" },
+        .{ .source = "let a = /(?:b{1000}){1000}/, c = 1;", .reason = .regexp_too_large, .marker = "/(?:b", .message = "Invalid regular expression: regular expression too large" },
     };
 
     for (cases) |case| {
@@ -11627,6 +11636,23 @@ test "parser retains escaped strict literal and regexp flag diagnostics" {
         try std.testing.expectEqual(case.reason, parser.last_error_reason.?);
         try std.testing.expectEqual(std.mem.indexOf(u8, case.source, case.marker).?, parser.errorLocation().byte_offset);
         try std.testing.expectEqualStrings(case.message, try parser.diagnosticMessage(arena.allocator(), case.reason));
+    }
+}
+
+test "regular expression literals are never refused as a backtracking risk" {
+    // The first is the whitespace skipper of an acorn-based parser, which a
+    // 5 MB app bundle carried: the whole bundle was a SyntaxError.
+    const accepted = [_][]const u8{
+        "/(?:[\\n\\r\\u2028\\u2029]\\s*(:?-->.*)?|\\s|\\/\\/.*|<!--.*|\\/\\*[^]*?\\*\\/)*/g",
+        "/(?:\\p{N}\\p{M}*)+/u",
+        "/(a+)+\\1/",
+        "/^(?:(a*)*b)?\\1$/",
+    };
+    for (accepted) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), source);
+        _ = try parser.parseProgram();
     }
 }
 
