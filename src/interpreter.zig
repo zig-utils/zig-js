@@ -41572,8 +41572,16 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
             if (std.ascii.eqlIgnoreCase(unit_lang, "ko")) unit_prefix = "\u{c2dc}\u{c18d}";
             if (std.ascii.eqlIgnoreCase(unit_lang, "zh")) unit_prefix = "\u{6bcf}\u{5c0f}\u{6642}";
         }
-        // Compute unit plural category from the rounded formatted digits/fraction.
-        const unit_cat = if (finite) nfPluralCategoryExact(unit_locale, digits, frac_str, if (sci) 0 else compact_pattern.exponent) else "other";
+        // The plural category goes by the number as it is written; in scientific
+        // and engineering notation, by the number that the notation stands for.
+        const unit_cat = if (!finite)
+            "other"
+        else if (!sci)
+            nfPluralCategoryExact(unit_locale, digits, frac_str, compact_pattern.exponent)
+        else if (big != null)
+            nfPluralCategoryExact(unit_locale, big_digits, "", 0)
+        else
+            @tagName(pluralSelectCategory(&.{ .locale = unit_locale, .minimum_fraction_digits = data.minimum_fraction_digits, .maximum_fraction_digits = data.maximum_fraction_digits }, @abs(n)));
         const plural = !std.mem.eql(u8, unit_cat, "one");
         var has_pattern = false;
         if (std.meta.stringToEnum(cldr_dates.Locale.DurationUnit, unit)) |known| if (try cldr_dates.locale(unit_locale)) |found| {
@@ -66821,6 +66829,30 @@ test "Intl.DateTimeFormat German numeric date pattern" {
     try dtfStoreOptions(&interp, dtf, "de", try dtfProcessOptions(&interp, Value.undef()), false);
     const out = try intlDateTimeFormatFn(@ptrCast(&interp), Value.obj(dtf), &.{Value.num(24 * 60 * 60 * 1000)});
     try std.testing.expectEqualStrings("2.1.1970", out.asStr());
+}
+
+test "Intl units choose their plural and their parts as ICU does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const day = "((locale, options, value) => new Intl.NumberFormat(locale, {style:'unit', unit:'day', unitDisplay:'long', ...options}).format(value))";
+    const duration = "((locale, options) => new Intl.DurationFormat(locale, options).formatToParts({seconds:-1, milliseconds:-444, microseconds:-55, nanoseconds:-6}).map(p => p.value + (p.unit ? p.unit[0] : '')).join('|'))";
+    const cases = [_][2][]const u8{ // as Bun 1.4.4 has them
+        .{ "0.999 days", day ++ "('en', {}, 0.999)" },
+        .{ "1.00 days", day ++ "('en', {minimumFractionDigits:2}, 1)" },
+        .{ "1 day", day ++ "('en', {minimumFractionDigits:2, trailingZeroDisplay:'stripIfInteger'}, 1)" },
+        .{ "1K days", day ++ "('en', {notation:'compact'}, 1000)" },
+        .{ "1E0 day", day ++ "('en', {notation:'scientific'}, 1)" },
+        .{ "NaN days", day ++ "('en', {}, NaN)" },
+        .{ "2 дня", day ++ "('ru', {maximumFractionDigits:0}, 1.7)" },
+        .{ "21 день", day ++ "('ru', {}, 21n)" },
+        .{ "2,1E1 день", day ++ "('ru', {notation:'scientific'}, 21)" },
+        .{ "يومان", day ++ "('ar', {}, 2)" },
+        .{ "-s|1s|.s|444055006s| s|secondss", duration ++ "('en', {style:'short', seconds:'long', milliseconds:'numeric'})" },
+        .{ "-s|1s|,s|444055006s| s|Sekundens", duration ++ "('de', {style:'short', seconds:'long', milliseconds:'numeric'})" },
+        .{ "−h|0h|:|00m|:|01s|,s|444055006s", duration ++ "('sv', {style:'digital'})" },
+        .{ "-s|1s| s|Sekundes| und |444m|,m|055006m| m|msm", duration ++ "('de', {style:'long', milliseconds:'short', microseconds:'numeric'})" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case[0], try (try evalSource(arena.allocator(), case[1])).asWtf8(arena.allocator()));
 }
 
 test "Intl.DateTimeFormat follows the locale, calendar and time zone" {
