@@ -33720,20 +33720,29 @@ fn installIterator(env: *Environment, rs: *Shape, object_proto: *value.Object) E
 /// Pull one step from an async iterator: `await it.next()` then read
 /// `{ value, done }` (value is itself awaited, matching async-iteration).
 fn asyncIterStep(self: *Interpreter, it: Value) EvalError!struct { done: bool, value: Value } {
-    const r0 = try self.callMethod(it, "next", &.{});
-    const r = try self.awaitValue(r0);
-    if (!r.isObject()) return self.throwError("TypeError", "Iterator result interface is not an object");
-    const done = (try self.getProperty(r, "done")).toBoolean();
-    const val = if (done) Value.undef() else try self.awaitValue(try self.getProperty(r, "value"));
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = it;
+    const r0 = try self.callMethod(frame.slot(0).*, "next", &.{});
+    frame.slot(1).* = try self.awaitValue(r0);
+    if (!builtins.isRealObject(frame.slot(1).*)) return self.throwError("TypeError", "Iterator result interface is not an object");
+    const done = (try self.getProperty(frame.slot(1).*, "done")).toBoolean();
+    const val = if (done) Value.undef() else try self.awaitValue(try self.getProperty(frame.slot(1).*, "value"));
     return .{ .done = done, .value = val };
 }
 
 /// Produce the next `{ done, value }` of an async iterator helper, driving the
 /// underlying async iterator and any callback to settlement.
-fn asyncHelperProduce(self: *Interpreter, h: *value.IterHelper) EvalError!struct { done: bool, value: Value } {
-    switch (h.kind) {
+fn asyncHelperProduce(self: *Interpreter, helper_slot: *Value) EvalError!struct { done: bool, value: Value } {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    const h0 = helper_slot.*.asObj().iteratorHelper().?;
+    switch (h0.kind) {
         .wrap => {
-            const s = try asyncIterStep(self, h.src);
+            const s = try asyncIterStep(self, h0.src);
+            const h = helper_slot.*.asObj().iteratorHelper().?;
             if (s.done) {
                 h.done = true;
                 return .{ .done = true, .value = Value.undef() };
@@ -33741,80 +33750,166 @@ fn asyncHelperProduce(self: *Interpreter, h: *value.IterHelper) EvalError!struct
             return .{ .done = false, .value = s.value };
         },
         .map => {
-            const s = try asyncIterStep(self, h.src);
+            const s = try asyncIterStep(self, h0.src);
+            const h1 = helper_slot.*.asObj().iteratorHelper().?;
             if (s.done) {
-                h.done = true;
+                h1.done = true;
                 return .{ .done = true, .value = Value.undef() };
             }
-            const mapped = try self.awaitValue(try self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()));
-            h.counter += 1;
+            frame.slot(0).* = s.value;
+            const call_res = self.callValueWithThis(h1.func, &.{ frame.slot(0).*, Value.num(h1.counter) }, Value.undef()) catch |err| {
+                if (err != error.Throw) return err;
+                const h_err = helper_slot.*.asObj().iteratorHelper().?;
+                h_err.done = true;
+                if (builtins.isRealObject(h_err.src)) {
+                    const saved = self.exception;
+                    self.exception = Value.undef();
+                    frame.slot(1).* = saved;
+                    self.asyncIteratorClose(h_err.src) catch |cerr| {
+                        if (cerr != error.Throw) return cerr;
+                        self.exception = Value.undef();
+                    };
+                    self.exception = frame.slot(1).*;
+                }
+                return error.Throw;
+            };
+            const mapped = self.awaitValue(call_res) catch |err| {
+                if (err != error.Throw) return err;
+                const h_err = helper_slot.*.asObj().iteratorHelper().?;
+                h_err.done = true;
+                if (builtins.isRealObject(h_err.src)) {
+                    const saved = self.exception;
+                    self.exception = Value.undef();
+                    frame.slot(1).* = saved;
+                    self.asyncIteratorClose(h_err.src) catch |cerr| {
+                        if (cerr != error.Throw) return cerr;
+                        self.exception = Value.undef();
+                    };
+                    self.exception = frame.slot(1).*;
+                }
+                return error.Throw;
+            };
+            const h2 = helper_slot.*.asObj().iteratorHelper().?;
+            h2.counter += 1;
             return .{ .done = false, .value = mapped };
         },
         .filter => {
             while (true) {
-                const s = try asyncIterStep(self, h.src);
+                const h_loop = helper_slot.*.asObj().iteratorHelper().?;
+                const s = try asyncIterStep(self, h_loop.src);
+                const h1 = helper_slot.*.asObj().iteratorHelper().?;
                 if (s.done) {
-                    h.done = true;
+                    h1.done = true;
                     return .{ .done = true, .value = Value.undef() };
                 }
-                const keep = (try self.awaitValue(try self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()))).toBoolean();
-                h.counter += 1;
-                if (keep) return .{ .done = false, .value = s.value };
+                frame.slot(0).* = s.value;
+                const call_res = self.callValueWithThis(h1.func, &.{ frame.slot(0).*, Value.num(h1.counter) }, Value.undef()) catch |err| {
+                    if (err != error.Throw) return err;
+                    const h_err = helper_slot.*.asObj().iteratorHelper().?;
+                    h_err.done = true;
+                    if (builtins.isRealObject(h_err.src)) {
+                        const saved = self.exception;
+                        self.exception = Value.undef();
+                        frame.slot(1).* = saved;
+                        self.asyncIteratorClose(h_err.src) catch |cerr| {
+                            if (cerr != error.Throw) return cerr;
+                            self.exception = Value.undef();
+                        };
+                        self.exception = frame.slot(1).*;
+                    }
+                    return error.Throw;
+                };
+                const keep_val = self.awaitValue(call_res) catch |err| {
+                    if (err != error.Throw) return err;
+                    const h_err = helper_slot.*.asObj().iteratorHelper().?;
+                    h_err.done = true;
+                    if (builtins.isRealObject(h_err.src)) {
+                        const saved = self.exception;
+                        self.exception = Value.undef();
+                        frame.slot(1).* = saved;
+                        self.asyncIteratorClose(h_err.src) catch |cerr| {
+                            if (cerr != error.Throw) return cerr;
+                            self.exception = Value.undef();
+                        };
+                        self.exception = frame.slot(1).*;
+                    }
+                    return error.Throw;
+                };
+                const keep = keep_val.toBoolean();
+                const h2 = helper_slot.*.asObj().iteratorHelper().?;
+                h2.counter += 1;
+                if (keep) return .{ .done = false, .value = frame.slot(0).* };
             }
         },
         .take => {
-            if (h.counter >= h.limit) {
-                h.done = true;
+            if (h0.counter >= h0.limit) {
+                h0.done = true;
+                if (builtins.isRealObject(h0.src)) try self.asyncIteratorClose(h0.src);
                 return .{ .done = true, .value = Value.undef() };
             }
-            const s = try asyncIterStep(self, h.src);
+            const s = try asyncIterStep(self, h0.src);
+            const h1 = helper_slot.*.asObj().iteratorHelper().?;
             if (s.done) {
-                h.done = true;
+                h1.done = true;
                 return .{ .done = true, .value = Value.undef() };
             }
-            h.counter += 1;
+            h1.counter += 1;
             return .{ .done = false, .value = s.value };
         },
         .drop => {
-            if (!h.started) {
-                h.started = true;
-                while (h.counter < h.limit) : (h.counter += 1) {
-                    const s = try asyncIterStep(self, h.src);
+            if (!h0.started) {
+                h0.started = true;
+                while (true) {
+                    const hd = helper_slot.*.asObj().iteratorHelper().?;
+                    if (hd.counter >= hd.limit) break;
+                    hd.counter += 1;
+                    const s = try asyncIterStep(self, hd.src);
                     if (s.done) {
-                        h.done = true;
+                        helper_slot.*.asObj().iteratorHelper().?.done = true;
                         return .{ .done = true, .value = Value.undef() };
                     }
                 }
             }
-            const s = try asyncIterStep(self, h.src);
+            const h1 = helper_slot.*.asObj().iteratorHelper().?;
+            const s = try asyncIterStep(self, h1.src);
+            const h2 = helper_slot.*.asObj().iteratorHelper().?;
             if (s.done) {
-                h.done = true;
+                h2.done = true;
                 return .{ .done = true, .value = Value.undef() };
             }
             return .{ .done = false, .value = s.value };
         },
         .flat_map => {
             while (true) {
-                if (h.inner == null) {
-                    const s = try asyncIterStep(self, h.src);
+                const h_loop = helper_slot.*.asObj().iteratorHelper().?;
+                if (h_loop.inner == null) {
+                    const s = try asyncIterStep(self, h_loop.src);
+                    const h1 = helper_slot.*.asObj().iteratorHelper().?;
                     if (s.done) {
-                        h.done = true;
+                        h1.done = true;
                         return .{ .done = true, .value = Value.undef() };
                     }
-                    const mapped = try self.awaitValue(try self.callValueWithThis(h.func, &.{ s.value, Value.num(h.counter) }, Value.undef()));
-                    h.counter += 1;
-                    h.inner = try self.asyncIteratorOf(mapped);
+                    frame.slot(0).* = s.value;
+                    const call_res = try self.callValueWithThis(h1.func, &.{ frame.slot(0).*, Value.num(h1.counter) }, Value.undef());
+                    frame.slot(0).* = try self.awaitValue(call_res);
+                    const h2 = helper_slot.*.asObj().iteratorHelper().?;
+                    h2.counter += 1;
+                    const inner_it = try self.asyncIteratorOf(frame.slot(0).*);
+                    const h3 = helper_slot.*.asObj().iteratorHelper().?;
+                    h3.inner = inner_it;
+                    gc_mod.barrierValueFrom(h3, inner_it);
                 }
-                const is = try asyncIterStep(self, h.inner.?);
+                const h_in = helper_slot.*.asObj().iteratorHelper().?;
+                const is = try asyncIterStep(self, h_in.inner.?);
                 if (is.done) {
-                    h.inner = null;
+                    helper_slot.*.asObj().iteratorHelper().?.inner = null;
                     continue;
                 }
                 return .{ .done = false, .value = is.value };
             }
         },
         else => {
-            h.done = true;
+            h0.done = true;
             return .{ .done = true, .value = Value.undef() };
         },
     }
@@ -33824,63 +33919,78 @@ fn asyncIterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().iteratorHelper() == null) return promiseRejectValue(self, try self.makeError("TypeError", "Async iterator helper next called on an incompatible receiver"));
-    const h = this.asObj().iteratorHelper().?;
-    h.lockState();
-    if (h.running) {
-        h.unlockState();
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    const h0 = frame.slot(0).*.asObj().iteratorHelper().?;
+    h0.lockState();
+    if (h0.running) {
+        h0.unlockState();
         return promiseRejectValue(self, try self.makeError("TypeError", "Async iterator helper is already running"));
     }
-    if (h.done) {
-        h.unlockState();
+    if (h0.done) {
+        h0.unlockState();
         return promiseResolveValue(self, try self.iterResultObj(Value.undef(), true));
     }
-    h.running = true;
-    h.unlockState();
+    h0.running = true;
+    h0.unlockState();
     defer {
-        h.lockState();
-        h.running = false;
-        h.unlockState();
+        const h_end = frame.slot(0).*.asObj().iteratorHelper().?;
+        h_end.lockState();
+        h_end.running = false;
+        h_end.unlockState();
     }
-    const produced = asyncHelperProduce(self, h) catch {
-        const exc = self.exception;
+    const produced = asyncHelperProduce(self, frame.slot(0)) catch |err| {
+        if (err != error.Throw) return err;
+        frame.slot(1).* = self.exception;
         self.exception = Value.undef();
-        return promiseRejectValue(self, exc);
+        return promiseRejectValue(self, frame.slot(1).*);
     };
-    return promiseResolveValue(self, try self.iterResultObj(produced.value, produced.done));
+    frame.slot(1).* = produced.value;
+    return promiseResolveValue(self, try self.iterResultObj(frame.slot(1).*, produced.done));
 }
 
 fn asyncIterHelperReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().iteratorHelper() == null) return promiseRejectValue(self, try self.makeError("TypeError", "Async iterator helper return called on an incompatible receiver"));
-    const h = this.asObj().iteratorHelper().?;
-    h.lockState();
-    if (h.running) {
-        h.unlockState();
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    const h0 = frame.slot(0).*.asObj().iteratorHelper().?;
+    h0.lockState();
+    if (h0.running) {
+        h0.unlockState();
         return promiseRejectValue(self, try self.makeError("TypeError", "Async iterator helper is already running"));
     }
-    const was_done = h.done;
-    h.done = true;
-    h.running = !was_done;
-    h.unlockState();
+    const was_done = h0.done;
+    h0.done = true;
+    h0.running = !was_done;
+    h0.unlockState();
     defer if (!was_done) {
-        h.lockState();
-        h.running = false;
-        h.unlockState();
+        const h_end = frame.slot(0).*.asObj().iteratorHelper().?;
+        h_end.lockState();
+        h_end.running = false;
+        h_end.unlockState();
     };
     if (!was_done) {
-        if (h.src.isObject()) {
-            self.asyncIteratorClose(h.src) catch {
-                const exc = self.exception;
+        const src = frame.slot(0).*.asObj().iteratorHelper().?.src;
+        if (builtins.isRealObject(src)) {
+            self.asyncIteratorClose(src) catch |err| {
+                if (err != error.Throw) return err;
+                frame.slot(1).* = self.exception;
                 self.exception = Value.undef();
-                return promiseRejectValue(self, exc);
+                return promiseRejectValue(self, frame.slot(1).*);
             };
         }
-        if (h.inner) |inner| if (inner.isObject()) {
-            self.asyncIteratorClose(inner) catch {
-                const exc = self.exception;
+        if (frame.slot(0).*.asObj().iteratorHelper().?.inner) |inner| if (builtins.isRealObject(inner)) {
+            self.asyncIteratorClose(inner) catch |err| {
+                if (err != error.Throw) return err;
+                frame.slot(1).* = self.exception;
                 self.exception = Value.undef();
-                return promiseRejectValue(self, exc);
+                return promiseRejectValue(self, frame.slot(1).*);
             };
         };
     }
@@ -33890,52 +34000,67 @@ fn asyncIterHelperReturnFn(ctx: *anyopaque, this: Value, args: []const Value) va
 /// Make an async iterator-helper object wrapping `src` (already an async
 /// iterator) with the given kind/callback/limit.
 fn makeAsyncIterHelper(self: *Interpreter, src: Value, kind: value.IterHelper.Kind, func: Value, limit: f64) EvalError!Value {
-    const o = (try self.newObject()).asObj();
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = src;
+    frame.slot(1).* = func;
+    frame.slot(2).* = try self.newObject();
     const h = try gc_mod.allocIterHelper(self.arena);
-    h.* = .{ .src = src, .kind = kind, .func = func, .limit = limit, .is_async = true };
-    try o.setIteratorHelper(self.arena, h);
+    h.* = .{ .src = frame.slot(0).*, .kind = kind, .func = frame.slot(1).*, .limit = limit, .is_async = true };
+    const live_o = frame.slot(2).*.asObj();
+    try live_o.setIteratorHelper(self.arena, h);
+    gc_mod.barrierCellFrom(live_o, h);
     if (self.env.get("\x00AsyncIterHelperProto")) |p| if (p.isObject()) {
-        o.setProtoAtomic(p.asObj());
+        live_o.setProtoAtomic(p.asObj());
     };
-    return Value.obj(o);
+    return frame.slot(2).*;
 }
 
 // --- the lazy async helper methods on %AsyncIteratorPrototype% -------
 
 fn asyncIterMapFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "AsyncIterator.prototype.map called on a non-object");
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "AsyncIterator.prototype.map called on a non-object");
     const f = if (args.len > 0) args[0] else Value.undef();
     if (!f.isCallable()) return self.throwError("TypeError", "AsyncIterator.prototype.map: mapper is not a function");
     return makeAsyncIterHelper(self, this, .map, f, 0);
 }
 fn asyncIterFilterFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "AsyncIterator.prototype.filter called on a non-object");
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "AsyncIterator.prototype.filter called on a non-object");
     const f = if (args.len > 0) args[0] else Value.undef();
     if (!f.isCallable()) return self.throwError("TypeError", "AsyncIterator.prototype.filter: fn is not a function");
     return makeAsyncIterHelper(self, this, .filter, f, 0);
 }
 fn asyncIterFlatMapFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "AsyncIterator.prototype.flatMap called on a non-object");
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "AsyncIterator.prototype.flatMap called on a non-object");
     const f = if (args.len > 0) args[0] else Value.undef();
     if (!f.isCallable()) return self.throwError("TypeError", "AsyncIterator.prototype.flatMap: fn is not a function");
     return makeAsyncIterHelper(self, this, .flat_map, f, 0);
 }
 fn asyncIterTakeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "AsyncIterator.prototype.take called on a non-object");
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "AsyncIterator.prototype.take called on a non-object");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
     const n = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
     if (std.math.isNan(n) or n < 0) return self.throwErrorFmt("RangeError", "AsyncIterator.prototype.take argument must {s}.", .{if (std.math.isNan(n)) "not be NaN" else "be non-negative"});
-    return makeAsyncIterHelper(self, this, .take, Value.undef(), @trunc(n));
+    return makeAsyncIterHelper(self, frame.slot(0).*, .take, Value.undef(), @trunc(n));
 }
 fn asyncIterDropFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "AsyncIterator.prototype.drop called on a non-object");
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "AsyncIterator.prototype.drop called on a non-object");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
     const n = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
     if (std.math.isNan(n) or n < 0) return self.throwErrorFmt("RangeError", "AsyncIterator.prototype.drop argument must {s}.", .{if (std.math.isNan(n)) "not be NaN" else "be non-negative"});
-    return makeAsyncIterHelper(self, this, .drop, Value.undef(), @trunc(n));
+    return makeAsyncIterHelper(self, frame.slot(0).*, .drop, Value.undef(), @trunc(n));
 }
 
 // --- the eager async consumer methods (return a promise) -------------
@@ -33945,63 +34070,126 @@ const AsyncConsumeKind = enum { to_array, for_each, reduce, some, every, find };
 /// Drive an async iterator `this` to completion, collecting all values, then
 /// run `body` over the collected list and resolve/reject a single promise.
 fn asyncIterConsume(self: *Interpreter, this: Value, comptime which: AsyncConsumeKind, args: []const Value) value.HostError!Value {
-    const result = asyncIterConsumeImpl(self, this, which, args) catch {
-        const exc = self.exception;
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    const result = asyncIterConsumeImpl(self, this, which, args) catch |err| {
+        if (err != error.Throw) return err;
+        frame.slot(0).* = self.exception;
         self.exception = Value.undef();
-        return promiseRejectValue(self, exc);
+        return promiseRejectValue(self, frame.slot(0).*);
     };
-    return promiseResolveValue(self, result);
+    frame.slot(0).* = result;
+    return promiseResolveValue(self, frame.slot(0).*);
+}
+
+fn asyncIterCloseKeepingThrow(self: *Interpreter, iter_slot: *Value) EvalError!void {
+    var exc_frame: OperandFrame(1) = .{};
+    exc_frame.enter(self);
+    defer exc_frame.leave(self);
+    exc_frame.slot(0).* = self.exception;
+    self.exception = Value.undef();
+    self.asyncIteratorClose(iter_slot.*) catch |cerr| {
+        if (cerr != error.Throw) return cerr;
+        self.exception = Value.undef();
+    };
+    self.exception = exc_frame.slot(0).*;
 }
 
 fn asyncIterConsumeImpl(self: *Interpreter, this: Value, comptime which: AsyncConsumeKind, args: []const Value) EvalError!Value {
-    if (!this.isObject()) return self.throwError("TypeError", "AsyncIterator.prototype method called on a non-object");
+    if (!builtins.isRealObject(this)) return self.throwError("TypeError", "AsyncIterator.prototype method called on a non-object");
     const f = if (args.len > 0) args[0] else Value.undef();
     if (which != .to_array and !f.isCallable()) return self.throwError("TypeError", "AsyncIterator.prototype method: fn is not a function");
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    frame.slot(1).* = f;
     var i: f64 = 0;
     switch (which) {
         .to_array => {
-            const arr = (try self.newArray()).asObj();
+            frame.slot(2).* = try self.newArray();
             while (true) {
-                const s = try asyncIterStep(self, this);
+                const s = try asyncIterStep(self, frame.slot(0).*);
                 if (s.done) break;
-                try arr.appendElement(self.arena, s.value);
+                frame.slot(3).* = s.value;
+                try frame.slot(2).*.asObj().appendElement(self.arena, frame.slot(3).*);
             }
-            return Value.obj(arr);
+            return frame.slot(2).*;
         },
         .for_each => {
             while (true) : (i += 1) {
-                const s = try asyncIterStep(self, this);
+                const s = try asyncIterStep(self, frame.slot(0).*);
                 if (s.done) break;
-                _ = try self.awaitValue(try self.callValueWithThis(f, &.{ s.value, Value.num(i) }, Value.undef()));
+                frame.slot(2).* = s.value;
+                const call_res = self.callValueWithThis(frame.slot(1).*, &.{ frame.slot(2).*, Value.num(i) }, Value.undef()) catch |err| {
+                    if (err != error.Throw) return err;
+                    try asyncIterCloseKeepingThrow(self, frame.slot(0));
+                    return error.Throw;
+                };
+                _ = self.awaitValue(call_res) catch |err| {
+                    if (err != error.Throw) return err;
+                    try asyncIterCloseKeepingThrow(self, frame.slot(0));
+                    return error.Throw;
+                };
             }
             return Value.undef();
         },
         .reduce => {
-            var acc: Value = undefined;
             if (args.len > 1) {
-                acc = args[1];
+                frame.slot(2).* = args[1];
             } else {
-                const s = try asyncIterStep(self, this);
+                const s = try asyncIterStep(self, frame.slot(0).*);
                 if (s.done) return self.throwError("TypeError", "Reduce of empty async iterator with no initial value");
-                acc = s.value;
+                frame.slot(2).* = s.value;
                 i = 1;
             }
             while (true) : (i += 1) {
-                const s = try asyncIterStep(self, this);
+                const s = try asyncIterStep(self, frame.slot(0).*);
                 if (s.done) break;
-                acc = try self.awaitValue(try self.callValueWithThis(f, &.{ acc, s.value, Value.num(i) }, Value.undef()));
+                frame.slot(3).* = s.value;
+                const call_res = self.callValueWithThis(frame.slot(1).*, &.{ frame.slot(2).*, frame.slot(3).*, Value.num(i) }, Value.undef()) catch |err| {
+                    if (err != error.Throw) return err;
+                    try asyncIterCloseKeepingThrow(self, frame.slot(0));
+                    return error.Throw;
+                };
+                frame.slot(2).* = self.awaitValue(call_res) catch |err| {
+                    if (err != error.Throw) return err;
+                    try asyncIterCloseKeepingThrow(self, frame.slot(0));
+                    return error.Throw;
+                };
             }
-            return acc;
+            return frame.slot(2).*;
         },
         .some, .every, .find => {
             while (true) : (i += 1) {
-                const s = try asyncIterStep(self, this);
+                const s = try asyncIterStep(self, frame.slot(0).*);
                 if (s.done) break;
-                const t = (try self.awaitValue(try self.callValueWithThis(f, &.{ s.value, Value.num(i) }, Value.undef()))).toBoolean();
+                frame.slot(2).* = s.value;
+                const call_res = self.callValueWithThis(frame.slot(1).*, &.{ frame.slot(2).*, Value.num(i) }, Value.undef()) catch |err| {
+                    if (err != error.Throw) return err;
+                    try asyncIterCloseKeepingThrow(self, frame.slot(0));
+                    return error.Throw;
+                };
+                const pred_val = self.awaitValue(call_res) catch |err| {
+                    if (err != error.Throw) return err;
+                    try asyncIterCloseKeepingThrow(self, frame.slot(0));
+                    return error.Throw;
+                };
+                const t = pred_val.toBoolean();
                 switch (which) {
-                    .some => if (t) return Value.boolVal(true),
-                    .every => if (!t) return Value.boolVal(false),
-                    .find => if (t) return s.value,
+                    .some => if (t) {
+                        try self.asyncIteratorClose(frame.slot(0).*);
+                        return Value.boolVal(true);
+                    },
+                    .every => if (!t) {
+                        try self.asyncIteratorClose(frame.slot(0).*);
+                        return Value.boolVal(false);
+                    },
+                    .find => if (t) {
+                        try self.asyncIteratorClose(frame.slot(0).*);
+                        return frame.slot(2).*;
+                    },
                     else => unreachable,
                 }
             }
@@ -34045,9 +34233,12 @@ fn asyncIteratorFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const o = if (args.len > 0) args[0] else Value.undef();
-    if (!o.isObject()) return self.throwError("TypeError", "AsyncIterator.from: argument is not async iterable");
-    const it = try self.asyncIteratorOf(o);
-    return makeAsyncIterHelper(self, it, .wrap, Value.undef(), 0);
+    if (!builtins.isRealObject(o)) return self.throwError("TypeError", "AsyncIterator.from: argument is not async iterable");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = try self.asyncIteratorOf(o);
+    return makeAsyncIterHelper(self, frame.slot(0).*, .wrap, Value.undef(), 0);
 }
 
 fn asyncIteratorConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -34060,9 +34251,12 @@ fn asyncIteratorConstructorFn(ctx: *anyopaque, this: Value, args: []const Value)
             return self.throwError("TypeError", "Abstract class AsyncIterator not directly constructable");
     }
     // Async Iterator Helpers 2.1.2.1.1: OrdinaryCreateFromConstructor.
-    const proto = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "AsyncIterator");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "AsyncIterator"));
     const o = (try self.newObject()).asObj();
-    o.setProtoAtomic(proto);
+    o.setProtoAtomic(frame.slot(0).*.asObj());
     return Value.obj(o);
 }
 
@@ -38110,11 +38304,18 @@ fn intlLocaleConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) va
         const numeric_v = try self.getProperty(self.tempRoot(opts_root, opts_val), "numeric");
         const kn: ?[]const u8 = if (numeric_v.isUndefined()) null else if (numeric_v.toBoolean()) "true" else "false";
         const nu = try localeStringOption(self, a, self.tempRoot(opts_root, opts_val), "numberingSystem", .type, &.{});
-        // firstDayOfWeek → -u-fw- (numeric weekday mapped, then validated as a type).
+        // firstDayOfWeek → -u-fw- (numeric weekday mapped, then validated against the closed 7-weekday set).
         const fw_v = try self.getProperty(self.tempRoot(opts_root, opts_val), "firstDayOfWeek");
         const fw: ?[]const u8 = if (fw_v.isUndefined()) null else blk: {
             const mapped = weekdayToString(try self.toStringV(fw_v));
-            if (!localeSubtagValid(.type, mapped)) return self.throwError("RangeError", "invalid firstDayOfWeek");
+            const valid_fw = std.mem.eql(u8, mapped, "mon") or
+                std.mem.eql(u8, mapped, "tue") or
+                std.mem.eql(u8, mapped, "wed") or
+                std.mem.eql(u8, mapped, "thu") or
+                std.mem.eql(u8, mapped, "fri") or
+                std.mem.eql(u8, mapped, "sat") or
+                std.mem.eql(u8, mapped, "sun");
+            if (!valid_fw) return self.throwError("RangeError", "invalid firstDayOfWeek");
             break :blk try a.dupe(u8, mapped);
         };
 
@@ -39718,41 +39919,36 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             // already an instance of the service, the new instance is hung off
             // the receiver via %Intl%.[[FallbackSymbol]] and the receiver is
             // returned (ChainNumberFormat / ChainDateTimeFormat / ChainCollator).
-            var chain_root: OperandFrame(1) = .{};
+            var chain_root: OperandFrame(2) = .{};
             chain_root.enter(self);
             defer chain_root.leave(self);
             const instance_obj = blk: {
                 if (self.new_target.isObject()) {
-                    // Reading the prototype can run JavaScript; make the
-                    // instance afterwards so nothing unrooted spans it.
+                    // Reading the prototype can run JavaScript; root proto across
+                    // `newObject()` so a moving GC cannot stale it.
                     const proto = try self.ctorRealmProto(self.new_target.asObj(), service);
+                    chain_root.slot(1).* = Value.obj(proto);
                     const oo = (try self.newObject()).asObj();
-                    oo.setProtoAtomic(proto);
+                    oo.setProtoAtomic(chain_root.slot(1).*.asObj());
                     break :blk oo;
                 }
                 if (!can_call) return self.throwError("TypeError", "Constructor Intl." ++ service ++ " requires 'new'");
-                // Called as a function: a fresh instance with the service's own
-                // prototype (found via the Intl namespace).
-                const oo = (try self.newObject()).asObj();
-                if (self.global_object) |g| if (g.getOwn("Intl")) |iv| if (iv.isObject()) {
-                    if (iv.asObj().getOwn(service)) |cv| if (cv.isObject()) {
-                        if (cv.asObj().getOwn("prototype")) |pv| if (pv.isObject()) {
-                            oo.setProtoAtomic(pv.asObj());
-                            // OrdinaryHasInstance(service, this): is the service
-                            // prototype in `this`'s prototype chain? Only
-                            // NumberFormat/DateTimeFormat have the legacy
-                            // FallbackSymbol chaining; Collator ignores `this`.
-                            const can_chain = comptime (std.mem.eql(u8, service, "NumberFormat") or std.mem.eql(u8, service, "DateTimeFormat"));
-                            if (can_chain and this.isObject()) {
-                                var p: ?*value.Object = this.asObj().protoAtomic();
-                                while (p) |pp| : (p = pp.protoAtomic()) if (pp == pv.asObj()) {
-                                    chain_root.slot(0).* = this;
-                                    break;
-                                };
-                            }
+                // Called as a function: a fresh instance with the realm's
+                // intrinsic service prototype (immune to globalThis.Intl mutation).
+                const service_proto = Interpreter.envIntlServiceProto(rootEnv(self.env), service);
+                if (service_proto) |pv_obj| {
+                    chain_root.slot(1).* = Value.obj(pv_obj);
+                    const can_chain = comptime (std.mem.eql(u8, service, "NumberFormat") or std.mem.eql(u8, service, "DateTimeFormat"));
+                    if (can_chain and this.isObject()) {
+                        var p: ?*value.Object = this.asObj().protoAtomic();
+                        while (p) |pp| : (p = pp.protoAtomic()) if (pp == pv_obj) {
+                            chain_root.slot(0).* = this;
+                            break;
                         };
-                    };
-                };
+                    }
+                }
+                const oo = (try self.newObject()).asObj();
+                if (chain_root.slot(1).*.isObject()) oo.setProtoAtomic(chain_root.slot(1).*.asObj());
                 break :blk oo;
             };
             // Locale and option processing below runs JavaScript and allocates:
@@ -42857,12 +43053,17 @@ fn nfFormatRangePartsText(self: *Interpreter, pattern: cldr_numbers.RangePattern
 /// exact; all other inputs are coerced once here so both range consumers retain
 /// the specified observable conversion order.
 fn nfMathematicalArg(self: *Interpreter, v: Value) value.HostError!Value {
-    if (v.isObject() and v.asObj().is_bigint) return v;
-    const number = try self.toNumberV(v);
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (builtins.isRealObject(v)) try self.toPrimitive(v, .number) else v;
+    const prim = frame.slot(0).*;
+    if (prim.isObject() and prim.asObj().is_bigint) return prim;
+    const number = try self.toNumberV(prim);
     // Decimal strings carry an exact mathematical value into NumberFormat;
     // retain their digits after validating them instead of replacing them with
     // the nearest binary64 value. Objects are still coerced exactly once.
-    if (v.isString() and !std.math.isNan(number)) return v;
+    if (frame.slot(0).*.isString() and !std.math.isNan(number)) return frame.slot(0).*;
     return Value.num(number);
 }
 
@@ -43086,27 +43287,23 @@ fn durationToRecord(self: *Interpreter, d: Value) value.HostError![10]f64 {
         for (&vals) |*p| if (p.* == 0) {
             p.* = 0; // normalize -0 to +0
         };
-    } else if (d.isObject()) {
+    } else if (builtins.isRealObject(d)) {
         var d_root: OperandFrame(1) = .{};
         d_root.enter(self);
         defer d_root.leave(self);
         d_root.slot(0).* = d;
         var any = false;
-        var sign: f64 = 0;
-        inline for (duration_units, 0..) |u, i| {
-            const v = try self.getProperty(d_root.slot(0).*, u);
+        inline for (dur_read_fields) |field| {
+            const v = try self.getProperty(d_root.slot(0).*, field.name);
             if (!v.isUndefined()) {
                 any = true;
                 const n = try self.toNumberV(v);
                 if (!std.math.isFinite(n) or @trunc(n) != n) return self.throwError("RangeError", "duration field must be an integer");
-                vals[i] = if (n == 0) 0 else n; // normalize -0 to +0 (ToIntegerIfIntegral)
-                if (n != 0) {
-                    const s: f64 = if (n < 0) -1 else 1;
-                    if (sign == 0) sign = s else if (sign != s) return self.throwError("RangeError", "duration fields must have a consistent sign");
-                }
+                vals[field.idx] = if (n == 0) 0 else n; // normalize -0 to +0 (ToIntegerIfIntegral)
             }
         }
         if (!any) return self.throwError("TypeError", "duration object has no recognized fields");
+        if (!durSignOk(vals)) return self.throwError("RangeError", "duration fields must have a consistent sign");
     } else {
         // Numbers, booleans, bigint, null, undefined, symbol are not durations.
         return self.throwError("TypeError", "duration must be an object or string");
@@ -43530,19 +43727,23 @@ fn intlBoundAccessorFn(comptime service: []const u8, comptime prop: []const u8, 
                 if (!branded) return self.throwError("TypeError", "get Intl." ++ service ++ ".prototype." ++ prop ++ " called on incompatible receiver");
                 break :blk this;
             };
-            if (target.asObj().getOwn(cache_key)) |b| return b;
-            const impl = try self.getProperty(target, impl_key);
-            if (!impl.isObject()) return self.throwError("TypeError", "missing " ++ prop ++ " implementation");
+            var frame: OperandFrame(2) = .{};
+            frame.enter(self);
+            defer frame.leave(self);
+            frame.slot(0).* = target;
+            if (frame.slot(0).*.asObj().getOwn(cache_key)) |b| return b;
+            frame.slot(1).* = try self.getProperty(frame.slot(0).*, impl_key);
+            if (!frame.slot(1).*.isObject()) return self.throwError("TypeError", "missing " ++ prop ++ " implementation");
             // ECMA-402 Get*Format constructs the cached callable with exact
             // metadata; generic bind name/length discovery is neither required
             // nor observable here. Publish once under the formatter property
             // lock so concurrent first reads share one identity.
-            const bound = try self.makeBoundExact(impl.asObj(), target, &.{}, length, Value.str(""));
+            const bound = try self.makeBoundExact(frame.slot(1).*.asObj(), frame.slot(0).*, &.{}, length, Value.str(""));
             // Publishing it allocates the cache slot and its attributes; until
             // then the new bound function is held only here.
             const bound_root = try self.pushTempRoot(bound);
             defer self.restoreTempRoots(bound_root);
-            return (try target.asObj().setOwnIfAbsentWithAttr(
+            return (try frame.slot(0).*.asObj().setOwnIfAbsentWithAttr(
                 self.arena,
                 self.root_shape,
                 cache_key,
@@ -44242,17 +44443,20 @@ fn segNext(input: SegmenterInput, pos: usize, gran: SegmenterGranularity) struct
     var end = pos;
     if (cat) {
         var run_script = segScriptCat(first_cp);
+        var prev_pos: usize = pos;
         while (end < len) {
             if (segWordCat(input, end)) {
                 const sc = segScriptCat(segCodePoint(input, end));
                 // Break at an alphabetic↔CJK script boundary.
                 if ((run_script == .alpha and sc == .cjk) or (run_script == .cjk and sc == .alpha)) break;
                 if (sc != .neutral) run_script = sc;
+                prev_pos = end;
                 end += segScalarLen(input, end);
                 continue;
             }
             const c = str[end];
             if ((c == '.' or c == ',') and end > pos and end + 1 < len and std.ascii.isDigit(str[end - 1]) and std.ascii.isDigit(str[end + 1])) {
+                prev_pos = end;
                 end += 1;
                 continue;
             }
@@ -44260,9 +44464,10 @@ fn segNext(input: SegmenterInput, pos: usize, gran: SegmenterGranularity) struct
             // word ("don't"), as do a MidLetter dot/colon ("a.b") and an
             // ExtendNumLet underscore ("under_score", WB13a).
             const cp = segCodePoint(input, end);
-            if ((c == '\'' or cp == 0x2019 or c == '.' or c == ':' or c == '_') and end > pos and segWordCat(input, end - 1)) {
+            if ((c == '\'' or cp == 0x2019 or c == '.' or c == ':' or c == '_') and end > pos and segWordCat(input, prev_pos)) {
                 const after = end + segScalarLen(input, end);
                 if (after < len and segWordCat(input, after)) {
+                    prev_pos = end;
                     end = after;
                     continue;
                 }
@@ -50024,21 +50229,17 @@ fn temporalDurationConstructorFn(ctx: *anyopaque, this: Value, args: []const Val
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Temporal.Duration requires 'new'");
+    const args_mark = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_mark);
     var dur: [10]f64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    var any_sign: f64 = 0;
     for (0..10) |i| {
         // Each Duration component defaults to 0 when missing OR explicitly
         // undefined; otherwise it goes through ToIntegerIfIntegral (which
         // rejects NaN, ±∞, and non-integral values with a RangeError).
-        const v = if (args.len > i) args[i] else Value.undef();
-        const n = if (v.isUndefined()) 0 else try temporalIntegralArg(self, v, "Duration component must be an integer");
-        dur[i] = n;
-        if (n != 0) {
-            const s: f64 = if (n > 0) 1 else -1;
-            if (any_sign != 0 and any_sign != s) return self.throwError("RangeError", "Temporal.Duration components must all have the same sign");
-            any_sign = s;
-        }
+        const v = if (args.len > i) self.tempRoot(args_mark + i, args[i]) else Value.undef();
+        dur[i] = if (v.isUndefined()) 0 else try temporalIntegralArg(self, v, "Duration component must be an integer");
     }
+    if (!durSignOk(dur)) return self.throwError("RangeError", "Temporal.Duration components must all have the same sign");
     const out = try makeDuration(self, dur);
     return applyTemporalNewTargetProto(self, out.asObj());
 }
@@ -50176,11 +50377,16 @@ fn temporalDurationWithFn(ctx: *anyopaque, this: Value, args: []const Value) val
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().temporalData() == null or this.asObj().temporalData().?.kind != .duration) return self.throwError("TypeError", "non-Duration");
     const bag = if (args.len > 0) args[0] else Value.undef();
-    if (!bag.isObject()) return self.throwError("TypeError", "Temporal.Duration.prototype.with: argument must be an object");
-    var out = this.asObj().temporalData().?.dur;
+    if (!builtins.isRealObject(bag)) return self.throwError("TypeError", "Temporal.Duration.prototype.with: argument must be an object");
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    frame.slot(1).* = bag;
+    var out = frame.slot(0).*.asObj().temporalData().?.dur;
     var any = false;
     for (dur_read_fields) |field| {
-        const pv = try self.getProperty(bag, field.name);
+        const pv = try self.getProperty(frame.slot(1).*, field.name);
         if (pv.isUndefined()) continue;
         any = true;
         out[field.idx] = try temporalIntegralArg(self, pv, field.name);
@@ -50404,27 +50610,21 @@ fn temporalDurationFromFn(ctx: *anyopaque, this: Value, args: []const Value) val
         o.temporalData().?.dur = a0.asObj().temporalData().?.dur;
         return Value.obj(o);
     }
-    if (a0.isObject() and !a0.asObj().is_symbol and !a0.asObj().is_bigint) {
+    if (builtins.isRealObject(a0)) {
         var a0_root: OperandFrame(1) = .{};
         a0_root.enter(self);
         defer a0_root.leave(self);
         a0_root.slot(0).* = a0;
         var dur: [10]f64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         var any = false;
-        var any_sign: f64 = 0;
         for (dur_read_fields) |field| {
             const pv = try self.getProperty(a0_root.slot(0).*, field.name);
             if (pv.isUndefined()) continue;
             any = true;
-            const n = try temporalIntegralArg(self, pv, "Duration component must be an integer");
-            dur[field.idx] = n;
-            if (n != 0) {
-                const s: f64 = if (n > 0) 1 else -1;
-                if (any_sign != 0 and any_sign != s) return self.throwError("RangeError", "mixed-sign Duration");
-                any_sign = s;
-            }
+            dur[field.idx] = try temporalIntegralArg(self, pv, "Duration component must be an integer");
         }
         if (!any) return self.throwError("TypeError", "Temporal.Duration.from: object has no duration properties");
+        if (!durSignOk(dur)) return self.throwError("RangeError", "mixed-sign Duration");
         return makeDuration(self, dur);
     }
     if (!a0.isString()) return self.throwError("TypeError", "Temporal.Duration.from requires a string or object");
@@ -52032,15 +52232,19 @@ fn resolvePlainDateBagMonth(self: *Interpreter, cal: []const u8, year: i64, mont
 }
 
 fn readPlainDateBagFields(self: *Interpreter, v: Value) EvalError!PlainDateBagFields {
-    const bag_cal = try readCalendarField(self, v);
-    const dv = try self.getProperty(v, "day");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = v;
+    const bag_cal = try readCalendarField(self, frame.slot(0).*);
+    const dv = try self.getProperty(frame.slot(0).*, "day");
     if (dv.isUndefined()) return self.throwError("TypeError", "PlainDate fields require year and day");
     const d = try temporalIntArg(self, dv, "day");
-    const mv = try self.getProperty(v, "month");
+    const mv = try self.getProperty(frame.slot(0).*, "month");
     const month: ?f64 = if (mv.isUndefined()) null else try temporalIntArg(self, mv, "month");
-    const mcv = try self.getProperty(v, "monthCode");
+    const mcv = try self.getProperty(frame.slot(0).*, "monthCode");
     const month_code: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
-    const cal_year = try bagCalendarYear(self, v, bag_cal) orelse return self.throwError("TypeError", "PlainDate fields require year and day");
+    const cal_year = try bagCalendarYear(self, frame.slot(0).*, bag_cal) orelse return self.throwError("TypeError", "PlainDate fields require year and day");
     return .{ .y = cal_year, .m = month, .mc = month_code, .d = d, .cal = bag_cal };
 }
 
@@ -52052,33 +52256,37 @@ fn finishPlainDateBagFields(self: *Interpreter, f: PlainDateBagFields, constrain
 }
 
 fn readPlainDateTimeBagFields(self: *Interpreter, v: Value) EvalError!PlainDateTimeBagFields {
-    const bag_cal = try readCalendarField(self, v);
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = v;
+    const bag_cal = try readCalendarField(self, frame.slot(0).*);
 
-    const dv = try self.getProperty(v, "day");
+    const dv = try self.getProperty(frame.slot(0).*, "day");
     if (dv.isUndefined()) return self.throwError("TypeError", "PlainDateTime fields require year and day");
     const d = try temporalIntArg(self, dv, "day");
 
     var time_raw: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
-    const hv = try self.getProperty(v, "hour");
+    const hv = try self.getProperty(frame.slot(0).*, "hour");
     if (!hv.isUndefined()) time_raw[0] = try temporalIntArg(self, hv, "hour");
-    const usv = try self.getProperty(v, "microsecond");
+    const usv = try self.getProperty(frame.slot(0).*, "microsecond");
     if (!usv.isUndefined()) time_raw[4] = try temporalIntArg(self, usv, "microsecond");
-    const msv = try self.getProperty(v, "millisecond");
+    const msv = try self.getProperty(frame.slot(0).*, "millisecond");
     if (!msv.isUndefined()) time_raw[3] = try temporalIntArg(self, msv, "millisecond");
-    const minv = try self.getProperty(v, "minute");
+    const minv = try self.getProperty(frame.slot(0).*, "minute");
     if (!minv.isUndefined()) time_raw[1] = try temporalIntArg(self, minv, "minute");
 
-    const mv = try self.getProperty(v, "month");
+    const mv = try self.getProperty(frame.slot(0).*, "month");
     const month: ?f64 = if (mv.isUndefined()) null else try temporalIntArg(self, mv, "month");
-    const mcv = try self.getProperty(v, "monthCode");
+    const mcv = try self.getProperty(frame.slot(0).*, "monthCode");
     const month_code: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
 
-    const nsv = try self.getProperty(v, "nanosecond");
+    const nsv = try self.getProperty(frame.slot(0).*, "nanosecond");
     if (!nsv.isUndefined()) time_raw[5] = try temporalIntArg(self, nsv, "nanosecond");
-    const sv = try self.getProperty(v, "second");
+    const sv = try self.getProperty(frame.slot(0).*, "second");
     if (!sv.isUndefined()) time_raw[2] = try temporalIntArg(self, sv, "second");
 
-    const cal_year = try bagCalendarYear(self, v, bag_cal) orelse return self.throwError("TypeError", "PlainDateTime fields require year and day");
+    const cal_year = try bagCalendarYear(self, frame.slot(0).*, bag_cal) orelse return self.throwError("TypeError", "PlainDateTime fields require year and day");
     return .{ .date = .{ .y = cal_year, .m = month, .mc = month_code, .d = d, .cal = bag_cal }, .time = time_raw };
 }
 
@@ -52101,41 +52309,45 @@ fn finishPlainDateTimeBagFields(self: *Interpreter, f: PlainDateTimeBagFields, c
 }
 
 fn readZonedDateTimeBagFields(self: *Interpreter, v: Value) EvalError!ZonedDateTimeBagFields {
-    const bag_cal = try readCalendarField(self, v);
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = v;
+    const bag_cal = try readCalendarField(self, frame.slot(0).*);
 
-    const dv = try self.getProperty(v, "day");
+    const dv = try self.getProperty(frame.slot(0).*, "day");
     if (dv.isUndefined()) return self.throwError("TypeError", "ZonedDateTime fields require year and day");
     const d = try temporalIntArg(self, dv, "day");
 
     var time_raw: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
-    const hv = try self.getProperty(v, "hour");
+    const hv = try self.getProperty(frame.slot(0).*, "hour");
     if (!hv.isUndefined()) time_raw[0] = try temporalIntArg(self, hv, "hour");
-    const usv = try self.getProperty(v, "microsecond");
+    const usv = try self.getProperty(frame.slot(0).*, "microsecond");
     if (!usv.isUndefined()) time_raw[4] = try temporalIntArg(self, usv, "microsecond");
-    const msv = try self.getProperty(v, "millisecond");
+    const msv = try self.getProperty(frame.slot(0).*, "millisecond");
     if (!msv.isUndefined()) time_raw[3] = try temporalIntArg(self, msv, "millisecond");
-    const minv = try self.getProperty(v, "minute");
+    const minv = try self.getProperty(frame.slot(0).*, "minute");
     if (!minv.isUndefined()) time_raw[1] = try temporalIntArg(self, minv, "minute");
 
-    const mv = try self.getProperty(v, "month");
+    const mv = try self.getProperty(frame.slot(0).*, "month");
     const month: ?f64 = if (mv.isUndefined()) null else try temporalIntArg(self, mv, "month");
-    const mcv = try self.getProperty(v, "monthCode");
+    const mcv = try self.getProperty(frame.slot(0).*, "monthCode");
     const month_code: ?MonthCodeInfo = if (mcv.isUndefined()) null else try readMonthCodeInfo(self, mcv);
 
-    const nsv = try self.getProperty(v, "nanosecond");
+    const nsv = try self.getProperty(frame.slot(0).*, "nanosecond");
     if (!nsv.isUndefined()) time_raw[5] = try temporalIntArg(self, nsv, "nanosecond");
 
-    const offv = try self.getProperty(v, "offset");
+    const offv = try self.getProperty(frame.slot(0).*, "offset");
     const offset_ns: ?i128 = if (offv.isUndefined()) null else try validateRelativeOffset(self, offv);
 
-    const sv = try self.getProperty(v, "second");
+    const sv = try self.getProperty(frame.slot(0).*, "second");
     if (!sv.isUndefined()) time_raw[2] = try temporalIntArg(self, sv, "second");
 
-    const tzv = try self.getProperty(v, "timeZone");
+    const tzv = try self.getProperty(frame.slot(0).*, "timeZone");
     if (tzv.isUndefined()) return self.throwError("TypeError", "ZonedDateTime fields require timeZone");
     const tz = try resolveTimeZoneArg(self, tzv);
 
-    const cal_year = try bagCalendarYear(self, v, bag_cal) orelse return self.throwError("TypeError", "ZonedDateTime fields require year and day");
+    const cal_year = try bagCalendarYear(self, frame.slot(0).*, bag_cal) orelse return self.throwError("TypeError", "ZonedDateTime fields require year and day");
     return .{ .date = .{ .y = cal_year, .m = month, .mc = month_code, .d = d, .cal = bag_cal }, .time = time_raw, .tz = tz, .offset_ns = offset_ns };
 }
 
@@ -52160,8 +52372,12 @@ fn finishZonedDateTimeBagFields(self: *Interpreter, f: ZonedDateTimeBagFields, c
     const actual_offset = try zdtOffsetForLocalDisambiguation(self, f.tz, local_ns, disambiguation);
     const epoch_offset: i128 = if (f.offset_ns) |off| blk: {
         if (isFixedTimeZone(f.tz)) {
-            if (off != @as(i128, f.tz.offset_ns)) return self.throwError("RangeError", "offset does not match time zone");
-            break :blk @as(i128, f.tz.offset_ns);
+            const tz_off: i128 = @as(i128, f.tz.offset_ns);
+            break :blk switch (offset_behavior) {
+                .use => off,
+                .ignore, .prefer => tz_off,
+                .reject => if (off == tz_off) tz_off else return self.throwError("RangeError", "offset does not match time zone"),
+            };
         }
         const exact_match = zdtOffsetMatchesLocal(f.tz, local_ns, off);
         break :blk switch (offset_behavior) {
@@ -52587,15 +52803,18 @@ fn parseDateTimeNs(self: *Interpreter, s_in: []const u8) EvalError!ParsedDT {
 fn temporalPlainDateFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const item = if (args.len > 0) args[0] else Value.undef();
-    const options = if (args.len > 1) args[1] else Value.undef();
-    const f = if (isObjectLike(item) and !isAnyTemporal(item)) blk: {
-        const raw = try readPlainDateBagFields(self, item);
-        const reject = try readOverflowReject(self, options);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const f = if (isObjectLike(roots.slot(0).*) and !isAnyTemporal(roots.slot(0).*)) blk: {
+        const raw = try readPlainDateBagFields(self, roots.slot(0).*);
+        const reject = try readOverflowReject(self, roots.slot(1).*);
         break :blk try finishPlainDateBagFields(self, raw, !reject);
     } else blk: {
-        const parsed = try toPlainDateFields(self, item, true);
-        _ = try readOverflowReject(self, options);
+        const parsed = try toPlainDateFields(self, roots.slot(0).*, true);
+        _ = try readOverflowReject(self, roots.slot(1).*);
         break :blk parsed;
     };
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
@@ -52609,8 +52828,12 @@ fn temporalPlainDateFromFn(ctx: *anyopaque, this: Value, args: []const Value) va
 fn temporalPlainDateCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const a = try toPlainDateFields(self, if (args.len > 0) args[0] else Value.undef(), true);
-    const b = try toPlainDateFields(self, if (args.len > 1) args[1] else Value.undef(), true);
+    const b = try toPlainDateFields(self, roots.slot(0).*, true);
     const ia = calendarDateToIso(a.cal, a.y, a.m, a.d);
     const ib = calendarDateToIso(b.cal, b.y, b.m, b.d);
     const da = tDaysFromCivil(ia.y, ia.m, ia.d);
@@ -52621,8 +52844,12 @@ fn temporalPlainDateCompareFn(ctx: *anyopaque, this: Value, args: []const Value)
 fn temporalPlainDateEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date)) return self.throwError("TypeError", "non-PlainDate");
-    const t = this.asObj().temporalData().?;
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
     const b = try toPlainDateFields(self, if (args.len > 0) args[0] else Value.undef(), true);
+    const t = roots.slot(0).*.asObj().temporalData().?;
     return Value.boolVal(t.year == b.y and t.month == b.m and t.day == b.d and temporalCalendarIdsEqual(t.calendar, b.cal));
 }
 
@@ -52639,9 +52866,14 @@ fn temporalPlainDateAddFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .plain_date)) return self.throwError("TypeError", "non-PlainDate");
-            const t = this.asObj().temporalData().?;
+            var roots: OperandFrame(2) = .{};
+            roots.enter(self);
+            defer roots.leave(self);
+            roots.slot(0).* = this;
+            roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
             const dur = try durationFromArg(self, if (args.len > 0) args[0] else Value.undef());
-            const reject = try readOverflowReject(self, if (args.len > 1) args[1] else Value.undef());
+            const reject = try readOverflowReject(self, roots.slot(1).*);
+            const t = roots.slot(0).*.asObj().temporalData().?.*;
             const c = addCalendarDate(t.calendar, t.year, t.month, t.day, dur[0], dur[1], dur[2], dur[3] + durationWholeTimeDays(dur), sign, reject) orelse return self.throwError("RangeError", "date overflow");
             const iso = calendarDateToIso(t.calendar, c.y, c.m, c.d);
             try checkIsoDate(self, @floatFromInt(iso.y), @floatFromInt(iso.m), @floatFromInt(iso.d));
@@ -52767,12 +52999,16 @@ fn parseDurationString(self: *Interpreter, s: []const u8) EvalError![10]f64 {
 /// an ISO 8601 duration string.
 fn durationFromArg(self: *Interpreter, v: Value) EvalError![10]f64 {
     if (tIsTemporal(v, .duration)) return v.asObj().temporalData().?.dur;
-    if (v.isObject()) {
-        if (try durationFromOrdinaryNumericBag(self, v.asObj())) |fast| return fast;
+    if (builtins.isRealObject(v)) {
+        var frame: OperandFrame(1) = .{};
+        frame.enter(self);
+        defer frame.leave(self);
+        frame.slot(0).* = v;
+        if (try durationFromOrdinaryNumericBag(self, frame.slot(0).*.asObj())) |fast| return fast;
         var out: [10]f64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         var any = false;
         for (dur_read_fields) |field| {
-            const pv = try self.getProperty(v, field.name);
+            const pv = try self.getProperty(frame.slot(0).*, field.name);
             if (pv.isUndefined()) continue;
             any = true;
             out[field.idx] = try temporalIntegralArg(self, pv, "duration component");
@@ -54567,8 +54803,12 @@ fn readTemporalStringPrecision(self: *Interpreter, options: Value, min_unit: TUn
     if (options.isUndefined()) return p;
     if (!options.isObject() or options.asObj().is_symbol or options.asObj().is_bigint)
         return self.throwError("TypeError", "options must be an object or undefined");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = options;
 
-    const fdv = try self.getProperty(options, "fractionalSecondDigits");
+    const fdv = try self.getProperty(frame.slot(0).*, "fractionalSecondDigits");
     if (!fdv.isUndefined()) {
         if (try readFractionalSecondDigits(self, fdv)) |d| {
             p.digits = d;
@@ -54577,12 +54817,12 @@ fn readTemporalStringPrecision(self: *Interpreter, options: Value, min_unit: TUn
         }
     }
 
-    const rmv = try self.getProperty(options, "roundingMode");
+    const rmv = try self.getProperty(frame.slot(0).*, "roundingMode");
     if (!rmv.isUndefined())
         p.mode = roundModeFromStr(try self.toStringV(rmv)) orelse
             return self.throwError("RangeError", "invalid roundingMode");
 
-    const suv = try self.getProperty(options, "smallestUnit");
+    const suv = try self.getProperty(frame.slot(0).*, "smallestUnit");
     if (!suv.isUndefined()) {
         const su = tUnitFromStr(try self.toStringV(suv)) orelse
             return self.throwError("RangeError", "invalid smallestUnit");
@@ -54758,6 +54998,10 @@ fn readRoundOpts(self: *Interpreter, opts: Value, def: RoundOpts, allow_string: 
         return r;
     }
     if (!opts.isObject() or opts.asObj().is_symbol or opts.asObj().is_bigint) return self.throwError("TypeError", "options must be an object or undefined");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = opts;
     // Each unit/mode option is coerced to a string (GetOption) and validated
     // against its allowed set; a wrong-typed value is therefore a RangeError.
     // round() and since/until are DIFFERENT abstract operations with different
@@ -54769,7 +55013,7 @@ fn readRoundOpts(self: *Interpreter, opts: Value, def: RoundOpts, allow_string: 
     var largest_set = false;
     var smallest_set = false;
     if (allow_string) {
-        const ri = try self.getProperty(opts, "roundingIncrement");
+        const ri = try self.getProperty(frame.slot(0).*, "roundingIncrement");
         if (!ri.isUndefined()) {
             // ToTemporalRoundingIncrement: non-finite is a RangeError, else it is
             // TRUNCATED to an integer (so 2.5 → 2) and range-checked.
@@ -54779,16 +55023,16 @@ fn readRoundOpts(self: *Interpreter, opts: Value, def: RoundOpts, allow_string: 
             if (inc < 1 or inc > 1e9) return self.throwError("RangeError", "invalid roundingIncrement");
             r.increment = inc;
         }
-        const rm = try self.getProperty(opts, "roundingMode");
+        const rm = try self.getProperty(frame.slot(0).*, "roundingMode");
         if (!rm.isUndefined()) r.mode = roundModeFromStr(try self.toStringV(rm)) orelse return self.throwError("RangeError", "invalid roundingMode");
-        const su = try self.getProperty(opts, "smallestUnit");
+        const su = try self.getProperty(frame.slot(0).*, "smallestUnit");
         if (!su.isUndefined()) {
             r.smallest = tUnitFromStr(try self.toStringV(su)) orelse return self.throwError("RangeError", "invalid smallestUnit");
             smallest_set = true;
             r.smallest_set = true;
         }
     } else {
-        const lu = try self.getProperty(opts, "largestUnit");
+        const lu = try self.getProperty(frame.slot(0).*, "largestUnit");
         if (!lu.isUndefined()) {
             const s = try self.toStringV(lu);
             if (std.mem.eql(u8, s, "auto")) {} else {
@@ -54797,7 +55041,7 @@ fn readRoundOpts(self: *Interpreter, opts: Value, def: RoundOpts, allow_string: 
                 r.largest_set = true;
             }
         }
-        const ri = try self.getProperty(opts, "roundingIncrement");
+        const ri = try self.getProperty(frame.slot(0).*, "roundingIncrement");
         if (!ri.isUndefined()) {
             const n = try self.toNumberV(ri);
             if (std.math.isNan(n) or std.math.isInf(n)) return self.throwError("RangeError", "roundingIncrement must be finite");
@@ -54805,9 +55049,9 @@ fn readRoundOpts(self: *Interpreter, opts: Value, def: RoundOpts, allow_string: 
             if (inc < 1 or inc > 1e9) return self.throwError("RangeError", "invalid roundingIncrement");
             r.increment = inc;
         }
-        const rm = try self.getProperty(opts, "roundingMode");
+        const rm = try self.getProperty(frame.slot(0).*, "roundingMode");
         if (!rm.isUndefined()) r.mode = roundModeFromStr(try self.toStringV(rm)) orelse return self.throwError("RangeError", "invalid roundingMode");
-        const su = try self.getProperty(opts, "smallestUnit");
+        const su = try self.getProperty(frame.slot(0).*, "smallestUnit");
         if (!su.isUndefined()) {
             r.smallest = tUnitFromStr(try self.toStringV(su)) orelse return self.throwError("RangeError", "invalid smallestUnit");
             smallest_set = true;
@@ -54830,10 +55074,14 @@ fn readDurationRoundOptions(self: *Interpreter, opts_v: Value, dur: [10]f64) Eva
     }
     if (!opts_v.isObject() or opts_v.asObj().is_symbol or opts_v.asObj().is_bigint)
         return self.throwError("TypeError", "options must be an object or undefined");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = opts_v;
 
     var largest_set = false;
     var smallest_set = false;
-    const lu = try self.getProperty(opts_v, "largestUnit");
+    const lu = try self.getProperty(frame.slot(0).*, "largestUnit");
     if (!lu.isUndefined()) {
         const s = try self.toStringV(lu);
         largest_set = true;
@@ -54842,9 +55090,9 @@ fn readDurationRoundOptions(self: *Interpreter, opts_v: Value, dur: [10]f64) Eva
             r.largest = tUnitFromStr(s) orelse return self.throwError("RangeError", "invalid largestUnit");
     }
 
-    const rel = try resolveRelativeTo(self, opts_v);
+    const rel = try resolveRelativeTo(self, frame.slot(0).*);
 
-    const ri = try self.getProperty(opts_v, "roundingIncrement");
+    const ri = try self.getProperty(frame.slot(0).*, "roundingIncrement");
     if (!ri.isUndefined()) {
         const n = try self.toNumberV(ri);
         if (std.math.isNan(n) or std.math.isInf(n)) return self.throwError("RangeError", "roundingIncrement must be finite");
@@ -54853,11 +55101,11 @@ fn readDurationRoundOptions(self: *Interpreter, opts_v: Value, dur: [10]f64) Eva
         r.increment = inc;
     }
 
-    const rm = try self.getProperty(opts_v, "roundingMode");
+    const rm = try self.getProperty(frame.slot(0).*, "roundingMode");
     if (!rm.isUndefined())
         r.mode = roundModeFromStr(try self.toStringV(rm)) orelse return self.throwError("RangeError", "invalid roundingMode");
 
-    const su = try self.getProperty(opts_v, "smallestUnit");
+    const su = try self.getProperty(frame.slot(0).*, "smallestUnit");
     if (!su.isUndefined()) {
         r.smallest = tUnitFromStr(try self.toStringV(su)) orelse return self.throwError("RangeError", "invalid smallestUnit");
         smallest_set = true;
@@ -55821,15 +56069,18 @@ fn temporalDateTimeWithPlainDateFn(ctx: *anyopaque, this: Value, args: []const V
 fn temporalDateTimeFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const item = if (args.len > 0) args[0] else Value.undef();
-    const options = if (args.len > 1) args[1] else Value.undef();
-    const t = if (isObjectLike(item) and !isAnyTemporal(item)) blk: {
-        const fields = try readPlainDateTimeBagFields(self, item);
-        const reject = try readOverflowReject(self, options);
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const t = if (isObjectLike(roots.slot(0).*) and !isAnyTemporal(roots.slot(0).*)) blk: {
+        const fields = try readPlainDateTimeBagFields(self, roots.slot(0).*);
+        const reject = try readOverflowReject(self, roots.slot(1).*);
         break :blk try finishPlainDateTimeBagFields(self, fields, !reject);
     } else blk: {
-        const parsed = try toPlainDateTimeData(self, item, true);
-        _ = try readOverflowReject(self, options);
+        const parsed = try toPlainDateTimeData(self, roots.slot(0).*, true);
+        _ = try readOverflowReject(self, roots.slot(1).*);
         break :blk parsed;
     };
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
@@ -55945,25 +56196,32 @@ fn makeDurationFormatForLocaleString(self: *Interpreter, locales: Value, options
 fn temporalToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().temporalData() == null) return self.throwError("TypeError", "toLocaleString called on a non-Temporal value");
-    const t = this.asObj().temporalData().?;
-    if (t.kind != .duration) {
+    var roots: OperandFrame(4) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
+    const kind = roots.slot(0).*.asObj().temporalData().?.kind;
+    if (kind != .duration) {
         // Option reads run JavaScript: `loc` borrows from the rooted list, and
         // the formatter is made only once every option has been read.
-        const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
+        const locs = try rootedLocaleList(self, roots.slot(1).*);
         defer self.restoreTempRoots(locs.root);
         const loc = localeListFirstOr(locs.object(), "en");
-        if (t.kind == .zoned_date_time and args.len > 1 and !args[1].isUndefined()) {
-            const raw = Value.obj(try self.toObject(args[1]));
-            if (!(try self.getProperty(raw, "timeZone")).isUndefined())
+        if (kind == .zoned_date_time and !roots.slot(2).*.isUndefined()) {
+            roots.slot(3).* = Value.obj(try self.toObject(roots.slot(2).*));
+            if (!(try self.getProperty(roots.slot(3).*, "timeZone")).isUndefined())
                 return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.toLocaleString does not accept a timeZone option");
         }
         var dtf_scratch = self.stringScratch();
         defer dtf_scratch.deinit();
-        var r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), if (args.len > 1) args[1] else Value.undef(), .any, .all);
+        var r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), roots.slot(2).*, .any, .all);
         const effective_calendar = blk: {
             const ext = try dtfResolveLocaleExt(dtf_scratch.allocator(), loc, r.calendar, r.hour_cycle, r.hour12, r.numbering_system);
             break :blk ext.calendar;
         };
+        const t = roots.slot(0).*.asObj().temporalData().?;
         if (t.kind == .plain_date or t.kind == .plain_month_day or t.kind == .plain_year_month) {
             if (r.time_style.len > 0)
                 return self.throwError("TypeError", "Temporal toLocaleString does not accept timeStyle");
@@ -55983,16 +56241,17 @@ fn temporalToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) v
         var explicit_hour_cycle = false;
         var explicit_hour_cycle_option = false;
         var explicit_hour12_false = false;
-        if (args.len > 1 and !args[1].isUndefined()) {
-            const raw = Value.obj(try self.toObject(args[1]));
-            const h12 = try self.getProperty(raw, "hour12");
-            const hc = try self.getProperty(raw, "hourCycle");
+        if (!roots.slot(2).*.isUndefined()) {
+            roots.slot(3).* = Value.obj(try self.toObject(roots.slot(2).*));
+            const h12 = try self.getProperty(roots.slot(3).*, "hour12");
+            const hc = try self.getProperty(roots.slot(3).*, "hourCycle");
             explicit_hour_cycle_option = !hc.isUndefined();
             explicit_hour_cycle = !h12.isUndefined() or explicit_hour_cycle_option;
             explicit_hour12_false = !h12.isUndefined() and !h12.toBoolean();
         }
-        const requested_english = args.len > 0 and args[0].isString() and (asciiEqlIgnoreCase(args[0].asStr(), "en") or
-            (args[0].asStr().len > 3 and asciiEqlIgnoreCase(args[0].asStr()[0..2], "en") and args[0].asStr()[2] == '-'));
+        const a0_live = roots.slot(1).*;
+        const requested_english = a0_live.isString() and (asciiEqlIgnoreCase(a0_live.asStr(), "en") or
+            (a0_live.asStr().len > 3 and asciiEqlIgnoreCase(a0_live.asStr()[0..2], "en") and a0_live.asStr()[2] == '-'));
         const english_locale = requested_english or (loc.len == 2 and asciiEqlIgnoreCase(loc, "en")) or
             (loc.len > 3 and asciiEqlIgnoreCase(loc[0..2], "en") and loc[2] == '-');
         const temporal_default_time = !explicit_hour_cycle and english_locale and (r.hour.len > 0 or r.time_style.len > 0);
@@ -56000,18 +56259,18 @@ fn temporalToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) v
             r.hour12 = true;
             r.hour_cycle = "h12";
         }
-        if (t.kind == .zoned_date_time and explicit_hour12_false and !explicit_hour_cycle_option) {
+        if (kind == .zoned_date_time and explicit_hour12_false and !explicit_hour_cycle_option) {
             r.hour_cycle = "h23";
             r.hour12 = false;
         }
         const dtf = try self.newObject();
         const dtf_root = try self.pushTempRoot(dtf);
         defer self.restoreTempRoots(dtf_root);
-        try dtfStoreOptions(self, self.tempRoot(dtf_root, dtf).asObj(), loc, r, t.kind == .zoned_date_time);
-        return try intlDateTimeFormatFn(@ptrCast(self), self.tempRoot(dtf_root, dtf), &.{this});
+        try dtfStoreOptions(self, self.tempRoot(dtf_root, dtf).asObj(), loc, r, kind == .zoned_date_time);
+        return try intlDateTimeFormatFn(@ptrCast(self), self.tempRoot(dtf_root, dtf), &.{roots.slot(0).*});
     }
-    const df = try makeDurationFormatForLocaleString(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef());
-    return try intlDurationFormatFn(@ptrCast(self), Value.obj(df), &.{this});
+    const df = try makeDurationFormatForLocaleString(self, roots.slot(1).*, roots.slot(2).*);
+    return try intlDurationFormatFn(@ptrCast(self), Value.obj(df), &.{roots.slot(0).*});
 }
 
 /// ToTemporalCalendarSlotValue, restricted to the only supported calendar
@@ -56031,8 +56290,12 @@ fn requireIsoCalendarArg(self: *Interpreter, v: Value) value.HostError!void {
 fn temporalPlainDateWithCalendarFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date)) return self.throwError("TypeError", "non-PlainDate");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const cal = try toCalendarId(self, if (args.len > 0) args[0] else Value.undef(), true);
-    const t = this.asObj().temporalData().?;
+    const t = this_root.slot(0).*.asObj().temporalData().?.*;
     const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
     const cd = calendarDateFromIso(cal, iso.y, iso.m, iso.d);
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
@@ -56446,13 +56709,17 @@ fn readZdtDisambiguation(self: *Interpreter, options: Value) EvalError!ZdtDisamb
     return .reject;
 }
 
-fn readZdtOptions(self: *Interpreter, options: Value) EvalError!ZdtOptions {
-    if (options.isUndefined()) return .{ .reject = false, .offset_behavior = .reject, .disambiguation = .compatible };
+fn readZdtOptions(self: *Interpreter, options: Value, default_offset: ZdtOffsetBehavior) EvalError!ZdtOptions {
+    if (options.isUndefined()) return .{ .reject = false, .offset_behavior = default_offset, .disambiguation = .compatible };
     if (!options.isObject() or options.asObj().is_symbol or options.asObj().is_bigint)
         return self.throwError("TypeError", "options must be an object or undefined");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = options;
 
     const disambiguation = blk: {
-        const s = (try dtfGetStr(self, options, "disambiguation", &.{ "compatible", "earlier", "later", "reject" }, "compatible")).?;
+        const s = (try dtfGetStr(self, frame.slot(0).*, "disambiguation", &.{ "compatible", "earlier", "later", "reject" }, "compatible")).?;
         if (std.mem.eql(u8, s, "compatible")) break :blk ZdtDisambiguation.compatible;
         if (std.mem.eql(u8, s, "earlier")) break :blk ZdtDisambiguation.earlier;
         if (std.mem.eql(u8, s, "later")) break :blk ZdtDisambiguation.later;
@@ -56460,8 +56727,8 @@ fn readZdtOptions(self: *Interpreter, options: Value) EvalError!ZdtOptions {
     };
 
     const offset_behavior = blk: {
-        const v = try self.getProperty(options, "offset");
-        if (v.isUndefined()) break :blk ZdtOffsetBehavior.reject;
+        const v = try self.getProperty(frame.slot(0).*, "offset");
+        if (v.isUndefined()) break :blk default_offset;
         const s = try self.toStringV(v);
         if (std.mem.eql(u8, s, "use")) break :blk ZdtOffsetBehavior.use;
         if (std.mem.eql(u8, s, "ignore")) break :blk ZdtOffsetBehavior.ignore;
@@ -56471,7 +56738,7 @@ fn readZdtOptions(self: *Interpreter, options: Value) EvalError!ZdtOptions {
     };
 
     const reject = blk: {
-        const ov = try self.getProperty(options, "overflow");
+        const ov = try self.getProperty(frame.slot(0).*, "overflow");
         if (ov.isUndefined()) break :blk false;
         const s = try self.toStringV(ov);
         if (std.mem.eql(u8, s, "reject")) break :blk true;
@@ -56589,8 +56856,7 @@ fn zdtEpochFromParsed(self: *Interpreter, tz: TimeZone, p: ParsedDT, behavior: Z
             const tz_off: i128 = @as(i128, tz.offset_ns);
             break :blk switch (behavior) {
                 .use => local_ns - p.offset_ns,
-                .ignore => local_ns - tz_off,
-                .prefer => if (p.offset_ns == tz_off) local_ns - tz_off else local_ns - p.offset_ns,
+                .ignore, .prefer => local_ns - tz_off,
                 .reject => if (p.offset_ns == tz_off) local_ns - tz_off else return self.throwError("RangeError", "offset does not match time zone"),
             };
         }
@@ -57591,10 +57857,14 @@ const ZdtToStringOptions = struct {
 
 fn readZdtToStringOptions(self: *Interpreter, options: Value) EvalError!ZdtToStringOptions {
     var out = ZdtToStringOptions{};
-    out.cal = try readCalendarName(self, options);
-    if (options.isUndefined()) return out;
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = options;
+    out.cal = try readCalendarName(self, frame.slot(0).*);
+    if (frame.slot(0).*.isUndefined()) return out;
 
-    const fdv = try self.getProperty(options, "fractionalSecondDigits");
+    const fdv = try self.getProperty(frame.slot(0).*, "fractionalSecondDigits");
     if (!fdv.isUndefined()) {
         if (try readFractionalSecondDigits(self, fdv)) |d| {
             out.precision.digits = d;
@@ -57603,22 +57873,22 @@ fn readZdtToStringOptions(self: *Interpreter, options: Value) EvalError!ZdtToStr
         }
     }
 
-    const off = (try dtfGetStr(self, options, "offset", &.{ "auto", "never" }, "auto")).?;
+    const off = (try dtfGetStr(self, frame.slot(0).*, "offset", &.{ "auto", "never" }, "auto")).?;
     out.show_offset = !std.mem.eql(u8, off, "never");
 
-    const rmv = try self.getProperty(options, "roundingMode");
+    const rmv = try self.getProperty(frame.slot(0).*, "roundingMode");
     if (!rmv.isUndefined())
         out.precision.mode = roundModeFromStr(try self.toStringV(rmv)) orelse
             return self.throwError("RangeError", "invalid roundingMode");
 
     var smallest: ?TUnit = null;
-    const suv = try self.getProperty(options, "smallestUnit");
+    const suv = try self.getProperty(frame.slot(0).*, "smallestUnit");
     if (!suv.isUndefined()) {
         smallest = tUnitFromStr(try self.toStringV(suv)) orelse
             return self.throwError("RangeError", "invalid smallestUnit");
     }
 
-    out.time_zone_name = (try dtfGetStr(self, options, "timeZoneName", &.{ "auto", "never", "critical" }, "auto")).?;
+    out.time_zone_name = (try dtfGetStr(self, frame.slot(0).*, "timeZoneName", &.{ "auto", "never", "critical" }, "auto")).?;
 
     if (smallest) |su| {
         if (@backingInt(su) < @backingInt(TUnit.minute))
@@ -57892,9 +58162,8 @@ fn temporalZdtUntilFn(comptime sign: f64) value.NativeFn {
             try validateDurationRoundingIncrement(self, opts.smallest, opts.increment);
             const largest = if (!opts.largest_set and @backingInt(opts.smallest) <= @backingInt(TUnit.day)) opts.smallest else opts.largest;
             const t = roots.slot(0).*.asObj().temporalData().?;
-            const other_arg = roots.slot(1).*;
             if (!temporalCalendarIdsEqual(t.calendar, other.calendar)) return self.throwError("RangeError", "calendar mismatch");
-            if (!other_arg.isString() and !temporalTimeZoneIdsEqual(t.tz_name, other.tz_name)) return self.throwError("RangeError", "time zone mismatch");
+            if (@backingInt(largest) <= @backingInt(TUnit.day) and !temporalTimeZoneIdsEqual(t.tz_name, other.tz_name)) return self.throwError("RangeError", "time zone mismatch");
             if (@backingInt(largest) >= @backingInt(TUnit.day)) {
                 if (largest == .day) {
                     const start_zdt = if (sign < 0) &other else t;
@@ -58068,8 +58337,12 @@ fn temporalZdtEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.
 fn temporalZdtCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var roots: OperandFrame(1) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const a = try toZdtArg(self, if (args.len > 0) args[0] else Value.undef(), true, .reject, .compatible);
-    const b = try toZdtArg(self, if (args.len > 1) args[1] else Value.undef(), true, .reject, .compatible);
+    const b = try toZdtArg(self, roots.slot(0).*, true, .reject, .compatible);
     return Value.num(if (a.epoch_ns < b.epoch_ns) -1 else if (a.epoch_ns > b.epoch_ns) 1 else 0);
 }
 
@@ -58101,7 +58374,7 @@ fn temporalZdtWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
         const d0: f64 = fields.date.d orelse @floatFromInt(l.day);
         _ = try regulateCalendarDate(self, cal0, @floatFromInt(y0), @floatFromInt(@as(i64, m0)), d0, true);
     }
-    const zdt_opts = try readZdtOptions(self, roots.slot(2).*);
+    const zdt_opts = try readZdtOptions(self, roots.slot(2).*, .prefer);
     const t = roots.slot(0).*.asObj().temporalData().?;
     const reject = zdt_opts.reject;
     const y = fields.date.y orelse l.year;
@@ -58231,21 +58504,25 @@ fn parseZdtString(self: *Interpreter, s: []const u8, offset_behavior: ZdtOffsetB
 fn temporalZdtFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const item = if (args.len > 0) args[0] else Value.undef();
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const item = roots.slot(0).*;
     if (item.isString()) {
         _ = (try timeZoneAnnotation(self, item.asStr())) orelse return self.throwError("RangeError", "ZonedDateTime string requires a [TimeZone] annotation");
         _ = try parseDateTimeNs(self, item.asStr());
-    } else if (!tIsZdt(item) and !item.isObject()) {
+    } else if (!tIsZdt(item) and !builtins.isRealObject(item)) {
         return self.throwError("TypeError", "cannot convert to a ZonedDateTime");
     }
-    const options = if (args.len > 1) args[1] else Value.undef();
-    const d = if (item.isObject() and !tIsZdt(item)) blk: {
-        const fields = try readZonedDateTimeBagFields(self, item);
-        const zdt_opts = try readZdtOptions(self, options);
+    const d = if (builtins.isRealObject(roots.slot(0).*) and !tIsZdt(roots.slot(0).*)) blk: {
+        const fields = try readZonedDateTimeBagFields(self, roots.slot(0).*);
+        const zdt_opts = try readZdtOptions(self, roots.slot(1).*, .reject);
         break :blk try finishZonedDateTimeBagFields(self, fields, !zdt_opts.reject, zdt_opts.offset_behavior, zdt_opts.disambiguation);
     } else blk: {
-        const zdt_opts = try readZdtOptions(self, options);
-        break :blk try toZdtArg(self, item, !zdt_opts.reject, zdt_opts.offset_behavior, zdt_opts.disambiguation);
+        const zdt_opts = try readZdtOptions(self, roots.slot(1).*, .reject);
+        break :blk try toZdtArg(self, roots.slot(0).*, !zdt_opts.reject, zdt_opts.offset_behavior, zdt_opts.disambiguation);
     };
     // Derive local wall-clock & calendar date from (epoch_ns, tz, calendar) so
     // non-ISO calendars never expose raw parsed ISO/UTC fields via zdtLocal.
@@ -58774,32 +59051,61 @@ test "UTF-8 egress borrows valid input and transforms WTF-8 with one bounded all
     try std.testing.expectError(error.OutOfMemory, wtf8ToUtf8Bytes(exhausted.allocator(), "\xED\xA0\x80"));
 }
 
+fn webCtorProto(self: *Interpreter, fallback_key: []const u8) EvalError!?*value.Object {
+    if (self.new_target.isObject()) {
+        var frame: OperandFrame(1) = .{};
+        frame.enter(self);
+        defer frame.leave(self);
+        frame.slot(0).* = self.new_target;
+        const p = try self.getProperty(frame.slot(0).*, "prototype");
+        if (builtins.isRealObject(p)) return try self.preparePrototypeUse(p.asObj());
+        const realm = try self.functionRealm(frame.slot(0).*.asObj());
+        if (realm.get(fallback_key)) |fp| if (fp.isObject()) return fp.asObj();
+    }
+    if (rootEnv(self.env).get(fallback_key)) |fp| if (fp.isObject()) return fp.asObj();
+    return null;
+}
+
+fn teBrandCheck(self: *Interpreter, this: Value) EvalError!*value.Object {
+    if (this.isObject()) {
+        const o = this.asObj();
+        if (o.getOwn("\x00tebrand") != null) return o;
+    }
+    return self.throwError("TypeError", "Illegal invocation: receiver is not a TextEncoder");
+}
+
 fn textEncoderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'TextEncoder': Please use the 'new' operator");
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    if (try webCtorProto(self, "\x00TextEncoderProto")) |p| frame.slot(0).* = Value.obj(p);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
-    if (self.env.get("TextEncoder")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
-    };
-    return Value.obj(obj);
+    frame.slot(1).* = Value.obj(obj);
+    if (frame.slot(0).*.isObject()) frame.slot(1).*.asObj().setProtoAtomic(frame.slot(0).*.asObj());
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00tebrand", Value.boolVal(true));
+    return frame.slot(1).*;
 }
 fn textEncoderEncodingGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = ctx;
-    _ = this;
     _ = args;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try teBrandCheck(self, this);
     return Value.str("utf-8");
 }
 fn textEncoderEncodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try teBrandCheck(self, this);
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    var slot: Value = Value.undef();
-    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &slot) else "";
+    var slot_frame: OperandFrame(1) = .{};
+    slot_frame.enter(self);
+    defer slot_frame.leave(self);
+    const s = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], slot_frame.slot(0)) else "";
     const bytes = try wtf8ToUtf8Bytes(tmp, s);
     const o = try newTypedArray(self, .u8, bytes.len);
     if (bytes.len > 0) @memcpy(o.typedArray().?.buffer.arrayBuffer().?.bytes()[0..bytes.len], bytes);
@@ -58809,8 +59115,8 @@ fn textEncoderEncodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
 /// Uint8Array `destination`, never splitting a character, and report
 /// `{ read, written }` (read = source UTF-16 code units consumed).
 fn textEncoderEncodeIntoFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try teBrandCheck(self, this);
     var roots: OperandFrame(3) = .{};
     roots.enter(self);
     defer roots.leave(self);
@@ -58824,6 +59130,7 @@ fn textEncoderEncodeIntoFn(ctx: *anyopaque, this: Value, args: []const Value) va
         return self.throwError("TypeError", "TextEncoder.encodeInto destination must be a Uint8Array");
     const ta = dv.asObj().typedArray().?;
     const dest_buf = ta.buffer.arrayBuffer().?;
+    if (dest_buf.immutable) return self.throwError("TypeError", "Cannot write to an immutable ArrayBuffer");
     const locked = dest_buf.needsElementLock();
     if (locked) dest_buf.lockBuffer();
     var read: usize = 0;
@@ -58904,6 +59211,7 @@ fn installTextEncoder(env: *Environment, rs: *Shape, object_proto: *value.Object
     try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
     try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
     try setConstructor(a, rs, proto, ctor);
+    try env.put("\x00TextEncoderProto", Value.obj(proto));
     try env.put("TextEncoder", Value.obj(ctor));
 }
 
@@ -59070,12 +59378,12 @@ fn textDecoderConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
         fatal = (try self.getProperty(roots.slot(1).*, "fatal")).toBoolean();
         ignore_bom = (try self.getProperty(roots.slot(1).*, "ignoreBOM")).toBoolean();
     }
+    const proto_opt = try webCtorProto(self, "\x00TextDecoderProto");
+    roots.slot(1).* = if (proto_opt) |p| Value.obj(p) else Value.undef();
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
     roots.slot(2).* = Value.obj(obj);
-    if (self.env.get("TextDecoder")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) roots.slot(2).*.asObj().setProtoAtomic(p.asObj());
-    };
+    if (roots.slot(1).*.isObject()) roots.slot(2).*.asObj().setProtoAtomic(roots.slot(1).*.asObj());
     const enc_val = try Value.strAlloc(self.arena, enc);
     roots.slot(0).* = enc_val;
     try roots.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdenc", roots.slot(0).*);
@@ -59316,8 +59624,14 @@ fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
             try tdEmit(out_alloc, &out, cp);
         }
     } else if (engine_options.enable_legacy_encodings and enc_mb.isMultibyte(enc)) {
-        enc_mb.decode(out_alloc, &out, enc, bytes, fatal) catch |e| switch (e) {
-            error.DecodeInvalid => return self.throwError("TypeError", "The encoded data was not valid."),
+        enc_mb.decodeStream(out_alloc, &out, enc, bytes, fatal, stream, &next_pending, &next_pending_len) catch |e| switch (e) {
+            error.DecodeInvalid => {
+                if (!stream) {
+                    try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdbomseen", Value.boolVal(false));
+                    try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdpend", Value.num(0));
+                }
+                return self.throwError("TypeError", "The encoded data was not valid.");
+            },
             error.OutOfMemory => return error.OutOfMemory,
         };
     } else if (engine_options.enable_legacy_encodings and enc_data.singleByteTable(enc) != null) {
@@ -59429,6 +59743,7 @@ fn installTextDecoder(env: *Environment, rs: *Shape, object_proto: *value.Object
     try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
     try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
     try setConstructor(a, rs, proto, ctor);
+    try env.put("\x00TextDecoderProto", Value.obj(proto));
     try env.put("TextDecoder", Value.obj(ctor));
 }
 
@@ -60269,7 +60584,7 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
             }
             if (comptime std.mem.eql(u8, which, "protocol")) {
                 var s = val;
-                if (s.len > 0 and s[s.len - 1] == ':') s = s[0 .. s.len - 1];
+                if (std.mem.indexOfScalar(u8, s, ':')) |ci| s = s[0..ci];
                 if (s.len == 0 or !std.ascii.isAlphabetic(s[0])) return Value.undef();
                 var sb: std.ArrayListUnmanaged(u8) = .empty;
                 for (s) |c| {
@@ -60278,7 +60593,13 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
                 }
                 // WHATWG forbids toggling the special/non-special class of a scheme.
                 if (urlIsSpecialScheme(sb.items) != special) return Value.undef();
+                // WHATWG URL protocol setter: cannot switch to "file" when credentials or port are set.
+                if (std.mem.eql(u8, sb.items, "file") and (p.username.len > 0 or p.password.len > 0 or p.port.len > 0))
+                    return Value.undef();
                 p.scheme = sb.items;
+                if (urlDefaultPort(sb.items)) |dp| {
+                    if (std.mem.eql(u8, p.port, dp)) p.port = "";
+                }
                 try urlStore(self, frame.slot(0).*.asObj(), p);
                 return Value.undef();
             }
@@ -61743,19 +62064,29 @@ fn formUrlDecode(self: *Interpreter, s: []const u8) EvalError![]const u8 {
 /// The mutable `[[k,v],…]` pairs array backing a URLSearchParams instance.
 fn uspPairs(self: *Interpreter, this: Value) EvalError!*value.Object {
     if (this.isObject()) if (this.asObj().getOwn("\x00usp")) |v| if (v.isObject()) return v.asObj();
-    return (try self.newArray()).asObj();
+    return self.throwError("TypeError", "Illegal invocation: receiver is not a URLSearchParams");
 }
 fn uspPush(self: *Interpreter, pairs: *value.Object, k: []const u8, v: []const u8) EvalError!void {
-    const pair = (try self.newArray()).asObj();
-    try pair.appendElement(self.arena, try Value.strAlloc(self.arena, k));
-    try pair.appendElement(self.arena, try Value.strAlloc(self.arena, v));
-    try pairs.appendElement(self.arena, Value.obj(pair));
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(pairs);
+    frame.slot(1).* = try self.newArray();
+    frame.slot(2).* = try Value.strAlloc(self.arena, k);
+    try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+    frame.slot(2).* = try Value.strAlloc(self.arena, v);
+    try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+    try frame.slot(0).*.asObj().appendElement(self.arena, frame.slot(1).*);
 }
 /// Parse `a=1&b=2` (leading `?` stripped) into the pairs array.
 fn uspParseString(self: *Interpreter, pairs: *value.Object, input: []const u8) EvalError!void {
     var s = input;
     if (s.len > 0 and s[0] == '?') s = s[1..];
     if (s.len == 0) return;
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(pairs);
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const scratch_alloc = scratch.allocator();
@@ -61765,7 +62096,7 @@ fn uspParseString(self: *Interpreter, pairs: *value.Object, input: []const u8) E
         const eqi = std.mem.indexOfScalar(u8, seg, '=');
         const k = if (eqi) |e| seg[0..e] else seg;
         const v = if (eqi) |e| seg[e + 1 ..] else "";
-        try uspPush(self, pairs, try formUrlDecodeIn(scratch_alloc, k), try formUrlDecodeIn(scratch_alloc, v));
+        try uspPush(self, frame.slot(0).*.asObj(), try formUrlDecodeIn(scratch_alloc, k), try formUrlDecodeIn(scratch_alloc, v));
     }
 }
 /// Read a stored `[key, value]` pair back as WTF-8. The pair cells were built
@@ -61787,74 +62118,113 @@ fn uspPairKV(self: *Interpreter, pair: Value) EvalError!UspPairKV {
 const UspAllocation = struct { obj: *value.Object, pairs: *value.Object };
 /// Shared instance setup for the JS constructor and the c_api create shim:
 /// realm prototype plus the mutable `\x00usp` pairs slot.
-fn uspAllocate(self: *Interpreter) EvalError!UspAllocation {
+fn uspAllocateWithProto(self: *Interpreter, proto: ?*value.Object) EvalError!UspAllocation {
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    if (proto) |p| frame.slot(0).* = Value.obj(p);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
-    if (self.env.get("URLSearchParams")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
-    };
-    const pairs = (try self.newArray()).asObj();
-    try obj.setOwn(self.arena, self.root_shape, "\x00usp", Value.obj(pairs));
-    return .{ .obj = obj, .pairs = pairs };
+    frame.slot(1).* = Value.obj(obj);
+    if (frame.slot(0).*.isObject()) {
+        frame.slot(1).*.asObj().setProtoAtomic(frame.slot(0).*.asObj());
+    } else if (rootEnv(self.env).get("\x00URLSearchParamsProto")) |p| {
+        if (p.isObject()) frame.slot(1).*.asObj().setProtoAtomic(p.asObj());
+    }
+    frame.slot(2).* = try self.newArray();
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00usp", frame.slot(2).*);
+    return .{ .obj = frame.slot(1).*.asObj(), .pairs = frame.slot(2).*.asObj() };
+}
+fn uspAllocate(self: *Interpreter) EvalError!UspAllocation {
+    return uspAllocateWithProto(self, null);
 }
 
 /// c_api `URLSearchParams__create`: the `new URLSearchParams(string)` path —
 /// the form-urlencoded parse strips one leading `?` (WebKit
 /// URLSearchParams.cpp semantics), so `?a=1` and `a=1` are equivalent.
 pub fn urlSearchParamsCreateFromString(self: *Interpreter, init: []const u8) EvalError!Value {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
     const allocation = try uspAllocate(self);
-    try uspParseString(self, allocation.pairs, init);
-    return Value.obj(allocation.obj);
+    frame.slot(0).* = Value.obj(allocation.obj);
+    frame.slot(1).* = Value.obj(allocation.pairs);
+    try uspParseString(self, frame.slot(1).*.asObj(), init);
+    return frame.slot(0).*;
 }
 
 /// c_api `URLSearchParams__toString`: serialize the pairs slot exactly like
 /// the JS `toString` method (empty string when the slot is absent).
 pub fn urlSearchParamsSerializeIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value) EvalError![]const u8 {
+    if (!this.isObject() or this.asObj().getOwn("\x00usp") == null) return "";
     return uspToStringIn(self, allocator, this);
 }
 
 pub fn urlSearchParamsSerialize(self: *Interpreter, this: Value) EvalError![]const u8 {
-    return uspToString(self, this);
+    return urlSearchParamsSerializeIn(self, self.arena, this);
 }
 
 fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'URLSearchParams': Please use the 'new' operator");
     var frame: OperandFrame(4) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
-    const allocation = try uspAllocate(self);
+    const proto = try webCtorProto(self, "\x00URLSearchParamsProto");
+    const allocation = try uspAllocateWithProto(self, proto);
     frame.slot(1).* = Value.obj(allocation.obj);
     frame.slot(2).* = Value.obj(allocation.pairs);
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    if (frame.slot(0).*.isObject() and frame.slot(0).*.asObj().is_array) {
-        var pair_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-        var pair_roots = OperandRoots{ .values = &pair_roots_buf, .previous = self.gc_operand_roots };
-        self.gc_operand_roots = &pair_roots;
-        defer self.gc_operand_roots = pair_roots.previous;
-        const snap = try frame.slot(0).*.asObj().internalElementsSnapshot(tmp);
-        const snap_mark = try self.pushTempRootSlice(snap);
-        defer self.restoreTempRoots(snap_mark);
-        for (snap, 0..) |entry_init, idx| {
-            const entry = self.tempRoot(snap_mark + idx, entry_init);
-            if (!entry.isObject()) return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
-            const k = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (entry.asObj().elementAt(0)) |x| x else Value.undef(), &pair_roots_buf[0]));
-            const live_entry = self.tempRoot(snap_mark + idx, entry);
-            const v = try self.toStringWtf8RootedIn(tmp, if (live_entry.asObj().elementAt(1)) |x| x else Value.undef(), &pair_roots_buf[1]);
-            try uspPush(self, frame.slot(2).*.asObj(), value.decodeStringKey(k), v);
+    if (builtins.isRealObject(frame.slot(0).*)) {
+        // Check @@iterator per WebIDL sequence/record union rules: any iterable
+        // (Array, Map, URLSearchParams, generator, ...) takes the sequence path.
+        var has_iterator = false;
+        if (Interpreter.envIntrinsicObject(rootEnv(self.env), "Symbol")) |sym_obj| {
+            if (sym_obj.getOwn("iterator")) |iter_sym| if (iter_sym.isObject() and iter_sym.asObj().is_symbol) {
+                const iter_method = try self.getProperty(frame.slot(0).*, iter_sym.asObj().symbolKey());
+                if (!iter_method.isUndefined() and !iter_method.isNull()) {
+                    if (!iter_method.isCallable()) return self.throwError("TypeError", "URLSearchParams init @@iterator is not callable");
+                    has_iterator = true;
+                }
+            };
         }
-    } else if (frame.slot(0).*.isObject() and !frame.slot(0).*.asObj().is_symbol) {
-        var key_snapshot = try self.objectOwnKeysList(frame.slot(0).*.asObj());
-        defer key_snapshot.deinit();
-        for (key_snapshot.items) |k| {
-            if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
-            const live_init = frame.slot(0).*;
-            if (!objectHasOwn(live_init.asObj(), k) or !live_init.asObj().getAttr(k).enumerable) continue;
-            const v = try self.toStringWtf8RootedIn(tmp, try self.getProperty(live_init, k), frame.slot(3));
-            try uspPush(self, frame.slot(2).*.asObj(), k, v);
+        if (has_iterator) {
+            var entry_buf: Interpreter.RootedArgBuffer = .{};
+            defer entry_buf.deinit(self);
+            const entries = try collectIterableInto(self, &entry_buf, frame.slot(0).*);
+            var pair_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+            var pair_roots = OperandRoots{ .values = &pair_roots_buf, .previous = self.gc_operand_roots };
+            self.gc_operand_roots = &pair_roots;
+            defer self.gc_operand_roots = pair_roots.previous;
+            for (0..entries.len) |idx| {
+                const entry = entries[idx];
+                if (!builtins.isRealObject(entry)) return self.throwError("TypeError", "URLSearchParams init sequence entry must be a pair");
+                var pair_buf: Interpreter.RootedArgBuffer = .{};
+                defer pair_buf.deinit(self);
+                const pair = try collectIterableInto(self, &pair_buf, entry);
+                if (pair.len != 2) return self.throwError("TypeError", "URLSearchParams init sequence entry must have length 2");
+                const k_raw = try self.toStringWtf8RootedIn(tmp, pair[0], &pair_roots_buf[0]);
+                const k = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, k_raw));
+                const v_raw = try self.toStringWtf8RootedIn(tmp, pair[1], &pair_roots_buf[1]);
+                const v = try wtf8ToUtf8Bytes(tmp, v_raw);
+                try uspPush(self, frame.slot(2).*.asObj(), k, v);
+            }
+        } else {
+            var key_snapshot = try self.objectOwnKeysList(frame.slot(0).*.asObj());
+            defer key_snapshot.deinit();
+            for (key_snapshot.items) |k| {
+                if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
+                const live_init = frame.slot(0).*;
+                if (!objectHasOwn(live_init.asObj(), k) or !live_init.asObj().getAttr(k).enumerable) continue;
+                const v_raw = try self.toStringWtf8RootedIn(tmp, try self.getProperty(live_init, k), frame.slot(3));
+                const k_usv = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, value.decodeStringKey(k)));
+                const v_usv = try wtf8ToUtf8Bytes(tmp, v_raw);
+                try uspPush(self, frame.slot(2).*.asObj(), k_usv, v_usv);
+            }
         }
     } else if (!frame.slot(0).*.isUndefined()) {
         try uspParseString(self, frame.slot(2).*.asObj(), try self.toStringWtf8RootedIn(tmp, frame.slot(0).*, frame.slot(3)));
@@ -62098,15 +62468,18 @@ fn uspForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const snapshot = try (try uspPairs(self, this)).internalElementsSnapshot(tmp);
     defer tmp.free(snapshot);
     const snap_root = try self.pushTempRootSlice(snapshot);
+    var arg_frame: OperandFrame(2) = .{};
+    arg_frame.enter(self);
+    defer arg_frame.leave(self);
     for (snapshot, 0..) |snap_item, idx| {
         var scratch = self.stringScratch();
         defer scratch.deinit();
         const kv = try uspPairKVIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
-        const val_s = try Value.strAlloc(self.arena, kv.v);
-        const key_s = try Value.strAlloc(self.arena, kv.k);
+        arg_frame.slot(0).* = try Value.strAlloc(self.arena, kv.v);
+        arg_frame.slot(1).* = try Value.strAlloc(self.arena, kv.k);
         _ = try self.callValueWithThis(
             self.tempRoot(cb_root, cb),
-            &.{ val_s, key_s, self.tempRoot(this_root, this) },
+            &.{ arg_frame.slot(0).*, arg_frame.slot(1).*, self.tempRoot(this_root, this) },
             self.tempRoot(targ_root, this_arg),
         );
     }
@@ -62119,24 +62492,39 @@ fn uspIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            var frame: OperandFrame(4) = .{};
+            frame.enter(self);
+            defer frame.leave(self);
+            frame.slot(0).* = this;
             var scratch = self.stringScratch();
             defer scratch.deinit();
             const tmp = scratch.allocator();
-            const snap = (try self.newArray()).asObj();
-            for (try (try uspPairs(self, this)).internalElementsSnapshot(tmp)) |pair| {
-                const kv = try uspPairKVIn(tmp, pair);
+            const items = try (try uspPairs(self, frame.slot(0).*)).internalElementsSnapshot(tmp);
+            const items_mark = try self.pushTempRootSlice(items);
+            defer self.restoreTempRoots(items_mark);
+            frame.slot(1).* = try self.newArray();
+            for (items, 0..) |pair, idx| {
+                const kv = try uspPairKVIn(tmp, self.tempRoot(items_mark + idx, pair));
                 switch (which) {
-                    .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.k)),
-                    .values => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v)),
+                    .keys => {
+                        frame.slot(2).* = try Value.strAlloc(self.arena, kv.k);
+                        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+                    },
+                    .values => {
+                        frame.slot(2).* = try Value.strAlloc(self.arena, kv.v);
+                        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+                    },
                     .entries => {
-                        const e = (try self.newArray()).asObj();
-                        try e.appendElement(self.arena, try Value.strAlloc(self.arena, kv.k));
-                        try e.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v));
-                        try snap.appendElement(self.arena, Value.obj(e));
+                        frame.slot(2).* = try self.newArray();
+                        frame.slot(3).* = try Value.strAlloc(self.arena, kv.k);
+                        try frame.slot(2).*.asObj().appendElement(self.arena, frame.slot(3).*);
+                        frame.slot(3).* = try Value.strAlloc(self.arena, kv.v);
+                        try frame.slot(2).*.asObj().appendElement(self.arena, frame.slot(3).*);
+                        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
                     },
                 }
             }
-            return try self.makeCursorIterator(Value.obj(snap));
+            return try self.makeCursorIterator(frame.slot(1).*);
         }
     }.call;
 }
@@ -62177,6 +62565,7 @@ fn installURLSearchParams(env: *Environment, rs: *Shape, object_proto: *value.Ob
     try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
     try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
     try setConstructor(a, rs, proto, ctor);
+    try env.put("\x00URLSearchParamsProto", Value.obj(proto));
     try env.put("URLSearchParams", Value.obj(ctor));
 }
 
@@ -62398,15 +62787,18 @@ fn headersForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     const snapshot = try (try headersSortedEntries(self, this)).internalElementsSnapshot(tmp);
     defer tmp.free(snapshot);
     const snap_root = try self.pushTempRootSlice(snapshot);
+    var arg_frame: OperandFrame(2) = .{};
+    arg_frame.enter(self);
+    defer arg_frame.leave(self);
     for (snapshot, 0..) |snap_item, idx| {
         var scratch = self.stringScratch();
         defer scratch.deinit();
         const kv = try uspPairKVIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
-        const val_s = try Value.strAlloc(self.arena, kv.v);
-        const key_s = try Value.strAlloc(self.arena, kv.k);
+        arg_frame.slot(0).* = try Value.strAlloc(self.arena, kv.v);
+        arg_frame.slot(1).* = try Value.strAlloc(self.arena, kv.k);
         _ = try self.callValueWithThis(
             self.tempRoot(cb_root, cb),
-            &.{ val_s, key_s, self.tempRoot(this_root, this) },
+            &.{ arg_frame.slot(0).*, arg_frame.slot(1).*, self.tempRoot(this_root, this) },
             self.tempRoot(targ_root, this_arg),
         );
     }
@@ -62417,19 +62809,33 @@ fn headersIterFn(comptime which: enum { entries, keys, values }) value.NativeFn 
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            var frame: OperandFrame(3) = .{};
+            frame.enter(self);
+            defer frame.leave(self);
+            frame.slot(0).* = this;
             var scratch = self.stringScratch();
             defer scratch.deinit();
             const tmp = scratch.allocator();
-            const snap = (try self.newArray()).asObj();
-            for (try (try headersSortedEntries(self, this)).internalElementsSnapshot(tmp)) |pair| {
-                const kv = try uspPairKVIn(tmp, pair);
+            const items = try (try headersSortedEntries(self, frame.slot(0).*)).internalElementsSnapshot(tmp);
+            const items_mark = try self.pushTempRootSlice(items);
+            defer self.restoreTempRoots(items_mark);
+            frame.slot(1).* = try self.newArray();
+            for (items, 0..) |pair, idx| {
+                const live_pair = self.tempRoot(items_mark + idx, pair);
+                const kv = try uspPairKVIn(tmp, live_pair);
                 switch (which) {
-                    .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.k)),
-                    .values => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, kv.v)),
-                    .entries => try snap.appendElement(self.arena, pair),
+                    .keys => {
+                        frame.slot(2).* = try Value.strAlloc(self.arena, kv.k);
+                        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+                    },
+                    .values => {
+                        frame.slot(2).* = try Value.strAlloc(self.arena, kv.v);
+                        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+                    },
+                    .entries => try frame.slot(1).*.asObj().appendElement(self.arena, self.tempRoot(items_mark + idx, pair)),
                 }
             }
-            return try self.makeCursorIterator(Value.obj(snap));
+            return try self.makeCursorIterator(frame.slot(1).*);
         }
     }.call;
 }
@@ -62559,14 +62965,18 @@ fn fdList(self: *Interpreter, this: Value) EvalError!*value.Object {
 const FormDataAllocation = struct { obj: *value.Object, list: *value.Object };
 
 fn fdAllocate(self: *Interpreter) EvalError!FormDataAllocation {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{ .behavior = .{ .is_form_data = true } };
+    frame.slot(0).* = Value.obj(obj);
     if (self.env.get("FormData")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
+        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) frame.slot(0).*.asObj().setProtoAtomic(p.asObj());
     };
-    const list = (try self.newArray()).asObj();
-    try obj.setOwn(self.arena, self.root_shape, "\x00fd", Value.obj(list));
-    return .{ .obj = obj, .list = list };
+    frame.slot(1).* = try self.newArray();
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00fd", frame.slot(1).*);
+    return .{ .obj = frame.slot(0).*.asObj(), .list = frame.slot(1).*.asObj() };
 }
 
 fn fdUSVStringIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
@@ -62599,14 +63009,25 @@ fn fdPair(self: *Interpreter, pair: Value) EvalError!FdPair {
 }
 
 fn fdPushValue(self: *Interpreter, list: *value.Object, name: []const u8, entry_value: Value) EvalError!void {
-    const pair = (try self.newArray()).asObj();
-    try pair.appendElement(self.arena, try Value.strAlloc(self.arena, name));
-    try pair.appendElement(self.arena, entry_value);
-    try list.appendElement(self.arena, Value.obj(pair));
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(list);
+    frame.slot(1).* = entry_value;
+    frame.slot(2).* = try self.newArray();
+    frame.slot(3).* = try Value.strAlloc(self.arena, name);
+    try frame.slot(2).*.asObj().appendElement(self.arena, frame.slot(3).*);
+    try frame.slot(2).*.asObj().appendElement(self.arena, frame.slot(1).*);
+    try frame.slot(0).*.asObj().appendElement(self.arena, frame.slot(2).*);
 }
 
 fn fdPushString(self: *Interpreter, list: *value.Object, name: []const u8, string: []const u8) EvalError!void {
-    try fdPushValue(self, list, name, try Value.strAlloc(self.arena, string));
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(list);
+    frame.slot(1).* = try Value.strAlloc(self.arena, string);
+    try fdPushValue(self, frame.slot(0).*.asObj(), name, frame.slot(1).*);
 }
 
 fn fdRequireArgs(self: *Interpreter, args: []const Value, required: usize, method: []const u8) EvalError!void {
@@ -62746,17 +63167,25 @@ fn fdHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Va
 fn fdDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     try fdRequireArgs(self, args, 1, "delete");
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const name = try fdUSVStringIn(self, tmp, args[0]);
-    const list = try fdList(self, this);
-    const fresh = (try self.newArray()).asObj();
-    for (try list.internalElementsSnapshot(tmp)) |pair| {
-        if (std.mem.eql(u8, (try fdPairIn(tmp, pair)).name, name)) continue;
-        try fresh.appendElement(self.arena, pair);
+    const list = try fdList(self, frame.slot(0).*);
+    const items = try list.internalElementsSnapshot(tmp);
+    const items_mark = try self.pushTempRootSlice(items);
+    defer self.restoreTempRoots(items_mark);
+    frame.slot(1).* = try self.newArray();
+    for (items, 0..) |pair, idx| {
+        const live_pair = self.tempRoot(items_mark + idx, pair);
+        if (std.mem.eql(u8, (try fdPairIn(tmp, live_pair)).name, name)) continue;
+        try frame.slot(1).*.asObj().appendElement(self.arena, self.tempRoot(items_mark + idx, pair));
     }
-    try this.asObj().setOwn(self.arena, self.root_shape, "\x00fd", Value.obj(fresh));
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00fd", frame.slot(1).*);
     return Value.undef();
 }
 fn fdForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -62773,14 +63202,18 @@ fn fdForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     const snapshot = try (try fdList(self, this)).internalElementsSnapshot(tmp);
     defer tmp.free(snapshot);
     const snap_root = try self.pushTempRootSlice(snapshot);
+    var arg_frame: OperandFrame(2) = .{};
+    arg_frame.enter(self);
+    defer arg_frame.leave(self);
     for (snapshot, 0..) |snap_item, idx| {
         var scratch = self.stringScratch();
         defer scratch.deinit();
         const entry = try fdPairIn(scratch.allocator(), self.tempRoot(snap_root + idx, snap_item));
-        const name_s = try Value.strAlloc(self.arena, entry.name);
+        arg_frame.slot(0).* = entry.value;
+        arg_frame.slot(1).* = try Value.strAlloc(self.arena, entry.name);
         _ = try self.callValueWithThis(
             self.tempRoot(cb_root, cb),
-            &.{ entry.value, name_s, self.tempRoot(this_root, this) },
+            &.{ arg_frame.slot(0).*, arg_frame.slot(1).*, self.tempRoot(this_root, this) },
             self.tempRoot(targ_root, this_arg),
         );
     }
@@ -62791,19 +63224,30 @@ fn fdIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            var frame: OperandFrame(3) = .{};
+            frame.enter(self);
+            defer frame.leave(self);
+            frame.slot(0).* = this;
             var scratch = self.stringScratch();
             defer scratch.deinit();
             const tmp = scratch.allocator();
-            const snap = (try self.newArray()).asObj();
-            for (try (try fdList(self, this)).internalElementsSnapshot(tmp)) |pair| {
-                const entry = try fdPairIn(tmp, pair);
+            const items = try (try fdList(self, frame.slot(0).*)).internalElementsSnapshot(tmp);
+            const items_mark = try self.pushTempRootSlice(items);
+            defer self.restoreTempRoots(items_mark);
+            frame.slot(1).* = try self.newArray();
+            for (items, 0..) |pair, idx| {
+                const live_pair = self.tempRoot(items_mark + idx, pair);
+                const entry = try fdPairIn(tmp, live_pair);
                 switch (which) {
-                    .keys => try snap.appendElement(self.arena, try Value.strAlloc(self.arena, entry.name)),
-                    .values => try snap.appendElement(self.arena, entry.value),
-                    .entries => try snap.appendElement(self.arena, pair),
+                    .keys => {
+                        frame.slot(2).* = try Value.strAlloc(self.arena, entry.name);
+                        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+                    },
+                    .values => try frame.slot(1).*.asObj().appendElement(self.arena, entry.value),
+                    .entries => try frame.slot(1).*.asObj().appendElement(self.arena, self.tempRoot(items_mark + idx, pair)),
                 }
             }
-            return try self.makeCursorIterator(Value.obj(snap));
+            return try self.makeCursorIterator(frame.slot(1).*);
         }
     }.call;
 }
@@ -62831,7 +63275,12 @@ pub fn formDataCreate(self: *Interpreter) EvalError!Value {
 }
 
 pub fn formDataCreateFromURLQuery(self: *Interpreter, query: []const u8) EvalError!Value {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
     const allocation = try fdAllocate(self);
+    frame.slot(0).* = Value.obj(allocation.obj);
+    frame.slot(1).* = Value.obj(allocation.list);
     const input = query;
     if (input.len != 0) {
         var scratch = self.stringScratch();
@@ -62845,19 +63294,23 @@ pub fn formDataCreateFromURLQuery(self: *Interpreter, query: []const u8) EvalErr
             const raw_value = if (equal) |index| segment[index + 1 ..] else "";
             const name = try formUrlDecodeIn(tmp, raw_name);
             const string = try formUrlDecodeIn(tmp, raw_value);
-            try fdPushString(self, allocation.list, name, string);
+            try fdPushString(self, frame.slot(1).*.asObj(), name, string);
         }
     }
-    return Value.obj(allocation.obj);
+    return frame.slot(0).*;
 }
 
 pub fn formDataAppendString(self: *Interpreter, form: Value, name: []const u8, string: []const u8) EvalError!void {
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = form;
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const normalized_name = try wtf8ToUtf8Bytes(tmp, name);
     const normalized_string = try wtf8ToUtf8Bytes(tmp, string);
-    try fdPushString(self, try fdList(self, form), normalized_name, normalized_string);
+    try fdPushString(self, try fdList(self, frame.slot(0).*), normalized_name, normalized_string);
 }
 
 pub fn formDataAppendNativeBlob(
@@ -62868,18 +63321,24 @@ pub fn formDataAppendNativeBlob(
     filename: []const u8,
     source: ?Value,
 ) EvalError!void {
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = form;
+    frame.slot(1).* = source orelse Value.undef();
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const normalized_name = try wtf8ToUtf8Bytes(tmp, name);
     const normalized_filename = try wtf8ToUtf8Bytes(tmp, filename);
-    const file = if (source) |blob|
-        try blobCloneAsFile(self, blob.asObj(), normalized_filename)
+    const file = if (source != null)
+        try blobCloneAsFile(self, frame.slot(1).*.asObj(), normalized_filename)
     else
         try blobMakeNativeFile(self, raw_blob, normalized_filename);
     file.private_data = raw_blob;
     file.private_data_tag = .form_data_native_blob;
-    try fdPushValue(self, try fdList(self, form), normalized_name, Value.obj(file));
+    frame.slot(2).* = Value.obj(file);
+    try fdPushValue(self, try fdList(self, frame.slot(0).*), normalized_name, frame.slot(2).*);
 }
 
 pub fn formDataCount(self: *Interpreter, form: Value) EvalError!usize {

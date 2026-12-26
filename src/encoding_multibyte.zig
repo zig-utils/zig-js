@@ -54,11 +54,35 @@ pub fn decode(
     bytes: []const u8,
     fatal: bool,
 ) Error!void {
-    std.debug.assert(std.mem.eql(u8, name, "gb18030"));
-    return decodeGb18030(arena, out, bytes, fatal);
+    var dummy_pending: [4]u8 = undefined;
+    var dummy_len: usize = 0;
+    return decodeStream(arena, out, name, bytes, fatal, false, &dummy_pending, &dummy_len);
 }
 
-fn decodeGb18030(arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), bytes: []const u8, fatal: bool) Error!void {
+pub fn decodeStream(
+    arena: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    name: []const u8,
+    bytes: []const u8,
+    fatal: bool,
+    stream: bool,
+    pending_out: *[4]u8,
+    pending_len: *usize,
+) Error!void {
+    std.debug.assert(std.mem.eql(u8, name, "gb18030"));
+    return decodeGb18030(arena, out, bytes, fatal, stream, pending_out, pending_len);
+}
+
+fn decodeGb18030(
+    arena: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    bytes: []const u8,
+    fatal: bool,
+    stream: bool,
+    pending_out: *[4]u8,
+    pending_len: *usize,
+) Error!void {
+    pending_len.* = 0;
     if (bytes.len == 0) return;
     const prefix = asciiPrefixLen(bytes);
     if (prefix == bytes.len) {
@@ -150,7 +174,26 @@ fn decodeGb18030(arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), byt
         } else try err(arena, out, fatal);
         i += 1;
     }
-    if (first != 0 or second != 0 or third != 0) try err(arena, out, fatal);
+    if (first != 0 or second != 0 or third != 0) {
+        if (stream) {
+            var n: usize = 0;
+            if (first != 0) {
+                pending_out[n] = @truncate(first);
+                n += 1;
+            }
+            if (second != 0) {
+                pending_out[n] = @truncate(second);
+                n += 1;
+            }
+            if (third != 0) {
+                pending_out[n] = @truncate(third);
+                n += 1;
+            }
+            pending_len.* = n;
+        } else {
+            try err(arena, out, fatal);
+        }
+    }
 }
 
 test "gb18030 decoder uses shared text_codec_tables" {
