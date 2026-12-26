@@ -68627,8 +68627,9 @@ test "Function metadata canonicalizes physical StringData names" {
             "Object.defineProperty(native, 'name', { configurable: true, value: 'caf\xc3\xa9' }); " ++
             "bound.name + '|' + bound.length + '|' + reads + '|' + native.toString()",
     );
+    // As in Bun, the source text of a native function keeps its first name.
     try std.testing.expectEqualStrings(
-        "bound caf\xc3\xa9|1|n|function caf\xc3\xa9() { [native code] }",
+        "bound caf\xc3\xa9|1|n|function valueOf() { [native code] }",
         try result.asWtf8(allocator),
     );
 }
