@@ -202,7 +202,7 @@ fn computeEscapeIdoms(plan: *const optimizer.Plan, allocator: std.mem.Allocator)
         if (e.from < n_blocks and e.to < n_blocks) pred_counts[e.to] += 1;
     }
     for (plan.graph.exceptional_targets) |et| {
-        if (et.from < n_blocks and et.target < n_blocks) pred_counts[et.target] += 1;
+        if (et.block < n_blocks and et.target < n_blocks) pred_counts[et.target] += 1;
     }
     const pred_off = try allocator.alloc(usize, n_blocks + 1);
     defer allocator.free(pred_off);
@@ -219,8 +219,8 @@ fn computeEscapeIdoms(plan: *const optimizer.Plan, allocator: std.mem.Allocator)
         }
     }
     for (plan.graph.exceptional_targets) |et| {
-        if (et.from < n_blocks and et.target < n_blocks) {
-            preds[cur[et.target]] = et.from;
+        if (et.block < n_blocks and et.target < n_blocks) {
+            preds[cur[et.target]] = et.block;
             cur[et.target] += 1;
         }
     }

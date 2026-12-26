@@ -467,6 +467,8 @@ fn emitOperation(
                     try asm_.load64(.rax, frameMem("remainder"));
                     try asm_.testReg64(.rax, .rax);
                     const rem_present = try asm_.jccPlaceholder(.ne);
+                    try asm_.load64(.r10, frameMem("steps"));
+                    try asm_.store64(Mem.baseDisp(.r10, 0), .r12);
                     try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.operation_trap));
                     try returns.emit(asm_);
                     try asm_.patchRel32(rem_present, asm_.position());

@@ -238,6 +238,10 @@ fn compileAarch64(
 
     try a.compareRegister64(10, 11); // len > capacity -> OOB
     try br_oob.append(allocator, try a.branchConditionPlaceholder(.hi));
+    // Guard `capacity` against `start << 3` overflow.
+    try a.movImmediate64(12, std.math.maxInt(u64) >> 3);
+    try a.compareRegister64(11, 12);
+    try br_oob.append(allocator, try a.branchConditionPlaceholder(.hi));
     try a.compareRegister64(3, 10); // end > len -> OOB
     try br_oob.append(allocator, try a.branchConditionPlaceholder(.hi));
     try a.compareRegister64(2, 3); // start > end -> OOB
@@ -495,6 +499,10 @@ fn compileAarch64(
             const ok_br = try a.branchPlaceholder();
 
             try a.patchConditionBranch(bail_init, a.position());
+            try a.movImmediate64(12, not_found);
+            try a.store64(12, 0, @offsetOf(ArrayKernelArgs, "out_value"));
+            try br_non_num.append(allocator, try a.branchPlaceholder());
+
             try a.patchConditionBranch(bail_box, a.position());
             try a.store64(2, 0, @offsetOf(ArrayKernelArgs, "out_value"));
             try br_non_num.append(allocator, try a.branchPlaceholder());
@@ -614,6 +622,10 @@ fn compileX86_64(
     try asm_.load64(.rax, arrArgMem("len"));
     try asm_.load64(.rdx, arrArgMem("capacity"));
     try asm_.aluReg64(.cmp, .rax, .rdx);
+    try br_oob.append(allocator, try asm_.jccPlaceholder(.a));
+    // Guard `capacity` against `start << 3` overflow.
+    try asm_.movImm64(.r11, std.math.maxInt(u64) >> 3);
+    try asm_.aluReg64(.cmp, .rdx, .r11);
     try br_oob.append(allocator, try asm_.jccPlaceholder(.a));
 
     try asm_.load64(.rcx, arrArgMem("end"));
@@ -904,6 +916,10 @@ fn compileX86_64(
             const ok_br = try asm_.jmpPlaceholder();
 
             try asm_.patchRel32(bail_init, asm_.position());
+            try asm_.movImm64(.rax, not_found);
+            try asm_.store64(arrArgMem("out_value"), .rax);
+            try br_non_num.append(allocator, try asm_.jmpPlaceholder());
+
             try asm_.patchRel32(bail_box, asm_.position());
             try asm_.store64(arrArgMem("out_value"), .r9);
             try br_non_num.append(allocator, try asm_.jmpPlaceholder());

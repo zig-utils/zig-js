@@ -227,12 +227,20 @@ fn compactSelectedLoopPlan(
         try dominance_queue.append(allocator, 0);
         var dominance_index: usize = 0;
         while (dominance_index < dominance_queue.items.len) : (dominance_index += 1) {
-            const block = plan.blocks[dominance_queue.items[dominance_index]];
+            const current_block = dominance_queue.items[dominance_index];
+            const block = plan.blocks[current_block];
             for (block.successors[0..block.successor_count]) |successor| {
                 if (successor >= plan.blocks.len) return error.UnsupportedChunk;
                 if (successor == header or without_header[successor]) continue;
                 without_header[successor] = true;
                 try dominance_queue.append(allocator, successor);
+            }
+            for (graph.exceptional_targets) |et| {
+                if (et.block != current_block) continue;
+                if (et.target >= plan.blocks.len) return error.UnsupportedChunk;
+                if (et.target == header or without_header[et.target]) continue;
+                without_header[et.target] = true;
+                try dominance_queue.append(allocator, et.target);
             }
         }
         for (graph.edges) |edge| {
@@ -272,13 +280,17 @@ fn compactSelectedLoopPlan(
         }
     }
 
-    // Dropping an external edge into an interior block would make an
-    // irreducible region look single-entry. Refuse it before compacting.
+    // Dropping an external edge (normal or exceptional) into a loop block
+    // would make an irreducible region look single-entry. Refuse it before compacting.
     for (graph.edges) |edge| {
         if (edge.to >= included.len or !included[edge.to] or edge.to == header or
             edge.from == optimizer.Block.none)
             continue;
         if (edge.from >= included.len or !included[edge.from]) return error.UnsupportedChunk;
+    }
+    for (graph.exceptional_targets) |et| {
+        if (et.target >= included.len or !included[et.target]) continue;
+        if (et.block >= included.len or !included[et.block]) return error.UnsupportedChunk;
     }
 
     const live = try allocator.alloc(bool, graph.nodes.len);
@@ -1479,6 +1491,9 @@ pub fn lower(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: std
     if (graph.canonical_locals) for (stack_maps) |*map| {
         map.frame_pointer_slots = 0;
     };
+    // Validate worst-case step count including throw-path enum cleanup, while
+    // keeping `bytecode_steps` equal to the normal completion step count.
+    _ = std.math.add(u32, bytecode_steps, enum_cleanup.step_count) catch return error.UnsupportedChunk;
     const lowered: Program = .{
         .allocator = allocator,
         .operations = owned_operations,
@@ -1492,7 +1507,8 @@ pub fn lower(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: std
         .frame_slots = chunk.local_count,
         .canonical_locals = graph.canonical_locals,
         .required_numeric_slots = required_numeric_slots,
-        .bytecode_steps = std.math.add(u32, bytecode_steps, enum_cleanup.step_count) catch return error.UnsupportedChunk,
+        .bytecode_steps = bytecode_steps,
+        .enum_cleanup_steps = enum_cleanup.step_count,
         .deopt_points = owned_deopt_points,
         .deopt_values = owned_deopt_values,
         .deopt_handlers = owned_deopt_handlers,
@@ -2215,7 +2231,7 @@ fn lowerRegionOsr(
     }
 
     // A selected region has one external entry from its header. Any other
-    // predecessor would be a second entry and therefore irreducible here.
+    // predecessor (normal or exceptional) would be a second entry and therefore irreducible here.
     for (graph.edges) |edge| {
         if (edge.to >= reachable.len or !reachable[edge.to]) continue;
         if (edge.from == header_block) {
@@ -2223,6 +2239,10 @@ fn lowerRegionOsr(
         } else if (edge.from >= reachable.len or !reachable[edge.from]) {
             return error.UnsupportedChunk;
         }
+    }
+    for (graph.exceptional_targets) |et| {
+        if (et.target >= reachable.len or !reachable[et.target]) continue;
+        if (et.block >= reachable.len or !reachable[et.block]) return error.UnsupportedChunk;
     }
 
     // Every removed internal backedge must target a dominator. Test that no
@@ -2255,6 +2275,14 @@ fn lowerRegionOsr(
                             continue;
                         dominance_seen[successor] = true;
                         try dominance_stack.append(allocator, successor);
+                    }
+                    for (graph.exceptional_targets) |et| {
+                        if (et.block != current) continue;
+                        if (et.target == target or et.target >= reachable.len or !reachable[et.target] or
+                            dominance_seen[et.target])
+                            continue;
+                        dominance_seen[et.target] = true;
+                        try dominance_stack.append(allocator, et.target);
                     }
                 }
             }
@@ -2393,6 +2421,16 @@ fn lowerRegionOsr(
         }
     }
     const recovery_backedge = first_backedge orelse return error.UnsupportedChunk;
+
+    // Backedge `appendEdgeCopies` may widen a block-argument phi from `.boolean`
+    // to `.other`; re-validate every branch condition after all backedges.
+    if (types[outer.condition] != .boolean) return error.UnsupportedChunk;
+    for (topo.items) |block_id| {
+        if (plan.blocks[block_id].successor_count == 2) {
+            const conditional = branchForBlock(graph.branches, block_id) orelse return error.UnsupportedChunk;
+            if (types[conditional.condition] != .boolean) return error.UnsupportedChunk;
+        }
+    }
 
     var deopt_points: std.ArrayListUnmanaged(jit.DeoptPoint) = .empty;
     errdefer deopt_points.deinit(allocator);
@@ -2651,8 +2689,8 @@ fn lowerRegionOsr(
     };
     if (header_runtime_steps_u32 > header_steps) return error.UnsupportedChunk;
     const header_runtime_steps: u12 = @intCast(header_runtime_steps_u32);
-    const published_steps = std.math.add(u32, maximum_steps, enum_cleanup.step_count) catch return error.UnsupportedChunk;
-    const iteration_steps = std.math.cast(u12, published_steps) orelse return error.UnsupportedChunk;
+    _ = std.math.add(u32, maximum_steps, enum_cleanup.step_count) catch return error.UnsupportedChunk;
+    const iteration_steps = std.math.cast(u12, maximum_steps) orelse return error.UnsupportedChunk;
     if (graph.canonical_locals) for (stack_maps) |*map| {
         map.frame_pointer_slots = 0;
     };
@@ -2681,7 +2719,8 @@ fn lowerRegionOsr(
         .frame_slots = chunk.local_count,
         .canonical_locals = graph.canonical_locals,
         .required_numeric_slots = local_mask,
-        .bytecode_steps = published_steps,
+        .bytecode_steps = maximum_steps,
+        .enum_cleanup_steps = enum_cleanup.step_count,
         .deopt_points = owned_deopt_points,
         .deopt_values = owned_deopt_values,
         .deopt_handlers = owned_deopt_handlers,
@@ -4212,6 +4251,7 @@ fn compileAarch64WithAllocator(
         .requires_execution_context = requires_execution_context,
         .canonical_locals = program.canonical_locals,
         .bytecode_steps = program.bytecode_steps,
+        .enum_cleanup_steps = program.enum_cleanup_steps,
         .frame_slots = program.frame_slots,
         .required_numeric_slots = program.required_numeric_slots,
         .max_stack_depth = program.scratch_slots,
@@ -4767,7 +4807,10 @@ fn emitDirectGlobalBindingRead(
         try assembler.addRegister64(17, 17, 10);
     }
     try assembler.loadAcquire64(11, 17);
-    try direct.addFallback(try assembler.branchZero64Placeholder(11), true);
+    // Reject both empty (0) and in-flight publishing_token (1) before reading
+    // non-atomic cache fields like `binding_cache_epoch`.
+    try assembler.compareImmediate64(11, 1);
+    try direct.addFallback(try assembler.branchConditionPlaceholder(.ls), false);
 
     // Guard `binding_cache_epoch` so later global `let`/`const`/`class` lexical
     // declarations invalidate cached root-global reads (#175).

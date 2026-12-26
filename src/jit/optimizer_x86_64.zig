@@ -607,11 +607,13 @@ fn emitDirectGlobalBindingRead(
     }
 
     // x86-64 TSO guarantees acquire ordering on aligned 64-bit MOV loads.
+    // Reject both empty (0) and in-flight publishing_token (1) before reading
+    // non-atomic cache fields like `binding_cache_epoch`.
     const env_tok_off = std.math.cast(i32, @offsetOf(jit.NativeGlobalBindingCache, "environment_token")) orelse
         return error.UnsupportedChunk;
     try asm_.load64(.r11, Mem.baseDisp(.rdx, env_tok_off));
-    try asm_.testReg64(.r11, .r11);
-    try direct.addFallback(try asm_.jccPlaceholder(.e));
+    try asm_.aluImm64(.cmp, .r11, 1);
+    try direct.addFallback(try asm_.jccPlaceholder(.be));
 
     // Guard `binding_cache_epoch` so later global `let`/`const`/`class` lexical
     // declarations invalidate cached root-global reads (#175).
@@ -2581,6 +2583,7 @@ pub fn compileWithAllocator(
         .requires_execution_context = requires_execution_context,
         .canonical_locals = program.canonical_locals,
         .bytecode_steps = program.bytecode_steps,
+        .enum_cleanup_steps = program.enum_cleanup_steps,
         .frame_slots = program.frame_slots,
         .required_numeric_slots = program.required_numeric_slots,
         .max_stack_depth = program.scratch_slots,

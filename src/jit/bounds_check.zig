@@ -483,7 +483,7 @@ fn hasPreLoopEffectBarrier(
             }
         }
         for (plan.graph.exceptional_targets) |et| {
-            if (et.from == b and et.target < n_blocks and !fwd[et.target] and (!members[et.target] or et.target == header)) {
+            if (et.block == b and et.target < n_blocks and !fwd[et.target] and (!members[et.target] or et.target == header)) {
                 fwd[et.target] = true;
                 try work.append(allocator, et.target);
             }
@@ -501,9 +501,9 @@ fn hasPreLoopEffectBarrier(
             }
         }
         for (plan.graph.exceptional_targets) |et| {
-            if (et.target == b and et.from < n_blocks and !bwd[et.from] and !members[et.from]) {
-                bwd[et.from] = true;
-                try work.append(allocator, et.from);
+            if (et.target == b and et.block < n_blocks and !bwd[et.block] and !members[et.block]) {
+                bwd[et.block] = true;
+                try work.append(allocator, et.block);
             }
         }
     }

@@ -1584,6 +1584,9 @@ pub const CompiledCode = struct {
     /// Fixed dispatch count for leaf entries, or the maximum managed quantum
     /// required before a side-exit/OSR region may begin native work.
     bytecode_steps: u32 = 0,
+    /// Additional worst-case steps needed only if a throwing `enum_next`
+    /// executes its `enum_end_completion` cleanup path.
+    enum_cleanup_steps: u32 = 0,
     /// Numeric/control entries update the interpreter counter themselves and
     /// call the runtime exactly at bytecode checkpoint boundaries.
     manages_steps: bool = false,

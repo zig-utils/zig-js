@@ -219,12 +219,12 @@ const integer_local_register_capacity = 4;
 
 pub const RepresentationState = struct {
     locals: u64 = 0,
-    stack: u8 = 0,
+    stack: u128 = 0,
     depth: u8 = 0,
 
     fn push(self: *RepresentationState, integer: bool) error{UnsupportedChunk}!void {
         if (self.depth == jit.numeric_scratch_capacity) return error.UnsupportedChunk;
-        const bit = @as(u8, 1) << @intCast(self.depth);
+        const bit = @as(u128, 1) << @intCast(self.depth);
         if (integer) self.stack |= bit else self.stack &= ~bit;
         self.depth += 1;
     }
@@ -232,7 +232,7 @@ pub const RepresentationState = struct {
     fn pop(self: *RepresentationState) error{UnsupportedChunk}!bool {
         if (self.depth == 0) return error.UnsupportedChunk;
         self.depth -= 1;
-        const bit = @as(u8, 1) << @intCast(self.depth);
+        const bit = @as(u128, 1) << @intCast(self.depth);
         const integer = self.stack & bit != 0;
         self.stack &= ~bit;
         return integer;
@@ -538,14 +538,11 @@ fn arithmeticIntegerRange(op: bc.Op, lhs: StackValue, rhs: StackValue) IntegerRa
     if (!lhs.range.isKnown() or !rhs.range.isKnown()) return .unknown;
     if (op == .mod) {
         if (rhs.range.min <= 0) return .unknown;
+        // Negative dividend can yield `-0.0` (e.g. `(-4) % 2 === -0.0`) or
+        // inverted bounds if `lhs.range.max < -remainder_bound`; fail closed.
+        if (lhs.range.min < 0) return .unknown;
         const remainder_bound = rhs.range.max - 1;
-        if (lhs.range.min >= 0) {
-            return .{ .min = 0, .max = @min(lhs.range.max, remainder_bound) };
-        }
-        return .{
-            .min = @max(lhs.range.min, -remainder_bound),
-            .max = @min(lhs.range.max, remainder_bound),
-        };
+        return .{ .min = 0, .max = @min(lhs.range.max, remainder_bound) };
     }
     const lhs_min: i128 = lhs.range.min;
     const lhs_max: i128 = lhs.range.max;
@@ -555,6 +552,13 @@ fn arithmeticIntegerRange(op: bc.Op, lhs: StackValue, rhs: StackValue) IntegerRa
         .add => boundedIntegerRange(lhs_min + rhs_min, lhs_max + rhs_max),
         .sub => boundedIntegerRange(lhs_min - rhs_max, lhs_max - rhs_min),
         .mul => blk: {
+            // Multiplying a negative value by zero produces IEEE-754 `-0.0`,
+            // which cannot be represented as an integer range without `-0.0` tracking.
+            if ((lhs_min < 0 and rhs_min <= 0 and rhs_max >= 0) or
+                (rhs_min < 0 and lhs_min <= 0 and lhs_max >= 0))
+            {
+                break :blk .unknown;
+            }
             const products = [4]i128{
                 lhs_min * rhs_min,
                 lhs_min * rhs_max,
@@ -918,7 +922,7 @@ pub fn analyzeRepresentations(
                 if (state.depth == 0) return error.UnsupportedChunk;
                 const bit = @as(u64, 1) << @intCast(inst.a);
                 if (selected_locals & bit != 0) {
-                    const stack_bit = @as(u8, 1) << @intCast(state.depth - 1);
+                    const stack_bit = @as(u128, 1) << @intCast(state.depth - 1);
                     if (state.stack & stack_bit != 0) state.locals |= bit else state.locals &= ~bit;
                 }
             },
@@ -1023,7 +1027,7 @@ fn numericLocalRegister(local_slot: usize) error{UnsupportedChunk}!u5 {
 }
 
 fn integerStackRegister(stack_slot: usize) error{UnsupportedChunk}!u5 {
-    if (stack_slot >= jit.numeric_scratch_capacity) return error.UnsupportedChunk;
+    if (stack_slot >= numeric_stack_register_capacity) return error.UnsupportedChunk;
     return @intCast(stack_slot);
 }
 
@@ -1042,7 +1046,8 @@ fn integerLocalRegister(selected: u64, local_slot: usize) error{UnsupportedChunk
 }
 
 pub fn stackIsInteger(representation: RepresentationState, stack_slot: usize) bool {
-    return representation.stack & (@as(u8, 1) << @intCast(stack_slot)) != 0;
+    if (stack_slot >= jit.numeric_scratch_capacity) return false;
+    return representation.stack & (@as(u128, 1) << @intCast(stack_slot)) != 0;
 }
 
 fn emitIntegerAsNumber(assembler: *aarch64.Assembler, raw_register: u5, integer_register: u5) !void {
@@ -1326,6 +1331,8 @@ fn emitOperation(
                     try assembler.moveFloat64(1, rhs_register);
                     try assembler.load64(16, 21, frameOffset("remainder"));
                     const rem_present = try assembler.branchNotZero64Placeholder(16);
+                    try assembler.load64(10, 21, frameOffset("steps"));
+                    try assembler.store64(19, 10, 0);
                     try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
                     try returns.emit(assembler);
                     try assembler.patchCompareBranch(rem_present, assembler.position());

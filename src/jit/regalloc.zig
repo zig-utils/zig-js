@@ -186,12 +186,15 @@ pub const ParallelCopy = struct {
     dst: Location,
     src: Location,
     class: RegisterClass,
+    src_repr: Representation = .boxed_managed,
+    dst_repr: Representation = .boxed_managed,
 };
 
 pub const MoveOp = struct {
     dst: Location,
     src: Location,
     class: RegisterClass,
+    conversion: representation.ConversionKind = .none,
 };
 
 pub const EdgeMovePlan = struct {
@@ -219,12 +222,28 @@ pub const SafepointMap = struct {
     managed_gpr_mask: u32,
     /// Bitmask of managed spill slots `0..63` holding live GC-managed values.
     managed_spill_mask: u64,
-    /// Number of managed slots >= 64 live at this safepoint (rare overflow counter).
+    /// Number of managed slots >= 64 live at this safepoint.
     managed_spill_overflow_count: u16,
+    /// Slice bounds into `RegAllocPlan.safepoint_overflow_words` for slots >= 64
+    /// (word `w` covers slots `64 + 64*w .. 64 + 64*(w+1)`).
+    first_overflow_word: u32 = 0,
+    overflow_word_count: u16 = 0,
     /// Total live managed values rooted at this safepoint.
     live_managed_count: u16,
     /// Total live unboxed values excluded from GC tracing at this safepoint.
     live_unboxed_count: u16,
+
+    pub fn hasManagedSpillRoot(self: SafepointMap, overflow_words: []const u64, slot: u16) bool {
+        if (slot < 64) {
+            return (self.managed_spill_mask & (@as(u64, 1) << @as(u6, @intCast(slot)))) != 0;
+        }
+        const ov_slot = slot - 64;
+        const word_idx = ov_slot / 64;
+        if (word_idx >= self.overflow_word_count) return false;
+        const global_idx = @as(usize, self.first_overflow_word) + word_idx;
+        if (global_idx >= overflow_words.len) return false;
+        return (overflow_words[global_idx] & (@as(u64, 1) << @as(u6, @intCast(ov_slot % 64)))) != 0;
+    }
 
     pub fn toContractStackMap(self: SafepointMap, native_offset: u32, total_frame_slots: u16) backend_contract.StackMap {
         return .{
@@ -286,6 +305,7 @@ pub const RegAllocPlan = struct {
     intervals: []LiveInterval,
     node_to_interval: []u32,
     safepoints: []SafepointMap,
+    safepoint_overflow_words: []u64 = &.{},
     edge_plans: []EdgeMovePlan,
     edge_moves: []MoveOp,
     deopt_slots: []DeoptSlotLocation,
@@ -297,6 +317,7 @@ pub const RegAllocPlan = struct {
         self.allocator.free(self.intervals);
         self.allocator.free(self.node_to_interval);
         self.allocator.free(self.safepoints);
+        if (self.safepoint_overflow_words.len > 0) self.allocator.free(self.safepoint_overflow_words);
         self.allocator.free(self.edge_plans);
         self.allocator.free(self.edge_moves);
         self.allocator.free(self.deopt_slots);
@@ -403,6 +424,8 @@ pub const RegAllocPlan = struct {
                         .gpr => |r| expected_gpr |= @as(u32, 1) << @as(u5, @intCast(r)),
                         .managed_spill => |slot| if (slot < 64) {
                             expected_spill |= @as(u64, 1) << @as(u6, @intCast(slot));
+                        } else if (!sp.hasManagedSpillRoot(self.safepoint_overflow_words, slot)) {
+                            return error.MissingSafepointRoot;
                         },
                         .fpr, .unboxed_spill, .unassigned => return error.MissingSafepointRoot,
                     }
@@ -447,6 +470,11 @@ pub const RegAllocPlan = struct {
 pub fn isSafepointNode(node: optimizer.ValueNode) bool {
     if (node.may_have_effect) return true;
     return switch (node.kind) {
+        // Both AArch64 and x86-64 backends emit C-ABI helper calls for `.mod`
+        // (fmod slow path) and `.branch_predicate` (ToBoolean), clobbering
+        // caller-saved registers.
+        .mod,
+        .branch_predicate,
         .new_object,
         .new_array,
         .make_closure,
@@ -489,6 +517,14 @@ pub fn isSafepointNode(node: optimizer.ValueNode) bool {
     };
 }
 
+fn locationRegisterClass(loc: Location, fallback: RegisterClass) RegisterClass {
+    return switch (loc) {
+        .gpr => .gpr,
+        .fpr => .fpr,
+        else => fallback,
+    };
+}
+
 /// Sequentialize an arbitrary set of simultaneous parallel copies `(dst <- src)`
 /// into an equivalent ordered list of moves using the target bank's scratch
 /// register to break cycles and split memory-to-memory copies.
@@ -508,7 +544,8 @@ pub fn resolveParallelCopies(
     var pending: std.ArrayListUnmanaged(ParallelCopy) = .empty;
     defer pending.deinit(allocator);
     for (copies) |c| {
-        if (!Location.eql(c.dst, c.src)) {
+        const conv = representation.conversionBetween(c.src_repr, c.dst_repr);
+        if (!Location.eql(c.dst, c.src) or conv != .none) {
             try pending.append(allocator, c);
         }
     }
@@ -534,15 +571,20 @@ pub fn resolveParallelCopies(
 
         if (ready_idx) |idx| {
             const c = pending.orderedRemove(idx);
-            try emitNonMemToMemMove(c.dst, c.src, c.class, bank, out_moves, allocator);
+            const conv = representation.conversionBetween(c.src_repr, c.dst_repr);
+            const src_class = locationRegisterClass(c.src, c.src_repr.registerClass());
+            const dst_class = locationRegisterClass(c.dst, c.class);
+            try emitNonMemToMemMove(c.dst, c.src, src_class, dst_class, conv, bank, out_moves, allocator);
             continue;
         }
 
         // 2. Pure cycle: every remaining `dst` is also a `src`. Save `p[0].src`
-        // into the class's reserved scratch register and rewrite reads of `p[0].src`.
+        // into the *source* location's register-class scratch (never moving a GPR
+        // into an FPR scratch or vice versa) and rewrite reads of `p[0].src`.
         const c = pending.items[0];
-        const scratch = Location.forReg(c.class, bank.scratchReg(c.class));
-        try out_moves.append(allocator, .{ .dst = scratch, .src = c.src, .class = c.class });
+        const src_class = locationRegisterClass(c.src, c.src_repr.registerClass());
+        const scratch = Location.forReg(src_class, bank.scratchReg(src_class));
+        try out_moves.append(allocator, .{ .dst = scratch, .src = c.src, .class = src_class, .conversion = .none });
         const saved_src = c.src;
         for (pending.items) |*p| {
             if (Location.eql(p.src, saved_src)) {
@@ -558,19 +600,22 @@ pub fn resolveParallelCopies(
 fn emitNonMemToMemMove(
     dst: Location,
     src: Location,
-    class: RegisterClass,
+    src_class: RegisterClass,
+    dst_class: RegisterClass,
+    conversion: representation.ConversionKind,
     bank: RegBank,
     out_moves: *std.ArrayListUnmanaged(MoveOp),
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!void {
     if (dst.isSpill() and src.isSpill()) {
-        // Use dedicated mem-to-mem bounce register so an in-flight cycle-breaker
-        // register (`scratchReg`) is never clobbered mid-cycle!
-        const bounce = Location.forReg(class, bank.memScratchReg(class));
-        try out_moves.append(allocator, .{ .dst = bounce, .src = src, .class = class });
-        try out_moves.append(allocator, .{ .dst = dst, .src = bounce, .class = class });
+        // Use dedicated mem-to-mem bounce register in the source bank so an
+        // in-flight cycle-breaker register (`scratchReg`) is never clobbered
+        // mid-cycle and any representation conversion happens on the bounce->dst step.
+        const bounce = Location.forReg(src_class, bank.memScratchReg(src_class));
+        try out_moves.append(allocator, .{ .dst = bounce, .src = src, .class = src_class, .conversion = .none });
+        try out_moves.append(allocator, .{ .dst = dst, .src = bounce, .class = dst_class, .conversion = conversion });
     } else {
-        try out_moves.append(allocator, .{ .dst = dst, .src = src, .class = class });
+        try out_moves.append(allocator, .{ .dst = dst, .src = src, .class = dst_class, .conversion = conversion });
     }
 }
 
@@ -591,6 +636,10 @@ pub fn verifyParallelCopyMoves(
     }
     for (moves) |m| {
         if (m.dst.isSpill() and m.src.isSpill()) return error.MemoryToMemoryMove;
+        if (m.conversion == .none) {
+            if ((m.dst == .gpr and m.src == .fpr) or (m.dst == .fpr and m.src == .gpr))
+                return error.RegisterClassMismatch;
+        }
     }
 
     // Collect all referenced locations into a small dense table and give each
@@ -663,8 +712,17 @@ fn collectEdgeCopies(
             const src_loc = alloc_plan.locationOf(src_id);
             if (dst_loc == .unassigned or src_loc == .unassigned) continue;
             const iv_idx = alloc_plan.node_to_interval[node.id];
+            const src_iv_idx = alloc_plan.node_to_interval[src_id];
             const class = alloc_plan.intervals[iv_idx].class;
-            try out.append(allocator, .{ .dst = dst_loc, .src = src_loc, .class = class });
+            const dst_repr = alloc_plan.intervals[iv_idx].repr;
+            const src_repr = if (src_iv_idx != RegAllocPlan.no_interval) alloc_plan.intervals[src_iv_idx].repr else dst_repr;
+            try out.append(allocator, .{
+                .dst = dst_loc,
+                .src = src_loc,
+                .class = class,
+                .src_repr = src_repr,
+                .dst_repr = dst_repr,
+            });
         }
     }
 }
@@ -1177,10 +1235,13 @@ pub fn allocate(
     // ---- 5. Emit precise GC safepoint maps ----------------------------------
     const safepoints = try allocator.alloc(SafepointMap, raw_safepoints.items.len);
     errdefer allocator.free(safepoints);
+    var safepoint_overflow_words: std.ArrayListUnmanaged(u64) = .empty;
+    errdefer safepoint_overflow_words.deinit(allocator);
     for (raw_safepoints.items, 0..) |rsp, si| {
         var gpr_mask: u32 = 0;
         var spill_mask: u64 = 0;
         var spill_overflow: u16 = 0;
+        var max_overflow_slot: u16 = 0;
         var live_managed: u16 = 0;
         var live_unboxed: u16 = 0;
         const inclusive = isInclusiveFrameStateSafepoint(plan, rsp.kind, rsp.fs_index);
@@ -1199,12 +1260,32 @@ pub fn allocate(
                             spill_mask |= @as(u64, 1) << @as(u6, @intCast(slot));
                         } else {
                             spill_overflow +|= 1;
+                            max_overflow_slot = @max(max_overflow_slot, slot);
                         }
                     },
                     else => {},
                 }
             } else {
                 live_unboxed +|= 1;
+            }
+        }
+        var first_ov_word: u32 = 0;
+        var ov_word_count: u16 = 0;
+        if (spill_overflow > 0) {
+            first_ov_word = @intCast(safepoint_overflow_words.items.len);
+            ov_word_count = @intCast((max_overflow_slot - 64) / 64 + 1);
+            try safepoint_overflow_words.appendNTimes(allocator, 0, ov_word_count);
+            for (intervals) |iv| {
+                const live_at_sp = if (inclusive)
+                    (iv.start <= rsp.pos and rsp.pos < iv.end)
+                else
+                    (iv.start < rsp.pos and rsp.pos < iv.end);
+                if (!live_at_sp or !iv.needs_gc_root) continue;
+                if (iv.location == .managed_spill and iv.location.managed_spill >= 64) {
+                    const ov = iv.location.managed_spill - 64;
+                    safepoint_overflow_words.items[@as(usize, first_ov_word) + ov / 64] |=
+                        @as(u64, 1) << @as(u6, @intCast(ov % 64));
+                }
             }
         }
         safepoints[si] = .{
@@ -1216,6 +1297,8 @@ pub fn allocate(
             .managed_gpr_mask = gpr_mask,
             .managed_spill_mask = spill_mask,
             .managed_spill_overflow_count = spill_overflow,
+            .first_overflow_word = first_ov_word,
+            .overflow_word_count = ov_word_count,
             .live_managed_count = live_managed,
             .live_unboxed_count = live_unboxed,
         };
@@ -1315,6 +1398,7 @@ pub fn allocate(
         .intervals = intervals,
         .node_to_interval = node_to_interval,
         .safepoints = safepoints,
+        .safepoint_overflow_words = try safepoint_overflow_words.toOwnedSlice(allocator),
         .edge_plans = try edge_plans.toOwnedSlice(allocator),
         .edge_moves = try edge_moves.toOwnedSlice(allocator),
         .deopt_slots = try deopt_slots.toOwnedSlice(allocator),

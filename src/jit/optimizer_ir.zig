@@ -178,6 +178,7 @@ pub const Program = struct {
     canonical_locals: bool = false,
     required_numeric_slots: u64,
     bytecode_steps: u32,
+    enum_cleanup_steps: u32 = 0,
     deopt_points: []jit.DeoptPoint,
     deopt_values: []jit.RecoveryValue,
     deopt_handlers: []jit.RecoveryHandler,

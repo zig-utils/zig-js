@@ -7950,7 +7950,8 @@ fn tryRunManagedNativeWithProfileContext(
     if (native.requires_frame_context and (exec == null or exec.?.frame == null)) return .miss;
     if (!native.manages_steps or native.max_stack_depth > jit.numeric_scratch_capacity or
         !nativeSlotGuardsPass(native, slots)) return .miss;
-    const end_steps = std.math.add(u64, vm.steps, native.bytecode_steps) catch return .miss;
+    const worst_case_steps = std.math.add(u64, native.bytecode_steps, native.enum_cleanup_steps) catch return .miss;
+    const end_steps = std.math.add(u64, vm.steps, worst_case_steps) catch return .miss;
     if (end_steps > vm.step_budget or (vm.steps >> 10) != (end_steps >> 10)) return .miss;
     const frame_slots: usize = @intCast(native.frame_slots);
     const live_slots = slots[0..frame_slots];
@@ -7981,7 +7982,7 @@ fn tryRunManagedNativeWithProfileContext(
         .steps_until_budget = if (vm.steps <= vm.step_budget) vm.step_budget - vm.steps else 0,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
-        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
+        .binding_cache_epoch = @ptrCast(&vm.binding_cache_epoch),
     };
     const status = runNativeWithPublishedRoots(vm, native, &native_frame);
     const recovery_started_ns = switch (status) {
@@ -8049,7 +8050,8 @@ fn tryRunOsrNative(
         exec.handlers.items.len,
         exec.acc.rawBits(),
     ) orelse return .miss;
-    const end_steps = std.math.add(u64, vm.steps, native.bytecode_steps) catch return .miss;
+    const worst_case_steps = std.math.add(u64, native.bytecode_steps, native.enum_cleanup_steps) catch return .miss;
+    const end_steps = std.math.add(u64, vm.steps, worst_case_steps) catch return .miss;
     if (end_steps > vm.step_budget or (vm.steps >> 10) != (end_steps >> 10)) return .miss;
 
     var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
@@ -8081,7 +8083,7 @@ fn tryRunOsrNative(
         .steps_until_budget = if (vm.steps <= vm.step_budget) vm.step_budget - vm.steps else 0,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
-        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
+        .binding_cache_epoch = @ptrCast(&vm.binding_cache_epoch),
     };
     vm.recordExecutionTier(.optimizer_osr_entries);
     const status = runNativeWithPublishedRoots(vm, native, &native_frame);
@@ -8142,7 +8144,7 @@ fn tryRunUnmanagedNative(vm: *Interpreter, native: *const jit.CompiledCode, slot
         .scratch = scratch[0..].ptr,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
-        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
+        .binding_cache_epoch = @ptrCast(&vm.binding_cache_epoch),
     };
     vm.recordExecutionTier(if (native.kind == .optimizer) .optimizer_entries else .baseline_entries);
     return switch (native.run(&native_frame)) {
