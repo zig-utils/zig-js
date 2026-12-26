@@ -1134,7 +1134,9 @@ pub const Chunk = struct {
             @memset(self.debug_nodes, null);
             // Later/nested statements at the same first instruction are the
             // more precise boundary (e.g. a block and its first child).
-            for (self.debug_sites.items) |site| self.debug_nodes[site.instruction] = site.node;
+            for (self.debug_sites.items) |site| {
+                if (site.instruction < self.debug_nodes.len) self.debug_nodes[site.instruction] = site.node;
+            }
         }
     }
 

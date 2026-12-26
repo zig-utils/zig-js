@@ -850,7 +850,8 @@ pub const LazyFunction = struct {
     fn reject(self: *LazyFunction, tmpl: *bc.FnTemplate, admission: bc.FnTemplateAdmission) error{ OutOfMemory, StackExhausted }!?*Chunk {
         if (self.parent) |parent| {
             const plan = try self.program.arena.create(bc.DirectEvalPlan);
-            plan.* = buildDirectEvalPlan(self.program.arena, parent, .variable, self.environment_depth, true) catch |err| switch (err) {
+            const target: bc.DirectEvalDeclarationKind = if (self.parent_binding_phase == .parameters) .parameter else .variable;
+            plan.* = buildDirectEvalPlan(self.program.arena, parent, target, self.environment_depth, true) catch |err| switch (err) {
                 // Eligibility admits only chains whose body records exist.
                 error.Unsupported => unreachable,
                 else => |e| return e,
@@ -3008,7 +3009,20 @@ pub const Compiler = struct {
     /// repeated spellings conservatively enable checks for every lexical slot.
     fn functionBindingInventory(arena: std.mem.Allocator, hash_state: *CompileHashState, fnode: *const ast.FunctionNode, floor: usize) CompileError!FunctionBindingInventory {
         var inventory: FunctionBindingInventory = .{ .bindings = .{ .state = hash_state } };
-        for (fnode.params) |param| try shadowAdd(arena, &inventory.bindings, param.name, false);
+        const ParamShadowCollector = struct {
+            bindings: *SecureStringMapUnmanaged(ShadowBind),
+            pub fn put(self: *@This(), alloc: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
+                try shadowAdd(alloc, self.bindings, name, false);
+            }
+        };
+        var collector = ParamShadowCollector{ .bindings = &inventory.bindings };
+        for (fnode.params) |param| {
+            if (param.pattern) |pat| {
+                try collectPatternBindingNames(arena, pat, &collector, floor);
+            } else {
+                try shadowAdd(arena, &inventory.bindings, param.name, false);
+            }
+        }
         if (!fnode.is_expr_body) try shadowScanStmt(arena, &inventory.bindings, fnode.body, floor);
         var bindings = inventory.bindings.iterator();
         while (bindings.next()) |entry| if (entry.value_ptr.lexical) {
@@ -3823,7 +3837,10 @@ pub const Compiler = struct {
         if (resolution.with_depth != 0) return try self.bindingReferencePlan(name);
         return switch (resolution.resolved) {
             .local => |binding| if (binding.parameter_with_eval_boundary) try self.bindingReferencePlan(name) else null,
-            .upval => |upvalue| if (upvalue.binding.parameter_with_eval_boundary) try self.bindingReferencePlan(name) else null,
+            .upval => |upvalue| if (upvalue.binding.parameter_with_eval_boundary or self.directEvalExtendableFrameDepth() != null)
+                try self.bindingReferencePlan(name)
+            else
+                null,
             .scratch => null,
             .environment, .global => try self.bindingReferencePlan(name),
         };
@@ -5330,8 +5347,13 @@ pub const Compiler = struct {
             // scope silently bypassed. let/const still initialize their fresh
             // per-iteration binding.
             if (decl_kind == null or decl_kind.? == .@"var") {
-                try self.emitStore(target.identifier);
-                _ = try self.chunk.emit(.pop, 0);
+                if (try self.assignmentBindingReferencePlan(target.identifier)) |plan_index| {
+                    _ = try self.chunk.emit(.resolve_binding_ref, plan_index);
+                    try self.emitStoreBindingReference(plan_index);
+                } else {
+                    try self.emitStore(target.identifier);
+                    _ = try self.chunk.emit(.pop, 0);
+                }
             } else if (force_environment) {
                 _ = try self.chunk.emitAB(.def_lex, try self.chunk.addName(target.identifier), if (decl_kind.? == .@"const") 2 else 1);
             } else try self.emitDefine(target.identifier);
@@ -6407,10 +6429,16 @@ pub const Compiler = struct {
                     // search exactly those records before taking the false fallback.
                     .local => |binding| {
                         const environment_depth = self.environment_depth - binding.lexical_environment_depth;
-                        if (environment_depth == 0)
+                        const eval_may_shadow = binding.parameter_with_eval_boundary or
+                            (if (eval_extendable_depth) |ed| ed == 0 else false);
+                        if (environment_depth == 0 and !eval_may_shadow)
                             _ = try self.chunk.emit(.load_false, 0)
                         else
-                            _ = try self.chunk.emitAB(.delete_name, try self.chunk.addName(name), environment_depth);
+                            _ = try self.chunk.emitAB(
+                                .delete_name,
+                                try self.chunk.addName(name),
+                                if (eval_may_shadow) bc.delete_name_full_environment_depth else environment_depth,
+                            );
                     },
                     .upval => |upvalue| {
                         const environment_depth = self.environment_depth + upvalue.environment_depth;
@@ -6571,21 +6599,28 @@ pub const Compiler = struct {
             try self.compileOptionalValue(call.callee, exits);
         }
 
+        const direct_eval_bare = !has_receiver and !call.optional and
+            call.callee.* == .identifier and std.mem.eql(u8, call.callee.identifier, "eval");
         if (call.optional) try self.emitOptionalExit(exits, if (has_receiver) 2 else 1);
         if (has_receiver) _ = try self.chunk.emit(.swap, 0); // [method, receiver]
-        const eval_plan: ?u32 = if (identifier_eval_with_base and self.scope != null)
+        const eval_plan: ?u32 = if ((identifier_eval_with_base or direct_eval_bare) and self.scope != null)
             try self.addCurrentDirectEvalPlan()
         else
             null;
 
         if (spread) {
-            if (is_tail and identifier_eval_with_base and eval_plan == null) return error.Unsupported;
+            if (is_tail and (identifier_eval_with_base or direct_eval_bare) and eval_plan == null) return error.Unsupported;
             try self.compileArgsArray(call.args);
             try self.recordCallSite(try self.chunk.emit(
                 if (eval_plan != null)
-                    if (is_tail) .tail_call_eval_activation_with_this_spread else .call_eval_activation_with_this_spread
+                    if (has_receiver)
+                        (if (is_tail) .tail_call_eval_activation_with_this_spread else .call_eval_activation_with_this_spread)
+                    else
+                        (if (is_tail) .tail_call_eval_activation_spread else .call_eval_activation_spread)
                 else if (identifier_eval_with_base)
                     .call_eval_with_this_spread
+                else if (direct_eval_bare)
+                    .call_eval_spread
                 else if (has_receiver)
                     if (is_tail) .tail_call_with_this_spread else .call_with_this_spread
                 else if (is_tail)
@@ -6600,7 +6635,10 @@ pub const Compiler = struct {
         for (call.args) |arg| try self.compileExpr(arg);
         if (eval_plan) |plan_index|
             try self.recordCallSite(try self.chunk.emitAB(
-                if (is_tail) .tail_call_eval_activation_with_this else .call_eval_activation_with_this,
+                if (has_receiver)
+                    (if (is_tail) .tail_call_eval_activation_with_this else .call_eval_activation_with_this)
+                else
+                    (if (is_tail) .tail_call_eval_activation else .call_eval_activation),
                 @intCast(call.args.len),
                 plan_index,
             ), call)
@@ -6608,6 +6646,8 @@ pub const Compiler = struct {
             try self.recordCallSite(try self.chunk.emit(
                 if (identifier_eval_with_base)
                     if (is_tail) .tail_call_eval_with_this else .call_eval_with_this
+                else if (direct_eval_bare)
+                    if (is_tail) .tail_call_eval else .call_eval
                 else if (has_receiver)
                     if (is_tail) .tail_call_with_this else .call_with_this
                 else if (is_tail)
@@ -7422,11 +7462,10 @@ pub const Compiler = struct {
         _ = try ch.emit(.get_prop, try ch.addName("return"));
         try self.emitDefineActivationTemp(m);
         const to_has_return = try self.emitJumpIfNotStrictlyNullish(m);
-        // No `return` method: ECMA-262 15.5.5 step 7.c.iii awaits
-        // `received.[[Value]]` in an async generator before returning it
-        // (running any enclosing finally).
+        // No `return` method: `recv_v` was already awaited above in the async
+        // delegation path (ECMA-262 27.6.3.8), so return it directly without a
+        // duplicate `await_op` tick.
         try self.emitLoadActivationTemp(recv_v);
-        if (async_d) _ = try ch.emit(.await_op, 0);
         _ = try ch.emit(.abrupt_return, 0);
         // has a `return` method: r = m.call(it, recv_v)
         ch.patchToHere(to_has_return);

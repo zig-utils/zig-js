@@ -514,8 +514,10 @@ pub const Lexer = struct {
     /// whereas a block `}` allows a regex. 64B instead of 512B keeps Lexer copies small.
     brace_obj: [8]u64 = @splat(0),
     brace_top: u16 = 0,
+    brace_overflow: usize = 0,
     last_rbrace_object: bool = false,
-    pending_function_expr: bool = false,
+    pending_function_expr_mask: u64 = 0,
+    prev_async_expr_allowed: bool = false,
     /// Annex B B.1.3 HTML-like comments (`<!--` … and line-leading `-->` …).
     /// Allowed in Script source, forbidden in Module source. The lexer records
     /// the first accepted comment so a Module parser can reject the same token
@@ -958,7 +960,7 @@ pub const Lexer = struct {
 
     /// ECMAScript WhiteSpace code points (TAB/VT/FF/SP handled as ASCII above)
     /// plus the BOM, which the spec treats as white space.
-    fn isSpaceCp(cp: u21) bool {
+    pub fn isSpaceCp(cp: u21) bool {
         return switch (cp) {
             0x0009, 0x000B, 0x000C, 0x0020, 0x00A0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
             else => false,
@@ -1170,10 +1172,24 @@ pub const Lexer = struct {
         const prev = self.prev_kind;
         const prev_kw = self.prev_keyword;
         const prev_identifier_context = self.prev_identifier_context;
+        const prev_async_expr = self.prev_async_expr_allowed;
+        self.prev_async_expr_allowed = false;
         switch (t.kind) {
             .identifier => {
-                if (t.keyword == .function)
-                    self.pending_function_expr = functionExprAllowed(prev, prev_kw);
+                if (!t.escaped_identifier and t.keyword == .@"async" and prev != .dot and prev != .question_dot) {
+                    self.prev_async_expr_allowed = functionExprAllowed(prev, prev_kw);
+                } else if (t.keyword == .function) {
+                    const allowed = functionExprAllowed(prev, prev_kw) or
+                        (prev == .identifier and prev_kw == .@"async" and !t.line_terminator_before and prev_async_expr);
+                    if (self.paren_depth < 64) {
+                        const bit = @as(u64, 1) << @intCast(self.paren_depth);
+                        if (allowed) {
+                            self.pending_function_expr_mask |= bit;
+                        } else {
+                            self.pending_function_expr_mask &= ~bit;
+                        }
+                    }
+                }
                 var identifier_context: u8 = 0;
                 if (prev == .dot or prev == .question_dot)
                     identifier_context |= identifier_property;
@@ -1186,18 +1202,26 @@ pub const Lexer = struct {
                     self.prev_identifier_context = identifier_context;
             },
             .lbrace => {
-                if (self.brace_top < max_brace_obj_depth) {
-                    const function_expr_body = self.pending_function_expr and prev == .rparen;
+                const bit: u64 = if (self.paren_depth < 64) (@as(u64, 1) << @intCast(self.paren_depth)) else 0;
+                const function_expr_body = (self.pending_function_expr_mask & bit) != 0 and prev == .rparen;
+                if (function_expr_body) self.pending_function_expr_mask &= ~bit;
+                if (self.brace_top < max_brace_obj_depth and self.brace_overflow == 0) {
                     self.setBraceObj(self.brace_top, function_expr_body or bracePosIsObject(prev, prev_kw));
                     self.brace_top += 1;
-                    if (function_expr_body) self.pending_function_expr = false;
+                } else {
+                    self.brace_overflow += 1;
                 }
             },
             .rbrace => {
-                self.last_rbrace_object = if (self.brace_top > 0) blk: {
-                    self.brace_top -= 1;
-                    break :blk self.getBraceObj(self.brace_top);
-                } else false;
+                if (self.brace_overflow > 0) {
+                    self.brace_overflow -= 1;
+                    self.last_rbrace_object = false;
+                } else {
+                    self.last_rbrace_object = if (self.brace_top > 0) blk: {
+                        self.brace_top -= 1;
+                        break :blk self.getBraceObj(self.brace_top);
+                    } else false;
+                }
             },
             .lparen => {
                 self.paren_depth += 1;
@@ -1227,7 +1251,9 @@ pub const Lexer = struct {
                 );
             },
             .semicolon, .colon, .eof => {
-                if (self.pending_function_expr) self.pending_function_expr = false;
+                if (self.paren_depth < 64) {
+                    self.pending_function_expr_mask &= ~(@as(u64, 1) << @intCast(self.paren_depth));
+                }
             },
             else => {},
         }
@@ -1986,9 +2012,13 @@ pub const Lexer = struct {
             } else .numeric_identifier;
             return self.failAt(LexError.InvalidNumber, reason, start, start);
         }
-        if (self.src[start] == '0' and self.i - start > 1 and
+        // Numeric separators are forbidden inside a leading-zero integer part
+        // (LegacyOctalIntegerLiteral / NonOctalDecimalIntegerLiteral), while
+        // sloppy NonOctalDecimal literals still allow separators in fraction
+        // or exponent parts (`08.1_2`, `09e1_2`).
+        if (self.src[start] == '0' and int_end - start > 1 and
             (std.ascii.isDigit(self.src[start + 1]) or self.src[start + 1] == '_') and
-            std.mem.indexOfScalar(u8, self.src[start..self.i], '_') != null)
+            std.mem.indexOfScalar(u8, self.src[start..int_end], '_') != null)
             return self.failAt(LexError.InvalidNumber, .numeric_identifier, start, start);
         if (self.peek() == 'n') {
             // `123n` — a decimal BigInt literal (no fraction/exponent allowed).

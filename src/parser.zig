@@ -3593,10 +3593,14 @@ pub const Parser = struct {
             var key_is_ident = false;
             var key_token: ?Token = null;
             if (self.match(.lbracket)) {
+                const saved_no_in = self.no_in;
+                self.no_in = false;
+                defer self.no_in = saved_no_in;
                 key_expr = try self.parseAssignment();
                 try self.expect(.rbracket);
             } else {
                 const kt = self.advance();
+                try self.checkStrictLiteralToken(kt);
                 key_token = kt;
                 key = switch (kt.kind) {
                     .identifier, .string => kt.text,
@@ -4091,11 +4095,16 @@ pub const Parser = struct {
     }
 
     fn sourceClassicForHead(self: *Parser, start_offset: usize) ParseError!bool {
-        var pending: std.ArrayListUnmanaged(ParenScanState) = .empty;
+        const ForScanState = struct {
+            offset: usize,
+            depth: usize,
+            regex_allowed: bool,
+        };
+        var pending: std.ArrayListUnmanaged(ForScanState) = .empty;
         defer pending.deinit(self.scratch_allocator);
-        var visited = std.AutoHashMapUnmanaged(ParenScanState, void).empty;
+        var visited = std.AutoHashMapUnmanaged(ForScanState, void).empty;
         defer visited.deinit(self.scratch_allocator);
-        try pending.append(self.scratch_allocator, .{ .offset = start_offset, .depth = 0 });
+        try pending.append(self.scratch_allocator, .{ .offset = start_offset, .depth = 0, .regex_allowed = true });
 
         while (pending.pop()) |initial| {
             var state = initial;
@@ -4103,12 +4112,18 @@ pub const Parser = struct {
                 const entry = try visited.getOrPut(self.scratch_allocator, state);
                 if (entry.found_existing) break;
                 const c = self.source[state.offset];
+                if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == 0x0b or c == 0x0c) {
+                    state.offset += 1;
+                    continue;
+                }
                 if (c == '\'' or c == '"') {
                     state.offset = scanQuotedSource(self.source, state.offset, c) orelse break;
+                    state.regex_allowed = false;
                     continue;
                 }
                 if (c == '`') {
                     state.offset = (try scanTemplateSource(self.scratch_allocator, self.source, state.offset)) orelse break;
+                    state.regex_allowed = false;
                     continue;
                 }
                 if (c == '/' and state.offset + 1 < self.source.len and self.source[state.offset + 1] == '/') {
@@ -4122,20 +4137,59 @@ pub const Parser = struct {
                     continue;
                 }
                 if (c == '/') {
-                    if (scanRegexSource(self.source, state.offset)) |regex_end|
-                        try pending.append(self.scratch_allocator, .{ .offset = regex_end, .depth = state.depth });
+                    if (state.regex_allowed) {
+                        if (scanRegexSource(self.source, state.offset)) |regex_end| {
+                            // Inside nested grouping/blocks, allow division fallback too when ambiguous.
+                            if (state.depth > 0) {
+                                const div_next = state.offset + if (state.offset + 1 < self.source.len and self.source[state.offset + 1] == '=') @as(usize, 2) else 1;
+                                try pending.append(self.scratch_allocator, .{ .offset = div_next, .depth = state.depth, .regex_allowed = true });
+                            }
+                            state.offset = regex_end;
+                            state.regex_allowed = false;
+                            continue;
+                        }
+                    }
                     state.offset += if (state.offset + 1 < self.source.len and self.source[state.offset + 1] == '=') 2 else 1;
+                    state.regex_allowed = true;
+                    continue;
+                }
+                if (std.ascii.isAlphabetic(c) or c == '_' or c == '$') {
+                    const word_start = state.offset;
+                    state.offset += 1;
+                    while (state.offset < self.source.len and (std.ascii.isAlphanumeric(self.source[state.offset]) or self.source[state.offset] == '_' or self.source[state.offset] == '$')) state.offset += 1;
+                    state.regex_allowed = isRegexPrefixKeyword(self.source[word_start..state.offset]);
+                    continue;
+                }
+                if (std.ascii.isDigit(c)) {
+                    state.offset += 1;
+                    while (state.offset < self.source.len and (std.ascii.isAlphanumeric(self.source[state.offset]) or self.source[state.offset] == '_' or self.source[state.offset] == '.')) state.offset += 1;
+                    state.regex_allowed = false;
                     continue;
                 }
                 switch (c) {
-                    '(', '[', '{' => state.depth += 1,
+                    '(', '[', '{' => {
+                        state.depth += 1;
+                        state.regex_allowed = true;
+                    },
                     ')' => {
                         if (state.depth == 0) break;
                         state.depth -= 1;
+                        state.regex_allowed = false;
                     },
-                    ']', '}' => state.depth -|= 1,
-                    ';' => if (state.depth == 0) return true,
-                    else => {},
+                    ']' => {
+                        state.depth -|= 1;
+                        state.regex_allowed = false;
+                    },
+                    '}' => {
+                        state.depth -|= 1;
+                        state.regex_allowed = true;
+                    },
+                    ';' => if (state.depth == 0) return true else {
+                        state.regex_allowed = true;
+                    },
+                    else => {
+                        state.regex_allowed = true;
+                    },
                 }
                 state.offset += 1;
             }
@@ -4371,6 +4425,10 @@ pub const Parser = struct {
         // diagnose a body error before the invalid parameter list.
         if (accessor == .get and !self.check(.rparen)) return self.failWithTokenReason(.getter_parameters);
         if (accessor == .set and self.check(.rparen)) return self.failWithTokenReason(.setter_parameters);
+        // Parameter lists and default initializers are always `[+In]`.
+        const saved_no_in = self.no_in;
+        self.no_in = false;
+        defer self.no_in = saved_no_in;
         var params: std.ArrayListUnmanaged(ast.Param) = .empty;
         while (!self.check(.rparen) and !self.check(.eof)) {
             if (accessor == .set and (self.check(.ellipsis) or self.check(.comma)))
@@ -4881,8 +4939,12 @@ pub const Parser = struct {
                         _ = self.advance(); // async
                         const param_token = self.advance();
                         const param = param_token.text;
-                        // An async arrow's parameter is [+Await]: `await` is reserved.
+                        // An async arrow's parameter is [+Await]: `await` is reserved,
+                        // and BindingIdentifier early errors (strict `eval`/`arguments`,
+                        // generator `yield`, etc.) apply just like sync arrows.
                         if (param_token.keyword == .await) return self.failWithToken(.async_parameter_await, param_token);
+                        if (self.isForbiddenBindingName(param))
+                            return self.failWithToken(self.parameterForbiddenReason(.arrow_parameter_keyword, param), param_token);
                         const params = try self.arena.dupe(ast.Param, &.{.{ .name = param }});
                         return self.parseArrowBody(params, true, start, false);
                     }
@@ -5357,13 +5419,15 @@ pub const Parser = struct {
                 i += 1;
                 continue;
             }
-            if (c == 0xc2 and i + 1 < source.len and source[i + 1] == 0xa0) {
-                i += 2;
-                continue;
-            }
-            if (c == 0xef and i + 2 < source.len and source[i + 1] == 0xbb and source[i + 2] == 0xbf) {
-                i += 3;
-                continue;
+            if (c >= 0x80) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(c) catch break;
+                if (i + seq_len > source.len) break;
+                const cp = std.unicode.utf8Decode(source[i .. i + seq_len]) catch break;
+                if (lex.Lexer.isSpaceCp(cp)) {
+                    i += seq_len;
+                    continue;
+                }
+                break;
             }
             if (c == '/' and i + 1 < source.len and source[i + 1] == '*') {
                 const end = std.mem.indexOfPos(u8, source, i + 2, "*/") orelse return false;
@@ -5415,12 +5479,22 @@ pub const Parser = struct {
             std.mem.eql(u8, word, "do");
     }
 
+    fn isControlHeadKeyword(word: []const u8) bool {
+        return std.mem.eql(u8, word, "if") or
+            std.mem.eql(u8, word, "while") or
+            std.mem.eql(u8, word, "for") or
+            std.mem.eql(u8, word, "with");
+    }
+
     /// Iterative template scanner (no mutual recursion on nested `${`...`}`).
     fn scanTemplateSource(scratch: std.mem.Allocator, source: []const u8, start: usize) std.mem.Allocator.Error!?usize {
         var brace_depths: std.ArrayListUnmanaged(usize) = .empty;
         defer brace_depths.deinit(scratch);
+        var paren_control: std.ArrayListUnmanaged(bool) = .empty;
+        defer paren_control.deinit(scratch);
         var in_template = true;
         var regex_allowed = true;
+        var pending_control_paren = false;
         var i = start + 1;
         while (i < source.len) {
             if (in_template) {
@@ -5437,6 +5511,7 @@ pub const Parser = struct {
                     if (brace_depths.items.len == 0) return i;
                     in_template = false;
                     regex_allowed = false;
+                    pending_control_paren = false;
                     continue;
                 }
                 if (source[i] == '$' and i + 1 < source.len and source[i + 1] == '{') {
@@ -5444,6 +5519,7 @@ pub const Parser = struct {
                     i += 2;
                     in_template = false;
                     regex_allowed = true;
+                    pending_control_paren = false;
                     continue;
                 }
                 i += 1;
@@ -5456,11 +5532,13 @@ pub const Parser = struct {
                 if (c == '\'' or c == '"') {
                     i = scanQuotedSource(source, i, c) orelse return null;
                     regex_allowed = false;
+                    pending_control_paren = false;
                     continue;
                 }
                 if (c == '`') {
                     i += 1;
                     in_template = true;
+                    pending_control_paren = false;
                     continue;
                 }
                 if (c == '/' and i + 1 < source.len and source[i + 1] == '/') {
@@ -5474,6 +5552,7 @@ pub const Parser = struct {
                     continue;
                 }
                 if (c == '/') {
+                    pending_control_paren = false;
                     if (regex_allowed) {
                         if (scanRegexSource(source, i)) |regex_end| {
                             i = regex_end;
@@ -5489,21 +5568,36 @@ pub const Parser = struct {
                     const word_start = i;
                     i += 1;
                     while (i < source.len and (std.ascii.isAlphanumeric(source[i]) or source[i] == '_' or source[i] == '$')) i += 1;
-                    regex_allowed = isRegexPrefixKeyword(source[word_start..i]);
+                    const word = source[word_start..i];
+                    regex_allowed = isRegexPrefixKeyword(word);
+                    pending_control_paren = isControlHeadKeyword(word);
                     continue;
                 }
                 if (std.ascii.isDigit(c)) {
                     i += 1;
                     while (i < source.len and (std.ascii.isAlphanumeric(source[i]) or source[i] == '_' or source[i] == '.')) i += 1;
                     regex_allowed = false;
+                    pending_control_paren = false;
                     continue;
                 }
                 switch (c) {
+                    '(' => {
+                        try paren_control.append(scratch, pending_control_paren);
+                        pending_control_paren = false;
+                        regex_allowed = true;
+                    },
+                    ')' => {
+                        pending_control_paren = false;
+                        const was_control = paren_control.pop() orelse false;
+                        regex_allowed = was_control;
+                    },
                     '{' => {
+                        pending_control_paren = false;
                         brace_depths.items[brace_depths.items.len - 1] += 1;
                         regex_allowed = true;
                     },
                     '}' => {
+                        pending_control_paren = false;
                         const top = &brace_depths.items[brace_depths.items.len - 1];
                         if (top.* == 0) {
                             _ = brace_depths.pop();
@@ -5512,10 +5606,16 @@ pub const Parser = struct {
                             continue;
                         }
                         top.* -= 1;
+                        regex_allowed = true;
+                    },
+                    ']' => {
+                        pending_control_paren = false;
                         regex_allowed = false;
                     },
-                    ')', ']' => regex_allowed = false,
-                    else => regex_allowed = true,
+                    else => {
+                        pending_control_paren = false;
+                        regex_allowed = true;
+                    },
                 }
                 i += 1;
             }
@@ -5529,7 +5629,11 @@ pub const Parser = struct {
         while (i < source.len) {
             if (lex.lineTerminatorLen(source, i) != null) return null;
             switch (source[i]) {
-                '\\' => i += 2,
+                '\\' => {
+                    if (i + 1 >= source.len or lex.lineTerminatorLen(source, i + 1) != null) return null;
+                    const escaped_len = std.unicode.utf8ByteSequenceLength(source[i + 1]) catch 1;
+                    i += 1 + escaped_len;
+                },
                 '[' => {
                     in_class = true;
                     i += 1;
@@ -6112,6 +6216,9 @@ pub const Parser = struct {
         const parenthesized_callee = self.check(.lparen);
         var callee = if (parenthesized_callee) blk: {
             _ = self.advance();
+            const saved_no_in = self.no_in;
+            self.no_in = false;
+            defer self.no_in = saved_no_in;
             const expr = try self.parseExpression();
             try self.expect(.rparen);
             break :blk expr;
@@ -6134,6 +6241,9 @@ pub const Parser = struct {
                 // must parenthesize the optional chain (`new (o?.C)()`).
                 return self.failWithReasonAt(.new_optional_chain, self.cur().pos);
             } else if (self.match(.lbracket)) {
+                const saved_no_in = self.no_in;
+                self.no_in = false;
+                defer self.no_in = saved_no_in;
                 const idx = try self.parseExpression();
                 try self.expect(.rbracket);
                 callee = try self.alloc(.{ .member = .{ .object = callee, .computed = idx, .source = self.sourceFrom(new_start_token) } });
@@ -6502,6 +6612,7 @@ pub const Parser = struct {
                 continue;
             }
             const key_tok = self.advance();
+            try self.checkStrictLiteralToken(key_tok);
             const key: []const u8 = switch (key_tok.kind) {
                 .identifier, .string => key_tok.text,
                 // A BigInt literal key (`1n`) is ToString'd from its exact value,
@@ -6580,6 +6691,9 @@ pub const Parser = struct {
             return self.alloc(.{ .super_member = .{ .property = name.text, .super_offset = super_token.pos } });
         }
         if (self.match(.lbracket)) {
+            const saved_no_in = self.no_in;
+            self.no_in = false;
+            defer self.no_in = saved_no_in;
             const idx = try self.parseExpression();
             try self.expect(.rbracket);
             return self.alloc(.{ .super_member = .{ .computed = idx, .super_offset = super_token.pos } });
@@ -6649,13 +6763,26 @@ pub const Parser = struct {
     /// computed `[expr]`. Returns the static key (or "" if computed), computed expr,
     /// and whether the token was a genuine PrivateIdentifier (`#x`) rather than a
     /// string literal whose text happens to start with `#` (e.g. `"#x"`).
+    fn checkStrictLiteralToken(self: *Parser, tok: Token) ParseError!void {
+        if (!self.strict or !tok.legacy_octal) return;
+        return switch (tok.kind) {
+            .number => self.failWithReasonAt(.strict_legacy_decimal, tok.pos),
+            .string => self.failWithReasonAt(.template_numeric_escape, tok.pos),
+            else => {},
+        };
+    }
+
     fn parsePropertyName(self: *Parser) ParseError!struct { key: []const u8, expr: ?*Node, is_private: bool } {
         if (self.match(.lbracket)) {
+            const saved_no_in = self.no_in;
+            self.no_in = false;
+            defer self.no_in = saved_no_in;
             const e = try self.parseAssignment();
             try self.expect(.rbracket);
             return .{ .key = "", .expr = e, .is_private = false };
         }
         const t = self.advance();
+        try self.checkStrictLiteralToken(t);
         const key: []const u8 = switch (t.kind) {
             .identifier, .string, .private_name => t.text,
             // A BigInt literal key (`1n`) is ToString'd from its exact value.
@@ -6677,10 +6804,16 @@ pub const Parser = struct {
                 _ = try self.parseExpression();
                 try self.expect(.rparen);
             } else {
-                // DecoratorMemberExpression starts with IdentifierReference, never PrivateIdentifier.
+                // DecoratorMemberExpression starts with IdentifierReference, never
+                // PrivateIdentifier or a reserved word.
                 if (!self.check(.identifier))
                     return self.failWithToken(.unexpected_token, at_token);
-                _ = self.advance(); // IdentifierReference
+                const id_tok = self.advance();
+                if (isAlwaysReservedBinding(id_tok.text) or
+                    (self.strict and isStrictReservedBinding(id_tok.text)) or
+                    (self.in_generator and std.mem.eql(u8, id_tok.text, "yield")) or
+                    ((self.in_async or self.module) and std.mem.eql(u8, id_tok.text, "await")))
+                    return self.failWithToken(.unexpected_token, id_tok);
                 while (self.check(.dot)) {
                     _ = self.advance();
                     if (!self.check(.identifier) and !self.check(.private_name)) return ParseError.UnexpectedToken;
@@ -6734,7 +6867,8 @@ pub const Parser = struct {
             if (self.match(.semicolon)) continue; // stray semicolons allowed
             // A class element may carry a leading decorator list (parsed and
             // discarded; decorators precede `static`).
-            if (self.check(.at)) try self.parseDecorators();
+            const has_decorators = self.check(.at);
+            if (has_decorators) try self.parseDecorators();
             try member_offsets.append(self.scratch_allocator, self.cur().pos);
             var is_static = false;
             // An escaped `static` (`static`) is never the contextual keyword.
@@ -6751,6 +6885,7 @@ pub const Parser = struct {
             // `await` is reserved (no `let await`, `class await {}`, `await;`) and
             // an AwaitExpression is the ContainsAwait early error.
             if (is_static and self.check(.lbrace)) {
+                if (has_decorators) return self.failWithTokenReason(.unexpected_token);
                 const saved_async = self.in_async;
                 const saved_gen = self.in_generator;
                 const saved_fn = self.fn_depth;
@@ -6843,6 +6978,7 @@ pub const Parser = struct {
                 // Method.
                 const func = try self.parseMethodTail(pn.key, gen_method, async_method, member_start, .none);
                 const is_ctor = !is_static and !gen_method and !async_method and !pn.is_private and pn.expr == null and std.mem.eql(u8, pn.key, "constructor");
+                if (is_ctor and has_decorators) return self.failWithTokenReason(.unexpected_token);
                 try members.append(self.arena, .{ .key = pn.key, .key_expr = pn.expr, .func = func, .is_static = is_static, .is_ctor = is_ctor, .is_private = pn.is_private });
             } else {
                 // `async` and `*` modifiers are valid only on methods, never class fields.
