@@ -684,6 +684,8 @@ pub fn verify(plan: *const ir.Plan, mode: Mode) Error!void {
         try available(plan, dominance, branch.condition, branch.block, branch.origin, branch_op == .jump_if_false);
     }
     for (graph.frame_states) |state| if (state.kind == .continuation) {
+        if (state.origin == 0 or state.origin - 1 >= effects.len or state.origin - 1 >= plan.instructions.len)
+            return error.InvalidFrameState;
         const index = effects[state.origin - 1];
         if (index == none) return error.InvalidFrameState;
         const previous = graph.frame_states[index];
@@ -702,7 +704,7 @@ pub fn verify(plan: *const ir.Plan, mode: Mode) Error!void {
         const enum_end = inst.op == .enum_end_completion;
         const preserved_completion = inst.op == .iter_close_completion or enum_end;
         if (enum_end) {
-            if (state.stack_count != previous.stack_count - 3 or
+            if (previous.stack_count < 3 or state.stack_count != previous.stack_count - 3 or
                 !std.mem.eql(u32, graph.frame_state_values[previous.first_value .. previous.first_value + previous.local_count], graph.frame_state_values[state.first_value .. state.first_value + state.local_count]) or
                 !std.mem.eql(u32, graph.frame_state_values[previous.first_value + previous.local_count + previous.stack_count - 2 ..][0..2], graph.frame_state_values[state.first_value + state.local_count + state.stack_count - 2 ..][0..2]))
                 return error.InvalidFrameState;
@@ -712,11 +714,14 @@ pub fn verify(plan: *const ir.Plan, mode: Mode) Error!void {
                 return error.InvalidFrameState;
         }
         if (!preserved_completion and state.stack_count > previous.stack_count - inputs) {
-            const result = graph.frame_state_values[state.first_value + state.local_count + state.stack_count - 1];
-            if (result >= graph.nodes.len) return error.InvalidValue;
-            const producer = graph.nodes[result];
-            if (producer.block != previous.block or producer.origin != previous.origin or !producer.may_have_effect or producer.kind == .interpreter_value)
-                return error.InvalidFrameState;
+            const first_result_slot = previous.stack_count - inputs;
+            for (first_result_slot..state.stack_count) |slot_idx| {
+                const result = graph.frame_state_values[state.first_value + state.local_count + slot_idx];
+                if (result >= graph.nodes.len) return error.InvalidValue;
+                const producer = graph.nodes[result];
+                if (producer.block != previous.block or producer.origin != previous.origin or !producer.may_have_effect or producer.kind == .interpreter_value)
+                    return error.InvalidFrameState;
+            }
         }
     };
 }

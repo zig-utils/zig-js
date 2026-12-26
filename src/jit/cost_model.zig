@@ -699,11 +699,22 @@ pub fn analyze(
             }
         }
     }
+    // Values kept alive solely for deopt FrameStates contribute to live register
+    // and GC-root pressure at their safepoint block.
+    for (graph.frame_states) |fs| {
+        if (fs.block >= n_blocks) continue;
+        const total = @as(usize, fs.local_count) + fs.stack_count;
+        if (fs.first_value + total > graph.frame_state_values.len) continue;
+        for (graph.frame_state_values[fs.first_value .. fs.first_value + total]) |val| {
+            noteUse(blk_def, blk_use, words, fs.block, val, nodes);
+        }
+    }
 
-    // Iterative backward liveness fixed point.
+    // Iterative backward liveness fixed point (runs to full convergence on finite lattice).
     var live_changed = true;
     var live_iter: usize = 0;
-    while (live_changed and live_iter < 64) : (live_iter += 1) {
+    const max_live_iters = n_blocks + 2;
+    while (live_changed and live_iter < max_live_iters) : (live_iter += 1) {
         live_changed = false;
         var bi = n_blocks;
         while (bi > 0) {
@@ -801,10 +812,10 @@ pub fn analyze(
     // Estimate net code bytes after scalar replacement, bounds-check elimination,
     // and spill overhead.
     const saved_bytes: u32 =
-        sra.stats.allocations_eliminated * target.avg_bytes_per_effect_op +
-        sra.stats.totalLoadsForwarded() * (target.avg_bytes_per_effect_op / 2) +
-        bce.stats.totalEliminated() * 12;
-    const spill_bytes: u32 = (est_gpr_spills + est_fpr_spills) * target.avg_bytes_per_spill;
+        (sra.stats.allocations_eliminated *| target.avg_bytes_per_effect_op) +|
+        (sra.stats.totalLoadsForwarded() *| (target.avg_bytes_per_effect_op / 2)) +|
+        (bce.stats.totalEliminated() *| 12);
+    const spill_bytes: u32 = (est_gpr_spills +| est_fpr_spills) *| target.avg_bytes_per_spill;
     const net_code_bytes: u32 = (if (baseline_code_bytes > saved_bytes) baseline_code_bytes - saved_bytes else 0) +| spill_bytes;
 
     // Compare fallthrough edges in naive `[0..n_blocks)` order vs trace `layout_order`.

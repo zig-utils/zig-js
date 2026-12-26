@@ -720,8 +720,10 @@ const RefEval = struct {
                     const recv = stack.pop().?;
                     const idx_f = idx_v.asNum();
                     const arr = &arrs.items[recv.arr];
-                    const idx: usize = @intFromFloat(idx_f);
-                    if (idx < arr.elems.items.len) arr.elems.items[idx] = val;
+                    const in_bounds = std.math.isFinite(idx_f) and @trunc(idx_f) == idx_f and
+                        idx_f >= 0 and idx_f < @as(f64, @floatFromInt(arr.elems.items.len));
+                    if (bce_elim_pc[pc] and !in_bounds) return error.BceEliminatedOobAccess;
+                    if (in_bounds) arr.elems.items[@intFromFloat(idx_f)] = val;
                     try stack.append(a, val);
                     pc += 1;
                 },
@@ -1094,7 +1096,15 @@ pub fn shrinkFailingChunk(
             report.attempts += 1;
             const saved = best.consts.items[ci];
             best.consts.items[ci] = RuntimeValue.num(simple_num);
-            if (predicate(ctx, &best)) {
+            var valid = false;
+            if (optimizer.build(&best, allocator)) |plan_val| {
+                var plan_mut = plan_val;
+                defer plan_mut.deinit();
+                if (plan_mut.verifyForTesting(.function)) |_| {
+                    valid = true;
+                } else |_| {}
+            } else |_| {}
+            if (valid and predicate(ctx, &best)) {
                 report.constants_simplified += 1;
                 break;
             }

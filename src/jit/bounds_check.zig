@@ -185,10 +185,18 @@ pub const BoundsCheckPlan = struct {
                 if (stride != 1 and stride != -1) return error.InvalidVectorStride;
             }
 
+            // Reject loop headers that are also exception-handler targets (an
+            // exceptional edge can enter the loop header with an unverified IV).
+            if (isExceptionalTarget(graph, acc.loop_header)) return error.EliminatedInTaintedLoop;
+
             // Independently confirm the loop body contains no tainting or unsafe effect nodes.
             const members = try collectLoopMembers(&dom_ctx, plan, acc.loop_header, self.allocator);
             defer self.allocator.free(members);
             if (!members[node.block]) return error.LoopNotDominatingAccess;
+            const body_entry_block = headerBodyEntryBlock(plan, members, acc.loop_header) orelse
+                return error.LoopNotDominatingAccess;
+            if (!dom_ctx.dominates(body_entry_block, node.block))
+                return error.LoopNotDominatingAccess;
             for (graph.nodes) |n| {
                 if (n.block < n_blocks and members[n.block] and nodeTaintsLoop(n.kind)) {
                     return error.EliminatedInTaintedLoop;
@@ -199,12 +207,30 @@ pub const BoundsCheckPlan = struct {
                 resolveAlias(plan, members, acc.loop_header, acc.hoisted_limit_node)
             else
                 optimizer.ValueNode.none;
-            if (loopHasUnsafeAccessEffects(plan, chunk, members, acc.loop_header, recv_canon, acc.iv_node, guarded_limit)) {
+            if (loopHasUnsafeAccessEffects(plan, chunk, &dom_ctx, body_entry_block, members, acc.loop_header, recv_canon, acc.iv_node, guarded_limit)) {
                 return error.EliminatedInTaintedLoop;
             }
         }
     }
 };
+
+fn isExceptionalTarget(graph: *const optimizer.ValueGraph, block: u32) bool {
+    for (graph.exceptional_targets) |et| {
+        if (et.target == block) return true;
+    }
+    return false;
+}
+
+fn headerBodyEntryBlock(plan: *const optimizer.Plan, members: []const bool, header: u32) ?u32 {
+    for (plan.graph.branches) |br| {
+        if (br.block != header) continue;
+        const t_in = br.true_block < members.len and members[br.true_block];
+        const f_in = br.false_block < members.len and members[br.false_block];
+        if (t_in and !f_in) return br.true_block;
+        if (f_in and !t_in) return br.false_block;
+    }
+    return null;
+}
 
 /// Returns true if executing `kind` inside a loop could mutate an array's
 /// `.length`, detach/resize a buffer, or invoke arbitrary JS getters/proxies.
@@ -261,6 +287,8 @@ fn nodeTaintsLoop(kind: optimizer.ValueKind) bool {
 fn isSafeLoopBinaryOperandDepth(
     plan: *const optimizer.Plan,
     chunk: *const bc.Chunk,
+    dom: *const DomContext,
+    body_entry_block: u32,
     members: []const bool,
     header: u32,
     recv_canon: optimizer.ValueId,
@@ -302,7 +330,7 @@ fn isSafeLoopBinaryOperandDepth(
                 const src = plan.graph.edge_arguments[e.first_argument + slot];
                 const src_canon = resolveAlias(plan, members, header, src);
                 if (src_canon == canon) continue;
-                if (!isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, src_canon, next_slice, depth + 1))
+                if (!isSafeLoopBinaryOperandDepth(plan, chunk, dom, body_entry_block, members, header, recv_canon, iv_phi, guarded_limit, src_canon, next_slice, depth + 1))
                     break :blk false;
             }
             break :blk saw_edge;
@@ -311,7 +339,7 @@ fn isSafeLoopBinaryOperandDepth(
         .get_index => blk: {
             if (resolveAlias(plan, members, header, n.lhs) != recv_canon) break :blk false;
             const idx = resolveAlias(plan, members, header, n.rhs);
-            if (idx == iv_phi) break :blk true;
+            if (idx == iv_phi) break :blk dom.dominates(body_entry_block, n.block);
             // Constant index `k` is only safe when proven `< guarded_limit` (#164).
             const k = exactSafeIntOfNode(plan.graph.nodes[idx]) orelse break :blk false;
             if (k < 0) break :blk false;
@@ -326,12 +354,12 @@ fn isSafeLoopBinaryOperandDepth(
             // the loop.
             true
         else
-            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, visiting_phis, depth + 1) and
-                isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.rhs, visiting_phis, depth + 1),
+            isSafeLoopBinaryOperandDepth(plan, chunk, dom, body_entry_block, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, visiting_phis, depth + 1) and
+                isSafeLoopBinaryOperandDepth(plan, chunk, dom, body_entry_block, members, header, recv_canon, iv_phi, guarded_limit, n.rhs, visiting_phis, depth + 1),
         .not, .neg, .pos, .inc, .dec, .bit_not => if (n.block < members.len and !members[n.block])
             true
         else
-            isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, visiting_phis, depth + 1),
+            isSafeLoopBinaryOperandDepth(plan, chunk, dom, body_entry_block, members, header, recv_canon, iv_phi, guarded_limit, n.lhs, visiting_phis, depth + 1),
         else => false,
     };
 }
@@ -339,6 +367,8 @@ fn isSafeLoopBinaryOperandDepth(
 fn isSafeLoopBinaryOperand(
     plan: *const optimizer.Plan,
     chunk: *const bc.Chunk,
+    dom: *const DomContext,
+    body_entry_block: u32,
     members: []const bool,
     header: u32,
     recv_canon: optimizer.ValueId,
@@ -346,7 +376,7 @@ fn isSafeLoopBinaryOperand(
     guarded_limit: optimizer.ValueId,
     id: optimizer.ValueId,
 ) bool {
-    return isSafeLoopBinaryOperandDepth(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, id, &.{}, 0);
+    return isSafeLoopBinaryOperandDepth(plan, chunk, dom, body_entry_block, members, header, recv_canon, iv_phi, guarded_limit, id, &.{}, 0);
 }
 
 fn isLengthPropNode(chunk: *const bc.Chunk, node: optimizer.ValueNode) bool {
@@ -357,6 +387,8 @@ fn isLengthPropNode(chunk: *const bc.Chunk, node: optimizer.ValueNode) bool {
 fn loopHasUnsafeAccessEffects(
     plan: *const optimizer.Plan,
     chunk: *const bc.Chunk,
+    dom: *const DomContext,
+    body_entry_block: u32,
     members: []const bool,
     header: u32,
     recv_canon: optimizer.ValueId,
@@ -375,7 +407,11 @@ fn loopHasUnsafeAccessEffects(
             .get_index => {
                 if (resolveAlias(plan, members, header, node.lhs) != recv_canon) return true;
                 const idx = resolveAlias(plan, members, header, node.rhs);
-                if (idx != iv_phi) {
+                if (idx == iv_phi) {
+                    // An `iv_phi`-indexed access in the header before the IV guard
+                    // runs with out-of-bounds `i == arr.length` on the final iteration.
+                    if (!dom.dominates(body_entry_block, node.block)) return true;
+                } else {
                     const k = exactSafeIntOfNode(nodes[idx]) orelse return true;
                     if (k < 0) return true;
                     // Reject unbounded constant indices not proven `< guarded_limit` (#164).
@@ -385,17 +421,19 @@ fn loopHasUnsafeAccessEffects(
                 }
             },
             .set_index => {
-                // Only guarded `iv_phi` writes with a proven primitive/safe RHS value
-                // are safe (arbitrary constant indices may grow `.length`, and an
-                // object `node.third` on a TypedArray can run `valueOf()` to detach!).
+                // Only guarded `iv_phi` writes dominated by `body_entry_block` with
+                // a proven primitive/safe RHS value are safe (header writes execute
+                // with `i == arr.length`, arbitrary constants grow `.length`, and
+                // an object RHS on a TypedArray can run `valueOf()` to detach!).
                 if (resolveAlias(plan, members, header, node.lhs) != recv_canon) return true;
                 const idx = resolveAlias(plan, members, header, node.rhs);
                 if (idx != iv_phi) return true;
-                if (!isSafeLoopBinaryOperand(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, node.third)) return true;
+                if (!dom.dominates(body_entry_block, node.block)) return true;
+                if (!isSafeLoopBinaryOperand(plan, chunk, dom, body_entry_block, members, header, recv_canon, iv_phi, guarded_limit, node.third)) return true;
             },
             .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .eq, .neq, .neg, .pos, .inc, .dec, .bit_not, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => {
-                if (!isSafeLoopBinaryOperand(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, node.lhs)) return true;
-                if (!isSafeLoopBinaryOperand(plan, chunk, members, header, recv_canon, iv_phi, guarded_limit, node.rhs)) return true;
+                if (!isSafeLoopBinaryOperand(plan, chunk, dom, body_entry_block, members, header, recv_canon, iv_phi, guarded_limit, node.lhs)) return true;
+                if (!isSafeLoopBinaryOperand(plan, chunk, dom, body_entry_block, members, header, recv_canon, iv_phi, guarded_limit, node.rhs)) return true;
             },
             else => return true,
         }
@@ -404,8 +442,8 @@ fn loopHasUnsafeAccessEffects(
 }
 
 /// Returns true when a `.length` snapshot loaded outside the loop may be
-/// invalidated by an intervening effect barrier before the loop header runs
-/// (e.g. `const len = arr.length; shrink(arr); for (let i = 0; i < len; i++)`).
+/// invalidated by an intervening effect barrier along ANY CFG path from
+/// `len_node` to `header` (e.g. `const len = arr.length; if (c) shrink(arr); for (...)`).
 fn hasPreLoopEffectBarrier(
     plan: *const optimizer.Plan,
     chunk: *const bc.Chunk,
@@ -414,19 +452,69 @@ fn hasPreLoopEffectBarrier(
     header: u32,
     recv_canon: optimizer.ValueId,
     len_node_id: optimizer.ValueId,
-) bool {
+    allocator: std.mem.Allocator,
+) std.mem.Allocator.Error!bool {
     if (len_node_id >= plan.graph.nodes.len) return true;
     const len_node = plan.graph.nodes[len_node_id];
-    if (len_node.block >= members.len) return true;
+    const n_blocks = members.len;
+    if (len_node.block >= n_blocks) return true;
     if (members[len_node.block]) return false;
+    if (!dom.dominates(len_node.block, header)) return true;
+
+    // Compute exact set of non-loop blocks lying on any path from `len_node.block`
+    // to `header`: `fwd[b] and bwd[b]`.
+    const fwd = try allocator.alloc(bool, n_blocks);
+    defer allocator.free(fwd);
+    @memset(fwd, false);
+    const bwd = try allocator.alloc(bool, n_blocks);
+    defer allocator.free(bwd);
+    @memset(bwd, false);
+    var work: std.ArrayListUnmanaged(u32) = .empty;
+    defer work.deinit(allocator);
+
+    fwd[len_node.block] = true;
+    try work.append(allocator, len_node.block);
+    while (work.pop()) |b| {
+        if (b == header) continue;
+        for (plan.graph.edges) |e| {
+            if (e.from == b and e.to < n_blocks and !fwd[e.to] and (!members[e.to] or e.to == header)) {
+                fwd[e.to] = true;
+                try work.append(allocator, e.to);
+            }
+        }
+        for (plan.graph.exceptional_targets) |et| {
+            if (et.from == b and et.target < n_blocks and !fwd[et.target] and (!members[et.target] or et.target == header)) {
+                fwd[et.target] = true;
+                try work.append(allocator, et.target);
+            }
+        }
+    }
+
+    bwd[header] = true;
+    try work.append(allocator, header);
+    while (work.pop()) |b| {
+        if (b == len_node.block) continue;
+        for (plan.graph.edges) |e| {
+            if (e.to == b and e.from < n_blocks and !bwd[e.from] and !members[e.from]) {
+                bwd[e.from] = true;
+                try work.append(allocator, e.from);
+            }
+        }
+        for (plan.graph.exceptional_targets) |et| {
+            if (et.target == b and et.from < n_blocks and !bwd[et.from] and !members[et.from]) {
+                bwd[et.from] = true;
+                try work.append(allocator, et.from);
+            }
+        }
+    }
 
     for (plan.graph.nodes) |n| {
-        if (n.block >= members.len or members[n.block] or n.block == header) continue;
-        const after_len = if (n.block == len_node.block)
+        if (n.block >= n_blocks or members[n.block] or n.block == header) continue;
+        const on_path = if (n.block == len_node.block)
             n.id > len_node.id
         else
-            dom.dominates(len_node.block, n.block);
-        if (!after_len) continue;
+            fwd[n.block] and bwd[n.block];
+        if (!on_path) continue;
         if (nodeTaintsLoop(n.kind)) return true;
         if (!n.may_have_effect) continue;
         if (isLengthPropNode(chunk, n) and resolveAlias(plan, members, header, n.lhs) == recv_canon) continue;
@@ -961,6 +1049,13 @@ pub fn analyze(
         const header: u32 = @intCast(hdr_usize);
         stats.loops_analyzed += 1;
 
+        // Loop headers reachable via exception edges can enter with arbitrary
+        // IV values, bypassing normal entry initialization.
+        if (isExceptionalTarget(graph, header)) {
+            stats.loops_tainted += 1;
+            continue;
+        }
+
         const members = try collectLoopMembers(&dom, plan, header, allocator);
         defer allocator.free(members);
 
@@ -1087,7 +1182,7 @@ pub fn analyze(
                 .lt_limit => blk: {
                     if (lengthReceiverOf(plan, chunk, members, header, guard.limit_node)) |len_recv| {
                         if (len_recv == recv_canon) {
-                            break :blk hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, limit_canon_pre);
+                            break :blk try hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, limit_canon_pre, allocator);
                         }
                     }
                     if (exactSafeIntOfNode(graph.nodes[limit_canon_pre]) != null) break :blk false;
@@ -1102,7 +1197,7 @@ pub fn analyze(
             // `recv_canon.length` (e.g. arbitrary `.get_prop`, dynamic-key
             // `.set_index` / `.get_index`, or effectful ops with unknown object
             // operands).
-            if (loopHasUnsafeAccessEffects(plan, chunk, members, header, recv_canon, iv.phi_id, guarded_limit)) continue;
+            if (loopHasUnsafeAccessEffects(plan, chunk, &dom, guard.body_entry_block, members, header, recv_canon, iv.phi_id, guarded_limit)) continue;
 
             const base_guards = GuardFlags{
                 .packed_elements_or_typed = true,
@@ -1118,7 +1213,7 @@ pub fn analyze(
                     if (lengthReceiverOf(plan, chunk, members, header, guard.limit_node)) |len_recv| {
                         if (len_recv == recv_canon) {
                             const limit_canon = resolveAlias(plan, members, header, guard.limit_node);
-                            if (hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, limit_canon)) {
+                            if (try hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, limit_canon, allocator)) {
                                 // An effect barrier ran between the pre-loop `arr.length`
                                 // snapshot and loop entry; downgrade to a hoisted preheader
                                 // `limit <= arr.length` guard.

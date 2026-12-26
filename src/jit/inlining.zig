@@ -116,6 +116,7 @@ pub const InlineGuard = struct {
     expected_shape_id: ?u64,
     expected_realm_id: u64,
     require_constructor: bool,
+    requires_plain_param_guard_mask: u64 = 0,
 };
 
 pub const InlinedTarget = struct {
@@ -144,6 +145,7 @@ pub const RefinedAlloc = struct {
     alloc_id: optimizer.ValueId,
     alloc_origin: u32,
     sole_inlined_call_count: u32,
+    requires_plain_param_guard_mask: u64 = 0,
 };
 
 pub const Stats = struct {
@@ -212,6 +214,8 @@ pub const InliningPlan = struct {
             if (d.targets.len > self.budget.max_polymorphic_targets) return error.BudgetExceeded;
             for (d.targets) |t| {
                 if (t.guard.expected_realm_id != self.caller_realm_id) return error.RealmMismatch;
+                if (t.guard.requires_plain_param_guard_mask != t.summary.requires_plain_param_guard_mask)
+                    return error.InvalidDecisionState;
                 if (t.summary.op_count > self.budget.max_single_callee_ops) return error.CalleeTooLarge;
                 if (t.inline_frame_index >= self.inline_frames.len) return error.InvalidInlineFrameTopology;
                 total_ops +|= t.summary.op_count;
@@ -900,6 +904,7 @@ const PlannerContext = struct {
                         .expected_shape_id = target.expected_shape_id,
                         .expected_realm_id = target.realm_id,
                         .require_constructor = (call_kind == .construct or target.is_constructor),
+                        .requires_plain_param_guard_mask = summary.requires_plain_param_guard_mask,
                     },
                     .summary = summary,
                     .share_pct = share_pct,
@@ -1096,6 +1101,10 @@ fn computeRefinedAllocs(
     defer allocator.free(inlined_call_counts);
     @memset(inlined_call_counts, 0);
 
+    var refined_plain_guard_masks = try allocator.alloc(u64, n_nodes);
+    defer allocator.free(refined_plain_guard_masks);
+    @memset(refined_plain_guard_masks, 0);
+
     // Inspect every hard-escape FrameState: only monomorphically inlined `.call`
     // sites where the callee never throws/calls unknown and every argument
     // position holding `aid` has `param_escapes` bit clear are permitted.
@@ -1145,6 +1154,37 @@ fn computeRefinedAllocs(
                 for (stack_slice[call_base .. call_base + prefix_slots]) |vid| {
                     markDisqualified(nodes, node_disqualified, vid);
                 }
+                // Check whether any guarded parameter slot in `requires_plain_param_guard_mask`
+                // is omitted (becomes `undefined` and throws on property read) or is a known
+                // nullish/non-object primitive, in which case the callee can throw or fail the guard.
+                var guarded_param_invalid = false;
+                if (summary.requires_plain_param_guard_mask != 0) {
+                    if (argc < 64) {
+                        const omitted_mask = summary.requires_plain_param_guard_mask >> @intCast(argc);
+                        if (omitted_mask != 0) guarded_param_invalid = true;
+                    }
+                    if (!guarded_param_invalid) {
+                        for (0..@min(argc, 64)) |arg_i| {
+                            if ((summary.requires_plain_param_guard_mask & (@as(u64, 1) << @intCast(arg_i))) == 0) continue;
+                            const vid = stack_slice[call_base + prefix_slots + arg_i];
+                            if (vid < n_nodes) {
+                                switch (nodes[vid].kind) {
+                                    .null, .undefined, .true, .false, .constant => {
+                                        guarded_param_invalid = true;
+                                        break;
+                                    },
+                                    else => {},
+                                }
+                            }
+                        }
+                    }
+                }
+                if (guarded_param_invalid) {
+                    for (vals) |vid| {
+                        markDisqualified(nodes, node_disqualified, vid);
+                    }
+                    continue;
+                }
                 // Check each argument slot against `summary.param_escapes`.
                 for (0..argc) |arg_i| {
                     const vid = stack_slice[call_base + prefix_slots + arg_i];
@@ -1153,12 +1193,14 @@ fn computeRefinedAllocs(
                         markDisqualified(nodes, node_disqualified, vid);
                     } else if (escape_analysis.originAlloc(nodes, vid)) |aid| {
                         inlined_call_counts[aid] += 1;
+                        refined_plain_guard_masks[aid] |= summary.requires_plain_param_guard_mask;
                     }
                 }
                 // Allocations only live in caller locals or below the call frame do not escape into a pure/non-throwing callee.
                 for (vals[0 .. fs.local_count + call_base]) |vid| {
                     if (escape_analysis.originAlloc(nodes, vid)) |aid| {
                         if (inlined_call_counts[aid] == 0) inlined_call_counts[aid] = 1;
+                        refined_plain_guard_masks[aid] |= summary.requires_plain_param_guard_mask;
                     }
                 }
             },
@@ -1207,6 +1249,7 @@ fn computeRefinedAllocs(
                 .alloc_id = @intCast(i),
                 .alloc_origin = node.origin,
                 .sole_inlined_call_count = inlined_call_counts[i],
+                .requires_plain_param_guard_mask = refined_plain_guard_masks[i],
             });
         }
     }

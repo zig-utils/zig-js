@@ -108,11 +108,13 @@ pub const EscapePlan = struct {
         const graph = &plan.graph;
         if (self.states.len != graph.nodes.len) return error.LengthMismatch;
 
-        // 1. Every returned allocation (including through `init_prop`/`array_append` chains)
-        //    MUST be `.global_escape`.
+        // 1. Every returned allocation (including through `init_prop`/`array_append` chains
+        //    or `block_argument` phis) MUST be `.global_escape`.
         for (graph.returns) |ret| {
             if (originAlloc(graph.nodes, ret.value)) |alloc_id| {
                 if (self.states[alloc_id] != .global_escape) return error.EscapingReturnNotMarked;
+            } else if (ret.value < graph.nodes.len and graph.nodes[ret.value].kind == .block_argument) {
+                if (self.states[ret.value] != .global_escape) return error.EscapingReturnNotMarked;
             }
         }
         // 2. Every allocation participating in an equality/identity check MUST be `.global_escape`.
@@ -122,6 +124,8 @@ pub const EscapePlan = struct {
                     for ([_]optimizer.ValueId{ node.lhs, node.rhs }) |op_id| {
                         if (originAlloc(graph.nodes, op_id)) |alloc_id| {
                             if (self.states[alloc_id] != .global_escape) return error.EscapingIdentityNotMarked;
+                        } else if (op_id < graph.nodes.len and graph.nodes[op_id].kind == .block_argument) {
+                            if (self.states[op_id] != .global_escape) return error.EscapingIdentityNotMarked;
                         }
                     }
                 },
@@ -179,6 +183,94 @@ fn constantArrayIndex(nodes: []const optimizer.ValueNode, id: optimizer.ValueId)
     if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f >= @as(f64, @floatFromInt(std.math.maxInt(u32))))
         return null;
     return @intFromFloat(f);
+}
+
+fn computeEscapeIdoms(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u32 {
+    const n_blocks = plan.blocks.len;
+    const none = optimizer.Block.none;
+    const idom = try allocator.alloc(u32, n_blocks);
+    errdefer allocator.free(idom);
+    @memset(idom, none);
+    if (n_blocks == 0) return idom;
+
+    // Include both normal edges and exceptional targets in predecessor sets so
+    // dominance respects exception handlers conservatively.
+    const pred_counts = try allocator.alloc(usize, n_blocks);
+    defer allocator.free(pred_counts);
+    @memset(pred_counts, 0);
+    for (plan.graph.edges) |e| {
+        if (e.from < n_blocks and e.to < n_blocks) pred_counts[e.to] += 1;
+    }
+    for (plan.graph.exceptional_targets) |et| {
+        if (et.from < n_blocks and et.target < n_blocks) pred_counts[et.target] += 1;
+    }
+    const pred_off = try allocator.alloc(usize, n_blocks + 1);
+    defer allocator.free(pred_off);
+    pred_off[0] = 0;
+    for (0..n_blocks) |i| pred_off[i + 1] = pred_off[i] + pred_counts[i];
+    const preds = try allocator.alloc(u32, pred_off[n_blocks]);
+    defer allocator.free(preds);
+    const cur = try allocator.dupe(usize, pred_off[0..n_blocks]);
+    defer allocator.free(cur);
+    for (plan.graph.edges) |e| {
+        if (e.from < n_blocks and e.to < n_blocks) {
+            preds[cur[e.to]] = e.from;
+            cur[e.to] += 1;
+        }
+    }
+    for (plan.graph.exceptional_targets) |et| {
+        if (et.from < n_blocks and et.target < n_blocks) {
+            preds[cur[et.target]] = et.from;
+            cur[et.target] += 1;
+        }
+    }
+
+    idom[0] = 0;
+    var changed = true;
+    var iter: usize = 0;
+    while (changed and iter < n_blocks + 4) : (iter += 1) {
+        changed = false;
+        for (1..n_blocks) |bi| {
+            var new_idom: u32 = none;
+            for (preds[pred_off[bi]..pred_off[bi + 1]]) |p| {
+                if (idom[p] == none) continue;
+                if (new_idom == none) {
+                    new_idom = p;
+                } else {
+                    var a = new_idom;
+                    var b = p;
+                    var guard: usize = 0;
+                    while (a != b and guard < n_blocks * 2) : (guard += 1) {
+                        while (a > b) a = idom[a];
+                        while (b > a) b = idom[b];
+                        if (a == none or b == none) {
+                            a = 0;
+                            break;
+                        }
+                    }
+                    new_idom = if (a == b) a else 0;
+                }
+            }
+            if (new_idom != none and idom[bi] != new_idom) {
+                idom[bi] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
+fn blockDominates(idom: []const u32, a: u32, b: u32) bool {
+    if (a >= idom.len or b >= idom.len) return false;
+    var cur = b;
+    var steps: usize = 0;
+    while (steps < idom.len) : (steps += 1) {
+        if (cur == a) return true;
+        const parent = idom[cur];
+        if (parent == optimizer.Block.none or parent == cur) break;
+        cur = parent;
+    }
+    return false;
 }
 
 /// Analyze a verified `optimizer.Plan` and compute per-node escape states,
@@ -329,7 +421,7 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
         for (graph.frame_state_values[fs.first_value .. fs.first_value + total]) |val_id| {
             if (val_id >= n_nodes) continue;
             const cid = canonical_id[val_id];
-            if (allocKindFor(nodes[cid].kind) != null) {
+            if (allocKindFor(nodes[cid].kind) != null or nodes[cid].kind == .block_argument) {
                 fs_ref_counts[cid] += 1;
                 if (hard_escape) {
                     states[cid] = .global_escape;
@@ -337,6 +429,94 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                 } else {
                     states[cid] = EscapeState.join(states[cid], .arg_escape);
                 }
+            }
+        }
+    }
+
+    // 4b. Uninitialized `.get_prop` on `.new_object` (including through phis) can
+    //     observe `Object.prototype` getters (with `this === receiver`), which
+    //     both disqualifies scalar replacement AND globally escapes the receiver.
+    //     Verify dominance of a matching `init_prop`/`set_prop` before Step 5 so
+    //     escaping receivers transitively escape their stored values.
+    {
+        const idom = try computeEscapeIdoms(plan, allocator);
+        defer allocator.free(idom);
+        for (nodes) |use_node| {
+            if (use_node.kind != .get_prop or use_node.lhs >= n_nodes) continue;
+            const cid = canonical_id[use_node.lhs];
+            if (nodes[cid].kind == .block_argument) {
+                // Check if `cid` is a unanimous phi for a single `.new_object`;
+                // otherwise conservatively escape the phi so getter `this` cannot leak.
+                var unified: ?optimizer.ValueId = null;
+                var ok = true;
+                const slot = graph.blockArgumentOrdinal(cid);
+                if (slot) |s| {
+                    for (graph.edges) |e| {
+                        if (e.to != nodes[cid].block or s >= e.argument_count) continue;
+                        const src = graph.edge_arguments[e.first_argument + s];
+                        if (src >= n_nodes) {
+                            ok = false;
+                            break;
+                        }
+                        const cs = canonical_id[src];
+                        if (cs == cid) continue;
+                        if (unified) |u| {
+                            if (u != cs) {
+                                ok = false;
+                                break;
+                            }
+                        } else unified = cs;
+                    }
+                } else ok = false;
+                const target_cid = if (ok and unified != null and nodes[unified.?].kind == .new_object) unified.? else {
+                    states[cid] = .global_escape;
+                    scalar_ok[cid] = false;
+                    continue;
+                };
+                var has_dom_init = false;
+                for (nodes) |init_node| {
+                    if ((init_node.kind == .init_prop or init_node.kind == .set_prop) and
+                        init_node.lhs < n_nodes and canonical_id[init_node.lhs] == target_cid and
+                        init_node.immediate == use_node.immediate)
+                    {
+                        const dominates_use = if (init_node.block == use_node.block)
+                            init_node.id < use_node.id
+                        else
+                            blockDominates(idom, init_node.block, use_node.block);
+                        if (dominates_use) {
+                            has_dom_init = true;
+                            break;
+                        }
+                    }
+                }
+                if (!has_dom_init) {
+                    states[target_cid] = .global_escape;
+                    scalar_ok[target_cid] = false;
+                    states[cid] = .global_escape;
+                    scalar_ok[cid] = false;
+                }
+                continue;
+            }
+            if (nodes[cid].kind != .new_object) continue;
+            var has_dom_init = false;
+            for (nodes) |init_node| {
+                if ((init_node.kind == .init_prop or init_node.kind == .set_prop) and
+                    init_node.lhs < n_nodes and canonical_id[init_node.lhs] == cid and
+                    init_node.immediate == use_node.immediate)
+                {
+                    const dominates_use = if (init_node.block == use_node.block)
+                        init_node.id < use_node.id
+                    else
+                        blockDominates(idom, init_node.block, use_node.block);
+                    if (dominates_use) {
+                        has_dom_init = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_dom_init) {
+                states[cid] = .global_escape;
+                scalar_ok[cid] = false;
             }
         }
     }
@@ -388,27 +568,6 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
     }
     for (0..n_nodes) |i| {
         if (phi_disqualified[i]) scalar_ok[canonical_id[i]] = false;
-    }
-    // Disqualify scalar replacement on `.new_object` allocations when any `.get_prop`
-    // reads an uninitialized property key (which could observe `Object.prototype`
-    // getters or `__proto__`, #173).
-    for (nodes) |use_node| {
-        if (use_node.kind != .get_prop or use_node.lhs >= n_nodes) continue;
-        const cid = canonical_id[use_node.lhs];
-        if (nodes[cid].kind != .new_object or !scalar_ok[cid]) continue;
-        var has_init = false;
-        for (nodes) |init_node| {
-            if ((init_node.kind == .init_prop or init_node.kind == .set_prop) and
-                init_node.lhs < n_nodes and canonical_id[init_node.lhs] == cid and
-                init_node.immediate == use_node.immediate)
-            {
-                if (init_node.block != use_node.block or init_node.id < use_node.id) {
-                    has_init = true;
-                    break;
-                }
-            }
-        }
-        if (!has_init) scalar_ok[cid] = false;
     }
     for (0..n_nodes) |i| {
         if (canonical_id[i] != i) states[i] = states[canonical_id[i]];

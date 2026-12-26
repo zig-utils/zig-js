@@ -79,6 +79,7 @@ pub const DeadStore = struct {
     block: u32,
     receiver_id: optimizer.ValueId,
     prop_name_index: u32,
+    requires_guard: GuardKind = .writable_own_data_prop,
 };
 
 pub const Stats = struct {
@@ -252,6 +253,7 @@ pub const LoadStorePlan = struct {
             const s2 = nodes[ds.overwritten_by_id];
             if (s1.block != s2.block or s1.kind != .set_prop or s2.kind != .set_prop) return error.InvalidDeadStore;
             if (isLengthProp(chunk, @truncate(s1.immediate))) return error.InvalidDeadStore;
+            if (ds.requires_guard != .writable_own_data_prop) return error.InvalidDeadStore;
             if (self.mode == .shared_nogil_conservative) {
                 const orig = escape_analysis.originAlloc(nodes, ds.receiver_id) orelse return error.SharedNoGilViolation;
                 if (esc.states[orig] == .global_escape) return error.SharedNoGilViolation;
@@ -357,7 +359,10 @@ fn constIntIndex(nodes: []const optimizer.ValueNode, id: optimizer.ValueId) ?i64
     const v = RuntimeValue.fromRawBits(node.immediate);
     if (v.kind() != .number) return null;
     const f = v.asNum();
-    if (!std.math.isFinite(f) or @trunc(f) != f or f < -9007199254740991.0 or f > 9007199254740991.0) return null;
+    // Canonical JS array indices are integers in `[0, 2^32 - 2]`; negative or
+    // `>= 2^32 - 1` keys are ordinary named properties that can alias named
+    // properties and must fall through to the dynamic-key path.
+    if (!std.math.isFinite(f) or @trunc(f) != f or f < 0.0 or f >= 4294967295.0) return null;
     return @intFromFloat(f);
 }
 
@@ -1026,6 +1031,9 @@ pub fn analyze(
                             .write_prop => |wp| {
                                 state.clearUnreadStores();
                                 state.killProp(nodes, &esc, chunk, wp.receiver, wp.prop_idx);
+                                // A loop-body property write may transition the receiver's hidden
+                                // class (or attach an accessor), invalidating prior shape guards.
+                                state.killGuardsFor(nodes, &esc, wp.receiver, .shape_no_getter);
                                 const r = canonicalRecv(nodes, wp.receiver);
                                 const non_esc = if (escape_analysis.originAlloc(nodes, r)) |orig|
                                     esc.states[orig] != .global_escape
@@ -1245,6 +1253,7 @@ pub fn analyze(
                                         .block = b,
                                         .receiver_id = recv,
                                         .prop_name_index = wp.prop_idx,
+                                        .requires_guard = .writable_own_data_prop,
                                     });
                                     stats.dead_stores_found += 1;
                                 }

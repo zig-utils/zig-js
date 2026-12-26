@@ -262,8 +262,10 @@ pub const ScalarReplacementPlan = struct {
         }
 
         // 4. Verify every FrameState referencing an eliminated allocation has an exact
-        //    point-in-time materialization snapshot with valid, available SSA field values.
-        for (self.deopt_materializations) |mat| {
+        //    point-in-time materialization snapshot with valid, available SSA field values,
+        //    and any nested eliminated allocation referenced in a field is materialized
+        //    before its enclosing container at that same FrameState.
+        for (self.deopt_materializations, 0..) |mat, mat_idx| {
             if (mat.frame_state_index >= graph.frame_states.len or mat.alloc_id >= n_nodes)
                 return error.InvalidMaterializationSnapshot;
             if (!is_elim[mat.alloc_id]) return error.InvalidMaterializationSnapshot;
@@ -272,10 +274,26 @@ pub const ScalarReplacementPlan = struct {
                 return error.InvalidMaterializationSnapshot;
 
             const fs = graph.frame_states[mat.frame_state_index];
+            const alloc_node = nodes[mat.alloc_id];
+            if (fs.block >= n_blocks or !dom.dominates(alloc_node.block, fs.block))
+                return error.InvalidMaterializationSnapshot;
+            if (fs.block == alloc_node.block and fs.origin <= alloc_node.origin)
+                return error.InvalidMaterializationSnapshot;
             for (self.fieldsOf(mat)) |f| {
                 if (f.value >= n_nodes) return error.InvalidMaterializationSnapshot;
                 if (!valueAvailableAtOrigin(&dom, nodes, f.value, fs.block, fs.origin))
                     return error.InvalidMaterializationSnapshot;
+                const f_cid = canon[f.value];
+                if (f_cid < n_nodes and is_elim[f_cid]) {
+                    var found_earlier = false;
+                    for (self.deopt_materializations[0..mat_idx]) |prev_mat| {
+                        if (prev_mat.frame_state_index == mat.frame_state_index and prev_mat.alloc_id == f_cid) {
+                            found_earlier = true;
+                            break;
+                        }
+                    }
+                    if (!found_earlier) return error.MissingDeoptMaterialization;
+                }
             }
         }
 
@@ -606,6 +624,7 @@ fn reconstructFieldsAtPoint(
 ) std.mem.Allocator.Error!u32 {
     const alloc_node = nodes[alloc_id];
     const in_alloc_block = (block == alloc_node.block);
+    if (in_alloc_block and origin <= alloc_node.origin) return 0;
     var elem_count: u32 = 0;
 
     for (nodes) |n| {
@@ -849,7 +868,9 @@ pub fn analyze(
                     }
                 }
                 if (!refs_alloc) continue;
-                if (fs.block >= n_blocks or !dom.dominates(alloc_node.block, fs.block)) {
+                if (fs.block >= n_blocks or !dom.dominates(alloc_node.block, fs.block) or
+                    (fs.block == alloc_node.block and fs.origin <= alloc_node.origin))
+                {
                     disqualified = true;
                     break;
                 }
@@ -870,7 +891,42 @@ pub fn analyze(
     }
 
     // Phase B: Fixpoint disqualify any candidate referenced in `rhs`/`third` of
-    // a node whose target container is NOT also an active eliminated candidate.
+    // a node whose target container is NOT also an active eliminated candidate,
+    // OR any nested candidate stored inside an outer active container that
+    // cannot be transitively materialized at every FrameState referencing the
+    // outer container.
+    const canMaterializeTransitive = struct {
+        fn check(
+            d: *const DomTree,
+            ns: []const optimizer.ValueNode,
+            cn: []const optimizer.ValueId,
+            active: []const bool,
+            aid: optimizer.ValueId,
+            fs_block: u32,
+            fs_origin: u32,
+            alloc: std.mem.Allocator,
+            depth: u8,
+        ) std.mem.Allocator.Error!bool {
+            if (depth >= 16) return false;
+            const anode = ns[aid];
+            if (fs_block >= d.n_blocks or !d.dominates(anode.block, fs_block)) return false;
+            if (fs_block == anode.block and fs_origin <= anode.origin) return false;
+            var tmp: std.ArrayListUnmanaged(MaterializedField) = .empty;
+            defer tmp.deinit(alloc);
+            _ = try reconstructFieldsAtPoint(ns, cn, aid, fs_block, fs_origin, &tmp, alloc);
+            for (tmp.items) |sf| {
+                if (!valueAvailableAtOrigin(d, ns, sf.value, fs_block, fs_origin)) return false;
+                const f_cid = cn[sf.value];
+                if (f_cid < ns.len and active[f_cid]) {
+                    if (f_cid == aid) return false;
+                    if (!try check(d, ns, cn, active, f_cid, fs_block, fs_origin, alloc, depth + 1))
+                        return false;
+                }
+            }
+            return true;
+        }
+    }.check;
+
     var fp_changed = true;
     while (fp_changed) {
         fp_changed = false;
@@ -887,6 +943,20 @@ pub fn analyze(
                 };
                 if (!stored_into_active_container) {
                     cand_active[op_cid] = false;
+                    fp_changed = true;
+                }
+            }
+        }
+        // Verify transitive FrameState materializability for nested active containers.
+        for (graph.frame_states) |fs| {
+            const total = @as(usize, fs.local_count) + fs.stack_count;
+            const vals = graph.frame_state_values[fs.first_value .. fs.first_value + total];
+            for (vals) |v| {
+                if (v >= n_nodes) continue;
+                const cid = canon[v];
+                if (cid >= n_nodes or !cand_active[cid]) continue;
+                if (!try canMaterializeTransitive(&dom, nodes, canon, cand_active, cid, fs.block, fs.origin, allocator, 0)) {
+                    cand_active[cid] = false;
                     fp_changed = true;
                 }
             }
@@ -1113,68 +1183,17 @@ pub fn analyze(
             }
         }
 
-        // Pass 3: Verify every FrameState referencing `alloc_id` can materialize cleanly
-        // with all live field SSA values available at `(fs.block, fs.origin)`.
-        const mat_mark = deopt_mats.items.len;
-        const field_mark = mat_fields.items.len;
-        if (!disqualified) {
-            for (graph.frame_states, 0..) |fs, fs_idx| {
-                const total = @as(usize, fs.local_count) + fs.stack_count;
-                const vals = graph.frame_state_values[fs.first_value .. fs.first_value + total];
-                var refs_alloc = false;
-                for (vals) |v| {
-                    if (v < n_nodes and canon[v] == alloc_id) {
-                        refs_alloc = true;
-                        break;
-                    }
-                }
-                if (!refs_alloc) continue;
-                if (fs.block >= n_blocks or !dom.dominates(alloc_node.block, fs.block)) {
-                    disqualified = true;
-                    break;
-                }
-
-                snap_fields.clearRetainingCapacity();
-                const snap_len = try reconstructFieldsAtPoint(
-                    nodes,
-                    canon,
-                    alloc_id,
-                    fs.block,
-                    fs.origin,
-                    &snap_fields,
-                    allocator,
-                );
-                for (snap_fields.items) |sf| {
-                    if (!valueAvailableAtOrigin(&dom, nodes, sf.value, fs.block, fs.origin)) {
-                        disqualified = true;
-                        break;
-                    }
-                }
-                if (disqualified) break;
-
-                const first_f: u32 = @intCast(mat_fields.items.len);
-                try mat_fields.appendSlice(allocator, snap_fields.items);
-                try deopt_mats.append(allocator, .{
-                    .frame_state_index = @intCast(fs_idx),
-                    .alloc_id = alloc_id,
-                    .kind = desc.kind,
-                    .first_field = first_f,
-                    .field_count = @intCast(snap_fields.items.len),
-                    .array_length = if (desc.kind == .array) snap_len else 0,
-                });
-            }
-        }
-
+        // Pass 3: FrameState materializations are emitted bottom-up in Phase D below
+        // after all surviving eliminated allocations are finalized so nested eliminated
+        // allocations stored inside an outer eliminated container are materialized first.
         if (disqualified) {
-            deopt_mats.shrinkRetainingCapacity(mat_mark);
-            mat_fields.shrinkRetainingCapacity(field_mark);
+            cand_active[alloc_id] = false;
             stats.allocations_disqualified += 1;
             continue;
         }
 
         // Commit scalar-replaced allocation!
         const init_store_ops: u32 = if (cand_ops.items.len > 0) @intCast(cand_ops.items.len - 1) else 0;
-        const snapshots_added: u32 = @intCast(deopt_mats.items.len - mat_mark);
 
         try elim_ops.appendSlice(allocator, cand_ops.items);
         try forwarded.appendSlice(allocator, cand_loads.items);
@@ -1184,18 +1203,92 @@ pub fn analyze(
             .alloc_block = alloc_node.block,
             .eliminated_init_and_store_ops = init_store_ops,
             .forwarded_load_count = @intCast(cand_loads.items.len),
-            .deopt_snapshots_planned = snapshots_added,
+            .deopt_snapshots_planned = 0,
         });
 
         stats.allocations_eliminated += 1;
         stats.init_and_store_ops_eliminated += init_store_ops;
-        stats.frame_state_materializations += snapshots_added;
         for (cand_loads.items) |fl| {
             switch (fl.kind) {
                 .object_prop_load => stats.object_loads_forwarded += 1,
                 .array_element_load => stats.array_element_loads_forwarded += 1,
                 .array_length_const => stats.array_length_loads_folded += 1,
             }
+        }
+    }
+
+    // Phase D: Emit bottom-up point-in-time FrameStateMaterialization snapshots
+    // (including nested eliminated allocations referenced inside an outer
+    // container's fields, emitted before their enclosing container).
+    const emitMat = struct {
+        fn run(
+            ns: []const optimizer.ValueNode,
+            cn: []const optimizer.ValueId,
+            active: []const bool,
+            fs_idx: u32,
+            fs_block: u32,
+            fs_origin: u32,
+            aid: optimizer.ValueId,
+            out_mats: *std.ArrayListUnmanaged(FrameStateMaterialization),
+            out_fields: *std.ArrayListUnmanaged(MaterializedField),
+            e_allocs: []EliminatedAlloc,
+            st: *Stats,
+            alloc: std.mem.Allocator,
+        ) std.mem.Allocator.Error!void {
+            for (out_mats.items) |existing| {
+                if (existing.frame_state_index == fs_idx and existing.alloc_id == aid) return;
+            }
+            var fields_buf: std.ArrayListUnmanaged(MaterializedField) = .empty;
+            defer fields_buf.deinit(alloc);
+            const snap_len = try reconstructFieldsAtPoint(ns, cn, aid, fs_block, fs_origin, &fields_buf, alloc);
+            for (fields_buf.items) |sf| {
+                const f_cid = cn[sf.value];
+                if (f_cid < ns.len and active[f_cid] and f_cid != aid) {
+                    try run(ns, cn, active, fs_idx, fs_block, fs_origin, f_cid, out_mats, out_fields, e_allocs, st, alloc);
+                }
+            }
+            const first_f: u32 = @intCast(out_fields.items.len);
+            try out_fields.appendSlice(alloc, fields_buf.items);
+            const kind: escape_analysis.AllocKind = if (ns[aid].kind == .new_array) .array else .object;
+            try out_mats.append(alloc, .{
+                .frame_state_index = fs_idx,
+                .alloc_id = aid,
+                .kind = kind,
+                .first_field = first_f,
+                .field_count = @intCast(fields_buf.items.len),
+                .array_length = if (kind == .array) snap_len else 0,
+            });
+            st.frame_state_materializations += 1;
+            for (e_allocs) |*ea| {
+                if (ea.alloc_id == aid) {
+                    ea.deopt_snapshots_planned += 1;
+                    break;
+                }
+            }
+        }
+    }.run;
+
+    for (graph.frame_states, 0..) |fs, fs_idx| {
+        const total = @as(usize, fs.local_count) + fs.stack_count;
+        const vals = graph.frame_state_values[fs.first_value .. fs.first_value + total];
+        for (vals) |v| {
+            if (v >= n_nodes) continue;
+            const cid = canon[v];
+            if (cid >= n_nodes or !cand_active[cid]) continue;
+            try emitMat(
+                nodes,
+                canon,
+                cand_active,
+                @intCast(fs_idx),
+                fs.block,
+                fs.origin,
+                cid,
+                &deopt_mats,
+                &mat_fields,
+                elim_allocs.items,
+                &stats,
+                allocator,
+            );
         }
     }
 
