@@ -279,8 +279,30 @@ pub const VerifyError = error{
     InvalidDeoptSlot,
 };
 
+pub const Options = struct {
+    /// Whether a managed value may stay in a callee-saved register across a
+    /// point that can collect. The collector of this engine updates values in
+    /// memory only, so generated code must turn this off; the stack maps can
+    /// describe registers for one that reads them.
+    managed_in_registers: bool = true,
+    /// Registers of the target's bank that may hold values. A code generator
+    /// keeps some for itself and may not want to save others.
+    gpr: u32 = std.math.maxInt(u32),
+    fpr: u32 = std.math.maxInt(u32),
+
+    fn bankFor(self: Options, abi: TargetAbi) RegBank {
+        var bank = RegBank.forAbi(abi);
+        bank.gpr_caller_saved &= self.gpr;
+        bank.gpr_callee_saved &= self.gpr;
+        bank.fpr_caller_saved &= self.fpr;
+        bank.fpr_callee_saved &= self.fpr;
+        return bank;
+    }
+};
+
 pub const RegAllocPlan = struct {
     allocator: std.mem.Allocator,
+    options: Options = .{},
     abi: TargetAbi,
     bank: RegBank,
     intervals: []LiveInterval,
@@ -679,7 +701,19 @@ pub fn allocate(
     abi: TargetAbi,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!RegAllocPlan {
-    const bank = RegBank.forAbi(abi);
+    return allocateWithOptions(plan, rep, cost, sra, abi, .{}, allocator);
+}
+
+pub fn allocateWithOptions(
+    plan: *const optimizer.Plan,
+    rep: *const representation.RepresentationPlan,
+    cost: ?*const cost_model.CostLayoutPlan,
+    sra: ?*const scalar_replacement.ScalarReplacementPlan,
+    abi: TargetAbi,
+    options: Options,
+    allocator: std.mem.Allocator,
+) std.mem.Allocator.Error!RegAllocPlan {
+    const bank = options.bankFor(abi);
     const n_blocks = plan.blocks.len;
     const n_nodes = plan.graph.nodes.len;
 
@@ -690,6 +724,7 @@ pub fn allocate(
     if (n_blocks == 0 or n_nodes == 0) {
         return .{
             .allocator = allocator,
+            .options = options,
             .abi = abi,
             .bank = bank,
             .intervals = try allocator.alloc(LiveInterval, 0),
@@ -1078,6 +1113,21 @@ pub fn allocate(
         expireActive.expireRegs(&active_gpr, &free_gpr_mask, intervals, iv.start);
         expireActive.expireRegs(&active_fpr, &free_fpr_mask, intervals, iv.start);
 
+        // Its one location must be right at every point of its life, so a managed
+        // value that is live where a collection can happen lives in memory.
+        if (!options.managed_in_registers and iv.needs_gc_root and iv.crosses_call) {
+            iv.location = try allocSpillSlot(
+                allocator,
+                true,
+                iv.start,
+                iv.end,
+                &managed_slot_free_at,
+                &unboxed_slot_free_at,
+                &stats,
+            );
+            continue;
+        }
+
         const active_list = if (iv.class == .gpr) &active_gpr else &active_fpr;
         const free_mask = if (iv.class == .gpr) &free_gpr_mask else &free_fpr_mask;
 
@@ -1231,6 +1281,7 @@ pub fn allocate(
     // Temporary partial plan view for `collectEdgeCopies`.
     const partial_view = RegAllocPlan{
         .allocator = allocator,
+        .options = options,
         .abi = abi,
         .bank = bank,
         .intervals = intervals,
@@ -1310,6 +1361,7 @@ pub fn allocate(
 
     return .{
         .allocator = allocator,
+        .options = options,
         .abi = abi,
         .bank = bank,
         .intervals = intervals,

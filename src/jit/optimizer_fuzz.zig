@@ -28,6 +28,7 @@ const licm = @import("licm.zig");
 const load_store_forwarding = @import("load_store_forwarding.zig");
 const cost_model = @import("cost_model.zig");
 const regalloc = @import("regalloc.zig");
+const regalloc_check = @import("regalloc_check.zig");
 const inlining = @import("inlining.zig");
 const bytecode_superops = @import("../bytecode_superops.zig");
 const bc = @import("../bytecode.zig");
@@ -809,6 +810,12 @@ pub fn runSeededSweep(allocator: std.mem.Allocator, base_seed: u64, iterations: 
         var ra = try regalloc.allocate(&plan, &rep, &cm, &sra, abis[i % abis.len], allocator);
         defer ra.deinit();
         try ra.verify(&plan, &rep, allocator);
+        try regalloc_check.check(&plan, &rep, &ra, allocator);
+        // As a code generator needs it: managed values in memory at collections.
+        var in_memory = try regalloc.allocateWithOptions(&plan, &rep, &cm, &sra, abis[i % abis.len], .{ .managed_in_registers = false }, allocator);
+        defer in_memory.deinit();
+        try in_memory.verify(&plan, &rep, allocator);
+        try regalloc_check.check(&plan, &rep, &in_memory, allocator);
 
         // Stage 11: bounded bytecode superinstruction planner (#498 / #1269).
         var superop_budget = bytecode_superops.SuperOpBudget{ .max_bytes = 256 * 1024 };

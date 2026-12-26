@@ -90,6 +90,7 @@ test {
     _ = @import("jit/optimizer_x86_64.zig");
     _ = @import("jit/packed_array_kernels.zig");
     _ = @import("jit/regalloc.zig");
+    _ = @import("jit/regalloc_check.zig");
     _ = @import("jit/representation.zig");
     _ = @import("jit/scalar_replacement.zig");
     _ = @import("jit/soak.zig");
