@@ -2192,9 +2192,10 @@ fn privateSnapshotAppendJsonValue(output: *std.ArrayListUnmanaged(u8), allocator
     try output.appendSlice(allocator, encoded);
 }
 
-/// Emit a JSON string literal from WTF-8 bytes, escaping 3-byte WTF-8 lone
-/// surrogates (`0xED 0xA0..0xBF 0x80..0xBF`) as `\uXXXX` so the serialized
-/// snapshot/profile is always valid UTF-8 JSON.
+/// Emit a JSON string literal from WTF-8 bytes, replacing 3-byte WTF-8 lone
+/// surrogates (`0xED 0xA0..0xBF 0x80..0xBF`) with UTF-8 U+FFFD so the
+/// serialized snapshot/profile is always valid UTF-8 RFC 8259 JSON that strict
+/// UTF-8 JSON parsers (including `std.json.Scanner`) accept.
 fn privateSnapshotAppendJsonString(output: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
     try output.append(allocator, '"');
     var i: usize = 0;
@@ -2241,10 +2242,10 @@ fn privateSnapshotAppendJsonString(output: *std.ArrayListUnmanaged(u8), allocato
                     bytes[i + 1] >= 0xA0 and bytes[i + 1] <= 0xBF and
                     (bytes[i + 2] & 0xC0) == 0x80)
                 {
-                    const unit: u16 = (@as(u16, 0xD000)) |
-                        (@as(u16, bytes[i + 1] & 0x3F) << 6) |
-                        @as(u16, bytes[i + 2] & 0x3F);
-                    try privateSnapshotAppendFmt(output, allocator, "\\u{x:0>4}", .{unit});
+                    // Replace WTF-8 lone surrogates with U+FFFD rather than an
+                    // unpaired `\uD800..\uDFFF` escape, which strict UTF-8 JSON
+                    // parsers (such as Zig's `std.json.Scanner`) reject.
+                    try output.appendSlice(allocator, "\xef\xbf\xbd");
                     i += 3;
                 } else {
                     const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
@@ -2254,7 +2255,7 @@ fn privateSnapshotAppendJsonString(output: *std.ArrayListUnmanaged(u8), allocato
                         try output.appendSlice(allocator, bytes[i .. i + seq_len]);
                         i += seq_len;
                     } else {
-                        try privateSnapshotAppendFmt(output, allocator, "\\u{x:0>4}", .{b});
+                        try output.appendSlice(allocator, "\xef\xbf\xbd");
                         i += 1;
                     }
                 }
