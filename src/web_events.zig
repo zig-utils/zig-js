@@ -287,6 +287,16 @@ fn setMessage(self: *Interpreter, event: *value.Object, message: *const [5]Value
     try set(self, event, "\x00Eports", try builtins.objectFreeze(self, Value.undef(), &.{ports}));
 }
 
+/// For the embedder: the event of a message that arrived. Unlike with the constructor, `data` stays undefined if it is.
+/// `ports` is an array that becomes frozen, or undefined.
+pub fn messageEvent(self: *Interpreter, data: Value, ports: Value) EvalError!Value {
+    const scope = Scope.enter(self);
+    defer scope.leave();
+    const event = try makeEvent(scope, .MessageEvent, Value.staticStr("message"), .{});
+    try setMessage(self, event, &.{ data, Value.staticStr(""), Value.staticStr(""), ports, Value.nul() });
+    return Value.obj(event);
+}
+
 /// MessagePort is the embedder's class, so an instance is known by its prototype.
 fn isMessagePort(self: *Interpreter, v: Value) EvalError!bool {
     if (!webidl.isObject(v)) return false;
@@ -505,8 +515,18 @@ const ListenerFlags = packed struct(u8) {
     removed: bool = false,
     /// It is that of `onabort`.
     attribute: bool = false,
-    _: u3 = 0,
+    /// It runs even after `stopImmediatePropagation()`, as teardown of the platform's own modules has to.
+    resists_stop: bool = false,
+    _: u2 = 0,
 };
+
+/// On an options object: what `resistStopPropagation` marked.
+const resist_slot = "\x00Eresist";
+
+/// Marks the options of a listener that `stopImmediatePropagation()` is not to keep from running. Scripts can't.
+pub fn resistStopPropagation(self: *Interpreter, options: Value) EvalError!void {
+    if (webidl.isObject(options)) try set(self, options.asObj(), resist_slot, Value.boolVal(true));
+}
 
 fn listenerFlags(listener: *value.Object) ListenerFlags {
     return flagsOf(ListenerFlags, listener, "\x00Lf");
@@ -673,6 +693,7 @@ fn listenerOperation(comptime name: enum { addEventListener, removeEventListener
                 if (name == .addEventListener) {
                     options.flags.once = (try self.getProperty(given, "once")).toBoolean();
                     options.flags.passive = (try self.getProperty(given, "passive")).toBoolean();
+                    options.flags.resists_stop = given.asObj().getOwn(resist_slot) != null;
                     options.signal = try self.getProperty(given, "signal");
                     if (!options.signal.isUndefined() and !isAbortSignal(options.signal)) return webidl.throwTypeError(self);
                     frame.slot(1).* = options.signal;
@@ -776,7 +797,7 @@ fn invokeListeners(self: *Interpreter, target: *value.Object, event: *value.Obje
         const flags = listenerFlags(listener);
         if (flags.removed or flags.capture != capture) continue;
         if (!try sameString(self, listener.getOwn("\x00Lt").?, event_type)) continue;
-        if (eventFlags(event).stopped_immediately) return;
+        if (eventFlags(event).stopped_immediately and !flags.resists_stop) continue;
         if (flags.once) try removeListener(self, listener);
         if (flags.passive) try setInPassiveListener(self, event, true);
         callListener(self, target, event, listener.getOwn("\x00Lc").?, flags.attribute) catch |err| {

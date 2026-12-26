@@ -6,15 +6,15 @@
     .dependencies = .{
         // Homegrown regex engine, reused to back JS RegExp (pantry: zig-regex).
         .zig_regex = .{
-            .url = "https://codeload.github.com/zig-utils/zig-regex/tar.gz/6c5b10075a3b1f2a97e59c43390260be28e34ec7",
-            .hash = "zig_regex-0.5.4-omky0Qx7LADWmdZn7AayrSraZPewD_YBovPzoRKP1snS",
+            .url = "https://codeload.github.com/zig-utils/zig-regex/tar.gz/c437cff011dd4fd8c9659e78f12cb7bd81ac5462",
+            .hash = "zig_regex-0.5.5-omky0VuFLAC3A-pvN3J5l-R4eHQhKr2T9xSVQP31joo8",
         },
         // Precise tracing GC to unblock Phase 7 (issue #1); see
         // docs/threads/P7-gc-design.md. Opt-in contexts route heap cells
         // through this collector; the binding lives in src/gc.zig.
         .zig_gc = .{
-            .url = "https://codeload.github.com/zig-utils/zig-gc/tar.gz/9bdb139cb4c6cdaa37b6fa2abebcf549cfe43762",
-            .hash = "zig_gc-0.0.1-e4SVf1WzBAA0WpyH09Vg97LmvYYKPjZ9n8LBvrwGxh-V",
+            .url = "https://codeload.github.com/zig-utils/zig-gc/tar.gz/c0a8661383db37d57e4563800df19039570827d9",
+            .hash = "zig_gc-0.1.0-e4SVf_rCCQBvxJodPexVLBq5nyvIWKm20y425LX6888V",
         },
     },
     .paths = .{

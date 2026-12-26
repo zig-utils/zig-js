@@ -58560,6 +58560,10 @@ fn blobConcatPartsIn(self: *Interpreter, allocator: std.mem.Allocator, parts_v: 
     const parts = try collectIterableInto(self, &parts_buf, parts_v);
     for (0..parts.len) |i| {
         const part = parts[i];
+        // The bytes of a single part need no copy that grows step by step.
+        if (parts.len == 1) out = try std.ArrayListUnmanaged(u8).initCapacity(allocator, if (blobIsBlob(part) and blobHasBytes(part.asObj()))
+            blobBytesOf(part.asObj()).len
+        else if (bufferSourceBytes(part)) |b| b.len else if (part.isString()) part.asStringCell().bytes.len else 0);
         if (blobIsBlob(part)) {
             if (!blobHasBytes(part.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
             try out.appendSlice(allocator, blobBytesOf(part.asObj()));

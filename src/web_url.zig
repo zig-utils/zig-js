@@ -127,8 +127,11 @@ fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) HostError
     defer frame.leave(self);
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const url = (try parseArguments(self, scratch.allocator(), args, &frame)) orelse
+    const url = (try parseArguments(self, scratch.allocator(), args, &frame)) orelse {
+        // `new.target.prototype` is read before the constructor steps, and that may throw.
+        _ = try interp.forNewTarget(self, try self.newObject());
         return throwInvalidUrl(self, frame.values[0], frame.values[1]);
+    };
     return interp.forNewTarget(self, try createUrl(self, url));
 }
 
@@ -521,8 +524,8 @@ fn sizeGet(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
 const Iterator = webidl.PairIterator("URLSearchParams", struct {
     pub const is = isParams;
 
-    pub fn pair(_: *Interpreter, _: *value.Object, target: *value.Object, index: usize, out: *[2]Value) EvalError!bool {
-        const found = pairsOf(Value.obj(target)).elementAt(index) orelse return false;
+    pub fn pair(_: *Interpreter, _: *value.Object, target: *value.Object, index: *const usize, out: *[2]Value) EvalError!bool {
+        const found = pairsOf(Value.obj(target)).elementAt(index.*) orelse return false;
         out.* = .{ found.asObj().elementAt(0).?, found.asObj().elementAt(1).? };
         return true;
     }

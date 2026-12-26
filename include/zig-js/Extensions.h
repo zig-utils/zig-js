@@ -130,6 +130,9 @@ typedef struct ZJSHeapStatistics {
 JS_EXPORT bool ZJSContextGetHeapStatistics(JSContextRef ctx, ZJSHeapStatistics* statistics);
 /* Protected values by class, as a JSON object; release with JSStringRelease. */
 JS_EXPORT JSStringRef ZJSContextCreateProtectedTypeCounts(JSContextRef ctx);
+/* Cells of the heap by class, as a JSON object, without collecting or tracing;
+ * release with JSStringRelease. */
+JS_EXPORT JSStringRef ZJSContextCreateObjectTypeCounts(JSContextRef ctx);
 /* The reachable graph as V8 .heapsnapshot JSON; release with JSStringRelease. */
 JS_EXPORT JSStringRef ZJSContextCreateHeapSnapshot(JSContextRef ctx);
 /* Complete a full collection before returning, also from a native function that
@@ -180,6 +183,16 @@ JS_EXPORT bool ZJSEventTargetObserveListeners(JSContextRef ctx, JSValueRef targe
  * platform are. False when a listener canceled it, or with `exception` set. */
 JS_EXPORT bool ZJSEventTargetDispatchTrusted(JSContextRef ctx, JSValueRef target, JSValueRef event, JSValueRef* exception);
 
+/* Marks an options object for addEventListener(): its listener runs even after
+ * stopImmediatePropagation(), as Node's kResistStopPropagation has it. For
+ * teardown that other code with the same target must not suppress. */
+JS_EXPORT void ZJSEventListenerOptionsResistStop(JSContextRef ctx, JSValueRef options, JSValueRef* exception);
+
+/* The MessageEvent of a message that arrived. Unlike with the constructor,
+ * `data` stays undefined if it is. `ports` is an array, which becomes frozen,
+ * or NULL for none. */
+JS_EXPORT JSValueRef ZJSMessageEventCreate(JSContextRef ctx, JSValueRef data, JSValueRef ports, JSValueRef* exception);
+
 /* What the realm's Date takes for the current time, in milliseconds since the
  * epoch, for hosts that mock it. NaN goes back to the system clock. */
 JS_EXPORT void ZJSContextSetDateNow(JSContextRef ctx, double milliseconds);
@@ -202,8 +215,16 @@ JS_EXPORT bool ZJSErrorCaptureStackFrames(JSContextRef ctx, JSValueRef value, JS
 JS_EXPORT void ZJSSetAsyncWaitWake(void (*wake)(void));
 /* Settle the async waits of `ctx` that were notified or timed out, with the
  * jobs that follow. Returns the milliseconds until the next one times out,
- * infinity if those that are left have no time limit, and -1 if none is left. */
-JS_EXPORT double ZJSContextPollAsyncWaits(JSContextRef ctx, JSValueRef* exception);
+ * infinity if those that are left have no time limit, and -1 if none is left.
+ * `settled` (may be NULL) tells whether this call settled any. */
+JS_EXPORT double ZJSContextPollAsyncWaits(JSContextRef ctx, bool* settled, JSValueRef* exception);
+/* Lower how long one value of a Headers object may become, and with it how many
+ * Set-Cookie values one may have. For the tests of an embedder. */
+JS_EXPORT void ZJSHeadersLimitValues(size_t bytes);
+/* End the VM of `ctx`, whatever of it is still protected or retained, where
+ * JSGlobalContextRelease would keep it for those values. For a host that stops
+ * a thread. No context, value or group of this VM may be used afterwards. */
+JS_EXPORT void ZJSGlobalContextDestroy(JSContextRef ctx);
 /* What import() does in this realm, for hosts that load modules themselves.
  * `function` is called from a job with the module that made the running code
  * (ZJSFunctionSetModuleReferrer; empty for other code), the specifier and the

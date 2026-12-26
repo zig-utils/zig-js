@@ -125,8 +125,8 @@
     },
     {
       "path": "features/web-apis/index.html",
-      "bytes": 218095,
-      "sha256": "1579b7a6a5000f21d00650eb3cfb904020f14b83dc13146b3a9b541bcf960bab"
+      "bytes": 218281,
+      "sha256": "245d4f77a837c32aadf9e52668bd3b4ab3691ab3c82b8a3a1b24d2a382078199"
     },
     {
       "path": "guide/building/index.html",
@@ -180,8 +180,8 @@
     },
     {
       "path": "search-index.json",
-      "bytes": 277299,
-      "sha256": "0982b8d343176501ef75bb48dd4f2cf08de320a56de472ba420c7a5f91a26220"
+      "bytes": 277459,
+      "sha256": "ae25958a801d6802699e9cfda5bcdd30e387d08f3a8ae750a87c3c470cf986ad"
     },
     {
       "path": "sitemap.xml",
@@ -279,5 +279,5 @@
       "sha256": "51a1b101a171cb21eb88f49b2b3a8c2bd032da92bcec26589423924de7f8785a"
     }
   ],
-  "tree_sha256": "d4a3166c9a8d95771705d60970b02922ce06364b4ccd1adae834f93f9adf85b6"
+  "tree_sha256": "052953ba21c4a9f8c381ab5015f08a875dccef860970892020bc697a8a6d513a"
 }
