@@ -36412,18 +36412,26 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     // where concurrent seqlock `bytes()` readers can observe the old slice;
     // single-threaded/GIL realms free immediately so GC byte accounting stays exact.
     const retire_old = self.realm_lock != null and live_ab.gc_owned and self.gc_side_storage != null;
-    if (retire_old) {
-        live_ab.lockBuffer();
-        const cap_ok = live_ab.retired_local_data.ensureUnusedCapacity(self.gc_side_storage.?, 1);
-        live_ab.unlockBuffer();
-        try cap_ok;
-    }
     live_ab.lockBuffer();
     if (live_ab.isDetached()) {
         live_ab.unlockBuffer();
         return self.throwError("TypeError", "Receiver is detached");
     }
     const old_data = live_ab.local_data;
+    if (retire_old and old_data.len > 0) {
+        // Reserve capacity under the SAME `lockBuffer()` critical section as
+        // `appendAssumeCapacity` so concurrent resizers cannot consume the spare
+        // slot between locks, while blocking allocation-failure GC recovery so
+        // `driveParallelCollection` cannot deadlock against peers spinning on
+        // `live_ab.lockBuffer()`.
+        gc_runtime.enterAllocationRecoveryBlocked();
+        const cap_ok = live_ab.retired_local_data.ensureUnusedCapacity(self.gc_side_storage.?, 1);
+        gc_runtime.leaveAllocationRecoveryBlocked();
+        cap_ok catch |err| {
+            live_ab.unlockBuffer();
+            return err;
+        };
+    }
     const copy_len = @min(nl, old_data.len);
     @memcpy(fresh[0..copy_len], old_data[0..copy_len]);
     live_ab.swapLocalData(fresh); // seqlock: bytes() readers retry across the swap
@@ -45108,7 +45116,9 @@ fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool 
             if (self.realm_lock != null) {
                 ab.swapLocalData(&.{});
                 if (self.gc_side_storage) |gpa| {
+                    gc_runtime.enterAllocationRecoveryBlocked();
                     ab.retired_local_data.append(gpa, old) catch {};
+                    gc_runtime.leaveAllocationRecoveryBlocked();
                 }
             } else {
                 ab.local_data = &.{};
