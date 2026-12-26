@@ -1151,7 +1151,9 @@ test "script_cache: deterministic round-trip, header/checksum/reserved checks, a
     const decoded = (try decode(dec_arena.allocator(), alloc, io, source, &digest, bytes1)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(decoded.program.* == .program);
     try std.testing.expectEqual(parsed.strict, decoded.strict);
-    try std.testing.expectEqual(parsed.statement_locations.len, decoded.statement_locations.len);
+    // The two top-level statements; the body's own two come when it is read.
+    try std.testing.expectEqual(4, parsed.statement_locations.len);
+    try std.testing.expectEqual(2, decoded.statement_locations.len);
 
     // Non-zero reserved header field must fail closed!
     const bad_reserved = try alloc.dupe(u8, bytes1);
