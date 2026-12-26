@@ -3142,7 +3142,7 @@ fn nativePropertyCacheSlot(cache: ?*const jit.NativePropertyCache, object: *cons
     return slot;
 }
 
-fn nativeInheritedPropertyCacheValue(
+fn nativeInheritedPropertyCacheFromHolder(
     cache: ?*const jit.NativePropertyCache,
     receiver_shape_token: u64,
     holder: *value.Object,
@@ -3158,13 +3158,41 @@ fn nativeInheritedPropertyCacheValue(
     if (holder.is_array or holder.is_arguments or holder.is_symbol or holder.is_bigint or
         holder.proxyHandler() != null or holder.proxy_revoked or holder.accessorsMap() != null or
         holder.cApiObjectOwner() != null or holder.moduleNs() != null or
-        holder.typedArray() != null or holder.primitiveVal() != null)
+        holder.typedArray() != null or holder.boxedPrimitive() != null)
         return null;
     const holder_shape = holder.shape orelse return null;
     const cached = property_cache.lookupInherited(receiver_shape_token, @intFromPtr(holder_shape)) orelse return null;
     const slot = std.math.cast(usize, cached) orelse return null;
     if (slot >= holder.slotsItems().len or holder_shape.lookup(name) != cached) return null;
     return holder.slotsItems()[slot];
+}
+
+fn nativeInheritedPropertyCacheValue(
+    cache: ?*const jit.NativePropertyCache,
+    object: *value.Object,
+    name: []const u8,
+) ?Value {
+    const parallel = bc.ic_seqlock_enabled.load(.monotonic);
+    var inherited_holder: ?*value.Object = null;
+    var receiver_shape_token: u64 = jit.NativePropertyCache.empty_receiver_shape_token;
+    {
+        if (parallel) object.lockProperties();
+        defer if (parallel) object.unlockProperties();
+        if (!quickPropertyAccessAllowed(object)) return null;
+        if (object.is_array or object.is_arguments or object.is_symbol or object.is_bigint or
+            object.proxyHandler() != null or object.proxy_revoked or object.accessorsMap() != null or
+            object.cApiObjectOwner() != null or object.moduleNs() != null or
+            object.typedArray() != null or object.boxedPrimitive() != null)
+            return null;
+        if (object.hostClassHooks()) |hooks| if (hooks.get != null) return null;
+        if (object.shape) |shape| {
+            if (shape.lookup(name) != null) return null;
+            receiver_shape_token = @intFromPtr(shape);
+        }
+        inherited_holder = object.protoAtomic();
+    }
+    const holder = inherited_holder orelse return null;
+    return nativeInheritedPropertyCacheFromHolder(cache, receiver_shape_token, holder, name, parallel);
 }
 
 /// Optimized `load_var`: a global-scope identifier read, resolved through the
@@ -3235,7 +3263,7 @@ fn nativeGetPropertyAtSite(
             if (!object.is_array and !object.is_arguments and !object.is_symbol and !object.is_bigint and
                 object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null and
                 object.cApiObjectOwner() == null and object.moduleNs() == null and
-                object.typedArray() == null and object.primitiveVal() == null)
+                object.typedArray() == null and object.boxedPrimitive() == null)
             {
                 if (nativePropertyCacheSlot(cache, object)) |slot| {
                     if (builtin.is_test) _ = optimizer_native_property_read_cache_hits.fetchAdd(1, .monotonic);
@@ -3252,7 +3280,7 @@ fn nativeGetPropertyAtSite(
         // Release `object.lockProperties()` before acquiring `holder.lockProperties()`
         // so concurrent threads walking prototype cycles or opposite orders never deadlock.
         if (inherited_holder) |holder| {
-            if (nativeInheritedPropertyCacheValue(cache, receiver_shape_token, holder, name, parallel)) |inherited| {
+            if (nativeInheritedPropertyCacheFromHolder(cache, receiver_shape_token, holder, name, parallel)) |inherited| {
                 if (builtin.is_test) _ = optimizer_native_property_read_cache_hits.fetchAdd(1, .monotonic);
                 return inherited;
             }
@@ -5090,7 +5118,9 @@ fn nativeDirectNamedReadIsData(
     if (!object_value.isObject()) return false;
     const object = object_value.asObj();
     if (object.is_array or object.is_arguments or object.is_symbol or object.is_bigint or
-        object.proxyHandler() != null or object.proxy_revoked or object.getAccessor(name) != null)
+        object.proxyHandler() != null or object.proxy_revoked or object.getAccessor(name) != null or
+        object.cApiObjectOwner() != null or object.moduleNs() != null or
+        object.typedArray() != null or object.boxedPrimitive() != null)
         return false;
     if (object.shape) |shape| if (shape.lookup(name)) |slot| {
         if (slot < object.slotsItems().len) return true;
@@ -6044,7 +6074,7 @@ fn reconstructNativeSideExit(
 
 const ReconstructedHandlerEnv = struct {
     environment: ?*Environment,
-    private_map: ?*interp.PrivateMap,
+    private_map: ?*const interp.PrivateNameMap,
     code_owner: ?*value.Object,
 };
 
@@ -7982,7 +8012,7 @@ fn tryRunManagedNativeWithProfileContext(
         .steps_until_budget = if (vm.steps <= vm.step_budget) vm.step_budget - vm.steps else 0,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
-        .binding_cache_epoch = @ptrCast(&vm.binding_cache_epoch),
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     const status = runNativeWithPublishedRoots(vm, native, &native_frame);
     const recovery_started_ns = switch (status) {
@@ -8083,7 +8113,7 @@ fn tryRunOsrNative(
         .steps_until_budget = if (vm.steps <= vm.step_budget) vm.step_budget - vm.steps else 0,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
-        .binding_cache_epoch = @ptrCast(&vm.binding_cache_epoch),
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     vm.recordExecutionTier(.optimizer_osr_entries);
     const status = runNativeWithPublishedRoots(vm, native, &native_frame);
@@ -8144,7 +8174,7 @@ fn tryRunUnmanagedNative(vm: *Interpreter, native: *const jit.CompiledCode, slot
         .scratch = scratch[0..].ptr,
         .invalidation_generation = native.invalidation_generation,
         .expected_invalidation_generation = native.expected_invalidation_generation,
-        .binding_cache_epoch = @ptrCast(&vm.binding_cache_epoch),
+        .binding_cache_epoch = @ptrCast(&interp.binding_cache_epoch),
     };
     vm.recordExecutionTier(if (native.kind == .optimizer) .optimizer_entries else .baseline_entries);
     return switch (native.run(&native_frame)) {
@@ -10763,13 +10793,13 @@ fn runChunk(
                                 while (seg_env) |env_rec| {
                                     if (env_rec == stop_env) break;
                                     const next_env = env_rec.parent;
-                                    if (env_rec.with_obj != null or env_rec.hasOwnBinding(name)) {
+                                    if (env_rec.with_object != null or env_rec.hasOwnBinding(name)) {
                                         const saved_env = vm.env;
                                         const saved_env_root = try vm.pushTempEnvRoot(saved_env);
                                         defer vm.restoreTempEnvRoots(saved_env_root);
                                         const rec_root = try vm.pushTempEnvRoot(env_rec);
                                         defer vm.restoreTempEnvRoots(rec_root);
-                                        const hit = if (vm.tempEnvRoot(rec_root, env_rec).with_obj) |wo|
+                                        const hit = if (vm.tempEnvRoot(rec_root, env_rec).with_object) |wo|
                                             try vm.withHasBinding(wo, name)
                                         else
                                             true;

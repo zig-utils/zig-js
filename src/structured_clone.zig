@@ -1548,7 +1548,7 @@ const Deserializer = struct {
                     const idx: usize = idx_u32;
                     const dense_cap: usize = 1 << 24;
                     if (idx < target.elementsLen()) {
-                        target.setElement(idx, v);
+                        _ = target.setDenseElement(idx, v);
                         target.clearHole(idx);
                     } else if (idx < dense_cap and idx <= target.elementsLen() + 1024) {
                         _ = try target.growDenseElement(a, idx, v);

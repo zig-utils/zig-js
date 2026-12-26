@@ -612,7 +612,7 @@ fn decodeParts(decoder: *Decoder) DecodeError!Parsed {
     decoder.require_existing_backref = true;
     const locations = try decoder.value([]const StatementLocation);
     for (locations) |loc| {
-        if (loc.offset > decoder.source.len) return error.Corrupt;
+        if (loc.location.byte_offset > decoder.source.len) return error.Corrupt;
     }
     return .{ .program = program, .statement_locations = locations, .strict = strict };
 }

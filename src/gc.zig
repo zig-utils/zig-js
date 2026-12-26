@@ -222,7 +222,7 @@ pub fn traceObject(o: *Object, v: anytype) void {
     // hand-off establishes happens-before), so their payload reads are safe.
     // The cold pointer itself can also be installed lazily on an already-live
     // object, so snapshot it and all rare GC edges under `backing_lock`.
-    const concurrent = v.concurrent();
+    const concurrent = if (@hasDecl(@TypeOf(v.*), "concurrent")) v.concurrent() else false;
     markInternal(v, "[[Prototype]]", if (concurrent) @atomicLoad(?*Object, &o.proto, .monotonic) else o.proto);
     const cold = o.traceColdSnapshot(concurrent);
     v.mark(cold.ctor_ref);
@@ -1313,7 +1313,7 @@ pub fn traceEnv(e: *Environment, v: anytype) void {
     // `put` rehash or append cannot tear iteration. A cached uncaptured block
     // Environment can replace its parent while a concurrent marker is active,
     // so every edge reset before reuse is read under the same lock.
-    const concurrent = v.concurrent();
+    const concurrent = if (@hasDecl(@TypeOf(v.*), "concurrent")) v.concurrent() else false;
     if (concurrent) e.lockBindingsForTrace();
     if (e.activation) |*activation| {
         if (activation.frame.owner) |owner| markManaged(v, owner);
@@ -4549,7 +4549,8 @@ pub fn publishActiveGeneratorRoots(machine: *interp.Interpreter, generation: u64
 /// or parallel marker that skipped the running generator never sweeps white
 /// objects pushed onto its stack before suspension (#158).
 pub fn barrierGeneratorOnSuspend(generator: *vm.Generator) void {
-    const h = active_heap orelse return;
+    const raw = active_heap orelse return;
+    const h: *Heap = @ptrCast(@alignCast(raw));
     if (!h.marking.load(.acquire)) return;
     var pv = RootPublishVisitor{};
     generator.lockTraceRequests();

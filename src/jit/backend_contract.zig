@@ -305,12 +305,12 @@ pub const ArtifactEnvelope = struct {
             ibuf[0] = @intFromBool(loc.inline_frame_index != null);
             std.mem.writeInt(u32, ibuf[1..5], loc.inline_frame_index orelse 0, .little);
             hasher.update(&ibuf);
-            var srcbuf: [17]u8 = undefined;
+            var srcbuf: [25]u8 = undefined;
             if (loc.source) |src| {
                 srcbuf[0] = 1;
-                std.mem.writeInt(u64, srcbuf[1..9], src.byte_offset, .little);
-                std.mem.writeInt(u32, srcbuf[9..13], src.line, .little);
-                std.mem.writeInt(u32, srcbuf[13..17], src.column, .little);
+                std.mem.writeInt(u64, srcbuf[1..9], @intCast(src.byte_offset), .little);
+                std.mem.writeInt(u64, srcbuf[9..17], @intCast(src.line), .little);
+                std.mem.writeInt(u64, srcbuf[17..25], @intCast(src.column), .little);
             } else {
                 @memset(&srcbuf, 0);
             }

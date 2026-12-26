@@ -2613,7 +2613,7 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
                 traceLockRecordRoots(lock, v);
             }
         },
-        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .owned_code_arena, .auto_accessor_key, .owned_native_payload, .host, .none => {},
+        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .owned_code_arena, .auto_accessor_key, .owned_native_payload, .readable_stream_sink, .host, .none => {},
     }
 }
 
@@ -2718,7 +2718,7 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
             const tok: *UnlockTokenRecord = @ptrCast(@alignCast(pd));
             if (tok.lock.load(.acquire)) |lock| relocateLockRecordRoots(lock, v);
         },
-        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .owned_code_arena, .auto_accessor_key, .owned_native_payload, .host, .none => {},
+        .jsthread_thread, .abort_signal, .form_data_native_blob, .fetch_headers, .promise, .temporal, .native_realm, .owned_code_arena, .auto_accessor_key, .owned_native_payload, .readable_stream_sink, .host, .none => {},
     }
 }
 
@@ -4064,7 +4064,9 @@ fn writeOwnDataAtomic(self: *Interpreter, o: *value.Object, key: []const u8, val
     try o.setOwn(self.arena, self.root_shape, key, val);
 }
 
-fn ownDataReadLocked(o: *value.Object, key: []const u8) union(enum) { val: Value, err: PropAtomicErr } {
+const PropDataReadResult = union(enum) { val: Value, err: PropAtomicErr };
+
+fn ownDataReadLocked(o: *value.Object, key: []const u8) PropDataReadResult {
     {
         o.lockProperties();
         defer o.unlockProperties();
@@ -4097,7 +4099,7 @@ pub fn propLoad(self: *Interpreter, args: []const Value) value.HostError!Value {
     self.setTempRoot(roots + 1, key_value);
     const key = try self.keyOf(self.tempRoot(roots + 1, key_value));
     const o = self.tempRoot(roots, args[0]).asObj();
-    const res = blk: {
+    const res: PropDataReadResult = blk: {
         const indexed_locked = lockIndexedAtomicsProperty(o, key);
         defer if (indexed_locked) o.unlockIndexedProperty();
         if (denseAtomicsIndex(o, key)) |i| {

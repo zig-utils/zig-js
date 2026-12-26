@@ -850,7 +850,7 @@ pub const LazyFunction = struct {
     fn reject(self: *LazyFunction, tmpl: *bc.FnTemplate, admission: bc.FnTemplateAdmission) error{ OutOfMemory, StackExhausted }!?*Chunk {
         if (self.parent) |parent| {
             const plan = try self.program.arena.create(bc.DirectEvalPlan);
-            const target: bc.DirectEvalDeclarationKind = if (self.parent_binding_phase == .parameters) .parameter else .variable;
+            const target: bc.DirectEvalScopeKind = if (self.parent_binding_phase == .parameters) .parameter else .variable;
             plan.* = buildDirectEvalPlan(self.program.arena, parent, target, self.environment_depth, true) catch |err| switch (err) {
                 // Eligibility admits only chains whose body records exist.
                 error.Unsupported => unreachable,
@@ -3011,7 +3011,7 @@ pub const Compiler = struct {
         var inventory: FunctionBindingInventory = .{ .bindings = .{ .state = hash_state } };
         const ParamShadowCollector = struct {
             bindings: *SecureStringMapUnmanaged(ShadowBind),
-            pub fn put(self: *@This(), alloc: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
+            pub fn add(self: *@This(), alloc: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
                 try shadowAdd(alloc, self.bindings, name, false);
             }
         };

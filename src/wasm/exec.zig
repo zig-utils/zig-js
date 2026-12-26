@@ -980,7 +980,7 @@ fn destroyGcAggregates(inst: *Instance) void {
         // Clear any live JS wrapper's back-reference before destroying the
         // handle/object so later JS wrapper finalization never UAFs/double-frees.
         if (handle.object.wrapper.swap(null, .acq_rel)) |wrapper| {
-            wrapper.wasmGcReference().* = .{};
+            if (wrapper.wasmGcReference()) |ref| ref.* = .{};
         }
         inst.gpa.destroy(handle);
         root = next;
@@ -991,7 +991,7 @@ fn destroyGcAggregates(inst: *Instance) void {
     while (current) |object| {
         const next = object.next;
         if (object.wrapper.swap(null, .acq_rel)) |wrapper| {
-            wrapper.wasmGcReference().* = .{};
+            if (wrapper.wasmGcReference()) |ref| ref.* = .{};
         }
         object.freePayload(inst.gpa);
         inst.gpa.destroy(object);

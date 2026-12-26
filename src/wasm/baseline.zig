@@ -86,8 +86,9 @@ pub fn funcNeedsV128(mod: *const types.Module, fty: types.FuncType, body: *const
         switch (instr.op) {
             .simd => return true,
             .typed_select => if (instr.imm.type == .v128) return true,
-            .block, .loop, .if_ => switch (instr.imm.block_type) {
-                .val_type => |vt| if (vt == .v128) return true,
+            .block, .loop, .if_ => switch (instr.imm.block.type) {
+                .value => |vt| if (vt == .v128) return true,
+                .explicit_value => |vts| for (vts) |vt| if (vt == .v128) return true,
                 .type_index => |ti| if (mod.funcTypeAt(ti)) |bt| {
                     for (bt.params) |vt| if (vt == .v128) return true;
                     for (bt.results) |vt| if (vt == .v128) return true;

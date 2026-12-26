@@ -1658,7 +1658,7 @@ fn createFromAsyncState(
     self.gc_operand_roots = &roots;
     defer self.gc_operand_roots = roots.previous;
 
-    const realm_pd: ?*anyopaque = @ptrCast(self.rootEnv());
+    const realm_pd: ?*anyopaque = @ptrCast(interpreter.rootEnv(self.env));
     const fulfill_cb = try gc_mod.allocObj(self.arena);
     fulfill_cb.* = .{ .native = fromAsyncFulfillFn, .private_data = realm_pd };
     slots[6] = Value.obj(fulfill_cb);

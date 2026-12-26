@@ -579,7 +579,7 @@ fn emitBinaryV128(c: anytype, op: simd.Op) !void {
         .i8x16_relaxed_swizzle => {
             // Unsigned saturating add of 0x70 preserves low 4 bits for 0..15 with
             // bit 7 clear (selecting lhs[idx]) and sets bit 7 for all 16..255 (zeroing).
-            try emitLoadV128Imm(c.asm_, temp_xmm, 0x7070_7070_7070_7070_7070_7070_7070_7070);
+            try emitLoadV128Imm(&c.asm_, temp_xmm, 0x7070_7070_7070_7070_7070_7070_7070_7070);
             try c.asm_.paddusb(temp_xmm, rhs);
             try c.asm_.pshufb(lhs, temp_xmm);
         },

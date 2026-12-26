@@ -1298,7 +1298,7 @@ pub fn analyze(
                         if (len_recv == recv_canon) {
                             const lim_node = graph.nodes[resolveAlias(plan, members, header, guard.limit_node)];
                             const len_id = resolveAlias(plan, members, header, lim_node.lhs);
-                            if (hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, len_id)) {
+                            if (try hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, len_id, allocator)) {
                                 acc.status = .eliminated_by_hoisted_limit_guard;
                                 acc.loop_header = header;
                                 acc.iv_node = iv.phi_id;
@@ -1342,7 +1342,7 @@ pub fn analyze(
                             const init_id = resolveAlias(plan, members, header, graph.edge_arguments[e.first_argument + slot]);
                             if (init_id < graph.nodes.len) {
                                 const len_id = resolveAlias(plan, members, header, graph.nodes[init_id].lhs);
-                                if (hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, len_id)) {
+                                if (try hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, len_id, allocator)) {
                                     init_len_barrier = true;
                                     break;
                                 }

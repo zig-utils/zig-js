@@ -3763,6 +3763,10 @@ pub fn OperandFrame(comptime n: usize) type {
         values: [n]Value = @splat(Value.undef()),
         roots: OperandRoots = undefined,
 
+        pub fn init(values: [n]Value) @This() {
+            return .{ .values = values };
+        }
+
         pub fn enter(frame: *@This(), interp: *Interpreter) void {
             frame.roots = .{ .previous = interp.gc_operand_roots, .values = &frame.values };
             interp.gc_operand_roots = &frame.roots;
@@ -11636,6 +11640,25 @@ pub const Interpreter = struct {
             return dest;
         }
 
+        pub fn append(buf: *RootedArgBuffer, self: *Interpreter, v: Value) EvalError!void {
+            if (!buf.registered) buf.begin(self);
+            if (buf.heap_alloc == null and buf.roots.values.len < buf.stack.len) {
+                const idx = buf.roots.values.len;
+                buf.stack[idx] = v;
+                buf.roots.values = buf.stack[0 .. idx + 1];
+                return;
+            }
+            const alloc = buf.heap_alloc orelse blk: {
+                const a = gc_mod.temporaryAllocator(self.arena);
+                try buf.heap.ensureTotalCapacity(a, buf.roots.values.len + 1);
+                buf.heap.appendSliceAssumeCapacity(buf.roots.values);
+                buf.heap_alloc = a;
+                break :blk a;
+            };
+            try buf.heap.append(alloc, v);
+            buf.roots.values = buf.heap.items;
+        }
+
         pub fn slice(buf: *const RootedArgBuffer) []const Value {
             return buf.roots.values;
         }
@@ -16182,7 +16205,7 @@ pub const Interpreter = struct {
         try live_o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
         if (resolved_proto) |p| {
             live_o.setProtoAtomic(self.tempRoot(proto_root, Value.obj(p)).asObj());
-        } else if (try self.realmIntrinsicProto("RegExp")) |default_proto| {
+        } else if (self.realmIntrinsicProto("RegExp")) |default_proto| {
             self.tempRoot(o_root, Value.obj(o)).asObj().setProtoAtomic(default_proto);
         }
         // Eagerly validate even an unused RegExp. Repeated construction may
@@ -22512,7 +22535,7 @@ pub const Interpreter = struct {
         ab.* = .{ .local_data = data, .gc_owned = self.gc_side_storage != null };
         try roots.slot(0).*.asObj().setArrayBuffer(self.arena, ab);
         errdefer roots.slot(0).*.asObj().clearArrayBuffer();
-        if (try self.realmIntrinsicProto("ArrayBuffer")) |proto| {
+        if (self.realmIntrinsicProto("ArrayBuffer")) |proto| {
             roots.slot(0).*.asObj().setProtoAtomic(proto);
         }
         return roots.slot(0).*.asObj();
@@ -22535,7 +22558,7 @@ pub const Interpreter = struct {
         };
         try roots.slot(0).*.asObj().setArrayBuffer(self.arena, ab);
         errdefer roots.slot(0).*.asObj().clearArrayBuffer();
-        if (try self.realmIntrinsicProto("ArrayBuffer")) |proto| {
+        if (self.realmIntrinsicProto("ArrayBuffer")) |proto| {
             roots.slot(0).*.asObj().setProtoAtomic(proto);
         }
         return roots.slot(0).*.asObj();
@@ -34920,7 +34943,7 @@ fn dispMoveFn(comptime is_async: bool) value.NativeFn {
             defer roots.leave(self);
             roots.slot(0).* = this;
             const name = if (is_async) "AsyncDisposableStack" else "DisposableStack";
-            if (try self.realmIntrinsicProto(name)) |proto| {
+            if (self.realmIntrinsicProto(name)) |proto| {
                 roots.slot(1).* = Value.obj(proto);
             }
             roots.slot(2).* = try self.newObject();
@@ -45998,7 +46021,7 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
                 .oom => error.OutOfMemory,
             };
         }
-        const detached_natives = try operation_allocator.alloc(?*value.NativeBufferHandle, ab_ptrs.len);
+        const detached_natives = try operation_allocator.alloc(?*value.NativeArrayBufferHandle, ab_ptrs.len);
         const detached_externals = try operation_allocator.alloc(?*value.ExternalBufferOwner, ab_ptrs.len);
         const freed_locals = try operation_allocator.alloc([]u8, ab_ptrs.len);
         for (ab_ptrs, 0..) |ab, i| {
@@ -59207,7 +59230,7 @@ fn webCtorProto(self: *Interpreter, fallback_key: []const u8) EvalError!?*value.
         defer frame.leave(self);
         frame.slot(0).* = self.new_target;
         const p = try self.getProperty(frame.slot(0).*, "prototype");
-        if (builtins.isRealObject(p)) return try self.preparePrototypeUse(p.asObj());
+        if (builtins.isRealObject(p)) return self.preparePrototypeUse(p.asObj());
         const realm = try self.functionRealm(frame.slot(0).*.asObj());
         if (realm.get(fallback_key)) |fp| if (fp.isObject()) return fp.asObj();
     }
@@ -63216,7 +63239,7 @@ pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!
             self.restoreTempRoots(step_slot);
             try entry_buf.append(self, val);
         }
-        const entries = entry_buf.items();
+        const entries = entry_buf.slice();
         for (0..entries.len) |i| {
             var pair_buf: Interpreter.RootedArgBuffer = .{};
             defer pair_buf.deinit(self);
@@ -64471,7 +64494,7 @@ fn rsCancelInternal(self: *Interpreter, stream: *value.Object, reason: Value) Ev
     frame.slot(2).* = try promiseResolveValue(self, result);
     frame.slot(3).* = try rsNativeHandler(self, rsReturnUndefinedFn, "ReadableStream cancel return undefined");
     frame.slot(4).* = Value.obj(try promise.newPromise(self));
-    try promise.performThen(
+    try promise.performThenResult(
         self,
         promise.promiseOf(frame.slot(2).*).?,
         frame.slot(3).*,
@@ -67406,7 +67429,7 @@ fn lessThan(self: *Interpreter, a: Value, b: Value) EvalError!bool {
 /// named `name`? Used by `with`-scope identifier resolution.
 /// The root (global) lexical environment — where the installed globals and
 /// top-level `var`/function bindings live.
-fn rootEnv(env: *Environment) *Environment {
+pub fn rootEnv(env: *Environment) *Environment {
     var root = env;
     while (root.parent) |p| root = p;
     return root;
