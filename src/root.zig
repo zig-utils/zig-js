@@ -99,6 +99,7 @@ pub const c_api = @import("c_api.zig");
 // cells through it; see docs/threads/P7-gc-design.md.
 pub const gc = @import("gc.zig");
 pub const gc_relocation = @import("gc_relocation.zig");
+pub const strcell = @import("strcell.zig");
 
 /// Convenience: evaluate a snippet in a throwaway context, returning the
 /// completion value. The caller owns nothing — the context is destroyed, so
@@ -128,6 +129,12 @@ test {
     _ = @import("ast.zig");
     _ = @import("parser.zig");
     _ = @import("interpreter.zig");
+    _ = @import("webidl.zig");
+    _ = @import("web_encoding.zig");
+    _ = @import("web_events.zig");
+    _ = @import("web_form_data.zig");
+    _ = @import("web_headers.zig");
+    _ = @import("web_url.zig");
     _ = @import("builtins.zig");
     _ = @import("unicode_normalize.zig");
     _ = @import("bytecode.zig");

@@ -1555,11 +1555,11 @@
         "premise": "A racing Array growth must not be observed by TypedArray.prototype.set and JSC's butterfly verifier must be present.",
         "verification": {
           "default": {
-            "evidence": "RangeError: offset is out of bounds",
+            "evidence": "RangeError: Range consisting of offset and length are out of bounds",
             "status": "fail"
           },
           "parallel_js": {
-            "evidence": "RangeError: offset is out of bounds",
+            "evidence": "RangeError: Range consisting of offset and length are out of bounds",
             "status": "fail"
           }
         },

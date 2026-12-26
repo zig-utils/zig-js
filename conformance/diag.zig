@@ -7,6 +7,9 @@
 //!              in run-mode (their harness helpers aren't loaded), to cut noise.
 //! Delete after use.
 
+/// Its scripts use the globals of an engine shell (see `Context.Options.shell_globals`).
+pub const zig_js_shell_globals = true;
+
 const std = @import("std");
 const js = @import("js");
 const build_options = @import("build_options");

@@ -137,6 +137,7 @@ pub const Status = enum(u64) {
     trap_detached = 2,
     trap_out_of_bounds = 3,
     fallback_overlap = 4,
+    fallback_empty = 5,
 };
 
 pub const flag_detached: u64 = 1 << 0;
@@ -195,21 +196,30 @@ pub const CompiledKernel = struct {
         };
     }
 
-    fn hostSupportsRequiredIsa() bool {
+    pub fn requiresSse41(op: KernelOp, elem: ElementKind) bool {
+        return switch (op) {
+            .mul_vec => elem == .i32,
+            .dot_i32, .min_i32, .max_i32, .min_u32, .max_u32 => true,
+            else => false,
+        };
+    }
+
+    fn hostSupportsRequiredIsa(op: KernelOp, elem: ElementKind) bool {
         if (comptime builtin.cpu.arch != .x86_64) return true;
+        if (!requiresSse41(op, elem)) return true;
         var ecx: u32 = 0;
         asm volatile ("cpuid"
             : [ecx] "={ecx}" (ecx),
             : [eax] "{eax}" (@as(u32, 1)),
             : .{ .eax = true, .ebx = true, .edx = true });
-        // Bit 9 = SSSE3 (`pshufb`), Bit 19 = SSE4.1 (`pmulld`/`pminsd`/`pmaxsd`/`pminud`/`pmaxud`).
-        return (ecx & ((@as(u32, 1) << 9) | (@as(u32, 1) << 19))) == ((@as(u32, 1) << 9) | (@as(u32, 1) << 19));
+        // Bit 19 = SSE4.1 (`pmulld`/`pminsd`/`pmaxsd`/`pminud`/`pmaxud`, #189).
+        return (ecx & (@as(u32, 1) << 19)) != 0;
     }
 
     pub fn publishHost(self: *const CompiledKernel) !PublishedKernel {
         const host = TargetAbi.host() orelse return error.UnsupportedTarget;
         if (host != self.abi) return error.UnsupportedTarget;
-        if (!hostSupportsRequiredIsa()) return error.UnsupportedTarget;
+        if (!hostSupportsRequiredIsa(self.op, self.elem)) return error.UnsupportedTarget;
         const pub_art = try self.envelope().publishVerified();
         return .{
             .memory = pub_art.memory,
@@ -376,8 +386,12 @@ fn compileAarch64(
 
     // Zero-length fast exit (after detach/bounds checks!).
     var zero_len_branch: ?usize = null;
+    var empty_minmax_branch: ?usize = null;
     if (!op.isReduction()) {
         zero_len_branch = try a.branchZero64Placeholder(4);
+    } else if (op == .min_i32 or op == .max_i32 or op == .min_u32 or op == .max_u32) {
+        // Zero-length min/max has no identity element; return distinct fallback_empty (#190).
+        empty_minmax_branch = try a.branchZero64Placeholder(4);
     }
 
     // total_bytes = len << shift (guaranteed not to overflow after bounds check).
@@ -813,6 +827,12 @@ fn compileAarch64(
     try a.movImmediate32(0, @intCast(@intFromEnum(Status.ok)));
     try ret_branches.emit(&a);
 
+    if (empty_minmax_branch) |eb| {
+        try a.patchCompareBranch(eb, a.position());
+        try a.movImmediate32(0, @intCast(@intFromEnum(Status.fallback_empty)));
+        try ret_branches.emit(&a);
+    }
+
     // Cold guard bailout stubs:
     if (trap_detached.items.len > 0) {
         const pos = a.position();
@@ -959,9 +979,14 @@ fn compileX86_64(
     if (reads_b) try emitX64BoundsGuard(&asm_, "src_b_byte_len", shift, &trap_oob, allocator);
 
     var zero_len_branch: ?usize = null;
+    var empty_minmax_branch: ?usize = null;
     if (!op.isReduction()) {
         try asm_.testReg64(.rcx, .rcx);
         zero_len_branch = try asm_.jccPlaceholder(.e);
+    } else if (op == .min_i32 or op == .max_i32 or op == .min_u32 or op == .max_u32) {
+        // Zero-length min/max has no identity element; return distinct fallback_empty (#190).
+        try asm_.testReg64(.rcx, .rcx);
+        empty_minmax_branch = try asm_.jccPlaceholder(.e);
     }
 
     // rdx = total_bytes = len << shift
@@ -978,9 +1003,14 @@ fn compileX86_64(
             try asm_.load64(.rax, argMem("imm0"));
             switch (elem.byteWidth()) {
                 1 => {
+                    // Pure baseline SSE2 byte broadcast (avoids SSSE3 `pshufb`, #189).
+                    try asm_.aluImm32(.and_, .rax, 0xff);
+                    try asm_.movReg32(.rdx, .rax);
+                    try asm_.shiftImm64(.shl, .rdx, 8);
+                    try asm_.aluReg32(.or_, .rax, .rdx);
                     try asm_.movdFromGpr(.xmm0, .rax);
-                    try asm_.pxor(.xmm1, .xmm1);
-                    try asm_.pshufb(.xmm0, .xmm1);
+                    try asm_.pshuflw(.xmm0, .xmm0, 0);
+                    try asm_.pshufd(.xmm0, .xmm0, 0);
                 },
                 2 => {
                     try asm_.movdFromGpr(.xmm0, .rax);
@@ -1470,6 +1500,12 @@ fn compileX86_64(
     if (zero_len_branch) |zb| try asm_.patchRel32(zb, asm_.position());
     try asm_.movImm32(.rax, @intCast(@intFromEnum(Status.ok)));
     try ret_branches.emit(&asm_);
+
+    if (empty_minmax_branch) |eb| {
+        try asm_.patchRel32(eb, asm_.position());
+        try asm_.movImm32(.rax, @intCast(@intFromEnum(Status.fallback_empty)));
+        try ret_branches.emit(&asm_);
+    }
 
     if (trap_detached.items.len > 0) {
         const pos = asm_.position();
@@ -2433,17 +2469,24 @@ test "typed_array_simd: live native BigInt64, Uint8Clamped, bitwise, dot/min/max
             try std.testing.expectEqual(Status.ok, k_dot.call(&args));
             try std.testing.expectEqual(@as(u32, @bitCast(exp_dot)), @as(u32, @truncate(args.out_result)));
 
-            try std.testing.expectEqual(Status.ok, k_min_i.call(&args));
-            try std.testing.expectEqual(@as(u32, @bitCast(exp_min_i)), @as(u32, @truncate(args.out_result)));
+            if (n == 0) {
+                try std.testing.expectEqual(Status.fallback_empty, k_min_i.call(&args));
+                try std.testing.expectEqual(Status.fallback_empty, k_max_i.call(&args));
+                try std.testing.expectEqual(Status.fallback_empty, k_min_u.call(&args));
+                try std.testing.expectEqual(Status.fallback_empty, k_max_u.call(&args));
+            } else {
+                try std.testing.expectEqual(Status.ok, k_min_i.call(&args));
+                try std.testing.expectEqual(@as(u32, @bitCast(exp_min_i)), @as(u32, @truncate(args.out_result)));
 
-            try std.testing.expectEqual(Status.ok, k_max_i.call(&args));
-            try std.testing.expectEqual(@as(u32, @bitCast(exp_max_i)), @as(u32, @truncate(args.out_result)));
+                try std.testing.expectEqual(Status.ok, k_max_i.call(&args));
+                try std.testing.expectEqual(@as(u32, @bitCast(exp_max_i)), @as(u32, @truncate(args.out_result)));
 
-            try std.testing.expectEqual(Status.ok, k_min_u.call(&args));
-            try std.testing.expectEqual(exp_min_u, @as(u32, @truncate(args.out_result)));
+                try std.testing.expectEqual(Status.ok, k_min_u.call(&args));
+                try std.testing.expectEqual(exp_min_u, @as(u32, @truncate(args.out_result)));
 
-            try std.testing.expectEqual(Status.ok, k_max_u.call(&args));
-            try std.testing.expectEqual(exp_max_u, @as(u32, @truncate(args.out_result)));
+                try std.testing.expectEqual(Status.ok, k_max_u.call(&args));
+                try std.testing.expectEqual(exp_max_u, @as(u32, @truncate(args.out_result)));
+            }
         }
     }
 }

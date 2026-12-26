@@ -114,9 +114,9 @@ land through the required CI gate.
 ## Frozen decoder oracle
 
 The single-byte `TextDecoder` tables are generated from
-[`encoding-singlebyte-oracle-v1.json`](.data/encoding-singlebyte-oracle-v1.json).
-That versioned artifact freezes the 26 accepted tables and 183 accepted labels
-that were originally sampled from Node/ICU at source commit `5125308aa`. The
+[`encoding-singlebyte-oracle-v2.json`](.data/encoding-singlebyte-oracle-v2.json).
+That versioned artifact freezes the 28 single-byte tables and the 222 labels
+that Bun 1.4.4 accepts, read back from its `TextDecoder`. The
 generator no longer executes a host Node binary or downloads moving WHATWG
 inputs. Changing decoder behavior now requires reviewing a new oracle version
 and its generated Zig diff together.

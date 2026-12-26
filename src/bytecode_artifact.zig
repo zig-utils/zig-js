@@ -485,6 +485,8 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
                     plan.fallback.b & ~(@as(u32, 1) << 31)
                 else
                     plan.fallback.b;
+                // Serialized function-template chunks (e.g. realm snapshots) may
+                // reference enclosing parent frames (`a > 0`); validate depth-0 slots.
                 if (plan.fallback.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
             },
             else => return error.InvalidOperandIndex,
@@ -548,7 +550,6 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .load_var_or_undef,
             .store_var,
             .def_var,
-            .def_lex,
             .name_anon,
             .init_prop,
             .init_class_field,
@@ -560,24 +561,62 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .import_call,
             .set_prop,
             .set_private_name,
-            .super_set_from,
-            .delete_name,
-            .delete_prop,
             .private_in,
             .private_name_in,
             .call_method,
             .tail_call_method,
             => if (inst.a >= name_len) return error.InvalidOperandIndex,
 
+            .def_lex => {
+                if (inst.a >= name_len or inst.b > 2) return error.InvalidOperandIndex;
+            },
+
+            .super_set_from, .delete_prop => {
+                if (inst.a >= name_len or inst.b > 1) return error.InvalidOperandIndex;
+            },
+
+            .super_set_index_from, .delete_index => {
+                if (inst.a > 1) return error.InvalidOperandIndex;
+            },
+
+            .delete_name => {
+                if (inst.a >= name_len) return error.InvalidOperandIndex;
+                if (inst.b != bc.delete_name_full_environment_depth and inst.b > total_env_enters)
+                    return error.InvalidOperandIndex;
+            },
+
+            .init_prop_computed => {
+                if ((inst.a & ~(bc.literal_function_method | bc.literal_function_anonymous)) != 0)
+                    return error.InvalidOperandIndex;
+            },
+
+            .enter_block => {
+                if ((inst.a & ~(bc.block_environment_simple_catch | bc.block_environment_class)) != 0)
+                    return error.InvalidOperandIndex;
+            },
+
+            .dispose_scope => {
+                if (inst.a > 1) return error.InvalidOperandIndex;
+            },
+
+            .register_disposable => {
+                if (inst.a > 1 or inst.b > total_env_enters) return error.InvalidOperandIndex;
+            },
+
             .make_regex => if (inst.a >= name_len or inst.b >= name_len) return error.InvalidOperandIndex,
 
             .copy_annex_b => if (inst.a >= chunk.environment_declarations.annex_b.len) return error.InvalidOperandIndex,
 
             .resolve_binding_ref,
-            .load_binding_ref,
             .clear_binding_ref,
             .store_binding_ref,
             => if (inst.a >= binding_plan_len) return error.InvalidOperandIndex,
+
+            .load_binding_ref => {
+                if (inst.a >= binding_plan_len) return error.InvalidOperandIndex;
+                if ((inst.b & ~(bc.binding_ref_load_retain | bc.binding_ref_load_with_base | bc.binding_ref_load_allow_unresolvable)) != 0)
+                    return error.InvalidOperandIndex;
+            },
 
             .call_eval_activation,
             .call_eval_activation_with_this,
@@ -650,6 +689,8 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
 
             .exit_block => {
                 if (total_env_enters == 0) return error.InvalidOperandIndex;
+                if ((inst.a & ~(bc.block_environment_simple_catch | bc.block_environment_class)) != 0)
+                    return error.InvalidOperandIndex;
                 if ((inst.a & bc.block_environment_class) != 0 and total_class_strict_enters == 0)
                     return error.InvalidOperandIndex;
             },
@@ -1293,6 +1334,7 @@ pub fn decodeModuleArtifact(
     defer decoded.deinit();
 
     if (decoded.kind != .js_module) return error.InvalidArtifactKind;
+    if (decoded.handlers.len != 0 or decoded.constants.len != 0) return error.MalformedBytecodePayload;
 
     var r = Reader{ .data = decoded.code };
     const mver = try r.readU16();
@@ -1430,6 +1472,12 @@ pub fn decodeModuleArtifact(
 
     const source_locs = try allocator.dupe(artifact_format.SourceLoc, decoded.source_locs);
     errdefer allocator.free(source_locs);
+    // Reject outer vs embedded source_locs divergence so callers always see
+    // one consistent source map for the module.
+    if (source_locs.len != verified_chunk.source_locs.len) return error.InvalidModuleMetadata;
+    for (source_locs, verified_chunk.source_locs) |outer_loc, inner_loc| {
+        if (!std.meta.eql(outer_loc, inner_loc)) return error.InvalidModuleMetadata;
+    }
 
     try validateModuleMetadata(allocator, .{
         .specifier = specifier,

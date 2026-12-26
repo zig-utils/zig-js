@@ -1182,9 +1182,9 @@ fn workerMain(w: *Worker) void {
         };
         defer alloc.free(bytes);
         var machine = ctx.interpreter();
+        defer machine.deinit();
         ctx.pushActiveInterpreter(&machine) catch {
             structured_clone.releaseSerialized(bytes);
-            machine.deinit();
             continue;
         };
         {

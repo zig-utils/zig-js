@@ -858,6 +858,7 @@ function main(): void {
     work = absolute(args.keepWork || temporaryDirectory("zig-js-wasm-spec"));
   mkdir(work);
   const files: Item[] = [];
+  try {
   for (let n = 0; n < selected.length; n++) {
     const wast = selected[n],
       relative = wast.slice(specRoot.length + 1),
@@ -1015,8 +1016,10 @@ function main(): void {
   console.log(
     `TOTAL: ${totals.pass}/${totals.total} pass, ${totals.fail} fail, ${totals.not_applicable} n/a, ${totals.runner_error} runner; inventory=${inventoryPath}`,
   );
-  if (temporary) removeTemporaryDirectory(work);
   if (!args.allowFailures && (totals.fail || totals.runner_error))
     fail("corpus contains failures");
+  } finally {
+    if (temporary) removeTemporaryDirectory(work);
+  }
 }
 if (process.argv[1] === __filename) main();

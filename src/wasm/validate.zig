@@ -75,13 +75,107 @@ fn groupContains(group: types.RecGroup, index: u32) bool {
     return index >= group.start and index - group.start < group.len;
 }
 
-fn heapTypeEquivalentInGroups(
+/// Direct-mapped stack memo cache for `(rec_group_a, rec_group_b)` equivalence
+/// checks to eliminate exponential $O(2^N)$ validator DoS on DAGs of rec groups (#206).
+const RecGroupMemo = struct {
+    const capacity: usize = 1024;
+    const Entry = struct {
+        key: u64 = 0,
+        state: u8 = 0, // 0 = empty, 1 = false, 2 = true
+    };
+    entries: [capacity]Entry = @splat(.{}),
+
+    fn makeKey(a_group: u32, b_group: u32) u64 {
+        return (@as(u64, a_group) << 32) | @as(u64, b_group);
+    }
+
+    fn slotIndex(key: u64) usize {
+        var h = key *% 0x9e37_79b9_7f4a_7c15;
+        h ^= h >> 30;
+        return @intCast(h & (capacity - 1));
+    }
+
+    fn get(self: *const RecGroupMemo, a_group: u32, b_group: u32) ?bool {
+        const key = makeKey(a_group, b_group);
+        const entry = self.entries[slotIndex(key)];
+        if (entry.state != 0 and entry.key == key) return entry.state == 2;
+        return null;
+    }
+
+    fn put(self: *RecGroupMemo, a_group: u32, b_group: u32, equal: bool) void {
+        const key = makeKey(a_group, b_group);
+        self.entries[slotIndex(key)] = .{ .key = key, .state = if (equal) 2 else 1 };
+    }
+};
+
+fn definedTypeEquivalentDepthMemo(
+    mod: *const types.Module,
+    a_index: u32,
+    b_index: u32,
+    depth: usize,
+    memo: *RecGroupMemo,
+) bool {
+    if (a_index == b_index) return true;
+    if (a_index >= mod.types.len or b_index >= mod.types.len or depth > mod.rec_groups.len) return false;
+    const a_definition = mod.types[a_index];
+    const b_definition = mod.types[b_index];
+    if (a_definition.rec_group >= mod.rec_groups.len or b_definition.rec_group >= mod.rec_groups.len)
+        return false;
+    if (a_definition.rec_group == b_definition.rec_group)
+        return a_definition.rec_index == b_definition.rec_index;
+    const a_group = mod.rec_groups[a_definition.rec_group];
+    const b_group = mod.rec_groups[b_definition.rec_group];
+    if (a_definition.rec_index != b_definition.rec_index or a_group.len != b_group.len) return false;
+
+    const ga = @min(a_definition.rec_group, b_definition.rec_group);
+    const gb = @max(a_definition.rec_group, b_definition.rec_group);
+    if (memo.get(ga, gb)) |cached| return cached;
+
+    for (0..a_group.len) |rec_index| {
+        const a_subtype = mod.types[a_group.start + rec_index].subtype;
+        const b_subtype = mod.types[b_group.start + rec_index].subtype;
+        if (a_subtype.final != b_subtype.final or a_subtype.supertypes.len != b_subtype.supertypes.len) {
+            memo.put(ga, gb, false);
+            return false;
+        }
+        for (a_subtype.supertypes, b_subtype.supertypes) |a_super, b_super|
+            if (!heapTypeEquivalentInGroupsMemo(
+                mod,
+                types.HeapType.concrete(a_super),
+                types.HeapType.concrete(b_super),
+                a_group,
+                b_group,
+                depth,
+                memo,
+            )) {
+                memo.put(ga, gb, false);
+                return false;
+            };
+        if (!compositeTypeEquivalentInGroupsMemo(
+            mod,
+            a_subtype.composite,
+            b_subtype.composite,
+            a_group,
+            b_group,
+            depth,
+            memo,
+        )) {
+            memo.put(ga, gb, false);
+            return false;
+        }
+    }
+    memo.put(ga, gb, true);
+    return true;
+}
+
+fn heapTypeEquivalentInGroupsMemo(
     mod: *const types.Module,
     a: types.HeapType,
     b: types.HeapType,
     a_group: types.RecGroup,
     b_group: types.RecGroup,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
     if (a.concreteIndex()) |a_index| {
         const b_index = b.concreteIndex() orelse return false;
@@ -89,50 +183,60 @@ fn heapTypeEquivalentInGroups(
         const b_internal = groupContains(b_group, b_index);
         if (a_internal or b_internal)
             return a_internal and b_internal and a_index - a_group.start == b_index - b_group.start;
-        return definedTypeEquivalentDepth(mod, a_index, b_index, depth + 1);
+        return definedTypeEquivalentDepthMemo(mod, a_index, b_index, depth + 1, memo);
     }
     return a == b;
 }
 
-fn valTypeEquivalentInGroups(
+fn valTypeEquivalentInGroupsMemo(
     mod: *const types.Module,
     a: types.ValType,
     b: types.ValType,
     a_group: types.RecGroup,
     b_group: types.RecGroup,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
     const a_ref = a.refType() orelse return a == b;
     const b_ref = b.refType() orelse return false;
-    return a_ref.nullable == b_ref.nullable and
-        heapTypeEquivalentInGroups(mod, a_ref.heap, b_ref.heap, a_group, b_group, depth);
+    return a_ref.nullable == b_ref.nullable and heapTypeEquivalentInGroupsMemo(
+        mod,
+        a_ref.heap,
+        b_ref.heap,
+        a_group,
+        b_group,
+        depth,
+        memo,
+    );
 }
 
-fn storageTypeEquivalentInGroups(
+fn storageTypeEquivalentInGroupsMemo(
     mod: *const types.Module,
     a: types.StorageType,
     b: types.StorageType,
     a_group: types.RecGroup,
     b_group: types.RecGroup,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
     return switch (a) {
         .i8 => b == .i8,
         .i16 => b == .i16,
         .value => |a_value| switch (b) {
-            .value => |b_value| valTypeEquivalentInGroups(mod, a_value, b_value, a_group, b_group, depth),
+            .value => |b_value| valTypeEquivalentInGroupsMemo(mod, a_value, b_value, a_group, b_group, depth, memo),
             else => false,
         },
     };
 }
 
-fn compositeTypeEquivalentInGroups(
+fn compositeTypeEquivalentInGroupsMemo(
     mod: *const types.Module,
     a: types.CompositeType,
     b: types.CompositeType,
     a_group: types.RecGroup,
     b_group: types.RecGroup,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
     return switch (a) {
         .func => |a_func| switch (b) {
@@ -140,9 +244,9 @@ fn compositeTypeEquivalentInGroups(
                 if (a_func.params.len != b_func.params.len or a_func.results.len != b_func.results.len)
                     break :blk false;
                 for (a_func.params, b_func.params) |a_param, b_param|
-                    if (!valTypeEquivalentInGroups(mod, a_param, b_param, a_group, b_group, depth)) break :blk false;
+                    if (!valTypeEquivalentInGroupsMemo(mod, a_param, b_param, a_group, b_group, depth, memo)) break :blk false;
                 for (a_func.results, b_func.results) |a_result, b_result|
-                    if (!valTypeEquivalentInGroups(mod, a_result, b_result, a_group, b_group, depth)) break :blk false;
+                    if (!valTypeEquivalentInGroupsMemo(mod, a_result, b_result, a_group, b_group, depth, memo)) break :blk false;
                 break :blk true;
             },
             else => false,
@@ -152,7 +256,7 @@ fn compositeTypeEquivalentInGroups(
                 if (a_struct.fields.len != b_struct.fields.len) break :blk false;
                 for (a_struct.fields, b_struct.fields) |a_field, b_field| {
                     if (a_field.mutable != b_field.mutable or
-                        !storageTypeEquivalentInGroups(mod, a_field.storage, b_field.storage, a_group, b_group, depth))
+                        !storageTypeEquivalentInGroupsMemo(mod, a_field.storage, b_field.storage, a_group, b_group, depth, memo))
                         break :blk false;
                 }
                 break :blk true;
@@ -161,51 +265,15 @@ fn compositeTypeEquivalentInGroups(
         },
         .array => |a_array| switch (b) {
             .array => |b_array| a_array.field.mutable == b_array.field.mutable and
-                storageTypeEquivalentInGroups(mod, a_array.field.storage, b_array.field.storage, a_group, b_group, depth),
+                storageTypeEquivalentInGroupsMemo(mod, a_array.field.storage, b_array.field.storage, a_group, b_group, depth, memo),
             else => false,
         },
     };
 }
 
-fn definedTypeEquivalentDepth(mod: *const types.Module, a_index: u32, b_index: u32, depth: usize) bool {
-    if (a_index == b_index) return true;
-    if (a_index >= mod.types.len or b_index >= mod.types.len or depth > mod.rec_groups.len) return false;
-    const a_definition = mod.types[a_index];
-    const b_definition = mod.types[b_index];
-    if (a_definition.rec_group >= mod.rec_groups.len or b_definition.rec_group >= mod.rec_groups.len)
-        return false;
-    const a_group = mod.rec_groups[a_definition.rec_group];
-    const b_group = mod.rec_groups[b_definition.rec_group];
-    if (a_definition.rec_index != b_definition.rec_index or a_group.len != b_group.len) return false;
-
-    for (0..a_group.len) |rec_index| {
-        const a_subtype = mod.types[a_group.start + rec_index].subtype;
-        const b_subtype = mod.types[b_group.start + rec_index].subtype;
-        if (a_subtype.final != b_subtype.final or a_subtype.supertypes.len != b_subtype.supertypes.len)
-            return false;
-        for (a_subtype.supertypes, b_subtype.supertypes) |a_super, b_super|
-            if (!heapTypeEquivalentInGroups(
-                mod,
-                types.HeapType.concrete(a_super),
-                types.HeapType.concrete(b_super),
-                a_group,
-                b_group,
-                depth,
-            )) return false;
-        if (!compositeTypeEquivalentInGroups(
-            mod,
-            a_subtype.composite,
-            b_subtype.composite,
-            a_group,
-            b_group,
-            depth,
-        )) return false;
-    }
-    return true;
-}
-
 fn definedTypeEquivalent(mod: *const types.Module, a_index: u32, b_index: u32) bool {
-    return definedTypeEquivalentDepth(mod, a_index, b_index, 0);
+    var memo: RecGroupMemo = .{};
+    return definedTypeEquivalentDepthMemo(mod, a_index, b_index, 0, &memo);
 }
 
 fn heapTypeEquivalentAcrossGroups(
@@ -216,6 +284,7 @@ fn heapTypeEquivalentAcrossGroups(
     a_group: types.RecGroup,
     b_group: types.RecGroup,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
     if (a.concreteIndex()) |a_index| {
         const b_index = b.concreteIndex() orelse return false;
@@ -223,7 +292,7 @@ fn heapTypeEquivalentAcrossGroups(
         const b_internal = groupContains(b_group, b_index);
         if (a_internal or b_internal)
             return a_internal and b_internal and a_index - a_group.start == b_index - b_group.start;
-        return definedTypeEquivalentAcrossDepth(a_mod, a_index, b_mod, b_index, depth + 1);
+        return definedTypeEquivalentAcrossDepth(a_mod, a_index, b_mod, b_index, depth + 1, memo);
     }
     return a == b;
 }
@@ -236,6 +305,7 @@ fn valTypeEquivalentAcrossGroups(
     a_group: types.RecGroup,
     b_group: types.RecGroup,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
     const a_ref = a.refType() orelse return a == b;
     const b_ref = b.refType() orelse return false;
@@ -247,6 +317,7 @@ fn valTypeEquivalentAcrossGroups(
         a_group,
         b_group,
         depth,
+        memo,
     );
 }
 
@@ -258,12 +329,13 @@ fn storageTypeEquivalentAcrossGroups(
     a_group: types.RecGroup,
     b_group: types.RecGroup,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
     return switch (a) {
         .i8 => b == .i8,
         .i16 => b == .i16,
         .value => |a_value| switch (b) {
-            .value => |b_value| valTypeEquivalentAcrossGroups(a_mod, b_mod, a_value, b_value, a_group, b_group, depth),
+            .value => |b_value| valTypeEquivalentAcrossGroups(a_mod, b_mod, a_value, b_value, a_group, b_group, depth, memo),
             else => false,
         },
     };
@@ -277,6 +349,7 @@ fn compositeTypeEquivalentAcrossGroups(
     a_group: types.RecGroup,
     b_group: types.RecGroup,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
     return switch (a) {
         .func => |a_func| switch (b) {
@@ -284,9 +357,9 @@ fn compositeTypeEquivalentAcrossGroups(
                 if (a_func.params.len != b_func.params.len or a_func.results.len != b_func.results.len)
                     break :blk false;
                 for (a_func.params, b_func.params) |a_param, b_param|
-                    if (!valTypeEquivalentAcrossGroups(a_mod, b_mod, a_param, b_param, a_group, b_group, depth)) break :blk false;
+                    if (!valTypeEquivalentAcrossGroups(a_mod, b_mod, a_param, b_param, a_group, b_group, depth, memo)) break :blk false;
                 for (a_func.results, b_func.results) |a_result, b_result|
-                    if (!valTypeEquivalentAcrossGroups(a_mod, b_mod, a_result, b_result, a_group, b_group, depth)) break :blk false;
+                    if (!valTypeEquivalentAcrossGroups(a_mod, b_mod, a_result, b_result, a_group, b_group, depth, memo)) break :blk false;
                 break :blk true;
             },
             else => false,
@@ -296,7 +369,7 @@ fn compositeTypeEquivalentAcrossGroups(
                 if (a_struct.fields.len != b_struct.fields.len) break :blk false;
                 for (a_struct.fields, b_struct.fields) |a_field, b_field| {
                     if (a_field.mutable != b_field.mutable or
-                        !storageTypeEquivalentAcrossGroups(a_mod, b_mod, a_field.storage, b_field.storage, a_group, b_group, depth))
+                        !storageTypeEquivalentAcrossGroups(a_mod, b_mod, a_field.storage, b_field.storage, a_group, b_group, depth, memo))
                         break :blk false;
                 }
                 break :blk true;
@@ -305,7 +378,7 @@ fn compositeTypeEquivalentAcrossGroups(
         },
         .array => |a_array| switch (b) {
             .array => |b_array| a_array.field.mutable == b_array.field.mutable and
-                storageTypeEquivalentAcrossGroups(a_mod, b_mod, a_array.field.storage, b_array.field.storage, a_group, b_group, depth),
+                storageTypeEquivalentAcrossGroups(a_mod, b_mod, a_array.field.storage, b_array.field.storage, a_group, b_group, depth, memo),
             else => false,
         },
     };
@@ -317,8 +390,9 @@ fn definedTypeEquivalentAcrossDepth(
     b_mod: *const types.Module,
     b_index: u32,
     depth: usize,
+    memo: *RecGroupMemo,
 ) bool {
-    if (a_mod == b_mod) return definedTypeEquivalentDepth(a_mod, a_index, b_index, depth);
+    if (a_mod == b_mod) return definedTypeEquivalentDepthMemo(a_mod, a_index, b_index, depth, memo);
     if (a_index >= a_mod.types.len or b_index >= b_mod.types.len or
         depth > a_mod.rec_groups.len + b_mod.rec_groups.len) return false;
     const a_definition = a_mod.types[a_index];
@@ -329,11 +403,15 @@ fn definedTypeEquivalentAcrossDepth(
     const b_group = b_mod.rec_groups[b_definition.rec_group];
     if (a_definition.rec_index != b_definition.rec_index or a_group.len != b_group.len) return false;
 
+    if (memo.get(a_definition.rec_group, b_definition.rec_group)) |cached| return cached;
+
     for (0..a_group.len) |rec_index| {
         const a_subtype = a_mod.types[a_group.start + rec_index].subtype;
         const b_subtype = b_mod.types[b_group.start + rec_index].subtype;
-        if (a_subtype.final != b_subtype.final or a_subtype.supertypes.len != b_subtype.supertypes.len)
+        if (a_subtype.final != b_subtype.final or a_subtype.supertypes.len != b_subtype.supertypes.len) {
+            memo.put(a_definition.rec_group, b_definition.rec_group, false);
             return false;
+        }
         for (a_subtype.supertypes, b_subtype.supertypes) |a_super, b_super|
             if (!heapTypeEquivalentAcrossGroups(
                 a_mod,
@@ -343,7 +421,11 @@ fn definedTypeEquivalentAcrossDepth(
                 a_group,
                 b_group,
                 depth,
-            )) return false;
+                memo,
+            )) {
+                memo.put(a_definition.rec_group, b_definition.rec_group, false);
+                return false;
+            };
         if (!compositeTypeEquivalentAcrossGroups(
             a_mod,
             b_mod,
@@ -352,13 +434,19 @@ fn definedTypeEquivalentAcrossDepth(
             a_group,
             b_group,
             depth,
-        )) return false;
+            memo,
+        )) {
+            memo.put(a_definition.rec_group, b_definition.rec_group, false);
+            return false;
+        }
     }
+    memo.put(a_definition.rec_group, b_definition.rec_group, true);
     return true;
 }
 
 pub fn definedTypesEquivalentAcross(a_mod: *const types.Module, a_index: u32, b_mod: *const types.Module, b_index: u32) bool {
-    return definedTypeEquivalentAcrossDepth(a_mod, a_index, b_mod, b_index, 0);
+    var memo: RecGroupMemo = .{};
+    return definedTypeEquivalentAcrossDepth(a_mod, a_index, b_mod, b_index, 0, &memo);
 }
 
 pub fn valTypesEquivalentAcross(a_mod: *const types.Module, a: types.ValType, b_mod: *const types.Module, b: types.ValType) bool {
@@ -407,7 +495,8 @@ pub fn heapTypeMatchesAcross(
     if (sub.concreteIndex()) |start| {
         if (start >= sub_mod.types.len) return false;
         var index = start;
-        while (true) {
+        var hops: usize = 0;
+        while (hops <= sub_mod.types.len) : (hops += 1) {
             const definition = sub_mod.types[index];
             if (super.concreteIndex()) |wanted| {
                 if (definedTypesEquivalentAcross(sub_mod, index, super_mod, wanted)) return true;
@@ -420,6 +509,7 @@ pub fn heapTypeMatchesAcross(
             index = definition.subtype.supertypes[0];
             if (index >= sub_mod.types.len) return false;
         }
+        return false;
     }
     if (super.concreteIndex()) |wanted| {
         if (wanted >= super_mod.types.len) return false;
@@ -441,7 +531,8 @@ pub fn heapTypeMatches(mod: *const types.Module, sub: types.HeapType, super: typ
     if (sub.concreteIndex()) |start| {
         if (start >= mod.types.len) return false;
         var index = start;
-        while (true) {
+        var hops: usize = 0;
+        while (hops <= mod.types.len) : (hops += 1) {
             const definition = mod.types[index];
             if (super.concreteIndex()) |wanted| {
                 if (definedTypeEquivalent(mod, index, wanted)) return true;
@@ -454,6 +545,7 @@ pub fn heapTypeMatches(mod: *const types.Module, sub: types.HeapType, super: typ
             index = definition.subtype.supertypes[0];
             if (index >= mod.types.len) return false;
         }
+        return false;
     }
 
     if (super.concreteIndex()) |wanted| {
@@ -482,7 +574,7 @@ fn refTypeMatches(mod: *const types.Module, sub: types.RefType, super: types.Ref
     return heapTypeMatches(mod, sub.heap, super.heap);
 }
 
-fn valTypeMatches(mod: *const types.Module, sub: types.ValType, super: types.ValType) bool {
+pub fn valTypeMatches(mod: *const types.Module, sub: types.ValType, super: types.ValType) bool {
     if (sub == super) return true;
     const sub_ref = sub.refType() orelse return false;
     const super_ref = super.refType() orelse return false;
@@ -598,6 +690,9 @@ fn validateDefinedTypes(mod: *const types.Module, diag: *types.Diagnostic) Error
         next_definition += group.len;
     }
     if (next_definition != mod.types.len) return failMod(diag, "invalid recursive type group");
+    // Pass 1: validate visibility, supertype bounds (`super_index < index`), and
+    // non-final constraints for ALL types first so the supertype graph is proven
+    // strictly acyclic before Pass 2 walks supertypes in `compositeTypeMatches` (#205).
     for (mod.types, 0..) |definition, index_usize| {
         const index: u32 = @intCast(index_usize);
         if (!mod.features.gc and (definition.funcType() == null or definition.subtype.supertypes.len != 0))
@@ -611,6 +706,12 @@ fn validateDefinedTypes(mod: *const types.Module, diag: *types.Diagnostic) Error
                 return failMod(diag, "invalid supertype index");
             const super = mod.types[super_index];
             if (super.subtype.final) return failMod(diag, "cannot subtype final type");
+        }
+    }
+    // Pass 2: structural subtype compatibility against proven-acyclic supertypes.
+    for (mod.types) |definition| {
+        for (definition.subtype.supertypes) |super_index| {
+            const super = mod.types[super_index];
             if (!compositeTypeMatches(mod, definition.subtype.composite, super.subtype.composite))
                 return failMod(diag, "type mismatch");
         }
@@ -653,7 +754,15 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
     if (mod.totalTables() > 1 and !mod.features.reference_types) return failMod(diag, "multiple tables");
     if (mod.totalMems() > 1 and !mod.features.multi_memory) return failMod(diag, "multiple memories");
     for (0..mod.totalTables()) |tableidx| {
-        const elem_type = mod.tableType(@intCast(tableidx)).elem;
+        const table = mod.tableType(@intCast(tableidx));
+        const limit = table.address.maxTableElements();
+        if (table.limits.min > limit)
+            return failMod(diag, "table size exceeds address type limit");
+        if (table.limits.max) |max| {
+            if (max > limit) return failMod(diag, "table size exceeds address type limit");
+            if (max < table.limits.min) return failMod(diag, "size minimum must not be greater than maximum");
+        }
+        const elem_type = table.elem;
         if (elem_type != .funcref) try validateValType(mod, elem_type, diag);
     }
     for (mod.tables) |table| {
@@ -665,6 +774,23 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
     }
     for (0..mod.totalMems()) |memidx| {
         const memory = mod.memoryType(@intCast(memidx));
+        const limit = memory.address.maxMemoryPages();
+        if (memory.limits.min > limit) {
+            return if (memory.address == .i32)
+                failMod(diag, "memory size must be at most 65536 pages (4GiB)")
+            else
+                failMod(diag, "memory size exceeds address type limit");
+        }
+        if (memory.limits.max) |max| {
+            if (max > limit) {
+                return if (memory.address == .i32)
+                    failMod(diag, "memory size must be at most 65536 pages (4GiB)")
+                else
+                    failMod(diag, "memory size exceeds address type limit");
+            }
+            if (max < memory.limits.min)
+                return failMod(diag, "size minimum must not be greater than maximum");
+        }
         if (memory.shared and memory.limits.max == null)
             return failMod(diag, "shared memory must have maximum");
     }
@@ -946,8 +1072,15 @@ fn buildDeclaredFuncSet(mod: *const types.Module, allocator: Allocator) Allocato
         if (table.init) |init| markConstExprDeclaredFunctions(init, total_funcs, &set);
     for (mod.globals) |global|
         markConstExprDeclaredFunctions(global.init, total_funcs, &set);
-    for (mod.elems) |elem|
+    for (mod.elems) |elem| {
+        if (elem.mode == .active)
+            markConstExprDeclaredFunctions(elem.mode.active.offset, total_funcs, &set);
         for (elem.init) |init| markConstExprDeclaredFunctions(init, total_funcs, &set);
+    }
+    for (mod.datas) |data| {
+        if (data.mode == .active)
+            markConstExprDeclaredFunctions(data.mode.active.offset, total_funcs, &set);
+    }
     return set;
 }
 
@@ -969,9 +1102,16 @@ fn isDeclaredFunction(mod: *const types.Module, funcidx: u32) bool {
             if (constExprDeclaresFunction(init, funcidx)) return true;
     for (mod.globals) |global|
         if (constExprDeclaresFunction(global.init, funcidx)) return true;
-    for (mod.elems) |elem|
+    for (mod.elems) |elem| {
+        if (elem.mode == .active and constExprDeclaresFunction(elem.mode.active.offset, funcidx))
+            return true;
         for (elem.init) |init|
             if (constExprDeclaresFunction(init, funcidx)) return true;
+    }
+    for (mod.datas) |data| {
+        if (data.mode == .active and constExprDeclaresFunction(data.mode.active.offset, funcidx))
+            return true;
+    }
     return false;
 }
 
@@ -1003,6 +1143,9 @@ const Frame = struct {
     height: usize,
     init_height: usize,
     unreach: bool = false,
+    /// O(1) polymorphic local-initialization flag set by `setUnreachable` and
+    /// inherited by nested frames (#207).
+    all_locals_init: bool = false,
     saw_else: bool = false,
 
     /// Types a branch to this frame must supply: a `loop` restarts, so its
@@ -1170,12 +1313,14 @@ const FuncValidator = struct {
 
     fn pushFrame(self: *FuncValidator, kind: FrameKind, ft: types.FuncType) Error!void {
         try self.popTypes(ft.params);
+        const inherit_all_init = self.fr_len > 0 and self.frames[self.fr_len - 1].all_locals_init;
         self.frames[self.fr_len] = .{
             .kind = kind,
             .params = ft.params,
             .results = ft.results,
             .height = self.op_len,
             .init_height = self.init_len,
+            .all_locals_init = inherit_all_init,
         };
         self.fr_len += 1;
         self.max_fr_len = @max(self.max_fr_len, self.fr_len);
@@ -1213,12 +1358,8 @@ const FuncValidator = struct {
         self.op_len = f.height;
         f.unreach = true;
         // Wasm 3.0 / Typed Function References: unreachable code is polymorphic
-        // over local initialization state; mark all locals provisionally
-        // initialized for the remainder of this frame (popFrame / else resets
-        // back to f.init_height).
-        for (0..self.locals_init.len) |idx| {
-            self.setLocalInitialized(@intCast(idx));
-        }
+        // over local initialization state in O(1) without scanning all locals (#207).
+        f.all_locals_init = true;
     }
 
     fn target(self: *FuncValidator, depth: u32) Error!Frame {
@@ -1896,6 +2037,7 @@ const FuncValidator = struct {
                     self.resetLocals(f.init_height);
                     self.op_len = f.height;
                     f.unreach = false;
+                    f.all_locals_init = self.fr_len > 1 and self.frames[self.fr_len - 2].all_locals_init;
                     f.saw_else = true;
                     self.pushTypes(f.params);
                 },
@@ -2029,7 +2171,8 @@ const FuncValidator = struct {
                 .local_get => {
                     const t = self.localType(instr.imm.idx) orelse
                         return self.fail("unknown local");
-                    if (!self.locals_init[instr.imm.idx]) return self.fail("uninitialized local");
+                    if (!self.frames[self.fr_len - 1].all_locals_init and !self.locals_init[instr.imm.idx])
+                        return self.fail("uninitialized local");
                     self.push(stackVal(t));
                 },
                 .local_set => {

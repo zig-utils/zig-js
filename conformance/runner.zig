@@ -10,6 +10,9 @@
 //! `~/Code/WebKit/JSTests/test262` directly: prepend `harness/{sta,assert}.js`,
 //! evaluate, and pass when no exception (or the expected one for negatives).
 
+/// Its scripts use the globals of an engine shell (see `Context.Options.shell_globals`).
+pub const zig_js_shell_globals = true;
+
 const std = @import("std");
 const js = @import("js");
 

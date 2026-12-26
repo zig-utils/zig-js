@@ -3131,16 +3131,34 @@ fn optimizeValueGraph(
                 }
             }.run;
 
-            // (1) Cross-block exact constant folding (constants or exact safe-int facts).
-            if (exactNumberForFact(ln, fl)) |a_num| {
-                if (exactNumberForFact(rn, fr)) |b_num| {
-                    if (GraphBuilder.foldNumericBinary(node.kind, a_num, b_num)) |folded| {
-                        try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, .{
-                            .kind = folded.kind,
-                            .immediate = folded.immediate,
-                        });
-                        builder.stats.constants_folded += 1;
-                        continue;
+            // Check whether `(node.block, node.origin)` owns attached effect
+            // metadata (`FrameState` / `ExceptionalTarget`). Nodes built with
+            // `.block_argument` operands before single-predecessor phi folding
+            // may carry `may_have_effect = true` even when no effect metadata
+            // exists and normalized operands are proven safe primitives (#170).
+            const has_effect_metadata = blk: {
+                for (builder.frame_states.items) |state| {
+                    if (state.block == node.block and state.origin == node.origin) break :blk true;
+                }
+                for (builder.exceptional_targets.items) |target| {
+                    if (target.block == node.block and target.origin == node.origin) break :blk true;
+                }
+                break :blk false;
+            };
+
+            // (1) Cross-block exact constant folding (only when the node has no
+            //     attached FrameState / ExceptionalTarget, #170).
+            if (!has_effect_metadata) {
+                if (exactNumberForFact(ln, fl)) |a_num| {
+                    if (exactNumberForFact(rn, fr)) |b_num| {
+                        if (GraphBuilder.foldNumericBinary(node.kind, a_num, b_num)) |folded| {
+                            try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, .{
+                                .kind = folded.kind,
+                                .immediate = folded.immediate,
+                            });
+                            builder.stats.constants_folded += 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -3148,7 +3166,7 @@ fn optimizeValueGraph(
             // (2) Safe-integer range transfer & exact-point fold (e.g., `(-0.0) + 1 => 1`).
             const out_fact = transferBinaryFact(node.kind, fl, fr);
             facts[id] = out_fact;
-            if (fl.isProvenPrimitive() and fr.isProvenPrimitive()) {
+            if (!has_effect_metadata and fl.isProvenPrimitive() and fr.isProvenPrimitive()) {
                 if (out_fact.exactSafeInt()) |exact_iv| {
                     try applyFold(builder, allocator, replace, facts, &any_replaced, id, node.origin, .{
                         .kind = .constant,
@@ -3164,8 +3182,13 @@ fn optimizeValueGraph(
                 }
             }
 
-            // (3) Cross-block bit-exact algebraic identity simplification.
-            if (knownSafePrimitive(builder.nodes.items, norm_lhs) and
+            // (3) Cross-block bit-exact algebraic identity simplification & GVN
+            //     (gated on `!has_effect_metadata` so FrameStates and
+            //     ExceptionalTargets never become dangling, while allowing
+            //     pure binary expressions whose operands became safe primitives
+            //     after single-predecessor phi normalization, #170).
+            if (!has_effect_metadata and
+                knownSafePrimitive(builder.nodes.items, norm_lhs) and
                 knownSafePrimitive(builder.nodes.items, norm_rhs))
             {
                 if (GraphBuilder.simplifyNumericIdentity(builder.nodes.items, node.kind, norm_lhs, norm_rhs, ln, rn)) |ident_id| {
@@ -3209,7 +3232,7 @@ fn optimizeValueGraph(
                     facts[id] = facts[dom_id];
                     any_replaced = true;
                     builder.stats.gvn_eliminated += 1;
-                } else if (!node.may_have_effect) {
+                } else {
                     try gvn_table.put(allocator, .{ .block = b, .kind = node.kind, .lhs = k_lhs, .rhs = k_rhs }, id);
                 }
             }

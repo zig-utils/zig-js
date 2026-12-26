@@ -80,8 +80,8 @@
     },
     {
       "path": "dependencies/index.html",
-      "bytes": 221833,
-      "sha256": "db39647909b2171b040b861fb7244f19ce07b85d9e4e1868666e73f48817aa6e"
+      "bytes": 221816,
+      "sha256": "268f2757f66d91bde1caf4d68a232ebd0bf7daa5c59255774ff39d8c726058fa"
     },
     {
       "path": "dev-cache/index.html",
@@ -125,8 +125,8 @@
     },
     {
       "path": "features/web-apis/index.html",
-      "bytes": 217542,
-      "sha256": "8867d9fdd42e9aa98ba69fe8655f4755e1d1eca3a7828eba5dfc172f7eb5cfee"
+      "bytes": 218095,
+      "sha256": "1579b7a6a5000f21d00650eb3cfb904020f14b83dc13146b3a9b541bcf960bab"
     },
     {
       "path": "guide/building/index.html",
@@ -180,8 +180,8 @@
     },
     {
       "path": "search-index.json",
-      "bytes": 276913,
-      "sha256": "598956b3e965356ce9dbaa85c0a46f257f716b9abd54da4964e46cefb2503875"
+      "bytes": 277280,
+      "sha256": "4034ab5c3240f327e7048601f83b487717b05fd29253d6fb2b016e483c65fd29"
     },
     {
       "path": "sitemap.xml",
@@ -279,5 +279,5 @@
       "sha256": "51a1b101a171cb21eb88f49b2b3a8c2bd032da92bcec26589423924de7f8785a"
     }
   ],
-  "tree_sha256": "932668cb144745c895ce96e14c362da657d7f0a8cb2709637df9cbcbb8680ae3"
+  "tree_sha256": "47ac63ab84fc95b2d79756fec197263f71e27e94d663bca90d75dfa5de56076a"
 }

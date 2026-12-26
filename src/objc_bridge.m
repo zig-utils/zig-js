@@ -96,12 +96,32 @@ static NSValue *ZJSPointerKey(const void *pointer);
     if (newRef == _exceptionRef)
         return;
     if (newRef && _context) {
-        if (!ZJSValueProtect(_context, newRef))
+        if (!ZJSValueProtect(_context, newRef)) {
+            // Do not retain a stale previous exception when protecting the new
+            // exception fails (#312).
+            if (_exceptionRef) {
+                ZJSValueUnprotect(_context, _exceptionRef);
+                _exceptionRef = NULL;
+            }
             return;
+        }
     }
     if (_exceptionRef && _context)
         ZJSValueUnprotect(_context, _exceptionRef);
     _exceptionRef = newRef;
+}
+
+static JSValueRef ZJSAutoreleasedValueRef(JSValue *value)
+{
+    if (!value)
+        return NULL;
+    // Pin the JSValue wrapper into the enclosing autorelease pool so ARC does
+    // not run ZJSValueState.dealloc -> ZJSValueUnprotect before c_api.zig reads
+    // the returned JSValueRef or *exception (#307).
+    CFTypeRef retained = CFBridgingRetain(value);
+    if (retained)
+        CFAutorelease(retained);
+    return value.JSValueRef;
 }
 
 - (void)dealloc
@@ -458,7 +478,11 @@ static void ZJSPrepareFFIArgument(JSValue *value, const char *rawType,
         return;
     }
     case '^':
-        storage->pointer = (void *)(uintptr_t)value.toUInt64;
+        // Refuse raw pointer forgery from JS; only null/undefined map to NULL (#313).
+        if (value && !value.isNull && !value.isUndefined)
+            [NSException raise:NSInvalidArgumentException
+                        format:@"Cannot marshal non-null JavaScript value to raw pointer argument"];
+        storage->pointer = NULL;
         return;
     case '*': {
         NSString *string = value.toString;
@@ -608,7 +632,11 @@ static void ZJSPrepareFFIArgumentByPlan(JSValue *value, ZJSNativeKind kind, uint
         return;
     }
     case '^':
-        storage->pointer = (void *)(uintptr_t)value.toUInt64;
+        // Refuse raw pointer forgery from JS; only null/undefined map to NULL (#313).
+        if (value && !value.isNull && !value.isUndefined)
+            [NSException raise:NSInvalidArgumentException
+                        format:@"Cannot marshal non-null JavaScript value to raw pointer argument"];
+        storage->pointer = NULL;
         return;
     case '*': {
         NSString *string = value.toString;
@@ -791,7 +819,7 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
                         format:@"Unable to lower Objective-C block call (status %d)", status];
         if (context.exception) {
             if (exception)
-                *exception = context.exception.JSValueRef;
+                *exception = ZJSAutoreleasedValueRef(context.exception);
         } else {
             result = useCachedPlan
                 ? ZJSValueFromFFIReturnByPlan(context, cachedPlan.returnKind,
@@ -802,7 +830,7 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
         JSValue *error = [JSValue valueWithNewErrorFromMessage:nativeException.reason
                                                      inContext:context];
         if (exception)
-            *exception = error.JSValueRef;
+            *exception = ZJSAutoreleasedValueRef(error);
     } @finally {
         context.exception = previousException;
         if (previousState)
@@ -812,7 +840,7 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
         if (heapAllocated)
             free(nativeArguments);
     }
-    return result.JSValueRef;
+    return ZJSAutoreleasedValueRef(result);
 }
 
 static JSClassRef ZJSBlockObjectClass(void)
@@ -1200,7 +1228,7 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
             if (retainedObjectReturn && returnStorage.pointer)
                 (void)CFBridgingRelease(returnStorage.pointer);
             if (exception)
-                *exception = context.exception.JSValueRef;
+                *exception = ZJSAutoreleasedValueRef(context.exception);
         } else {
             result = ZJSValueFromFFIReturnWithOwnership(context, signature.methodReturnType,
                                                         &returnStorage, retainedObjectReturn);
@@ -1213,7 +1241,7 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
         JSValue *error = [JSValue valueWithNewErrorFromMessage:nativeException.reason
                                                      inContext:context];
         if (exception)
-            *exception = error.JSValueRef;
+            *exception = ZJSAutoreleasedValueRef(error);
     } @finally {
         context.exception = previousException;
         if (previousState)
@@ -1242,8 +1270,9 @@ static JSValueRef ZJSMethodCall(JSContextRef contextRef, JSObjectRef functionRef
             return NULL;
         [values addObject:arg];
     }
-    return ZJSInvokeSelector(context, record.object, record.selector, callee,
-                             thisValue, values, exception).JSValueRef;
+    JSValue *result = ZJSInvokeSelector(context, record.object, record.selector, callee,
+                                        thisValue, values, exception);
+    return ZJSAutoreleasedValueRef(result);
 }
 
 static JSClassRef ZJSMethodObjectClass(void)
@@ -1264,10 +1293,12 @@ static JSClassRef ZJSMethodObjectClass(void)
 static JSValue *ZJSMethodValue(JSContext *context, ZJSHostObjectRecord *hostRecord,
                                NSString *name, SEL selector)
 {
-    NSValue *existing = hostRecord.methods[name];
-    if (existing)
-        return [JSValue valueWithJSValueRef:(JSValueRef)existing.pointerValue
-                                  inContext:context];
+    @synchronized(hostRecord) {
+        NSValue *existing = hostRecord.methods[name];
+        if (existing)
+            return [JSValue valueWithJSValueRef:(JSValueRef)existing.pointerValue
+                                      inContext:context];
+    }
     ZJSHostMethodRecord *record = [ZJSHostMethodRecord new];
     record.object = hostRecord.object;
     record.selector = selector;
@@ -1292,13 +1323,19 @@ static JSValue *ZJSMethodValue(JSContext *context, ZJSHostObjectRecord *hostReco
     if (prototype)
         JSObjectSetPrototype(context.JSGlobalContextRef, (JSObjectRef)result.JSValueRef,
                              prototype.JSValueRef);
-    if (!hostRecord.methods)
-        hostRecord.methods = [NSMutableDictionary dictionary];
-    // Protect cached method refs against precise GC; ZJSHostObjectRecord.dealloc
-    // unprotects them while the owning JSContext is still alive.
-    if (ZJSValueProtect(context.JSGlobalContextRef, result.JSValueRef)) {
-        hostRecord.methodsContext = context;
-        hostRecord.methods[name] = ZJSPointerKey(result.JSValueRef);
+    @synchronized(hostRecord) {
+        NSValue *existing = hostRecord.methods[name];
+        if (existing)
+            return [JSValue valueWithJSValueRef:(JSValueRef)existing.pointerValue
+                                      inContext:context];
+        if (!hostRecord.methods)
+            hostRecord.methods = [NSMutableDictionary dictionary];
+        // Protect cached method refs against precise GC; ZJSHostObjectRecord.dealloc
+        // unprotects them while the owning JSContext is still alive.
+        if (ZJSValueProtect(context.JSGlobalContextRef, result.JSValueRef)) {
+            hostRecord.methodsContext = context;
+            hostRecord.methods[name] = ZJSPointerKey(result.JSValueRef);
+        }
     }
     return result;
 }
@@ -1324,15 +1361,23 @@ static JSValueRef ZJSExportGetProperty(JSContextRef contextRef, JSObjectRef obje
     NSString *name = ZJSStringCopy(propertyName);
     objc_property_t property = ZJSExportedProperty(record.object, name);
     if (property) {
+        SEL getter = ZJSPropertyGetter(property);
+        if (!getter) {
+            JSValue *error = [JSValue valueWithNewErrorFromMessage:@"Unable to resolve Objective-C property getter selector"
+                                                         inContext:context];
+            if (exception)
+                *exception = ZJSAutoreleasedValueRef(error);
+            return NULL;
+        }
         JSValue *result = ZJSInvokeSelector(context, record.object,
-                                            ZJSPropertyGetter(property), nil,
+                                            getter, nil,
                                             object, @[], exception);
-        return result.JSValueRef;
+        return ZJSAutoreleasedValueRef(result);
     }
     SEL selector = ZJSExportedSelector(record.object, name);
     if (!selector)
         return NULL;
-    return ZJSMethodValue(context, record, name, selector).JSValueRef;
+    return ZJSAutoreleasedValueRef(ZJSMethodValue(context, record, name, selector));
 }
 
 static bool ZJSExportSetProperty(JSContextRef contextRef, JSObjectRef objectRef,
@@ -1422,7 +1467,7 @@ static JSObjectRef ZJSClassConstruct(JSContextRef contextRef,
                                                                  NSStringFromClass(targetClass), argumentCount]
                                                      inContext:context];
         if (exception)
-            *exception = error.JSValueRef;
+            *exception = ZJSAutoreleasedValueRef(error);
         return NULL;
     }
     NSMutableArray<JSValue *> *values = [NSMutableArray arrayWithCapacity:argumentCount > 1024 ? 1024 : argumentCount];
@@ -1443,7 +1488,10 @@ static JSObjectRef ZJSClassConstruct(JSContextRef contextRef,
     JSObjectRef object = JSValueToObject(contextRef, result.JSValueRef, exception);
     if (object && record.prototype)
         JSObjectSetPrototype(contextRef, object, record.prototype);
-    return object;
+    if (!object)
+        return NULL;
+    JSValue *wrapped = [JSValue valueWithJSValueRef:object inContext:context];
+    return (JSObjectRef)(wrapped ? ZJSAutoreleasedValueRef(wrapped) : object);
 }
 
 static JSValueRef ZJSClassCall(JSContextRef contextRef, JSObjectRef functionRef,
@@ -1461,7 +1509,7 @@ static JSValueRef ZJSClassCall(JSContextRef contextRef, JSObjectRef functionRef,
                                                              NSStringFromClass(record.object)]
                                                  inContext:context];
     if (exception)
-        *exception = error.JSValueRef;
+        *exception = ZJSAutoreleasedValueRef(error);
     return NULL;
 }
 
@@ -1604,11 +1652,13 @@ static JSObjectRef ZJSObjectForValue(JSValue *value);
         [NSException raise:NSInvalidArgumentException format:@"Managed JSValue belongs to a different JSVirtualMachine"];
     if ([object isKindOfClass:[JSManagedValue class]]) {
         ZJSManagedValueState *managedState = ZJSManagedState(object);
-        if (!managedState.owners)
-            managedState.owners = [NSHashTable weakObjectsHashTable];
-        [managedState.owners addObject:owner];
-        managedState.collectionEpoch = ZJSContextGetCollectionEpoch(
-            value.context.JSGlobalContextRef);
+        @synchronized(managedState) {
+            if (!managedState.owners)
+                managedState.owners = [NSHashTable weakObjectsHashTable];
+            [managedState.owners addObject:owner];
+            managedState.collectionEpoch = ZJSContextGetCollectionEpoch(
+                value.context.JSGlobalContextRef);
+        }
     }
     @synchronized(owner) {
         NSMutableDictionary *relations = objc_getAssociatedObject(
@@ -1632,8 +1682,12 @@ static JSObjectRef ZJSObjectForValue(JSValue *value);
 {
     if (!object || !owner)
         return;
-    if ([object isKindOfClass:[JSManagedValue class]])
-        [ZJSManagedState(object).owners removeObject:owner];
+    if ([object isKindOfClass:[JSManagedValue class]]) {
+        ZJSManagedValueState *managedState = ZJSManagedState(object);
+        @synchronized(managedState) {
+            [managedState.owners removeObject:owner];
+        }
+    }
     @synchronized(owner) {
         NSMutableDictionary *relations = objc_getAssociatedObject(
             owner, ZJSManagedOwnerRelationsKey);
@@ -1675,8 +1729,10 @@ static JSObjectRef ZJSObjectForValue(JSValue *value);
     state.collectionEpoch = ZJSContextGetCollectionEpoch(
         value.context.JSGlobalContextRef);
     if (value.isObject) {
-        JSValue *constructor = [value.context.globalObject valueForProperty:@"WeakRef"];
-        state.weakReference = [constructor constructWithArguments:@[ value ]];
+        // Use intrinsic ZJSWeakRefCreate so user mutations to globalThis.WeakRef
+        // cannot hijack or break JSManagedValue (#311).
+        JSValueRef weakRef = ZJSWeakRefCreate(value.context.JSGlobalContextRef, value.JSValueRef);
+        state.weakReference = [JSValue valueWithJSValueRef:weakRef inContext:value.context];
         if (!state.weakReference)
             return nil;
     } else {
@@ -1690,28 +1746,38 @@ static JSObjectRef ZJSObjectForValue(JSValue *value);
 - (JSValue *)value
 {
     ZJSManagedValueState *state = ZJSManagedState(self);
-    if (state.cleared)
+    if (!state)
         return nil;
-    if (state.primitiveValue)
-        return state.primitiveValue;
-    JSValue *value = [state.weakReference invokeMethod:@"deref" withArguments:nil];
-    if (value.isUndefined)
-        return nil;
-    uint64_t epoch = ZJSContextGetCollectionEpoch(value.context.JSGlobalContextRef);
-    if (state.owners.allObjects.count != 0) {
-        state.collectionEpoch = epoch;
+    @synchronized(state) {
+        if (state.cleared)
+            return nil;
+        if (state.primitiveValue)
+            return state.primitiveValue;
+        JSValue *weak = state.weakReference;
+        if (!weak)
+            return nil;
+        JSValueRef targetRef = ZJSWeakRefDeref(weak.context.JSGlobalContextRef, weak.JSValueRef);
+        if (!targetRef)
+            return nil;
+        JSValue *value = [JSValue valueWithJSValueRef:targetRef inContext:weak.context];
+        if (!value || value.isUndefined)
+            return nil;
+        uint64_t epoch = ZJSContextGetCollectionEpoch(value.context.JSGlobalContextRef);
+        if (state.owners.allObjects.count != 0) {
+            state.collectionEpoch = epoch;
+            return value;
+        }
+        if (epoch != state.collectionEpoch) {
+            state.collectionEpoch = epoch;
+            if (!ZJSValueIsReachable(value.context.JSGlobalContextRef,
+                                     value.JSValueRef)) {
+                state.cleared = YES;
+                state.weakReference = nil;
+                return nil;
+            }
+        }
         return value;
     }
-    if (epoch != state.collectionEpoch) {
-        state.collectionEpoch = epoch;
-        if (!ZJSValueIsReachable(value.context.JSGlobalContextRef,
-                                 value.JSValueRef)) {
-            state.cleared = YES;
-            state.weakReference = nil;
-            return nil;
-        }
-    }
-    return value;
 }
 
 @end
@@ -1961,7 +2027,18 @@ static JSVirtualMachine *ZJSVirtualMachineForGroup(JSContextGroupRef group)
                 if (candidateState) {
                     if (!candidateState.aliasKeys)
                         candidateState.aliasKeys = [NSMutableArray array];
-                    [candidateState.aliasKeys addObject:refKey];
+                    // Deduplicate and bound aliasKeys so repeated boxing cannot
+                    // grow aliasKeys without bound (#309).
+                    if (![candidateState.aliasKeys containsObject:refKey]) {
+                        static const NSUInteger kMaxAliasKeys = 64;
+                        while (candidateState.aliasKeys.count >= kMaxAliasKeys) {
+                            NSValue *evicted = candidateState.aliasKeys.firstObject;
+                            [candidateState.aliasKeys removeObjectAtIndex:0];
+                            if (evicted && ![evicted isEqual:ZJSPointerKey(candidateState.value)])
+                                [state.values removeObjectForKey:evicted];
+                        }
+                        [candidateState.aliasKeys addObject:refKey];
+                    }
                 }
                 return candidate;
             }
@@ -2228,14 +2305,25 @@ static JSValue *ZJSValueFromObject(id object, JSContext *context,
             return nil;
         }
         JSValue *result = [JSValue valueWithJSValueRef:array inContext:context];
+        if (!result)
+            return nil;
         seen[key] = result;
         NSUInteger count = [object count];
         for (NSUInteger index = 0; index < count; ++index) {
             JSValue *item = ZJSValueFromObject(object[index], context, seen);
             if (!item)
                 return nil;
-            JSObjectSetPropertyAtIndex(context.JSGlobalContextRef, array, (unsigned)index,
-                                       item.JSValueRef, &exception);
+            if (index <= UINT32_MAX) {
+                JSObjectSetPropertyAtIndex(context.JSGlobalContextRef, array, (unsigned)index,
+                                           item.JSValueRef, &exception);
+            } else {
+                JSStringRef indexName = ZJSStringCreate([NSString stringWithFormat:@"%lu", (unsigned long)index]);
+                if (!indexName)
+                    return nil;
+                JSObjectSetProperty(context.JSGlobalContextRef, array, indexName,
+                                    item.JSValueRef, kJSPropertyAttributeNone, &exception);
+                JSStringRelease(indexName);
+            }
             if (exception) {
                 [context zjs_recordException:exception];
                 return nil;
@@ -2250,6 +2338,8 @@ static JSValue *ZJSValueFromObject(id object, JSContext *context,
             return existing;
         JSObjectRef dictionary = JSObjectMake(context.JSGlobalContextRef, NULL, NULL);
         JSValue *result = [JSValue valueWithJSValueRef:dictionary inContext:context];
+        if (!result)
+            return nil;
         seen[key] = result;
         for (id property in object) {
             if (![property isKindOfClass:[NSString class]])
@@ -2272,9 +2362,11 @@ static JSValue *ZJSValueFromObject(id object, JSContext *context,
         return result;
     }
     ZJSContextState *contextState = ZJSCtxState(context);
-    JSValue *existing = [contextState.objectiveCValues objectForKey:object];
-    if (existing)
-        return existing;
+    @synchronized(contextState) {
+        JSValue *existing = [contextState.objectiveCValues objectForKey:object];
+        if (existing)
+            return existing;
+    }
     ZJSHostObjectRecord *record = [ZJSHostObjectRecord new];
     record.object = object;
     void *privateData = (void *)CFBridgingRetain(record);
@@ -2316,7 +2408,12 @@ static JSValue *ZJSValueFromObject(id object, JSContext *context,
             [prototype setValue:result forProperty:@"constructor"];
         }
     }
-    [contextState.objectiveCValues setObject:result forKey:object];
+    @synchronized(contextState) {
+        JSValue *raced = [contextState.objectiveCValues objectForKey:object];
+        if (raced)
+            return raced;
+        [contextState.objectiveCValues setObject:result forKey:object];
+    }
     return result;
 }
 
@@ -2445,15 +2542,28 @@ static NSArray *ZJSArrayFromValue(JSValue *value,
     id existing = [state objectForValue:value];
     if (existing)
         return existing;
-    NSUInteger count = [[value valueForProperty:@"length"] toUInt32];
+    JSContext *context = value.context;
+    JSValue *previousException = context.exception;
+    context.exception = nil;
+    JSValue *lengthValue = [value valueForProperty:@"length"];
+    if (context.exception || !lengthValue)
+        return nil;
+    NSUInteger count = [lengthValue toUInt32];
+    if (context.exception)
+        return nil;
     NSUInteger capacity = count > 1024 ? 1024 : count;
     NSMutableArray *result = [NSMutableArray arrayWithCapacity:capacity];
     [state recordValue:value object:result];
     for (NSUInteger index = 0; index < count; ++index) {
         JSValue *element = [value valueAtIndex:index];
+        if (context.exception)
+            return nil;
         id item = element ? ZJSObjectFromValue(element, state) : nil;
+        if (context.exception)
+            return nil;
         [result addObject:item ?: NSNull.null];
     }
+    context.exception = previousException;
     return result;
 }
 
@@ -2771,6 +2881,8 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
 
 - (JSValue *)valueAtIndex:(NSUInteger)index
 {
+    if (index > UINT32_MAX)
+        return [self valueForProperty:[NSString stringWithFormat:@"%lu", (unsigned long)index]];
     JSObjectRef object = ZJSObjectForValue(self);
     if (!object)
         return nil;
@@ -2786,6 +2898,10 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
 
 - (void)setValue:(id)value atIndex:(NSUInteger)index
 {
+    if (index > UINT32_MAX) {
+        [self setValue:value forProperty:[NSString stringWithFormat:@"%lu", (unsigned long)index]];
+        return;
+    }
     JSObjectRef object = ZJSObjectForValue(self);
     if (!object)
         return;

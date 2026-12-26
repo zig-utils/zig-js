@@ -1320,6 +1320,7 @@ fn rejectThunk(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
         if (current_state.promise_resolving_already.load(.acquire)) return Value.undef();
         return err;
     };
+    defer cancelResolvingJob(self, &reservation);
     const current_state = resolvingStateObject(
         self.tempRoot(roots_mark, Value.obj(fnobj)).asObj(),
     ) orelse {
@@ -1436,7 +1437,9 @@ pub fn newPromise(self: *Interpreter) EvalError!*Object {
     if (promise_ctor) |ctor| {
         if (ctor.isObject()) {
             const proto = try self.protoObject(ctor.asObj());
-            self.tempRoot(obj_mark, Value.obj(obj)).asObj().setProtoAtomic(proto);
+            const current_obj = self.tempRoot(obj_mark, Value.obj(obj)).asObj();
+            gc_mod.barrierCellFrom(current_obj, @ptrCast(proto));
+            current_obj.setProtoAtomic(proto);
         }
     }
     promise_profile.recordPromiseCreated();

@@ -1305,11 +1305,11 @@ pub fn objectConstructor(ctx: *anyopaque, this: Value, args: []const Value) Host
 
 /// CreateDataPropertyOrThrow(O, ToString(k), v) — define an own enumerable,
 /// writable, configurable data property; throw if [[DefineOwnProperty]] fails.
-fn createDataIndexOrThrow(self: *Interpreter, target: Value, k: usize, v: Value) HostError!void {
-    if (target.isObject() and target.asObj().is_array and target.asObj().accessorsMap() == null) {
+fn createDataIndexOrThrow(self: *Interpreter, target: Value, k: u64, v: Value) HostError!void {
+    if (k <= std.math.maxInt(usize) and target.isObject() and target.asObj().is_array and target.asObj().accessorsMap() == null) {
         // Fast path: appending the next index of a plain dense Array. The helper
         // does the next-index check and append under `elements_lock`.
-        if (try target.asObj().appendDataIndexIfDense(self.arena, k, v)) return;
+        if (try target.asObj().appendDataIndexIfDense(self.arena, @intCast(k), v)) return;
     }
     var key_buf: [24]u8 = undefined;
     const key = std.fmt.bufPrint(&key_buf, "{d}", .{k}) catch unreachable;
@@ -1318,7 +1318,7 @@ fn createDataIndexOrThrow(self: *Interpreter, target: Value, k: usize, v: Value)
         return self.throwError("TypeError", "Cannot create property");
 }
 
-fn setLengthOrThrow(self: *Interpreter, target: Value, len: usize) HostError!void {
+fn setLengthOrThrow(self: *Interpreter, target: Value, len: u64) HostError!void {
     const saved = self.strict;
     self.strict = true;
     defer self.strict = saved;
@@ -1412,11 +1412,16 @@ pub fn arrayFrom(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
     const raw_len = try self.toNumberV(try self.getProperty(self.tempRoot(array_like_root, Value.obj(array_like)), "length"));
     const to_length: f64 = if (std.math.isNan(raw_len) or raw_len <= 0) 0 else @min(@trunc(raw_len), 9007199254740991.0);
     if (!use_ctor and to_length > 4294967295.0) return self.throwError("RangeError", "Array.from: invalid array length");
-    const len: usize = @intFromFloat(@min(to_length, 4294967295.0));
+    const len: u64 = @intFromFloat(to_length);
     const result: Value = if (use_ctor) try self.construct(self.tempRoot(constructor_root, C), &.{Value.num(to_length)}) else try self.newArray();
     const result_root = try self.pushTempRoot(result);
-    var i: usize = 0;
+    var i: u64 = 0;
     while (i < len) : (i += 1) {
+        if ((i & 1023) == 0) {
+            if (self.stop_flag) |stop| if (stop.load(.monotonic))
+                return self.throwError("Error", "worker terminated");
+            try self.serviceVmTraps();
+        }
         var key_buf: [24]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
         const v = try self.getProperty(self.tempRoot(array_like_root, Value.obj(array_like)), key);
@@ -1428,8 +1433,10 @@ pub fn arrayFrom(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
 }
 
 /// `Array.fromAsync(asyncItems, mapfn, thisArg)` — ES2024. Returns a promise of
-/// an array built by async-iterating (Symbol.asyncIterator, else a sync iterable
-/// wrapped so each value is awaited, else an array-like).
+/// an array built asynchronously by iterating Symbol.asyncIterator, a sync
+/// iterable (each yielded value awaited), or an array-like (each element
+/// awaited), using true promise continuations so pending promises settle
+/// properly without synchronous blocking.
 pub fn arrayFromAsync(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     const self = interp(ctx);
     const realm = try enterActiveNativeRealm(self);
@@ -1460,13 +1467,33 @@ const FromAsyncOutcome = union(enum) {
     scheduled,
 };
 
+// State object internal element layout for Array.fromAsync continuations:
+// 0: out_promise, 1: result, 2: src (iterator or array_like), 3: next_method,
+// 4: mapfn, 5: this_arg, 6: k (f64 exact u64 <= 2^53-1), 7: mode (0=sync, 1=async, 2=array_like),
+// 8: array_like_len (f64), 9: mapping (bool), 10: step (0=next, 1=value, 2=mapped, 3=closing),
+// 11: saved_reason, 12: fulfill_cb, 13: reject_cb.
+const FA_OUT_PROMISE = 0;
+const FA_RESULT = 1;
+const FA_SRC = 2;
+const FA_NEXT_METHOD = 3;
+const FA_MAPFN = 4;
+const FA_THIS_ARG = 5;
+const FA_K = 6;
+const FA_MODE = 7;
+const FA_LEN = 8;
+const FA_MAPPING = 9;
+const FA_STEP = 10;
+const FA_REASON = 11;
+const FA_FULFILL_CB = 12;
+const FA_REJECT_CB = 13;
+
 fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: Value, mapfn: Value, this_arg: Value) HostError!FromAsyncOutcome {
     // Slots: 0=out_promise, 1=C, 2=items, 3=mapfn, 4=this_arg, 5=method,
-    // 6=result, 7=it/array_like, 8=res, 9=v, 10=mapped, 11=next_method.
+    // 6=result, 7=it/array_like, 8=next_method, 9=state.
     var slots = [_]Value{
-        out_promise, C,             items,         mapfn,
-        this_arg,    Value.undef(), Value.undef(), Value.undef(),
-        Value.undef(), Value.undef(), Value.undef(), Value.undef(),
+        out_promise,   C,             items,         mapfn,
+        this_arg,      Value.undef(), Value.undef(), Value.undef(),
+        Value.undef(), Value.undef(),
     };
     var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &roots;
@@ -1509,191 +1536,430 @@ fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: V
         // + cache `next`) BEFORE Construct(C).
         slots[7] = try self.callValueWithThis(slots[5], &.{}, slots[2]);
         if (!isRealObject(slots[7])) return self.throwError("TypeError", "Array.fromAsync: iterator method did not return an object");
-        slots[11] = try self.getProperty(slots[7], "next");
+        slots[8] = try self.getProperty(slots[7], "next");
         slots[6] = if (use_ctor) try self.construct(slots[1], &.{}) else try self.newArray();
-        if (!is_async) {
-            var k: usize = 0;
-            if (try arrayFromAsyncSyncStep(self, slots[7], slots[11], slots[3], slots[4], mapping, k)) |mapped| {
-                slots[10] = mapped;
-                createDataIndexOrThrow(self, slots[6], k, slots[10]) catch |e| {
-                    self.iteratorCloseKeepingThrow(slots[7]);
-                    return e;
-                };
-                k += 1;
-                try scheduleArrayFromAsyncSyncRest(self, slots[0], slots[6], slots[7], slots[11], slots[3], slots[4], mapping, k);
-                return .scheduled;
-            }
-            try setLengthOrThrow(self, slots[6], k);
-            return .{ .immediate = slots[6] };
-        }
-        var k: usize = 0;
-        while (true) {
-            slots[8] = try self.callResolvedMethod(slots[7], "next", slots[11], &.{}, .none);
-            slots[8] = try self.awaitValue(slots[8]); // async next() yields a promise
-            if (!isRealObject(slots[8])) return self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
-            if ((try self.getProperty(slots[8], "done")).toBoolean()) break;
-            slots[9] = try self.getProperty(slots[8], "value");
-            slots[10] = if (mapping) blk: {
-                const mv = self.callValueWithThis(slots[3], &.{ slots[9], Value.num(@floatFromInt(k)) }, slots[4]) catch |e| {
-                    self.asyncIteratorCloseKeepingThrow(slots[7]);
-                    return e;
-                };
-                break :blk self.awaitValue(mv) catch |e| {
-                    self.asyncIteratorCloseKeepingThrow(slots[7]);
-                    return e;
-                };
-            } else slots[9];
-            createDataIndexOrThrow(self, slots[6], k, slots[10]) catch |e| {
-                self.asyncIteratorCloseKeepingThrow(slots[7]);
-                return e;
-            };
-            k += 1;
-        }
-        try setLengthOrThrow(self, slots[6], k);
-        return .{ .immediate = slots[6] };
+        const mode: u8 = if (is_async) 1 else 0;
+        slots[9] = try createFromAsyncState(self, slots[0], slots[6], slots[7], slots[8], slots[3], slots[4], mode, 0, mapping);
+        try fromAsyncPumpNext(self, slots[9]);
+        return .scheduled;
     }
 
-    // Not iterable: ToObject(items), await each index 0..length-1.
+    // Not iterable: ToObject(items), await each index 0..length-1 asynchronously.
     slots[7] = Value.obj(try self.toObject(slots[2]));
     const raw_len = try self.toNumberV(try self.getProperty(slots[7], "length"));
     const to_length: f64 = if (std.math.isNan(raw_len) or raw_len <= 0) 0 else @min(@trunc(raw_len), 9007199254740991.0);
     if (!use_ctor and to_length > 4294967295.0) return self.throwError("RangeError", "Array.fromAsync: invalid array length");
-    const len: usize = @intFromFloat(@min(to_length, 4294967295.0));
     slots[6] = if (use_ctor) try self.construct(slots[1], &.{Value.num(to_length)}) else try self.newArray();
-    var i: usize = 0;
-    while (i < len) : (i += 1) {
-        var key_buf: [24]u8 = undefined;
-        const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
-        slots[9] = try self.awaitValue(try self.getProperty(slots[7], key));
-        slots[10] = if (mapping) try self.awaitValue(try self.callValueWithThis(slots[3], &.{ slots[9], Value.num(@floatFromInt(i)) }, slots[4])) else slots[9];
-        try createDataIndexOrThrow(self, slots[6], i, slots[10]);
+    if (to_length == 0) {
+        try setLengthOrThrow(self, slots[6], 0);
+        return .{ .immediate = slots[6] };
     }
-    try setLengthOrThrow(self, slots[6], len);
-    return .{ .immediate = slots[6] };
+    slots[9] = try createFromAsyncState(self, slots[0], slots[6], slots[7], Value.undef(), slots[3], slots[4], 2, to_length, mapping);
+    try fromAsyncPumpNext(self, slots[9]);
+    return .scheduled;
 }
 
-fn arrayFromAsyncSyncStep(self: *Interpreter, it: Value, next_method: Value, mapfn: Value, this_arg: Value, mapping: bool, k: usize) HostError!?Value {
-    var slots = [_]Value{ it, mapfn, this_arg, Value.undef(), Value.undef(), next_method };
+fn createFromAsyncState(
+    self: *Interpreter,
+    out_promise: Value,
+    result: Value,
+    src: Value,
+    next_method: Value,
+    mapfn: Value,
+    this_arg: Value,
+    mode: u8,
+    array_like_len: f64,
+    mapping: bool,
+) HostError!Value {
+    var slots = [_]Value{
+        out_promise,   result,        src,           next_method,
+        mapfn,         this_arg,      Value.undef(), Value.undef(),
+        Value.undef(),
+    };
     var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &roots;
     defer self.gc_operand_roots = roots.previous;
-    slots[3] = try self.callResolvedMethod(slots[0], "next", slots[5], &.{}, .none);
-    if (!isRealObject(slots[3])) return self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
-    if ((try self.getProperty(slots[3], "done")).toBoolean()) return null;
-    slots[4] = try self.getProperty(slots[3], "value");
-    slots[4] = self.awaitValue(slots[4]) catch |e| {
-        self.iteratorCloseKeepingThrow(slots[0]);
-        return e;
+
+    const fulfill_cb = try gc_mod.allocObj(self.arena);
+    fulfill_cb.* = .{ .native = fromAsyncFulfillFn };
+    slots[6] = Value.obj(fulfill_cb);
+
+    const reject_cb = try gc_mod.allocObj(self.arena);
+    reject_cb.* = .{ .native = fromAsyncRejectFn };
+    slots[7] = Value.obj(reject_cb);
+
+    const state = try gc_mod.allocObj(self.arena);
+    state.* = .{};
+    slots[8] = Value.obj(state);
+
+    const init_items = [_]Value{
+        slots[0],                 slots[1],                 slots[2],                 slots[3],
+        slots[4],                 slots[5],                 Value.num(0),             Value.num(@floatFromInt(mode)),
+        Value.num(array_like_len), Value.boolVal(mapping),  Value.num(0),             Value.undef(),
+        slots[6],                 slots[7],
     };
-    if (!mapping) return slots[4];
-    const mv = self.callValueWithThis(slots[1], &.{ slots[4], Value.num(@floatFromInt(k)) }, slots[2]) catch |e| {
-        self.iteratorCloseKeepingThrow(slots[0]);
-        return e;
-    };
-    return self.awaitValue(mv) catch |e| {
-        self.iteratorCloseKeepingThrow(slots[0]);
-        return e;
-    };
-}
-
-fn scheduleArrayFromAsyncSyncRest(self: *Interpreter, out_promise: Value, result: Value, it: Value, next_method: Value, mapfn: Value, this_arg: Value, mapping: bool, k: usize) HostError!void {
-    const roots = try self.pushTempRootSlice(&.{
-        out_promise,
-        result,
-        it,
-        mapfn,
-        this_arg,
-        Value.undef(), // cb
-        Value.undef(), // tick_obj
-        next_method,
-    });
-    defer self.restoreTempRoots(roots);
-    const cb = try gc_mod.allocObj(self.arena);
-    cb.* = .{ .native = arrayFromAsyncSyncRestFn };
-    self.setTempRoot(roots + 5, Value.obj(cb));
-    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, self.tempRoot(roots + 0, out_promise));
-    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, self.tempRoot(roots + 1, result));
-    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, self.tempRoot(roots + 2, it));
-    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, self.tempRoot(roots + 3, mapfn));
-    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, self.tempRoot(roots + 4, this_arg));
-    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, Value.num(@floatFromInt(k)));
-    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, Value.boolVal(mapping));
-    try self.tempRoot(roots + 5, Value.obj(cb)).asObj().appendInternalElement(self.arena, self.tempRoot(roots + 7, next_method));
-
-    const tick_obj = try promise.newPromise(self);
-    self.setTempRoot(roots + 6, Value.obj(tick_obj));
-    try promise.resolve(self, promise.promiseOf(self.tempRoot(roots + 6, Value.obj(tick_obj))).?, Value.undef());
-    _ = try promise.then(
-        self,
-        promise.promiseOf(self.tempRoot(roots + 6, Value.obj(tick_obj))).?,
-        self.tempRoot(roots + 5, Value.obj(cb)),
-        Value.undef(),
-    );
-}
-
-fn arrayFromAsyncSyncRestFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
-    _ = this;
-    _ = args;
-    const self = interp(ctx);
-    const cb0 = self.active_native orelse return Value.undef();
-    if (cb0.elementsLen() < 8) return Value.undef();
-    const roots = try self.pushTempRootSlice(&.{ Value.obj(cb0), Value.undef(), Value.undef() });
-    defer self.restoreTempRoots(roots);
-    var k = interpreter.toLen((cb0.elementAt(5) orelse return Value.undef()).toNumber());
-    const mapping = (cb0.elementAt(6) orelse return Value.undef()).toBoolean();
-
-    while (true) {
-        const live_cb = self.tempRoot(roots, Value.obj(cb0)).asObj();
-        const it = live_cb.elementAt(2) orelse return Value.undef();
-        const mapfn = live_cb.elementAt(3) orelse return Value.undef();
-        const this_arg = live_cb.elementAt(4) orelse return Value.undef();
-        const next_method = live_cb.elementAt(7) orelse return Value.undef();
-        const mapped = arrayFromAsyncSyncStep(self, it, next_method, mapfn, this_arg, mapping, k) catch |e| {
-            if (e == error.Throw) {
-                const reason = self.exception;
-                self.exception = Value.undef();
-                self.setTempRoot(roots + 2, reason);
-                const out_p = promise.promiseOf(self.tempRoot(roots, Value.obj(cb0)).asObj().elementAt(0) orelse return Value.undef()) orelse return Value.undef();
-                try promise.reject(self, out_p, self.tempRoot(roots + 2, reason));
-                return Value.undef();
-            }
-            return e;
-        } orelse break;
-        self.setTempRoot(roots + 1, mapped);
-        const cb_after_step = self.tempRoot(roots, Value.obj(cb0)).asObj();
-        const result_now = cb_after_step.elementAt(1) orelse return Value.undef();
-        createDataIndexOrThrow(self, result_now, k, self.tempRoot(roots + 1, mapped)) catch |e| {
-            const cb_err = self.tempRoot(roots, Value.obj(cb0)).asObj();
-            self.iteratorCloseKeepingThrow(cb_err.elementAt(2) orelse Value.undef());
-            if (e == error.Throw) {
-                const reason = self.exception;
-                self.exception = Value.undef();
-                self.setTempRoot(roots + 2, reason);
-                const out_p = promise.promiseOf(self.tempRoot(roots, Value.obj(cb0)).asObj().elementAt(0) orelse return Value.undef()) orelse return Value.undef();
-                try promise.reject(self, out_p, self.tempRoot(roots + 2, reason));
-                return Value.undef();
-            }
-            return e;
-        };
-        k += 1;
-        _ = self.tempRoot(roots, Value.obj(cb0)).asObj().setElementAt(5, Value.num(@floatFromInt(k)));
+    for (init_items) |item| {
+        try slots[8].asObj().appendInternalElement(self.arena, item);
     }
-    const cb_len = self.tempRoot(roots, Value.obj(cb0)).asObj();
-    setLengthOrThrow(self, cb_len.elementAt(1) orelse return Value.undef(), k) catch |e| {
+    return slots[8];
+}
+
+fn fromAsyncAwait(self: *Interpreter, state_v: Value, awaited: Value, step: u8) HostError!void {
+    var slots = [_]Value{ state_v, awaited, Value.undef() };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    _ = slots[0].asObj().setElementAt(FA_STEP, Value.num(@floatFromInt(step)));
+    const resolved = interpreter.promiseResolveValue(self, slots[1]) catch |e| {
         if (e == error.Throw) {
             const reason = self.exception;
             self.exception = Value.undef();
-            self.setTempRoot(roots + 2, reason);
-            const out_p = promise.promiseOf(self.tempRoot(roots, Value.obj(cb0)).asObj().elementAt(0) orelse return Value.undef()) orelse return Value.undef();
-            try promise.reject(self, out_p, self.tempRoot(roots + 2, reason));
-            return Value.undef();
+            switch (step) {
+                0 => try fromAsyncRejectOut(self, slots[0], reason),
+                1, 2 => try fromAsyncCloseAndReject(self, slots[0], reason),
+                3 => {
+                    const saved = slots[0].asObj().elementAt(FA_REASON) orelse reason;
+                    try fromAsyncRejectOut(self, slots[0], saved);
+                },
+                else => try fromAsyncRejectOut(self, slots[0], reason),
+            }
+            return;
         }
         return e;
     };
-    const cb_done = self.tempRoot(roots, Value.obj(cb0)).asObj();
-    const out_p = promise.promiseOf(cb_done.elementAt(0) orelse return Value.undef()) orelse return Value.undef();
-    const final_result = cb_done.elementAt(1) orelse return Value.undef();
-    try promise.resolve(self, out_p, final_result);
+    slots[2] = resolved;
+    const st = slots[0].asObj();
+    const on_f = st.elementAt(FA_FULFILL_CB) orelse Value.undef();
+    const on_r = st.elementAt(FA_REJECT_CB) orelse Value.undef();
+    try promise.performThenDetached(self, promise.promiseOf(slots[2]).?, on_f, on_r, slots[0]);
+}
+
+fn fromAsyncRejectOut(self: *Interpreter, state_v: Value, reason: Value) HostError!void {
+    var slots = [_]Value{ state_v, reason };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    const out_p = promise.promiseOf(slots[0].asObj().elementAt(FA_OUT_PROMISE) orelse return) orelse return;
+    try promise.reject(self, out_p, slots[1]);
+}
+
+fn fromAsyncCloseAndReject(self: *Interpreter, state_v: Value, reason: Value) HostError!void {
+    var slots = [_]Value{ state_v, reason, Value.undef() };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    const mode: u8 = @intFromFloat((slots[0].asObj().elementAt(FA_MODE) orelse Value.num(2)).toNumber());
+    if (mode == 0) {
+        // Sync iterator close preserving original rejection reason.
+        const it = slots[0].asObj().elementAt(FA_SRC) orelse Value.undef();
+        self.exception = slots[1];
+        self.iteratorCloseKeepingThrow(it);
+        const kept = self.exception;
+        self.exception = Value.undef();
+        try fromAsyncRejectOut(self, slots[0], kept);
+        return;
+    }
+    if (mode == 1) {
+        // AsyncIteratorClose on abrupt completion: invoke return() if present
+        // and await it, then always reject with the original reason.
+        const it = slots[0].asObj().elementAt(FA_SRC) orelse Value.undef();
+        const ret_m = self.getProperty(it, "return") catch |e| {
+            if (e == error.Throw) {
+                self.exception = Value.undef();
+                try fromAsyncRejectOut(self, slots[0], slots[1]);
+                return;
+            }
+            return e;
+        };
+        if (ret_m.isUndefined() or ret_m.isNull() or !ret_m.isCallable()) {
+            try fromAsyncRejectOut(self, slots[0], slots[1]);
+            return;
+        }
+        const live_it = slots[0].asObj().elementAt(FA_SRC) orelse Value.undef();
+        const ret_res = self.callValueWithThis(ret_m, &.{}, live_it) catch |e| {
+            if (e == error.Throw) {
+                self.exception = Value.undef();
+                try fromAsyncRejectOut(self, slots[0], slots[1]);
+                return;
+            }
+            return e;
+        };
+        slots[2] = ret_res;
+        _ = slots[0].asObj().setElementAt(FA_REASON, slots[1]);
+        try fromAsyncAwait(self, slots[0], slots[2], 3);
+        return;
+    }
+    try fromAsyncRejectOut(self, slots[0], slots[1]);
+}
+
+fn fromAsyncFinish(self: *Interpreter, state_v: Value, k: u64) HostError!void {
+    var slots = [_]Value{ state_v, Value.undef() };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    const result_arr = slots[0].asObj().elementAt(FA_RESULT) orelse return;
+    setLengthOrThrow(self, result_arr, k) catch |e| {
+        if (e == error.Throw) {
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try fromAsyncRejectOut(self, slots[0], reason);
+            return;
+        }
+        return e;
+    };
+    const st = slots[0].asObj();
+    const out_p = promise.promiseOf(st.elementAt(FA_OUT_PROMISE) orelse return) orelse return;
+    const final_res = st.elementAt(FA_RESULT) orelse Value.undef();
+    try promise.resolve(self, out_p, final_res);
+}
+
+fn fromAsyncPumpNext(self: *Interpreter, state_v: Value) HostError!void {
+    var slots = [_]Value{ state_v, Value.undef(), Value.undef() };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    const st0 = slots[0].asObj();
+    const mode: u8 = @intFromFloat((st0.elementAt(FA_MODE) orelse Value.num(0)).toNumber());
+    const k: u64 = @intFromFloat((st0.elementAt(FA_K) orelse Value.num(0)).toNumber());
+
+    if (mode == 2) {
+        const len: u64 = @intFromFloat((st0.elementAt(FA_LEN) orelse Value.num(0)).toNumber());
+        if (k >= len) {
+            try fromAsyncFinish(self, slots[0], k);
+            return;
+        }
+        var key_buf: [24]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{d}", .{k}) catch unreachable;
+        const src = st0.elementAt(FA_SRC) orelse Value.undef();
+        const raw_v = self.getProperty(src, key) catch |e| {
+            if (e == error.Throw) {
+                const reason = self.exception;
+                self.exception = Value.undef();
+                try fromAsyncRejectOut(self, slots[0], reason);
+                return;
+            }
+            return e;
+        };
+        slots[1] = raw_v;
+        try fromAsyncAwait(self, slots[0], slots[1], 1);
+        return;
+    }
+
+    const it = st0.elementAt(FA_SRC) orelse Value.undef();
+    const next_method = st0.elementAt(FA_NEXT_METHOD) orelse Value.undef();
+    const next_res = self.callResolvedMethod(it, "next", next_method, &.{}, .none) catch |e| {
+        if (e == error.Throw) {
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try fromAsyncRejectOut(self, slots[0], reason);
+            return;
+        }
+        return e;
+    };
+    slots[1] = next_res;
+
+    if (mode == 1) {
+        // Async iterator: await the result of next().
+        try fromAsyncAwait(self, slots[0], slots[1], 0);
+        return;
+    }
+
+    // Sync iterator: validate object, check done, extract value, and await value.
+    if (!isRealObject(slots[1])) {
+        const err = self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
+        if (err == error.Throw) {
+            const r = self.exception;
+            self.exception = Value.undef();
+            try fromAsyncRejectOut(self, slots[0], r);
+            return;
+        }
+        return err;
+    }
+    const done_v = self.getProperty(slots[1], "done") catch |e| {
+        if (e == error.Throw) {
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try fromAsyncRejectOut(self, slots[0], reason);
+            return;
+        }
+        return e;
+    };
+    if (done_v.toBoolean()) {
+        try fromAsyncFinish(self, slots[0], k);
+        return;
+    }
+    const val = self.getProperty(slots[1], "value") catch |e| {
+        if (e == error.Throw) {
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try fromAsyncRejectOut(self, slots[0], reason);
+            return;
+        }
+        return e;
+    };
+    slots[2] = val;
+    try fromAsyncAwait(self, slots[0], slots[2], 1);
+}
+
+fn fromAsyncStoreAndAdvance(self: *Interpreter, state_v: Value, val: Value) HostError!void {
+    var slots = [_]Value{ state_v, val };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    const st = slots[0].asObj();
+    const k: u64 = @intFromFloat((st.elementAt(FA_K) orelse Value.num(0)).toNumber());
+    const result_arr = st.elementAt(FA_RESULT) orelse return;
+    createDataIndexOrThrow(self, result_arr, k, slots[1]) catch |e| {
+        if (e == error.Throw) {
+            const reason = self.exception;
+            self.exception = Value.undef();
+            try fromAsyncCloseAndReject(self, slots[0], reason);
+            return;
+        }
+        return e;
+    };
+    _ = slots[0].asObj().setElementAt(FA_K, Value.num(@floatFromInt(k + 1)));
+    try fromAsyncPumpNext(self, slots[0]);
+}
+
+fn fromAsyncFulfillFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
+    _ = this;
+    const self = interp(ctx);
+    const settled = arg(args, 0);
+    const state_v = arg(args, 1);
+    if (!state_v.isObject()) return Value.undef();
+
+    var slots = [_]Value{ state_v, settled, Value.undef() };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    const st0 = slots[0].asObj();
+    const step: u8 = @intFromFloat((st0.elementAt(FA_STEP) orelse Value.num(0)).toNumber());
+    const k: u64 = @intFromFloat((st0.elementAt(FA_K) orelse Value.num(0)).toNumber());
+    const mapping = (st0.elementAt(FA_MAPPING) orelse Value.boolVal(false)).toBoolean();
+
+    switch (step) {
+        0 => {
+            // Async iterator next() resolved.
+            if (!isRealObject(slots[1])) {
+                const err = self.throwError("TypeError", "Array.fromAsync: iterator result is not an object");
+                if (err == error.Throw) {
+                    const r = self.exception;
+                    self.exception = Value.undef();
+                    try fromAsyncRejectOut(self, slots[0], r);
+                    return Value.undef();
+                }
+                return err;
+            }
+            const done_v = self.getProperty(slots[1], "done") catch |e| {
+                if (e == error.Throw) {
+                    const r = self.exception;
+                    self.exception = Value.undef();
+                    try fromAsyncRejectOut(self, slots[0], r);
+                    return Value.undef();
+                }
+                return e;
+            };
+            if (done_v.toBoolean()) {
+                try fromAsyncFinish(self, slots[0], k);
+                return Value.undef();
+            }
+            const val = self.getProperty(slots[1], "value") catch |e| {
+                if (e == error.Throw) {
+                    const r = self.exception;
+                    self.exception = Value.undef();
+                    try fromAsyncRejectOut(self, slots[0], r);
+                    return Value.undef();
+                }
+                return e;
+            };
+            slots[2] = val;
+            if (mapping) {
+                const st = slots[0].asObj();
+                const mapfn = st.elementAt(FA_MAPFN) orelse Value.undef();
+                const this_arg = st.elementAt(FA_THIS_ARG) orelse Value.undef();
+                const mv = self.callValueWithThis(mapfn, &.{ slots[2], Value.num(@floatFromInt(k)) }, this_arg) catch |e| {
+                    if (e == error.Throw) {
+                        const r = self.exception;
+                        self.exception = Value.undef();
+                        try fromAsyncCloseAndReject(self, slots[0], r);
+                        return Value.undef();
+                    }
+                    return e;
+                };
+                slots[2] = mv;
+                try fromAsyncAwait(self, slots[0], slots[2], 2);
+                return Value.undef();
+            }
+            try fromAsyncStoreAndAdvance(self, slots[0], slots[2]);
+            return Value.undef();
+        },
+        1 => {
+            // Sync iterator value or array-like element resolved.
+            if (mapping) {
+                const st = slots[0].asObj();
+                const mapfn = st.elementAt(FA_MAPFN) orelse Value.undef();
+                const this_arg = st.elementAt(FA_THIS_ARG) orelse Value.undef();
+                const mv = self.callValueWithThis(mapfn, &.{ slots[1], Value.num(@floatFromInt(k)) }, this_arg) catch |e| {
+                    if (e == error.Throw) {
+                        const r = self.exception;
+                        self.exception = Value.undef();
+                        try fromAsyncCloseAndReject(self, slots[0], r);
+                        return Value.undef();
+                    }
+                    return e;
+                };
+                slots[2] = mv;
+                try fromAsyncAwait(self, slots[0], slots[2], 2);
+                return Value.undef();
+            }
+            try fromAsyncStoreAndAdvance(self, slots[0], slots[1]);
+            return Value.undef();
+        },
+        2 => {
+            // mapfn result resolved.
+            try fromAsyncStoreAndAdvance(self, slots[0], slots[1]);
+            return Value.undef();
+        },
+        3 => {
+            // AsyncIteratorClose return() settled: reject with saved reason.
+            const reason = slots[0].asObj().elementAt(FA_REASON) orelse Value.undef();
+            try fromAsyncRejectOut(self, slots[0], reason);
+            return Value.undef();
+        },
+        else => return Value.undef(),
+    }
+}
+
+fn fromAsyncRejectFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
+    _ = this;
+    const self = interp(ctx);
+    const reason = arg(args, 0);
+    const state_v = arg(args, 1);
+    if (!state_v.isObject()) return Value.undef();
+
+    var slots = [_]Value{ state_v, reason };
+    var roots = interpreter.OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    const st0 = slots[0].asObj();
+    const step: u8 = @intFromFloat((st0.elementAt(FA_STEP) orelse Value.num(0)).toNumber());
+    switch (step) {
+        0 => try fromAsyncRejectOut(self, slots[0], slots[1]),
+        1, 2 => try fromAsyncCloseAndReject(self, slots[0], slots[1]),
+        3 => {
+            const saved = st0.elementAt(FA_REASON) orelse slots[1];
+            try fromAsyncRejectOut(self, slots[0], saved);
+        },
+        else => try fromAsyncRejectOut(self, slots[0], slots[1]),
+    }
     return Value.undef();
 }
 
@@ -2058,6 +2324,7 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
     const target_root = try self.pushTempRoot(Value.obj(target_input));
     defer self.restoreTempRoots(target_root);
     const descriptor_root = try RootedDescriptor.init(self, descriptor_input);
+    try self.keepSourceName(target_input, key);
     var target = target_input;
     var d = descriptor_input;
     var get = d.get;
@@ -2716,12 +2983,12 @@ fn isLocked(self: *Interpreter, ov: Value, frozen: bool) HostError!bool {
             const key_val = try self.keyToValue(k);
             const desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(object_root, ov), key_val });
             if (!desc.isObject()) continue;
-            const configurable = try self.getProperty(desc, "configurable");
-            if (configurable.toBoolean()) return false;
-            if (frozen) {
-                const writable = try self.getProperty(desc, "writable");
-                if (writable.toBoolean()) return false;
-            }
+            const desc_root = try self.pushTempRoot(desc);
+            defer self.restoreTempRoots(desc_root);
+            const desc_obj = self.tempRoot(desc_root, desc).asObj();
+            const attr = completedDescAttr(desc_obj);
+            if (attr.configurable) return false;
+            if (frozen and completedDescAccessor(desc_obj) == null and attr.writable) return false;
         }
         return true;
     }
@@ -2875,6 +3142,7 @@ pub fn objectOwnPropertyNonConfigurable(self: *Interpreter, target: *value.Objec
     {
         if (target.getOwn(key) != null or target.getAccessor(key) != null)
             return !target.getAttr(key).configurable;
+        if (interpreter.isLazyFunctionPrototypeSlot(target, key)) return true;
         if (arrayIndexOf(key)) |index| {
             if (target.denseElement(index) != null) return !target.getAttr(key).configurable;
         }
@@ -3349,14 +3617,23 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     const root_mark = self.gc_temp_roots.items.len;
     defer self.restoreTempRoots(root_mark);
     const val0_arg = arg(args, 0);
-    const val0_root = try self.pushTempRoot(val0_arg);
+    const val0_root: ?usize = if (val0_arg.isObject() or val0_arg.isString())
+        try self.pushTempRoot(val0_arg)
+    else
+        null;
     const replacer_arg = arg(args, 1);
-    const replacer_root = try self.pushTempRoot(replacer_arg);
+    const replacer_root: ?usize = if (replacer_arg.isObject() or replacer_arg.isString())
+        try self.pushTempRoot(replacer_arg)
+    else
+        null;
     const space_arg = arg(args, 2);
-    const space_root = try self.pushTempRoot(space_arg);
+    const space_root: ?usize = if (space_arg.isObject() or space_arg.isString())
+        try self.pushTempRoot(space_arg)
+    else
+        null;
 
     // arg 1 — replacer: a callable (transform) or an array (property allowlist).
-    const replacer = self.tempRoot(replacer_root, replacer_arg);
+    const replacer = if (replacer_root) |r| self.tempRoot(r, replacer_arg) else replacer_arg;
     if (replacer.isObject()) {
         if (replacer.asObj().isCallableObject()) {
             st.replacer_fn = replacer;
@@ -3370,12 +3647,12 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
             var allow_seen: JsonPropertyListIndex = .empty;
             defer allow_seen.deinit(membership_allocator);
             var allow_hash_context: ?JsonStringHashContext = null;
-            const rlen = interpreter.toLen(try self.toNumberV(try self.getProperty(self.tempRoot(replacer_root, replacer_arg), "length")));
+            const rlen = interpreter.toLen(try self.toNumberV(try self.getProperty(self.tempRoot(replacer_root.?, replacer_arg), "length")));
             var idx: usize = 0;
             while (idx < rlen) : (idx += 1) {
                 var ikey_buf: [32]u8 = undefined;
                 const ikey = std.fmt.bufPrint(&ikey_buf, "{d}", .{idx}) catch unreachable;
-                const item = try self.getProperty(self.tempRoot(replacer_root, replacer_arg), ikey);
+                const item = try self.getProperty(self.tempRoot(replacer_root.?, replacer_arg), ikey);
                 const item_root = try self.pushTempRoot(item);
                 defer self.restoreTempRoots(item_root);
                 // Items are property keys: strings as-is, numbers ToString'd,
@@ -3419,7 +3696,7 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
     // arg 2 — space: up to 10 spaces (number) or the first 10 chars (string);
     // a Number wrapper is ToNumber'd and a String wrapper ToString'd (running
     // any overridden valueOf/toString), not unwrapped raw.
-    var space = self.tempRoot(space_root, space_arg);
+    var space = if (space_root) |r| self.tempRoot(r, space_arg) else space_arg;
     if (space.isObject()) if (space.asObj().boxedPrimitive()) |p| {
         // Compute into a temp first (result-location aliasing — see serialize).
         switch (p.kind()) {
@@ -3462,15 +3739,17 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
 
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(temporary_allocator);
+    const live_val0 = if (val0_root) |r| self.tempRoot(r, val0_arg) else val0_arg;
     if (st.replacer_fn == null) {
         // SerializeJSONProperty's root holder is observable only as the `this`
         // value of a callable replacer. Without one, its own "" data property
         // can be supplied directly while preserving toJSON's key and receiver.
-        if (!try st.serializeRoot(&buf, self.tempRoot(val0_root, val0_arg))) return Value.undef();
+        if (!try st.serializeRoot(&buf, live_val0)) return Value.undef();
     } else {
         const holder = (try self.newObject()).asObj();
         const holder_root = try self.pushTempRoot(Value.obj(holder));
-        try self.tempRoot(holder_root, Value.obj(holder)).asObj().setOwn(self.arena, self.root_shape, "", self.tempRoot(val0_root, val0_arg));
+        const live_val0_after = if (val0_root) |r| self.tempRoot(r, val0_arg) else val0_arg;
+        try self.tempRoot(holder_root, Value.obj(holder)).asObj().setOwn(self.arena, self.root_shape, "", live_val0_after);
         if (!try st.serialize(&buf, self.tempRoot(holder_root, Value.obj(holder)), "")) return Value.undef();
     }
     // The precise heap's temporary allocator is also the managed string

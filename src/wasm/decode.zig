@@ -344,11 +344,15 @@ const Reader = struct {
 
     fn readHeapType(self: *Reader) DecodeError!types.HeapType {
         const off = self.offset();
+        const start_pos = self.pos;
         const encoded = try self.readS33();
         if (encoded >= 0) {
             if (encoded > std.math.maxInt(u32)) return self.failAt(off, "invalid heap type", .{});
             return types.HeapType.concrete(@intCast(encoded));
         }
+        // Abstract heap types are single-byte negative opcodes; reject overlong s33 encodings (#202).
+        if (self.pos - start_pos != 1)
+            return self.failAt(off, "invalid heap type", .{});
         const byte_signed = encoded + 0x80;
         if (byte_signed < 0 or byte_signed > std.math.maxInt(u8))
             return self.failAt(off, "invalid heap type", .{});
@@ -373,7 +377,10 @@ const Reader = struct {
             result[0] = try self.readValType();
             return .{ .explicit_value = result };
         }
+        const start_pos = self.pos;
         const v = try self.readS33();
+        if (v < 0 and self.pos - start_pos != 1)
+            return self.failAt(off, "invalid block type", .{});
         if (v == -64) return .empty;
         if (v >= 0) {
             if (!self.features.multi_value) return self.unsupportedFeature(off, .multi_value);
@@ -437,37 +444,15 @@ const Reader = struct {
         if (shared and !self.features.threads) return self.unsupportedFeature(flag_off, .threads);
         if (address == .i64 and !self.features.memory64) return self.unsupportedFeature(flag_off, .memory64);
 
-        const min_off = self.offset();
         const min: u64 = switch (address) {
             .i32 => try self.readU32Leb(),
             .i64 => try self.readU64Leb(),
         };
-        const limit = if (kind == .memory) address.maxMemoryPages() else address.maxTableElements();
-        if (min > limit) return if (kind == .memory)
-            // The specification words the 32-bit ceiling concretely, and the
-            // corpus matches on that text; the generalized wording only fits
-            // the 64-bit address type.
-            (if (address == .i32)
-                self.failAt(min_off, "memory size must be at most 65536 pages (4GiB)", .{})
-            else
-                self.failAt(min_off, "memory size exceeds address type limit", .{}))
-        else
-            self.failAt(min_off, "table size exceeds address type limit", .{});
-        const maximum = if (flag & 0x01 != 0) blk: {
-            const max_off = self.offset();
-            const max: u64 = switch (address) {
-                .i32 => try self.readU32Leb(),
-                .i64 => try self.readU64Leb(),
-            };
-            if (max > limit) return if (kind == .memory)
-                (if (address == .i32)
-                    self.failAt(max_off, "memory size must be at most 65536 pages (4GiB)", .{})
-                else
-                    self.failAt(max_off, "memory size exceeds address type limit", .{}))
-            else
-                self.failAt(max_off, "table size exceeds address type limit", .{});
-            if (max < min) return self.failAt(max_off, "size minimum must not be greater than maximum", .{});
-            break :blk max;
+        // Limit range and `min <= max` ordering are validation rules, not binary
+        // decode errors, so they are checked in `validate.zig` (#204).
+        const maximum = if (flag & 0x01 != 0) switch (address) {
+            .i32 => try self.readU32Leb(),
+            .i64 => try self.readU64Leb(),
         } else null;
         return .{ .address = address, .limits = .{ .min = min, .max = maximum }, .shared = shared };
     }
@@ -1211,11 +1196,13 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 instr.imm = .{ .call_indirect = .{ .type_index = typeidx, .table_index = tableidx } };
             },
             .return_call_indirect => {
-                // The pinned tail-call binary grammar always encodes both
-                // typeidx and tableidx, in that order.
+                // Per the WebAssembly Tail-Call Proposal, `return_call_indirect`
+                // always carries `(typeidx: u32, tableidx: u32)` (no legacy 0x00 flag).
+                const typeidx = try r.readU32Leb();
+                const tableidx = try r.readU32Leb();
                 instr.imm = .{ .call_indirect = .{
-                    .type_index = try r.readU32Leb(),
-                    .table_index = try r.readU32Leb(),
+                    .type_index = typeidx,
+                    .table_index = tableidx,
                 } };
             },
             .typed_select => {
@@ -1658,12 +1645,19 @@ test "wasm.decode malformed declarations" {
     try expectMalformed(hdr ++ "\x02\x09\x01\x01\x61\x01\x74\x01\x6F\x00\x01", 16, "WebAssembly feature reference-types is disabled");
     // Limits flag 0x03 is shared memory with a maximum.
     try expectMalformed(hdr ++ "\x05\x02\x01\x03", 11, "WebAssembly feature threads is disabled");
-    // Memory min 65537 pages.
-    try expectMalformed(hdr ++ "\x05\x05\x01\x00\x81\x80\x04", 12, "memory size must be at most 65536 pages (4GiB)");
-    // Memory max < min.
-    try expectMalformed(hdr ++ "\x05\x04\x01\x01\x02\x01", 13, "size minimum must not be greater than maximum");
-    // Table max < min.
-    try expectMalformed(hdr ++ "\x04\x05\x01\x70\x01\x02\x01", 14, "size minimum must not be greater than maximum");
+    // Limits range/ordering errors decode cleanly and are rejected during validation (#204).
+    const validate_mod = @import("validate.zig");
+    for ([_]struct { bytes: []const u8, msg: []const u8 }{
+        .{ .bytes = hdr ++ "\x05\x05\x01\x00\x81\x80\x04", .msg = "memory size must be at most 65536 pages (4GiB)" },
+        .{ .bytes = hdr ++ "\x05\x04\x01\x01\x02\x01", .msg = "size minimum must not be greater than maximum" },
+        .{ .bytes = hdr ++ "\x04\x05\x01\x70\x01\x02\x01", .msg = "size minimum must not be greater than maximum" },
+    }) |case| {
+        var diag: types.Diagnostic = .{};
+        const mod = try decode(std.testing.allocator, case.bytes, &diag);
+        defer destroyModule(std.testing.allocator, mod);
+        try std.testing.expectError(error.Invalid, validate_mod.validate(mod, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), case.msg) != null);
+    }
     // Non-UTF-8 import module name.
     try expectMalformed(hdr ++ "\x02\x07\x01\x01\xFF\x01\x62\x00\x00", 11, "invalid UTF-8 encoding");
     // Function/code section count mismatch, both directions.
@@ -1758,7 +1752,13 @@ test "wasm.decode memory64 feature gates and malformed u64 limits" {
         5,
         "\x01\x04\x81\x80\x80\x80\x80\x80\x40",
     ));
-    try expectMalformedWithFeatures(too_many_pages, .{ .memory64 = true }, 12, "memory size exceeds address type limit");
+    {
+        var diag: types.Diagnostic = .{};
+        const mod = try decodeWithFeatures(std.testing.allocator, too_many_pages, .{ .memory64 = true }, &diag);
+        defer destroyModule(std.testing.allocator, mod);
+        try std.testing.expectError(error.Invalid, @import("validate.zig").validate(mod, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "memory size exceeds address type limit") != null);
+    }
 
     const too_large = comptime (hdr ++ testSection(
         5,

@@ -158,6 +158,17 @@ typedef struct {
 typedef bool (*ZJSStackFrameMapper)(void* userData, const char* url, size_t urlLength, ZJSStackFramePosition* position);
 JS_EXPORT void ZJSContextSetStackFrameMapper(JSContextRef ctx, ZJSStackFrameMapper mapper, void* userData);
 
+/* Called with an error that JavaScript threw where no caller can catch it, such
+ * as from an event listener: right away, on the context's thread and with the
+ * caller still on the stack, which goes on (with the next listener) when the
+ * handler returns. The handler may run JavaScript in `ctx`; an exception of its
+ * own has to be handled there. `exception` need not be protected for the call.
+ * Each context has its own handler. NULL removes it: the listeners that the
+ * engine's own `process` object has for "uncaughtException" get the error then,
+ * and without any it is dropped. */
+typedef void (*ZJSUncaughtExceptionHandler)(JSContextRef ctx, JSValueRef exception, void* userData);
+JS_EXPORT void ZJSContextSetUncaughtExceptionHandler(JSContextRef ctx, ZJSUncaughtExceptionHandler handler, void* userData);
+
 /* What the realm's Date takes for the current time, in milliseconds since the
  * epoch, for hosts that mock it. NaN goes back to the system clock. */
 JS_EXPORT void ZJSContextSetDateNow(JSContextRef ctx, double milliseconds);
@@ -238,6 +249,10 @@ JS_EXPORT uint64_t ZJSContextGetStepBudget(JSContextRef ctx);
 /* Monotonic explicit-collection epoch shared by every realm in a context group. */
 JS_EXPORT uint64_t ZJSContextGetCollectionEpoch(JSContextRef ctx);
 JS_EXPORT bool ZJSValueIsReachable(JSContextRef ctx, JSValueRef value);
+
+/* Intrinsic WeakRef creation and deref bypassing user-mutable globalThis.WeakRef. */
+JS_EXPORT JSValueRef ZJSWeakRefCreate(JSContextRef ctx, JSValueRef target);
+JS_EXPORT JSValueRef ZJSWeakRefDeref(JSContextRef ctx, JSValueRef weakRef);
 
 /* Lifetime-safe owner for the pinned Home/Bun
  * JSC__Wasm__StreamingCompiler__addBytes bridge. Finalize copies into caller

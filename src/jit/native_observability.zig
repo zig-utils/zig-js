@@ -651,9 +651,12 @@ pub fn buildEhFrameForArchWithEncoding(
     const fde_fixed_size = 4 + 4 + 8 + 8 + 1;
     const unaligned_size = try addUnwindSize(fde_offset, try addUnwindSize(fde_fixed_size, cfi_len));
     const total_size = try alignUnwindSize(unaligned_size, 8);
-    const bytes = try allocator.alignedAlloc(u8, .@"8", total_size);
+    // Append a 4-byte zero terminator (length=0) required by GNU libgcc_s `__register_frame`
+    // and perf `.eh_frame` parsers to avoid OOB scanning past the FDE (#199 / #201).
+    const alloc_size = try addUnwindSize(total_size, 4);
+    const bytes = try allocator.alignedAlloc(u8, .@"8", alloc_size);
     errdefer allocator.free(bytes);
-    @memset(bytes, 0); // trailing zero bytes are DW_CFA_nop padding
+    @memset(bytes, 0); // trailing zero bytes provide DW_CFA_nop padding + 4B zero terminator
     @memcpy(bytes[0..cie.len], cie);
 
     const fde_length = total_size - fde_offset - 4;
@@ -733,13 +736,13 @@ pub fn encodeWindowsX64UnwindInfoBuf(
             var count: usize = 0;
 
             // 1. `push rbp` (1 byte): UWOP_PUSH_NONVOL (0), Win64 reg RBP = 5.
+            // Use RSP-based unwinding (`FrameReg = 0`) because callee-saved pushes
+            // and `sub rsp` occur AFTER `mov rbp, rsp`; setting `UWOP_SET_FPREG`
+            // before pushes/alloc violates Win64 SEH unwinding (#200).
             ascending[count] = .{ .code_offset = @intCast(prologue_base + 1), .op = 0, .info = 5 };
             count += 1;
-            // 2. `mov rbp, rsp` (3 bytes): UWOP_SET_FPREG (3), info = 0.
-            ascending[count] = .{ .code_offset = @intCast(prologue_base + 4), .op = 3, .info = 0 };
-            count += 1;
 
-            // 3. Callee-saved GPR pushes in exact push order (Win64 reg IDs: rbx=3, r12..r15=12..15).
+            // 2. Callee-saved GPR pushes in exact push order (Win64 reg IDs: rbx=3, r12..r15=12..15).
             const win64_saved_gprs = [_]struct { reg: u4, push_len: u32 }{
                 .{ .reg = 3, .push_len = 1 },
                 .{ .reg = 12, .push_len = 2 },
@@ -756,8 +759,9 @@ pub fn encodeWindowsX64UnwindInfoBuf(
                 count += 1;
             }
 
-            // 4. Optional stack allocation immediately after callee-saved pushes:
-            //    - `sub rsp, imm8` (`48 83 ec <imm8>`) -> UWOP_ALLOC_SMALL (1 slot)
+            // 3. Optional stack allocation immediately after callee-saved pushes:
+            //    - `sub rsp, imm8` (`48 83 ec <imm8>`): imm8 is signed, so valid positive
+            //      8-byte-aligned stack allocations are 8..=120 (`0x80` = -128, #200).
             //    - `sub rsp, imm32` (`48 81 ec <imm32>`) -> UWOP_ALLOC_LARGE (2 or 3 slots)
             var large_alloc_bytes: u32 = 0;
             var large_alloc_offset: u8 = 0;
@@ -765,7 +769,7 @@ pub fn encodeWindowsX64UnwindInfoBuf(
                 code[cursor] == 0x48 and code[cursor + 1] == 0x83 and code[cursor + 2] == 0xec)
             {
                 const alloc_bytes = code[cursor + 3];
-                if (alloc_bytes != 0 and (alloc_bytes % 8) == 0 and alloc_bytes <= 128) {
+                if (alloc_bytes != 0 and (alloc_bytes % 8) == 0 and alloc_bytes <= 120) {
                     cursor += 4;
                     ascending[count] = .{
                         .code_offset = @intCast(cursor),
@@ -800,11 +804,11 @@ pub fn encodeWindowsX64UnwindInfoBuf(
             std.debug.assert(total_bytes <= out.len);
             @memset(out[0..total_bytes], 0);
 
-            // Header: Version=1 (bits 0..2), Flags=0 (bits 3..7), FrameReg=RBP(5), FrameOffset=0.
+            // Header: Version=1 (bits 0..2), Flags=0 (bits 3..7), FrameReg=0 (RSP-based, #200).
             out[0] = 0x01;
             out[1] = prolog_size;
             out[2] = @intCast(total_slots);
-            out[3] = 0x05;
+            out[3] = 0x00;
 
             // Microsoft x64 ABI requires UNWIND_CODE entries in descending CodeOffset order.
             var slot_idx: usize = 0;
@@ -1329,17 +1333,17 @@ test "Windows x64 SEH UNWIND_INFO and RUNTIME_FUNCTION encoding for baseline & o
     defer opt_ui.deinit(alloc);
 
     try std.testing.expectEqual(@as(u8, 17), opt_ui.prolog_size);
-    try std.testing.expectEqual(@as(u8, 8), opt_ui.code_count);
+    try std.testing.expectEqual(@as(u8, 7), opt_ui.code_count);
     const expected_opt = [_]u8{
-        0x01, 17, 8, 0x05, // Version=1, SizeOfProlog=17, CountOfCodes=8, FrameReg=RBP(5)
+        0x01, 17, 7, 0x00, // Version=1, SizeOfProlog=17, CountOfCodes=7, FrameReg=0 (RSP-based)
         17, 0x02, // offset 17: UWOP_ALLOC_SMALL(2), info=0 (8 bytes)
         13, 0xf0, // offset 13: UWOP_PUSH_NONVOL(0), R15(15)
         11, 0xe0, // offset 11: UWOP_PUSH_NONVOL(0), R14(14)
         9, 0xd0, // offset 9:  UWOP_PUSH_NONVOL(0), R13(13)
         7, 0xc0, // offset 7:  UWOP_PUSH_NONVOL(0), R12(12)
         5, 0x30, // offset 5:  UWOP_PUSH_NONVOL(0), RBX(3)
-        4, 0x03, // offset 4:  UWOP_SET_FPREG(3), info=0
         1, 0x50, // offset 1:  UWOP_PUSH_NONVOL(0), RBP(5)
+        0, 0x00, // padding to even UNWIND_CODE count
     };
     try std.testing.expectEqualSlices(u8, &expected_opt, opt_ui.bytes);
 
@@ -1358,13 +1362,13 @@ test "Windows x64 SEH UNWIND_INFO and RUNTIME_FUNCTION encoding for baseline & o
     defer base_ui.deinit(alloc);
 
     try std.testing.expectEqual(@as(u8, 7), base_ui.prolog_size);
-    try std.testing.expectEqual(@as(u8, 4), base_ui.code_count);
+    try std.testing.expectEqual(@as(u8, 3), base_ui.code_count);
     const expected_base = [_]u8{
-        0x01, 7, 4, 0x05,
+        0x01, 7, 3, 0x00,
         7, 0xc0, // R12
         5, 0x30, // RBX
-        4, 0x03, // SET_FPREG
         1, 0x50, // RBP
+        0, 0x00, // padding
     };
     try std.testing.expectEqualSlices(u8, &expected_base, base_ui.bytes);
 

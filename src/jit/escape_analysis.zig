@@ -355,22 +355,60 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
         }
     }
     // Mirror canonical allocation state onto chained `init_prop`/`array_append` nodes,
-    // and disqualify any allocation that flows through a `block_argument` phi mutated
-    // via `set_prop`/`set_index`/`array_append` (whose mutations cannot be tracked in
-    // Step 6's `MaterializationDescriptor`).
+    // and disqualify any allocation that flows through a multi-hop `block_argument` phi
+    // chain mutated via `set_prop`/`set_index`/`array_append` (whose mutations cannot
+    // be tracked in Step 6's `MaterializationDescriptor`, #173).
+    const phi_disqualified = try allocator.alloc(bool, n_nodes);
+    defer allocator.free(phi_disqualified);
+    @memset(phi_disqualified, false);
     for (nodes) |use_node| {
         if (use_node.kind == .set_prop or use_node.kind == .set_index or use_node.kind == .array_append) {
             if (use_node.lhs < n_nodes and nodes[use_node.lhs].kind == .block_argument) {
-                for (dep_edges.items) |edge| {
-                    if (edge.from == use_node.lhs and edge.to < n_nodes) {
-                        scalar_ok[canonical_id[edge.to]] = false;
-                    }
-                    if (edge.to == use_node.lhs and edge.from < n_nodes) {
-                        scalar_ok[canonical_id[edge.from]] = false;
-                    }
+                phi_disqualified[use_node.lhs] = true;
+            }
+        }
+    }
+    var disq_changed = true;
+    while (disq_changed) {
+        disq_changed = false;
+        for (dep_edges.items) |edge| {
+            if (edge.from < n_nodes and edge.to < n_nodes) {
+                if (phi_disqualified[edge.from] and !phi_disqualified[edge.to]) {
+                    phi_disqualified[edge.to] = true;
+                    disq_changed = true;
+                }
+                if (nodes[edge.from].kind == .block_argument and nodes[edge.to].kind == .block_argument and
+                    phi_disqualified[edge.to] and !phi_disqualified[edge.from])
+                {
+                    phi_disqualified[edge.from] = true;
+                    disq_changed = true;
                 }
             }
         }
+    }
+    for (0..n_nodes) |i| {
+        if (phi_disqualified[i]) scalar_ok[canonical_id[i]] = false;
+    }
+    // Disqualify scalar replacement on `.new_object` allocations when any `.get_prop`
+    // reads an uninitialized property key (which could observe `Object.prototype`
+    // getters or `__proto__`, #173).
+    for (nodes) |use_node| {
+        if (use_node.kind != .get_prop or use_node.lhs >= n_nodes) continue;
+        const cid = canonical_id[use_node.lhs];
+        if (nodes[cid].kind != .new_object or !scalar_ok[cid]) continue;
+        var has_init = false;
+        for (nodes) |init_node| {
+            if ((init_node.kind == .init_prop or init_node.kind == .set_prop) and
+                init_node.lhs < n_nodes and canonical_id[init_node.lhs] == cid and
+                init_node.immediate == use_node.immediate)
+            {
+                if (init_node.block != use_node.block or init_node.id < use_node.id) {
+                    has_init = true;
+                    break;
+                }
+            }
+        }
+        if (!has_init) scalar_ok[cid] = false;
     }
     for (0..n_nodes) |i| {
         if (canonical_id[i] != i) states[i] = states[canonical_id[i]];

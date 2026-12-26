@@ -172,7 +172,9 @@ fn publishElf64(
     lockProtocol();
     defer protocol_lock.unlock();
     if (unwind) |info| {
-        if (hooks) |h| h.register(info.fde());
+        // GNU libgcc_s `__register_frame` on Linux expects the start of the
+        // zero-terminated `.eh_frame` (CIE start), not the FDE pointer (#199).
+        if (hooks) |h| h.register(info.bytes.ptr);
     }
     const entry = &registration.entry;
     entry.next_entry = __jit_debug_descriptor.first_entry;
@@ -258,7 +260,7 @@ fn unpublishElf64(opaque_registration: *anyopaque) void {
     __jit_debug_descriptor.action_flag = .no_action;
     __jit_debug_descriptor.relevant_entry = null;
     if (registration.unwind) |unwind| {
-        if (hooks) |h| h.deregister(unwind.fde());
+        if (hooks) |h| h.deregister(unwind.bytes.ptr);
         _ = accounting.live_unwind_bytes.fetchSub(unwind.bytes.len, .release);
     }
     _ = accounting.live_registrations.fetchSub(1, .release);

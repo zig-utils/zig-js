@@ -1,5 +1,6 @@
 const std = @import("std");
 const agent = @import("agent.zig");
+const intl_dates = @import("intl_dates.zig");
 const Shape = @import("shape.zig").Shape;
 const SharedBufferStorage = @import("shared_buffer.zig").SharedBufferStorage;
 const gc_runtime = @import("gc_runtime.zig");
@@ -79,6 +80,7 @@ pub const WasmException = struct {
     next: ?*WasmException = null,
     published: bool = false,
     host_trace_epoch: u64 = 0,
+    host_trace_next: ?*WasmException = null,
 };
 
 pub const WasmGcMarkValueFn = *const fn (*anyopaque, Value) void;
@@ -251,6 +253,7 @@ pub const ExternalBufferOwner = struct {
     released: std.atomic.Value(bool) = .init(false),
     release_queued: std.atomic.Value(bool) = .init(false),
     pending_next: ?*ExternalBufferOwner = null,
+    owner_list_index: usize = std.math.maxInt(usize),
 
     pub fn release(self: *ExternalBufferOwner) bool {
         if (self.released.swap(true, .acq_rel)) return false;
@@ -533,6 +536,11 @@ pub const ArrayBufferData = struct {
     /// The live buffer exposed by a WebAssembly.Memory. Ordinary JS transfer
     /// operations must not detach it; only Memory.grow may replace/detach it.
     is_wasm_memory: bool = false,
+    /// Under parallel mode (`Object.element_locks_enabled`), lock-free `bytes()`
+    /// seqlock readers may briefly observe the previous `local_data` slice across
+    /// `ArrayBuffer.prototype.resize`. Retain replaced slabs here until GC
+    /// finalization instead of freeing them immediately (#147).
+    retired_local_data: std.ArrayListUnmanaged([]u8) = .empty,
 
     /// The buffer's live bytes: the shared storage's published slice for a
     /// SharedArrayBuffer (always current, even after another realm grows it),
@@ -776,8 +784,12 @@ pub fn taRead(ta: *const TypedArrayData, i: usize) Value {
     // A resizable buffer may have shrunk below the view's cached length; reading
     // out of bounds returns 0 rather than a panic.
     if (off + ta.kind.byteSize() > bytes.len) return Value.num(0);
-    const raw = taOrdinaryReadRaw(buf, bytes, off, ta.kind);
-    const n: f64 = switch (ta.kind) {
+    return Value.num(taNumberFromRaw(ta.kind, taOrdinaryReadRaw(buf, bytes, off, ta.kind)));
+}
+
+/// The Number that an element's little-endian bytes stand for.
+inline fn taNumberFromRaw(kind: TAKind, raw: u64) f64 {
+    return switch (kind) {
         .i8 => @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(raw))))),
         .u8, .u8c => @floatFromInt(@as(u8, @truncate(raw))),
         .i16 => @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(raw))))),
@@ -792,7 +804,6 @@ pub fn taRead(ta: *const TypedArrayData, i: usize) Value {
         .i64 => @floatFromInt(@as(i64, @bitCast(raw))),
         .u64 => @floatFromInt(raw),
     };
-    return Value.num(n);
 }
 
 /// Read a BigInt typed-array element `i` as an `i128` (the raw 64-bit value,
@@ -873,7 +884,12 @@ pub fn taWrite(ta: *const TypedArrayData, i: usize, num: f64) void {
     const bytes = buf.bytes();
     const off = ta.byte_offset + i * ta.kind.byteSize();
     if (off + ta.kind.byteSize() > bytes.len) return; // shrunk resizable buffer
-    const raw: u64 = switch (ta.kind) {
+    taOrdinaryWriteRaw(buf, bytes, off, ta.kind, taRawFromNumber(ta.kind, num));
+}
+
+/// The little-endian bytes of the element that `num` converts to.
+inline fn taRawFromNumber(kind: TAKind, num: f64) u64 {
+    return switch (kind) {
         .i8 => @as(u8, @bitCast(taToInt(i8, num))),
         .u8 => taToInt(u8, num),
         .u8c => blk: {
@@ -903,7 +919,36 @@ pub fn taWrite(ta: *const TypedArrayData, i: usize, num: f64) void {
         .i64 => @as(u64, @bitCast(taToInt(i64, num))),
         .u64 => taToInt(u64, num),
     };
-    taOrdinaryWriteRaw(buf, bytes, off, ta.kind, raw);
+}
+
+/// Read element `index` if that takes no coordination and yields a Number, or
+/// null for the general path (which also tells an index that is out of range).
+/// Runs no user code and allocates nothing.
+pub inline fn taReadPlain(ta: *const TypedArrayData, index: usize) ?Value {
+    if (ta.kind.isBigInt()) return null;
+    const p = ta.plainElement(index, false) orelse return null;
+    const raw: u64 = switch (ta.kind.byteSize()) {
+        1 => p[0],
+        2 => std.mem.readInt(u16, p[0..2], .little),
+        4 => std.mem.readInt(u32, p[0..4], .little),
+        else => std.mem.readInt(u64, p[0..8], .little),
+    };
+    return Value.num(taNumberFromRaw(ta.kind, raw));
+}
+
+/// Store a Number in element `index` if that takes no coordination; false
+/// sends the caller to the general path. Runs no user code.
+pub inline fn taWritePlain(ta: *const TypedArrayData, index: usize, num: f64) bool {
+    if (ta.kind.isBigInt()) return false;
+    const p = ta.plainElement(index, true) orelse return false;
+    const raw = taRawFromNumber(ta.kind, num);
+    switch (ta.kind.byteSize()) {
+        1 => p[0] = @truncate(raw),
+        2 => std.mem.writeInt(u16, p[0..2], @truncate(raw), .little),
+        4 => std.mem.writeInt(u32, p[0..4], @truncate(raw), .little),
+        else => std.mem.writeInt(u64, p[0..8], raw, .little),
+    }
+    return true;
 }
 
 // ---- Atomic element access (the `Atomics.*` fast paths) -------------------
@@ -1090,6 +1135,21 @@ pub const TypedArrayData = struct {
         if (self.length > avail / esz) return null;
         return self.length;
     }
+
+    /// The address of element `index` of a fixed-length view on a buffer that
+    /// only this thread uses, or null: for a shared or detached buffer, one
+    /// whose bytes a native handle holds, a view that follows its buffer's
+    /// size or no longer fits in it, and an index that is out of range.
+    pub inline fn plainElement(self: *const TypedArrayData, index: usize, write: bool) ?[*]u8 {
+        const buf = self.buffer.arrayBuffer() orelse return null;
+        if (self.track_length or buf.shared != null or buf.isDetached() or (write and buf.immutable)) return null;
+        if (@constCast(&buf.native_handle).load(.acquire) != null) return null;
+        if (Object.element_locks_enabled.load(.monotonic)) return null;
+        const bytes = buf.local_data;
+        const size = self.kind.byteSize();
+        if (self.byte_offset > bytes.len or self.length > (bytes.len - self.byte_offset) / size or index >= self.length) return null;
+        return bytes.ptr + self.byte_offset + index * size;
+    }
 };
 
 /// A `DataView`: a typed read/write window of `byte_length` bytes starting at
@@ -1223,182 +1283,16 @@ pub const IntlNumberFormatData = struct {
 /// observation completes before publication; every slice which can originate
 /// in movable JavaScript or arena storage is copied into object-owned backing.
 pub const IntlDateTimeFormatData = struct {
-    pub const HourCycle = enum(u8) {
-        none,
-        h11,
-        h12,
-        h23,
-        h24,
-
-        pub fn fromString(bytes: []const u8) HourCycle {
-            const pairs = [_]struct { []const u8, HourCycle }{
-                .{ "h11", .h11 },
-                .{ "h12", .h12 },
-                .{ "h23", .h23 },
-                .{ "h24", .h24 },
-            };
-            for (pairs) |pair| if (std.mem.eql(u8, bytes, pair[0])) return pair[1];
-            return .none;
-        }
-
-        pub fn string(self: HourCycle) []const u8 {
-            return switch (self) {
-                .none => "",
-                .h11 => "h11",
-                .h12 => "h12",
-                .h23 => "h23",
-                .h24 => "h24",
-            };
-        }
-
-        /// ECMA-402 limits [[HourCycle]] to this closed set. Static cells keep
-        /// resolvedOptions reflection allocation-free without interning or a
-        /// mutable cache shared by realms.
-        pub fn value(self: HourCycle) ?Value {
-            return switch (self) {
-                .none => null,
-                .h11 => Value.str("h11"),
-                .h12 => Value.str("h12"),
-                .h23 => Value.str("h23"),
-                .h24 => Value.str("h24"),
-            };
-        }
-    };
-
-    pub const Field = enum(u8) {
-        none,
-        numeric,
-        two_digit,
-        long,
-        short,
-        narrow,
-        full,
-        medium,
-        short_offset,
-        long_offset,
-        short_generic,
-        long_generic,
-
-        pub fn fromString(bytes: []const u8) Field {
-            const pairs = [_]struct { []const u8, Field }{
-                .{ "numeric", .numeric },
-                .{ "2-digit", .two_digit },
-                .{ "long", .long },
-                .{ "short", .short },
-                .{ "narrow", .narrow },
-                .{ "full", .full },
-                .{ "medium", .medium },
-                .{ "shortOffset", .short_offset },
-                .{ "longOffset", .long_offset },
-                .{ "shortGeneric", .short_generic },
-                .{ "longGeneric", .long_generic },
-            };
-            for (pairs) |pair| if (std.mem.eql(u8, bytes, pair[0])) return pair[1];
-            return .none;
-        }
-
-        pub fn string(self: Field) []const u8 {
-            return switch (self) {
-                .none => "",
-                .numeric => "numeric",
-                .two_digit => "2-digit",
-                .long => "long",
-                .short => "short",
-                .narrow => "narrow",
-                .full => "full",
-                .medium => "medium",
-                .short_offset => "shortOffset",
-                .long_offset => "longOffset",
-                .short_generic => "shortGeneric",
-                .long_generic => "longGeneric",
-            };
-        }
-
-        /// ECMA-402 resolved component/style names are a closed set. Project
-        /// them through immutable cells so reflection does not manufacture a
-        /// managed copy of native enum state on every resolvedOptions call.
-        pub fn value(self: Field) ?Value {
-            return switch (self) {
-                .none => null,
-                .numeric => Value.str("numeric"),
-                .two_digit => Value.str("2-digit"),
-                .long => Value.str("long"),
-                .short => Value.str("short"),
-                .narrow => Value.str("narrow"),
-                .full => Value.str("full"),
-                .medium => Value.str("medium"),
-                .short_offset => Value.str("shortOffset"),
-                .long_offset => Value.str("longOffset"),
-                .short_generic => Value.str("shortGeneric"),
-                .long_generic => Value.str("longGeneric"),
-            };
-        }
-    };
-
-    /// The selected DateTime Format Record distinguishes a pattern's ordinary
-    /// AM/PM marker from a requested flexible day-period field. Both reflect a
-    /// closed ECMA-402 width, but formatting must not turn AM/PM into a flexible
-    /// phrase merely because resolvedOptions reports "short".
-    pub const DayPeriod = enum(u8) {
-        none,
-        am_pm_narrow,
-        am_pm_short,
-        am_pm_long,
-        flexible_narrow,
-        flexible_short,
-        flexible_long,
-
-        pub fn fromRequested(bytes: []const u8) DayPeriod {
-            if (std.mem.eql(u8, bytes, "narrow")) return .flexible_narrow;
-            if (std.mem.eql(u8, bytes, "short")) return .flexible_short;
-            if (std.mem.eql(u8, bytes, "long")) return .flexible_long;
-            return .none;
-        }
-
-        pub fn field(self: DayPeriod) Field {
-            return switch (self) {
-                .none => .none,
-                .am_pm_narrow, .flexible_narrow => .narrow,
-                .am_pm_short, .flexible_short => .short,
-                .am_pm_long, .flexible_long => .long,
-            };
-        }
-
-        pub fn isFlexible(self: DayPeriod) bool {
-            return switch (self) {
-                .flexible_narrow, .flexible_short, .flexible_long => true,
-                .none, .am_pm_narrow, .am_pm_short, .am_pm_long => false,
-            };
-        }
-    };
-
-    locale: []const u8 = "en",
-    resolved_locale: []const u8 = "en",
-    calendar: []const u8 = "gregory",
-    numbering_system: []const u8 = "latn",
-    hour_cycle: HourCycle = .none,
-    time_zone: []const u8 = "UTC",
-
-    // Effective fields consumed by format/formatToParts. Date/time styles are
-    // expanded once when this record is installed.
-    weekday: Field = .none,
-    era: Field = .none,
-    year: Field = .none,
-    month: Field = .none,
-    day: Field = .none,
-    day_period: DayPeriod = .none,
-    hour: Field = .none,
-    minute: Field = .none,
-    second: Field = .none,
-    time_zone_name: Field = .none,
-    fractional_second_digits: u8 = 0,
-
-    // Styles still select the effective fields above, but resolvedOptions
-    // projects only dateStyle/timeStyle for a style record.
-    date_style: Field = .none,
-    time_style: Field = .none,
-
-    hour12: bool = true,
+    /// The resolved locale, with the extension keywords that took effect.
+    locale: []const u8,
+    time_zone: []const u8,
+    /// The locale's pattern for `options`, which decides what resolvedOptions reports.
+    pattern: []const u8,
+    /// Its strings are literals.
+    options: intl_dates.Options,
+    /// Everything besides the pattern and the date: copied for each use, which brings its own allocator.
+    formatter: intl_dates.Formatter,
+    /// No option asked for a date or time field.
     defaults_applied: bool = false,
     allow_temporal_zoned_date_time: bool = false,
     owned_bytes: ?[]u8 = null,
@@ -2365,6 +2259,27 @@ pub fn ObjectNameMapUnmanaged(comptime MapValue: type) type {
             if (tracks_bloom) self.bloom |= nameBloomBits(key);
         }
 
+        pub fn ensureUnusedCapacity(
+            self: *@This(),
+            allocator: std.mem.Allocator,
+            additional: u32,
+            context: ObjectNameHashContext,
+        ) std.mem.Allocator.Error!void {
+            std.debug.assert(!self.isShared());
+            try self.index.ensureUnusedCapacityContext(allocator, additional, context);
+        }
+
+        pub fn putAssumeCapacity(
+            self: *@This(),
+            key: []const u8,
+            map_value: MapValue,
+            context: ObjectNameHashContext,
+        ) void {
+            std.debug.assert(!self.isShared());
+            self.index.putAssumeCapacityContext(key, map_value, context);
+            if (tracks_bloom) self.bloom |= nameBloomBits(key);
+        }
+
         pub fn fetchRemove(self: *@This(), context: ?ObjectNameHashContext, key: []const u8) ?Index.KV {
             std.debug.assert(!self.isShared());
             return self.index.fetchRemoveContext(key, context orelse return null);
@@ -2404,6 +2319,7 @@ pub const CApiObjectOwner = struct {
     finalized: std.atomic.Value(bool) = .init(false),
     finish_queued: std.atomic.Value(bool) = .init(false),
     pending_next: ?*CApiObjectOwner = null,
+    owner_list_index: usize = std.math.maxInt(usize),
     allocator: std.mem.Allocator,
     object_ref: ?*anyopaque = null,
     class_ref: ?*anyopaque,
@@ -2858,6 +2774,7 @@ pub const WasmInstanceGcState = struct {
 /// variant from widening every Object cold sidecar.
 pub const WasmOwnerGcState = struct {
     context: ?*anyopaque = null,
+    trace: ?WasmGcTraceRootsFn = null,
     verify: ?WasmGcTraceRootsFn = null,
     relocate: ?WasmGcRelocateRootsFn = null,
 };
@@ -3013,17 +2930,28 @@ pub const ObjectStorageState = struct {
     c_api_object_owner: std.atomic.Value(?*CApiObjectOwner) = .init(null),
 
     pub inline fn loadBackingFlags(self: *const ObjectStorageState) ObjectBackingFlags {
+        if (!Object.element_locks_enabled.load(.monotonic)) {
+            return @bitCast(@constCast(&self.backing_flags_bits).load(.monotonic));
+        }
         return @bitCast(@constCast(&self.backing_flags_bits).load(.acquire));
     }
 
+    pub inline fn loadBackingFlagsLocked(self: *const ObjectStorageState) ObjectBackingFlags {
+        return @bitCast(@constCast(&self.backing_flags_bits).load(.monotonic));
+    }
+
     pub inline fn storeBackingFlags(self: *ObjectStorageState, flags: ObjectBackingFlags) void {
+        if (!Object.element_locks_enabled.load(.monotonic)) {
+            self.backing_flags_bits.store(@bitCast(flags), .monotonic);
+            return;
+        }
         self.backing_flags_bits.store(@bitCast(flags), .release);
     }
 
     pub inline fn setBackingFlagLocked(self: *ObjectStorageState, comptime field: []const u8, val: bool) void {
         var flags: ObjectBackingFlags = @bitCast(self.backing_flags_bits.load(.monotonic));
         @field(flags, field) = val;
-        self.backing_flags_bits.store(@bitCast(flags), .release);
+        self.storeBackingFlags(flags);
     }
 };
 
@@ -3260,7 +3188,7 @@ pub const Object = struct {
         if (active) |tracking| {
             state.backing_allocator = tracking.allocator;
             state.stores_live = tracking.stores_live;
-            state.storeBackingFlags(.{ .allocator_active = true, .storage_state = true });
+            state.backing_flags_bits.store(@bitCast(ObjectBackingFlags{ .allocator_active = true, .storage_state = true }), .monotonic);
             if (tracking.stores_live) |live| _ = @atomicRmw(usize, live, .Add, 1, .monotonic);
         }
         self.storage.store(state, .release);
@@ -3276,7 +3204,7 @@ pub const Object = struct {
         std.debug.assert(state.slots.load(.monotonic) == null);
         std.debug.assert(state.elements.load(.monotonic) == null);
         std.debug.assert(state.c_api_object_owner.load(.monotonic) == null);
-        if (state.loadBackingFlags().storage_state) {
+        if (state.loadBackingFlagsLocked().storage_state) {
             if (state.stores_live) |live| _ = @atomicRmw(usize, live, .Sub, 1, .monotonic);
         }
         self.storage.store(null, .release);
@@ -3301,7 +3229,7 @@ pub const Object = struct {
     fn activateBacking(self: *Object, comptime field: []const u8) ?std.mem.Allocator {
         const tracking = gc_runtime.activeObjectBacking() orelse return null;
         const storage = self.storageState().?;
-        var flags = storage.loadBackingFlags();
+        var flags = storage.loadBackingFlagsLocked();
         if (!flags.allocator_active) {
             storage.backing_allocator = tracking.allocator;
             storage.stores_live = tracking.stores_live;
@@ -3323,7 +3251,7 @@ pub const Object = struct {
     // Assumes `backing_lock` held when object-side locks are enabled.
     fn deactivateBackingLocked(self: *Object, comptime field: []const u8) void {
         const storage = self.storageState() orelse return;
-        var flags = storage.loadBackingFlags();
+        var flags = storage.loadBackingFlagsLocked();
         if (!@field(flags, field)) return;
         @field(flags, field) = false;
         storage.storeBackingFlags(flags);
@@ -3364,7 +3292,7 @@ pub const Object = struct {
     // Assumes `backing_lock` held when object-side locks are enabled.
     fn backingForTrackedLocked(self: *Object, fallback: std.mem.Allocator, comptime field: []const u8) BackingSelection {
         const storage = self.storageState().?;
-        const flags = storage.loadBackingFlags();
+        const flags = storage.loadBackingFlagsLocked();
         if (flags.allocator_active) {
             const a = storage.backing_allocator;
             if (!@field(flags, field)) {
@@ -3380,7 +3308,7 @@ pub const Object = struct {
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
         const storage = self.storageState() orelse return null;
-        const flags = storage.loadBackingFlags();
+        const flags = storage.loadBackingFlagsLocked();
         if (!@field(flags, field)) return null;
         if (!flags.allocator_active) return null;
         return storage.backing_allocator;
@@ -3858,13 +3786,25 @@ pub const Object = struct {
                 .buffer_obj = cold.rare.wasm_memory.buffer_obj,
                 .owner_obj = cold.rare.wasm_memory.owner_obj,
             },
-            .wasm_table => .{
-                .table_refs = cold.rare.wasm_table.refs,
-                .owner_obj = cold.rare.wasm_table.owner_obj,
+            .wasm_table => table: {
+                const state = cold.rare.wasm_table;
+                const gc_state = state.gc_state;
+                break :table .{
+                    .table_refs = state.refs,
+                    .owner_obj = state.owner_obj,
+                    .gc_trace_context = if (gc_state) |trace| trace.context else null,
+                    .gc_trace = if (gc_state) |trace| trace.trace orelse trace.verify else null,
+                };
             },
-            .wasm_global => .{
-                .global_ref = cold.rare.wasm_global.ref,
-                .owner_obj = cold.rare.wasm_global.owner_obj,
+            .wasm_global => global: {
+                const state = cold.rare.wasm_global;
+                const gc_state = state.gc_state;
+                break :global .{
+                    .global_ref = state.ref,
+                    .owner_obj = state.owner_obj,
+                    .gc_trace_context = if (gc_state) |trace| trace.context else null,
+                    .gc_trace = if (gc_state) |trace| trace.trace orelse trace.verify else null,
+                };
             },
             .wasm_function => .{ .owner_obj = cold.rare.wasm_function.owner_obj },
             .wasm_tag => .{ .owner_obj = cold.rare.wasm_tag.owner_obj },
@@ -4034,6 +3974,8 @@ pub const Object = struct {
 
     pub fn setWeakRefTarget(self: *Object, fallback: std.mem.Allocator, target: *Object) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .weak_ref, .{ .target = target });
+        // Old-generation WeakRef must be remembered for minor GC pruning (#141).
+        gc_runtime.barrierWeak(@ptrCast(self));
         if (state.target != target) {
             const backing_locked = self.lockBacking();
             defer self.unlockBacking(backing_locked);
@@ -4363,6 +4305,10 @@ pub const Object = struct {
 
     pub fn setWasmTableRefs(self: *Object, fallback: std.mem.Allocator, refs: []const std.atomic.Value(u64)) std.mem.Allocator.Error!void {
         _ = try self.ensureRare(fallback, .wasm_table, .{});
+        self.replaceWasmTableRefs(refs);
+    }
+
+    pub fn replaceWasmTableRefs(self: *Object, refs: []const std.atomic.Value(u64)) void {
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
         self.coldState().?.rare.wasm_table.refs = refs;
@@ -5321,11 +5267,15 @@ pub const Object = struct {
         }
         object_profile.recordElementLockAcquire(spins);
         gc_runtime.enterTraceSensitiveLock();
+        if (self.is_weak or self.behavior.is_finalization_registry)
+            gc_runtime.enterAllocationRecoveryBlocked();
         return true;
     }
 
     pub fn unlockElements(self: *Object, held: bool) void {
         if (!held) return;
+        if (self.is_weak or self.behavior.is_finalization_registry)
+            gc_runtime.leaveAllocationRecoveryBlocked();
         gc_runtime.leaveTraceSensitiveLock();
         self.elements_lock.unlock();
     }
@@ -5403,6 +5353,16 @@ pub const Object = struct {
         return true;
     }
 
+    inline fn markIndexedOwnSeen(self: *Object) void {
+        if (!self.indexed_own_seen.load(.monotonic)) {
+            if (element_locks_enabled.load(.monotonic)) {
+                self.indexed_own_seen.store(true, .release);
+            } else {
+                self.indexed_own_seen.store(true, .monotonic);
+            }
+        }
+    }
+
     pub fn appendElement(self: *Object, arena: std.mem.Allocator, v: Value) std.mem.Allocator.Error!void {
         const elements_locked_5 = self.lockElements();
         defer self.unlockElements(elements_locked_5);
@@ -5410,7 +5370,7 @@ pub const Object = struct {
         try elements.ensureUnusedCapacity(self.elementsAllocator(arena), 1);
         const idx = elements.items.len;
         gcBarrier(self, v);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         elements.appendAssumeCapacity(v);
         self.clearHoleUnlocked(idx);
     }
@@ -5429,7 +5389,7 @@ pub const Object = struct {
         pub fn append(appender: *@This(), v: Value) std.mem.Allocator.Error!void {
             try appender.elements.ensureUnusedCapacity(appender.allocator, 1);
             gcBarrier(appender.owner, v);
-            appender.owner.indexed_own_seen.store(true, .release);
+            // `beginUnpublishedElementAppend` already marked `indexed_own_seen`.
             appender.elements.appendAssumeCapacity(v);
         }
     };
@@ -5445,7 +5405,7 @@ pub const Object = struct {
         };
         try appender.elements.ensureUnusedCapacity(appender.allocator, 1);
         gcBarrier(self, first);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         appender.elements.appendAssumeCapacity(first);
         return appender;
     }
@@ -5457,7 +5417,7 @@ pub const Object = struct {
         const elements = try self.ensureElementsList(arena);
         try elements.ensureUnusedCapacity(self.elementsAllocator(arena), 1);
         gcBarrier(self, v);
-        self.indexed_own_seen.store(true, .release);
+        self.markIndexedOwnSeen();
         elements.appendAssumeCapacity(v);
         self.clearHoleUnlocked(expected_len);
         return true;
@@ -5979,7 +5939,12 @@ pub const Object = struct {
             allocator.destroy(records);
             cold.finalization_records = null;
         };
-        try records.list.append(allocator, record);
+        // Reserve capacity BEFORE firing GC barriers so a collection triggered
+        // by growth cannot promote `self` after barriers ran as no-ops (#140).
+        try records.list.ensureUnusedCapacity(allocator, 1);
+        gcBarrier(self, record.held);
+        gc_runtime.barrierWeak(@ptrCast(self));
+        records.list.appendAssumeCapacity(record);
     }
 
     fn maybeShrinkFinalizationRecords(self: *Object, records: *FinalizationRecordList) void {
@@ -6082,7 +6047,7 @@ pub const Object = struct {
     pub fn packedDenseStorageSnapshot(self: *const Object, arena: std.mem.Allocator) std.mem.Allocator.Error!?PackedDenseStorageSnapshot {
         const elements_locked_27 = @constCast(self).lockElements();
         defer @constCast(self).unlockElements(elements_locked_27);
-        if (self.holesMap() != null or self.arrayLengthFloor() > self.elementsItems().len or self.accessorsMap() != null) return null;
+        if (self.is_arguments or self.holesMap() != null or self.arrayLengthFloor() > self.elementsItems().len or self.accessorsMap() != null) return null;
         const out = try arena.alloc(Value, self.elementsItems().len);
         @memcpy(out, self.elementsItems());
         return .{ .values = out, .source_address = @intFromPtr(self.elementsItems().ptr) };
@@ -6744,7 +6709,7 @@ pub const Object = struct {
     /// by `lockProperties`.
     pub inline fn attrsMap(self: *const Object) ?*ObjectNameMapUnmanaged(PropAttr) {
         const cold = self.coldState() orelse return null;
-        return @atomicLoad(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, .monotonic);
+        return @atomicLoad(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, .acquire);
     }
 
     /// The attributes of own property `name` (all-true default if no override).
@@ -6790,14 +6755,21 @@ pub const Object = struct {
             try self.unshareAttrsUnlocked(arena, cold, current);
         };
         const alloc = try self.attrsAllocator(arena);
+        var created_map = false;
         if (self.attrsMap() == null) {
             const m = try alloc.create(ObjectNameMapUnmanaged(PropAttr));
             m.* = .{};
             // Publish the map pointer atomically so off-lock `attrsMap()` readers
             // (fast-path guards) synchronize with it; content stays under the lock.
             @atomicStore(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, m, .release);
+            created_map = true;
         }
         const attrs = self.attrsMap().?;
+        errdefer if (created_map) {
+            @atomicStore(?*ObjectNameMapUnmanaged(PropAttr), &cold.attrs, null, .release);
+            attrs.deinit(alloc);
+            alloc.destroy(attrs);
+        };
         if (attrs.getPtr(self.installedNameHashContext(), name)) |value_ptr| {
             const previous = value_ptr.*;
             value_ptr.* = a;
@@ -6993,9 +6965,10 @@ pub const Object = struct {
         const hash_context = try self.candidateNameHashContext();
         const owned_name = try alloc.dupe(u8, name);
         errdefer alloc.free(owned_name);
+        try elements.ensureUnusedCapacity(alloc, 1, hash_context);
         if (get) |g| gcBarrier(self, g);
         if (set) |s| gcBarrier(self, s);
-        try elements.put(alloc, owned_name, .{ .accessor = .{ .get = get, .set = set } }, hash_context);
+        elements.putAssumeCapacity(owned_name, .{ .accessor = .{ .get = get, .set = set } }, hash_context);
         self.publishNameHashContext(hash_context);
     }
 
@@ -7022,6 +6995,7 @@ pub const Object = struct {
         const hash_context = try self.candidateNameHashContext();
         const owned_name = try alloc.dupe(u8, name);
         errdefer alloc.free(owned_name);
+        try elements.ensureUnusedCapacity(alloc, 1, hash_context);
         switch (elem) {
             .field => |v| gcBarrier(self, v),
             .method => |v| gcBarrier(self, v),
@@ -7030,7 +7004,7 @@ pub const Object = struct {
                 if (acc.set) |s| gcBarrier(self, s);
             },
         }
-        try elements.put(alloc, owned_name, elem, hash_context);
+        elements.putAssumeCapacity(owned_name, elem, hash_context);
         self.publishNameHashContext(hash_context);
     }
 
@@ -7127,12 +7101,19 @@ pub const Object = struct {
         beginAccessorWrite(cold);
         defer endAccessorWrite(cold);
         const alloc = try self.accessorsAllocator(arena);
+        var created_map = false;
         if (self.accessorsMap() == null) {
             const nm = try alloc.create(ObjectNameMapUnmanaged(Accessor));
             nm.* = .{};
             cold.accessors.store(nm, .release);
+            created_map = true;
         }
         const accessors = self.accessorsMap().?;
+        errdefer if (created_map) {
+            cold.accessors.store(null, .release);
+            accessors.deinit(alloc);
+            alloc.destroy(accessors);
+        };
         var inserted = false;
         const value_ptr = accessors.getPtr(self.installedNameHashContext(), name) orelse entry: {
             // Prepare every fallible creation-order write before publishing the
@@ -7666,12 +7647,12 @@ pub const Object = struct {
     }
 
     pub fn setOwnUnlocked(self: *Object, arena: std.mem.Allocator, root: *Shape, name: []const u8, v: Value) std.mem.Allocator.Error!void {
-        gcBarrier(self, v); // stored into this cell's slots on either path below
         const base = self.shape orelse root;
         // A cached transition edge proves the name absent (or names the slot a
         // cached deletion removed) without walking the parent chain.
         const transition = switch (try base.planDataWrite(name)) {
             .present => |slot| {
+                gcBarrier(self, v);
                 self.slotsItems()[slot] = v;
                 return;
             },
@@ -7706,9 +7687,11 @@ pub const Object = struct {
         }
         const target_slot = transition.slot;
         if (target_slot < self.slotsItems().len) {
+            gcBarrier(self, v);
             self.slotsItems()[target_slot] = v;
         } else {
             try self.appendSlot(arena, v);
+            gcBarrier(self, v);
         }
         self.publishShapeUnlocked(child);
         if (consumed_conversion) {
@@ -7875,9 +7858,7 @@ pub const Object = struct {
         var pending_order_key: ?[]u8 = null;
         var pending_order_allocator: ?std.mem.Allocator = null;
         errdefer if (pending_order_key) |owned| pending_order_allocator.?.free(owned);
-        if (preserve_order) {
-            if (self.coldState()) |cold| cold.key_order_pending_conversions +|= 1;
-        } else {
+        if (!preserve_order) {
             try self.ensureKeyOrderUnlocked(arena);
             const order = self.keyOrder().?;
             const alloc = try self.keyOrderAllocator(arena);
@@ -7898,6 +7879,9 @@ pub const Object = struct {
                 defer self.unlockElements(elements_locked_48);
                 if (i < self.elementsItems().len) try self.markHoleUnlocked(arena, i);
             }
+        }
+        if (preserve_order) {
+            if (self.coldState()) |cold| cold.key_order_pending_conversions +|= 1;
         }
         {
             const cold = self.coldState().?;
@@ -7932,6 +7916,11 @@ pub const Object = struct {
         defer self.unlockProperties();
         const deleted = try self.deleteAccessorOwnUnlocked(arena, key, true);
         if (deleted == .blocked) return .blocked;
+        errdefer if (deleted == .deleted or deleted == .removed_continue) {
+            if (self.coldState()) |cold| if (cold.key_order_pending_conversions > 0) {
+                cold.key_order_pending_conversions -= 1;
+            };
+        };
         try self.setOwnUnlocked(arena, root, key, v);
         return deleted;
     }
@@ -7950,8 +7939,8 @@ pub const Object = struct {
         if (child.name == null or self.accessorsMap() != null or
             self.keyOrder() != null or self.attrsMap() != null or !self.isExtensible()) return false;
 
-        gcBarrier(self, v);
         try self.appendSlot(arena, v);
+        gcBarrier(self, v);
         self.publishShapeUnlocked(child);
         if (canonicalIndex(child.name.?) != null) {
             self.has_indexed_property.store(true, .monotonic);

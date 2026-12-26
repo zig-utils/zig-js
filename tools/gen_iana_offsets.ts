@@ -1,232 +1,68 @@
-// Generate src/iana_offsets.zig + src/iana_offsets_data.bin — per-zone
-// UTC-offset transition tables for Temporal / Intl time-zone math — from the
-// system tzdata via `zdump -v`.
+// Generate src/iana_offsets_data.bin: the UTC offset and daylight saving of
+// every zone in src/iana_zones.zig through 2100 (src/iana_offsets.zig repeats the last
+// rules from there on), from the time zone rules that
+// Bun's JavaScriptCore reads through ICU (see gen_cldr_dates.ts).
 //
-//   home-tool run tools/gen_iana_offsets.ts /tmp/zones.txt [src/iana_offsets_data.bin] > src/iana_offsets.zig
-import { readText, run, utf8Bytes, writeHex } from "./lib/home";
+//   bun tools/gen_iana_offsets.ts [icudt.dat]
+import { IcuData } from "./lib/icu_data";
 
-const zones = readText(process.argv[2] || "/tmp/zones.txt")
-  .split("\n").map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
-const binOut = process.argv[3] || "src/iana_offsets_data.bin";
+declare const Bun: any;
+const src = import.meta.dir + "/../src/";
+const tz = (await IcuData.system(process.argv[2])).bundle("zoneinfo64")! as any;
+const names = [...(await Bun.file(src + "iana_zones.zig").text()).matchAll(/^ {4}"([^"]+)",$/gm)].map(m => m[1]).filter(n => tz.Names.includes(n)).sort();
+const LAST_YEAR = 2100;
 
-const zonePattern = /^[A-Za-z0-9_./+-]+$/;
-
-function validateZoneName(z: string) {
-  if (!zonePattern.test(z) || z.startsWith("-") || z.includes("..")) {
-    throw new Error(`invalid time-zone name in zone list: ${JSON.stringify(z)}`);
+/** The local day (since 1970) that a rule names: ICU's SimpleTimeZone encoding of day and weekday. */
+function ruleDay(year: number, month: number, day: number, weekday: number): number {
+  const at = (d: number, m = month) => Date.UTC(year, m, d) / 864e5, dow = (d: number) => (((d + 4) % 7) + 7) % 7;
+  if (weekday === 0) return at(day);
+  if (weekday > 0) { // the day-th weekday of the month, from its end when negative
+    const w = weekday - 1;
+    if (day > 0) return at(1) + ((w - dow(at(1)) + 7) % 7) + 7 * (day - 1);
+    const last = at(0, month + 1);
+    return last - ((dow(last) - w + 7) % 7) + 7 * (day + 1);
   }
+  const w = -weekday - 1, edge = at(Math.abs(day));
+  return day > 0 ? edge + ((w - dow(edge) + 7) % 7) : edge - ((dow(edge) - w + 7) % 7);
 }
 
-const MON: Record<string, number> = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
-const WIN_HI = Date.UTC(2101, 0, 1) / 1000;
-
-const emitted: [string, [number, number][]][] = [];
-for (const z of zones) {
-  validateZoneName(z);
-  let dump: string;
-  try {
-    const result = run(["zdump", "-v", z]);
-    if (result.exitCode !== 0) throw new Error(result.stderr);
-    dump = result.stdout;
-  } catch {
-    continue;
+type Row = [at: number, raw: number, saving: number];
+function rowsOf(name: string): Row[] {
+  let zone = tz.Zones[tz.Names.indexOf(name)];
+  if (typeof zone === "number") zone = tz.Zones[zone];
+  const wide = (v: number[] = []) => Array.from({ length: v.length / 2 }, (_, i) => v[2 * i] * 2 ** 32 + (v[2 * i + 1] >>> 0));
+  const at = [...wide(zone.transPre32), ...(zone.trans ?? []), ...wide(zone.transPost32)];
+  const type = (i: number): [number, number] => [zone.typeOffsets[2 * i], zone.typeOffsets[2 * i + 1]];
+  const rows: Row[] = [[-(2 ** 34), ...type(0)], ...at.map((t, i): Row => [t, ...type(zone.typeMap[i])])];
+  if (zone.finalRule) {
+    const raw = zone.finalRaw, r = tz.Rules[zone.finalRule], saving = r[10];
+    // Rule times are in wall, standard or universal time.
+    const instant = (year: number, i: number, before: number) =>
+      ruleDay(year, r[i], r[i + 1], r[i + 2]) * 86400 + r[i + 3] - (r[i + 4] === 2 ? 0 : raw + (r[i + 4] === 0 ? before : 0));
+    const final: Row[] = [];
+    for (let y = zone.finalYear; y <= LAST_YEAR; y++) final.push([instant(y, 0, 0), raw, saving], [instant(y, 5, saving), raw, 0]);
+    final.sort((a, b) => a[0] - b[0]);
+    rows.push(...final);
   }
-  const pts: [number, number][] = [];
-  for (const line of dump.split("\n")) {
-    const g = line.match(/gmtoff=(-?\d+)/);
-    const d = line.match(/\s\w{3}\s+(\w{3})\s+(\d+)\s+(\d+):(\d+):(\d+)\s+(-?\d+)\s+UT\b/);
-    if (!g || !d) continue;
-    const ep = Date.UTC(+d[6], MON[d[1]], +d[2], +d[3], +d[4], +d[5]) / 1000;
-    if (!Number.isFinite(ep)) continue;
-    pts.push([ep, +g[1]]);
-  }
-  pts.sort((a, b) => a[0] - b[0]);
-  const trans: [number, number][] = [];
-  let last: number | null = null;
-  for (const [ep, off] of pts) {
-    if (off !== last) { trans.push([ep, off]); last = off; }
-  }
-  const rows = trans.filter((t) => t[0] < WIN_HI);
-  if (rows.length) emitted.push([z, rows]);
+  return rows.filter((row, i) => i === 0 || row[1] !== rows[i - 1][1] || row[2] !== rows[i - 1][2]);
 }
 
-emitted.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-
-const flatAt: number[] = [];
-const flatOff: number[] = [];
-const pool: number[] = [];
-const zoneBytes: number[] = [];
-
-function pushU16(arr: number[], v: number) { arr.push(v & 0xff, (v >>> 8) & 0xff); }
-function pushU32(arr: number[], v: number) { arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff); }
-function pushI32(arr: number[], v: number) { pushU32(arr, v >>> 0); }
-function pushI64(arr: number[], v: number) {
-  let n = BigInt(Math.trunc(v));
-  if (n < 0n) n += 1n << 64n;
-  for (let i = 0; i < 8; i += 1) arr.push(Number((n >> BigInt(i * 8)) & 0xffn));
-}
-
-for (const [name, rows] of emitted) {
-  const start = flatAt.length;
-  for (const [at, off] of rows) { flatAt.push(at); flatOff.push(off); }
-  const nameBytes = utf8Bytes(name);
-  const nameOff = pool.length;
-  for (const b of nameBytes) pool.push(b);
-  pushU32(zoneBytes, nameOff);
-  pushU16(zoneBytes, nameBytes.length);
-  pushU16(zoneBytes, 0);
-  pushU32(zoneBytes, start);
-  pushU32(zoneBytes, rows.length);
-}
-
-const headerSize = 32;
-const transAtOffset = headerSize + zoneBytes.length;
-const transOffOffset = transAtOffset + flatAt.length * 8;
-const stringsOffset = transOffOffset + flatOff.length * 4;
-
-const bytes: number[] = [];
-for (const b of utf8Bytes("ZJIZ0001")) bytes.push(b);
-pushU32(bytes, emitted.length);
-pushU32(bytes, flatAt.length);
-pushU32(bytes, transAtOffset);
-pushU32(bytes, transOffOffset);
-pushU32(bytes, stringsOffset);
-pushU32(bytes, pool.length);
-for (const b of zoneBytes) bytes.push(b);
-for (const at of flatAt) pushI64(bytes, at);
-for (const off of flatOff) pushI32(bytes, off);
-for (const b of pool) bytes.push(b);
-
-writeHex(binOut, bytes.map((b) => b.toString(16).padStart(2, "0")).join(""));
-
-process.stdout.write(`//! GENERATED by tools/gen_iana_offsets.ts from the system tzdata (\`zdump -v\`).
-//! Per-zone UTC-offset transitions (epoch seconds -> offset seconds), sorted,
-//! bounded above at 2101. Index 0 per zone is the initial (pre-first-transition,
-//! typically LMT) offset. Backs Temporal / Intl time-zone resolution.
-//!
-//! Stored in zero-relocation little-endian binary \`iana_offsets_data.bin\` loaded
-//! via \`@embedFile\` with binary-searched zone and transition indexes.
-const std = @import("std");
-
-const blob = @embedFile("iana_offsets_data.bin");
-const header_size: usize = 32;
-const zone_record_size: usize = 16;
-
-fn readU16(off: usize) u16 {
-    return std.mem.readInt(u16, blob[off..][0..2], .little);
-}
-
-fn readU32(off: usize) u32 {
-    return std.mem.readInt(u32, blob[off..][0..4], .little);
-}
-
-fn readI32(off: usize) i32 {
-    return std.mem.readInt(i32, blob[off..][0..4], .little);
-}
-
-fn readI64(off: usize) i64 {
-    return std.mem.readInt(i64, blob[off..][0..8], .little);
-}
-
-const zones_len: usize = readU32(8);
-const trans_len: usize = readU32(12);
-const trans_at_offset: usize = readU32(16);
-const trans_off_offset: usize = readU32(20);
-const strings_offset: usize = readU32(24);
-const strings_len: usize = readU32(28);
-
-comptime {
-    if (blob.len < header_size or !std.mem.eql(u8, blob[0..8], "ZJIZ0001")) {
-        @compileError("invalid iana_offsets_data.bin header");
-    }
-    const expected_at_off = header_size + zones_len * zone_record_size;
-    const expected_off_off = expected_at_off + trans_len * 8;
-    const expected_str_off = expected_off_off + trans_len * 4;
-    if (trans_at_offset != expected_at_off or
-        trans_off_offset != expected_off_off or
-        strings_offset != expected_str_off or
-        strings_offset + strings_len != blob.len)
-    {
-        @compileError("corrupt iana_offsets_data.bin section bounds");
-    }
-}
-
-pub const Zone = struct { name: []const u8, start: u32, len: u32 };
-
-inline fn zoneName(pos: usize) []const u8 {
-    const off = readU32(pos);
-    const len = readU16(pos + 4);
-    return blob[strings_offset + off ..][0..len];
-}
-
-inline fn transAt(index: usize) i64 {
-    return readI64(trans_at_offset + index * 8);
-}
-
-inline fn transOff(index: usize) i32 {
-    return readI32(trans_off_offset + index * 4);
-}
-
-fn find(name: []const u8) ?Zone {
-    var lo: usize = 0;
-    var hi: usize = zones_len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const pos = header_size + mid * zone_record_size;
-        const zname = zoneName(pos);
-        switch (std.mem.order(u8, zname, name)) {
-            .lt => lo = mid + 1,
-            .gt => hi = mid,
-            .eq => return .{
-                .name = zname,
-                .start = readU32(pos + 8),
-                .len = readU32(pos + 12),
-            },
-        }
-    }
-    return null;
-}
-
-/// The UTC offset (seconds) for canonical zone \`name\` at \`epoch_s\`, or null if
-/// the zone is not tabulated. Binary-searches the zone's window for the latest
-/// transition at or before \`epoch_s\`; instants before the first transition
-/// resolve to index 0, the zone's initial (pre-first-transition / LMT) offset.
-pub fn offsetAt(name: []const u8, epoch_s: i64) ?i32 {
-    const z = find(name) orelse return null;
-    if (z.len == 0) return null;
-    const base: usize = z.start;
-    var lo: usize = 0;
-    var hi: usize = z.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (transAt(base + mid) <= epoch_s) lo = mid + 1 else hi = mid;
-    }
-    const off = if (lo == 0) 0 else lo - 1;
-    return transOff(base + off);
-}
-
-/// The next (\`next\`) or previous transition instant (epoch seconds) for canonical
-/// zone \`name\` relative to \`epoch_s\`, or null. Index 0 carries the zone's initial
-/// (pre-first-transition) offset — not a real transition — and is skipped.
-pub fn transitionAt(name: []const u8, epoch_s: i64, next: bool) ?i64 {
-    const z = find(name) orelse return null;
-    if (z.len <= 1) return null;
-    const base: usize = z.start;
-    if (next) {
-        var lo: usize = 1;
-        var hi: usize = z.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (transAt(base + mid) <= epoch_s) lo = mid + 1 else hi = mid;
-        }
-        return if (lo < z.len) transAt(base + lo) else null;
-    }
-    var lo: usize = 1;
-    var hi: usize = z.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (transAt(base + mid) < epoch_s) lo = mid + 1 else hi = mid;
-    }
-    return if (lo > 1) transAt(base + lo - 1) else null;
-}
-`);
+const zones = names.map(rowsOf), text = Buffer.from(names.join("")), rows = zones.flat();
+const HEADER = 16, ZONE = 8, out = Buffer.alloc(HEADER + ZONE * names.length + 8 * rows.length + text.length);
+out.write("ZJIZ0002");
+out.writeUInt32LE(names.length, 8);
+out.writeUInt32LE(rows.length, 12);
+let row = 0, nameAt = 0;
+names.forEach((name, i) => {
+  out.writeUInt16LE(nameAt, HEADER + ZONE * i);
+  out.writeUInt16LE(name.length, HEADER + ZONE * i + 2);
+  out.writeUInt16LE(row, HEADER + ZONE * i + 4);
+  out.writeUInt16LE(zones[i].length, HEADER + ZONE * i + 6);
+  for (const [at, raw, saving] of zones[i])
+    out.writeBigInt64LE((BigInt(at) << 28n) | (BigInt(raw + saving + (1 << 17)) << 10n) | BigInt(saving / 60), HEADER + ZONE * names.length + 8 * row++);
+  nameAt += name.length;
+});
+text.copy(out, HEADER + ZONE * names.length + 8 * rows.length);
+if (row > 0xffff) throw new Error("too many transitions");
+await Bun.write(src + "iana_offsets_data.bin", out);
+console.log(`tzdata ${tz.TZVersion}: ${names.length} zones, ${rows.length} transitions, ${out.length} bytes`);

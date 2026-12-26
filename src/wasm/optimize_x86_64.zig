@@ -1353,7 +1353,8 @@ const Compiler = struct {
                 return;
             }
         }
-        self.gpr_used &= ~regBit(target);
+        // Do not clear `gpr_used` when `target` is absent from `self.vstack`:
+        // the register is held by a live popped operand (#231).
     }
 
     pub fn evictXmm(self: *Compiler, target: Xmm, keep_mask: u16) OptError!void {
@@ -1380,7 +1381,8 @@ const Compiler = struct {
                 return;
             }
         }
-        self.xmm_used &= ~xmmBit(target);
+        // Do not clear `xmm_used` when `target` is absent from `self.vstack`:
+        // the register is held by a live popped operand (#231).
     }
 
     /// Write barrier before overwriting a local (pinned GPR/XMM or frame slot).
@@ -1480,21 +1482,24 @@ const Compiler = struct {
                         return freed;
                     }
                 }
-                // Fallback: preserve materialized boolean across `spillAll()` on the
-                // machine stack so `spillEntryAt` cannot clobber `temp_gpr`.
+                // Fallback: preserve materialized boolean across spilling only
+                // `self.vstack` entries (never `spillAll()`, which would wipe
+                // `gpr_used`/`xmm_used` of live popped operands) (#230).
                 try self.asm_.setcc(cond, temp_gpr);
                 try self.asm_.movzxByteTo32(temp_gpr, temp_gpr);
                 try self.asm_.pushReg(temp_gpr);
-                try self.spillAll();
+                for (0..self.vstack.items.len) |i| {
+                    try self.spillEntryAt(i);
+                }
                 for (pool) |cand| {
                     const cb = regBit(cand);
-                    if ((forbidden_mask & cb) == 0) {
+                    if ((self.gpr_used & cb) == 0 and (forbidden_mask & cb) == 0) {
                         self.gpr_used |= cb;
                         try self.asm_.popReg(cand);
                         return cand;
                     }
                 }
-                unreachable;
+                return error.Ineligible;
             },
             .slot => |s| {
                 const dst = try self.allocGprExcluding(forbidden_mask);
@@ -5515,7 +5520,7 @@ test "wasm optimize_x86_64: multi-memory, memory64, shared memory, all 67 atomic
                     return error.TestUnexpectedResult;
                 defer ui.deinit(alloc);
                 try std.testing.expectEqual(@as(u8, 17), ui.prolog_size);
-                try std.testing.expectEqual(@as(u8, 8), ui.code_count);
+                try std.testing.expectEqual(@as(u8, 7), ui.code_count);
             }
         }
         // Verify deterministic ZJSB .wasm_aot serialization across all 3 functions & 3 ABIs.
@@ -5689,7 +5694,7 @@ test "wasm optimize_x86_64: register-allocated SIMD128 + adapter fallback across
                     return error.TestUnexpectedResult;
                 defer ui.deinit(alloc);
                 try std.testing.expectEqual(@as(u8, 17), ui.prolog_size);
-                try std.testing.expectEqual(@as(u8, 8), ui.code_count);
+                try std.testing.expectEqual(@as(u8, 7), ui.code_count);
             }
         }
         const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });

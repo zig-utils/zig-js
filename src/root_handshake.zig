@@ -64,14 +64,19 @@ pub const RootHandshake = struct {
     /// Packed `(open_seq << 32) | ack_count` so stale-cycle acks from a late
     /// mutator can never credit a newly opened cycle.
     ack_state: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    /// Active mutators currently inside `serviceSafepoint`'s `publish` callback.
+    /// `close()` waits for this to drain to 0 so collector state cannot be torn
+    /// down while a late mutator is still executing `publish`.
+    in_flight_publishers: std.atomic.Value(u32) = .init(0),
 
     const PublishedEntry = struct {
         handshake: ?*const RootHandshake = null,
         cycle: u64 = 0,
     };
-    /// Per-thread table of last published cycle per handshake, so nested or
-    /// multi-Context handshakes on the same thread never clobber each other.
-    threadlocal var published: [8]PublishedEntry = @splat(.{});
+    /// Per-thread table of last published cycle per handshake. Slots holding an
+    /// inactive handshake (`request != cycle`) are reclaimed first so active
+    /// multi-Context handshakes on the same thread are never evicted (#151).
+    threadlocal var published: [64]PublishedEntry = @splat(.{});
     threadlocal var published_next: usize = 0;
 
     fn hasPublished(self: *const RootHandshake, req: u64) bool {
@@ -82,14 +87,25 @@ pub const RootHandshake = struct {
     }
 
     fn recordPublished(self: *const RootHandshake, req: u64) void {
-        for (&published) |*entry| {
-            if (entry.handshake == self or entry.handshake == null) {
-                entry.* = .{ .handshake = self, .cycle = req };
+        var free_slot: ?usize = null;
+        for (&published, 0..) |*entry, idx| {
+            if (entry.handshake == self) {
+                entry.cycle = req;
                 return;
             }
+            if (free_slot == null) {
+                if (entry.handshake) |other| {
+                    if (other.request.load(.acquire) != entry.cycle) free_slot = idx;
+                } else {
+                    free_slot = idx;
+                }
+            }
         }
-        const slot = published_next & (published.len - 1);
-        published_next +%= 1;
+        const slot = free_slot orelse blk: {
+            const s = published_next & (published.len - 1);
+            published_next +%= 1;
+            break :blk s;
+        };
         published[slot] = .{ .handshake = self, .cycle = req };
     }
 
@@ -116,8 +132,11 @@ pub const RootHandshake = struct {
     pub fn serviceSafepoint(self: *RootHandshake, arg: anytype, comptime publish: fn (@TypeOf(arg)) void) void {
         const req = self.request.load(.acquire);
         if (req == 0 or self.hasPublished(req)) return;
+        _ = self.in_flight_publishers.fetchAdd(1, .acq_rel);
+        defer _ = self.in_flight_publishers.fetchSub(1, .release);
         const seq = self.open_seq.load(.acquire);
-        // Re-check that `request` did not advance past `req` before we captured `seq`.
+        // Re-check that `request` is still open on `req` after registering
+        // `in_flight_publishers` so `close()` always waits for our `publish`.
         if (self.request.load(.acquire) != req) return;
         publish(arg);
         self.recordPublished(req);
@@ -156,9 +175,14 @@ pub const RootHandshake = struct {
         return self.ackCount() >= self.expected.load(.acquire);
     }
 
-    /// Collector: close the request once roots are gathered.
+    /// Collector: close the request once roots are gathered, waiting for any
+    /// in-flight mutator `publish` call to finish before collector state tears down.
     pub fn close(self: *RootHandshake) void {
         self.request.store(0, .release);
+        var spins: usize = 0;
+        while (self.in_flight_publishers.load(.acquire) != 0) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
     }
 };
 

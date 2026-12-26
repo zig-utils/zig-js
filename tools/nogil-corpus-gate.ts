@@ -134,8 +134,9 @@ function main(): void {
     buildMode: "debug",
   };
   for (let index = 0; index < args.length; index += 1) {
-    const name = args[index],
-      value = args[++index];
+    const name = args[index];
+    requireValue(index + 1 < args.length, `missing value for ${name}`);
+    const value = args[++index];
     if (name === "--shard") options.shard = Number(value);
     else if (name === "--shards") options.shards = Number(value);
     else if (name === "--deadline") options.deadline = Number(value);

@@ -203,16 +203,20 @@ pub const CompileQueue = struct {
             return .rejected_pressure;
         }
 
-        // Check if an identical or newer-epoch job is already in-flight.
+        // Check if an identical or newer-epoch job is already in-flight; cancel
+        // any older superseded in-flight job for the same target (#196).
         for (self.in_flight_storage) |*slot| {
             if (!slot.active or slot.canceled) continue;
             if (slot.job.realm_id == req.realm_id and
                 slot.job.function_id == req.function_id and
-                slot.job.target_tier == req.target_tier and
-                slot.job.epoch >= req.epoch)
+                slot.job.target_tier == req.target_tier)
             {
-                self.deduplicated_total += 1;
-                return .deduplicated;
+                if (slot.job.epoch >= req.epoch) {
+                    self.deduplicated_total += 1;
+                    return .deduplicated;
+                }
+                slot.canceled = true;
+                self.canceled_inflight_total += 1;
             }
         }
 
@@ -226,12 +230,19 @@ pub const CompileQueue = struct {
                     self.deduplicated_total += 1;
                     return .deduplicated;
                 }
+                if (req.epoch > existing.epoch) {
+                    // Newer epoch supersedes prior priority/heat rather than carrying stale maxima (#196).
+                    existing.priority = req.priority;
+                    existing.epoch = req.epoch;
+                    existing.heat_score = req.heat_score;
+                    existing.bytecode_size = req.bytecode_size;
+                    self.upgraded_total += 1;
+                    return .upgraded_existing;
+                }
                 const upgraded = (@intFromEnum(req.priority) > @intFromEnum(existing.priority)) or
-                    (req.epoch > existing.epoch) or
                     (req.heat_score > existing.heat_score);
                 if (upgraded) {
                     existing.priority = @enumFromInt(@max(@intFromEnum(existing.priority), @intFromEnum(req.priority)));
-                    existing.epoch = @max(existing.epoch, req.epoch);
                     existing.heat_score = @max(existing.heat_score, req.heat_score);
                     existing.bytecode_size = req.bytecode_size;
                     self.upgraded_total += 1;

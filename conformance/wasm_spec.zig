@@ -142,7 +142,9 @@ const JsRecord = struct {
     r: ?[]const u8 = null,
 };
 
-const harness_record_index: usize = std.math.maxInt(usize);
+// Use Number.MAX_SAFE_INTEGER (2^53 - 1) so the sentinel round-trips losslessly
+// through JavaScript f64 and JSON.stringify/parse (#315).
+const harness_record_index: usize = 9_007_199_254_740_991;
 
 // ---------------------------------------------------------------------------
 // Shared artifact loading.
@@ -772,7 +774,7 @@ fn exceptionDetail(ctx: *js.Context, err: anyerror, fallback_buf: []u8) []const 
         if (ctx.exception) |exc| {
             ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "__pendingExc", exc) catch {};
             if (ctx.evaluate("try{__excText(__pendingExc)}catch(_){\"harness exception\"}")) |v| {
-                if (v.isString()) return v.asStr();
+                if (v.isString()) return v.asWtf8(ctx.arena()) catch v.asStr();
             } else |_| {}
         }
     }
@@ -890,8 +892,9 @@ fn runWorker(gpa: std.mem.Allocator, io: std.Io, spec_dir: []const u8, target_fi
             });
             return;
         }
-        break :blk result.asStr();
+        break :blk try result.asWtf8Owned(gpa);
     };
+    defer gpa.free(json_text);
 
     // 3. Fold records into the per-file report. Directives missing from the
     //    record stream (a harness escape aborts later blocks) fail explicitly.

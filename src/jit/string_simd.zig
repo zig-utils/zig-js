@@ -58,6 +58,7 @@ pub const Status = enum(u64) {
     fallback_non_ascii = 1,
     fallback_non_bmp = 2,
     trap_out_of_bounds = 3,
+    fallback_overlap = 4,
 };
 
 /// ABI-neutral single-pointer argument block (`fn (*StringKernelArgs) callconv(.c) u64`).
@@ -250,6 +251,8 @@ fn compileAarch64(
     defer br_non_ascii.deinit(allocator);
     var br_non_bmp: std.ArrayListUnmanaged(usize) = .empty;
     defer br_non_bmp.deinit(allocator);
+    var br_overlap: std.ArrayListUnmanaged(usize) = .empty;
+    defer br_overlap.deinit(allocator);
 
     if (mitigations.aarch64_bti) try a.emit32(0xd503_245f); // BTI c
 
@@ -618,6 +621,14 @@ fn compileAarch64(
             try a.movImmediate32(5, 0);
             try a.moveRegister64(6, 2);
 
+            // Reject forward-corrupting overlap `src < dst < src + len` (#187).
+            try a.compareRegister64(7, 4);
+            const no_overlap = try a.branchConditionPlaceholder(.ls);
+            try a.subtractRegister64(10, 7, 4);
+            try a.compareRegister64(10, 6);
+            try br_overlap.append(allocator, try a.branchConditionPlaceholder(.lo));
+            try a.patchConditionBranch(no_overlap, a.position());
+
             // v1 = splat(base_letter), v2 = splat(26), v3 = splat(0x20), v4 = splat(0x80)
             try a.movImmediate32(10, base_letter);
             try emitA64Dup16B(&a, 1, 10);
@@ -703,20 +714,38 @@ fn compileAarch64(
             try a.movImmediate32(7, 0);
 
             // v1 = splat(0xBF = -65i8), v2 = splat(0xF0), v3 = splat(0x01)
+            // v16 = splat(0xFE), v17 = splat(0xC0), v18 = splat(0xE0), v19 = splat(0xED)
+            // (all caller-saved on AArch64; never touch callee-saved v8..v15)
             try a.movImmediate32(10, 0xbf);
             try emitA64Dup16B(&a, 1, 10);
             try a.movImmediate32(10, 0xf0);
             try emitA64Dup16B(&a, 2, 10);
             try a.movImmediate32(10, 1);
             try emitA64Dup16B(&a, 3, 10);
+            try a.movImmediate32(10, 0xfe);
+            try emitA64Dup16B(&a, 16, 10);
+            try a.movImmediate32(10, 0xc0);
+            try emitA64Dup16B(&a, 17, 10);
+            try a.movImmediate32(10, 0xe0);
+            try emitA64Dup16B(&a, 18, 10);
+            try a.movImmediate32(10, 0xed);
+            try emitA64Dup16B(&a, 19, 10);
 
             const vec_loop = a.position();
             try a.compareImmediate64(6, 16);
             const to_tail = try a.branchConditionPlaceholder(.lo);
             try emitA64LdrQ(&a, 0, 4);
 
-            // Detect 4-byte non-BMP lead bytes (>= 0xF0).
+            // Bail on >= 0xF0, 0xC0..0xC1 (overlong 2-byte), 0xE0 (overlong 3-byte),
+            // or 0xED (surrogate) so invalid UTF-8 never bypasses validation (#191).
             try emitA64Cmhs16B(&a, 4, 0, 2);
+            try emitA64And16B(&a, 6, 0, 16);
+            try emitA64Cmeq16B(&a, 6, 6, 17);
+            try emitA64Orr16B(&a, 4, 4, 6);
+            try emitA64Cmeq16B(&a, 6, 0, 18);
+            try emitA64Orr16B(&a, 4, 4, 6);
+            try emitA64Cmeq16B(&a, 6, 0, 19);
+            try emitA64Orr16B(&a, 4, 4, 6);
             try emitA64Shrn8B4(&a, 4, 4);
             try a.moveRegisterFromFloat64(10, 4);
             const bail_vec = try a.branchNotZero64Placeholder(10);
@@ -744,7 +773,15 @@ fn compileAarch64(
             const tail_done = try a.branchZero64Placeholder(6);
             try a.load8(10, 4, 0);
             try a.compareImmediate32(10, 0xf0);
-            const bail_tail = try a.branchConditionPlaceholder(.hs);
+            const bail_tail_f0 = try a.branchConditionPlaceholder(.hs);
+            try a.movImmediate32(11, 0xfe);
+            try a.andRegister32(11, 10, 11);
+            try a.compareImmediate32(11, 0xc0);
+            const bail_tail_c0 = try a.branchConditionPlaceholder(.eq);
+            try a.compareImmediate32(10, 0xe0);
+            const bail_tail_e0 = try a.branchConditionPlaceholder(.eq);
+            try a.compareImmediate32(10, 0xed);
+            const bail_tail_ed = try a.branchConditionPlaceholder(.eq);
             try a.movImmediate32(11, 0xc0);
             try a.andRegister32(11, 10, 11);
             try a.compareImmediate32(11, 0x80);
@@ -756,7 +793,11 @@ fn compileAarch64(
             try a.subtractImmediate64(6, 6, 1);
             try a.patchBranch(try a.branchPlaceholder(), tail_loop);
 
-            try a.patchConditionBranch(bail_tail, a.position());
+            const bail_tail_pos = a.position();
+            try a.patchConditionBranch(bail_tail_f0, bail_tail_pos);
+            try a.patchConditionBranch(bail_tail_c0, bail_tail_pos);
+            try a.patchConditionBranch(bail_tail_e0, bail_tail_pos);
+            try a.patchConditionBranch(bail_tail_ed, bail_tail_pos);
             try a.store64(5, 0, @offsetOf(StringKernelArgs, "out_value"));
             try br_non_bmp.append(allocator, try a.branchPlaceholder());
 
@@ -783,6 +824,12 @@ fn compileAarch64(
         const pos = a.position();
         for (br_non_bmp.items) |br| try a.patchBranch(br, pos);
         try a.movImmediate32(0, @intFromEnum(Status.fallback_non_bmp));
+        try ret_branches.emit(&a);
+    }
+    if (br_overlap.items.len != 0) {
+        const pos = a.position();
+        for (br_overlap.items) |br| try a.patchConditionBranch(br, pos);
+        try a.movImmediate32(0, @intFromEnum(Status.fallback_overlap));
         try ret_branches.emit(&a);
     }
 
@@ -1291,6 +1338,15 @@ fn compileX86_64(
             try a.load64(.r10, argsMem("len"));
             try a.movImm32(.rcx, 0); // idx = 0
 
+            // Reject forward-corrupting overlap `src < dst < src + len` (#187).
+            try a.aluReg64(.cmp, .rdx, .r9);
+            const no_overlap = try a.jccPlaceholder(.be);
+            try a.movReg64(.rax, .rdx);
+            try a.aluReg64(.sub, .rax, .r9);
+            try a.aluReg64(.cmp, .rax, .r10);
+            const hit_overlap = try a.jccPlaceholder(.b);
+            try a.patchRel32(no_overlap, a.position());
+
             // xmm2 = splat(bias_add), xmm3 = splat(0x9A), xmm4 = splat(0x20)
             try emitX64SplatByteImm(&a, .xmm2, bias_add);
             try emitX64SplatByteImm(&a, .xmm3, thresh_signed);
@@ -1365,6 +1421,10 @@ fn compileX86_64(
             try a.store64(argsMem("out_value"), .rax);
             try a.movImm32(.rax, @intFromEnum(Status.ok));
             try ret_branches.emit(&a);
+
+            try a.patchRel32(hit_overlap, a.position());
+            try a.movImm32(.rax, @intFromEnum(Status.fallback_overlap));
+            try ret_branches.emit(&a);
         },
 
         .count_utf8_codepoints_bmp => {
@@ -1383,10 +1443,15 @@ fn compileX86_64(
             const to_tail = try a.jccPlaceholder(.b);
             try a.loadDqu(.xmm0, XMem.baseDisp(.r9, 0));
 
-            // Detect >= 0xF0: (b ^ 0x80) > 0x6F signed.
+            // Detect >= 0xF0: (b ^ 0x80) > 0x6F signed, plus 0xC0, 0xC1, 0xE0, 0xED (#191).
             try a.movdqa(.xmm1, .xmm0);
             try a.pxor(.xmm1, .xmm3);
             try a.pcmpgtb(.xmm1, .xmm4);
+            inline for (.{ @as(u8, 0xc0), @as(u8, 0xc1), @as(u8, 0xe0), @as(u8, 0xed) }) |bad_b| {
+                try emitX64SplatByteImm(&a, .xmm5, bad_b);
+                try a.pcmpeqb(.xmm5, .xmm0);
+                try a.por(.xmm1, .xmm5);
+            }
             try a.pmovmskb(.rax, .xmm1);
             try a.testReg32(.rax, .rax);
             const bail_vec = try a.jccPlaceholder(.ne);
@@ -1414,7 +1479,15 @@ fn compileX86_64(
             const tail_done = try a.jccPlaceholder(.e);
             try a.load8ZeroExt(.rax, XMem.baseDisp(.r9, 0));
             try a.aluImm32(.cmp, .rax, 0xf0);
-            const bail_tail = try a.jccPlaceholder(.ae);
+            const bail_tail_f0 = try a.jccPlaceholder(.ae);
+            try a.movReg32(.r11, .rax);
+            try a.aluImm32(.and_, .r11, 0xfe);
+            try a.aluImm32(.cmp, .r11, 0xc0);
+            const bail_tail_c0 = try a.jccPlaceholder(.e);
+            try a.aluImm32(.cmp, .rax, 0xe0);
+            const bail_tail_e0 = try a.jccPlaceholder(.e);
+            try a.aluImm32(.cmp, .rax, 0xed);
+            const bail_tail_ed = try a.jccPlaceholder(.e);
             try a.aluImm32(.and_, .rax, 0xc0);
             try a.aluImm32(.cmp, .rax, 0x80);
             const is_cont = try a.jccPlaceholder(.e);
@@ -1425,7 +1498,11 @@ fn compileX86_64(
             try a.aluImm64(.sub, .r10, 1);
             try a.patchRel32(try a.jmpPlaceholder(), tail_loop);
 
-            try a.patchRel32(bail_tail, a.position());
+            const bail_tail_pos = a.position();
+            try a.patchRel32(bail_tail_f0, bail_tail_pos);
+            try a.patchRel32(bail_tail_c0, bail_tail_pos);
+            try a.patchRel32(bail_tail_e0, bail_tail_pos);
+            try a.patchRel32(bail_tail_ed, bail_tail_pos);
             try a.store64(argsMem("out_value"), .rcx);
             try br_non_bmp.append(allocator, try a.jmpPlaceholder());
 
@@ -1532,7 +1609,9 @@ fn oracleAsciiCase(src: []const u8, dst: []u8, to_lower: bool, strict_ascii: boo
 fn oracleCountUtf8Bmp(buf: []const u8) struct { status: Status, out: u64 } {
     var count: u64 = 0;
     for (buf, 0..) |b, i| {
-        if (b >= 0xf0) return .{ .status = .fallback_non_bmp, .out = i };
+        if (b >= 0xf0 or (b & 0xfe) == 0xc0 or b == 0xe0 or b == 0xed) {
+            return .{ .status = .fallback_non_bmp, .out = i };
+        }
         if ((b & 0xc0) != 0x80) count += 1;
     }
     return .{ .status = .ok, .out = count };

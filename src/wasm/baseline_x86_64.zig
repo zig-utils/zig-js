@@ -1143,6 +1143,7 @@ const Compiler = struct {
                 try self.shared_epilogue_branches.append(self.allocator, trap_br);
 
                 self.sp = arg_base + callee_results;
+                if (self.total_locals + self.sp > self.frame_slots) return error.FrameTooLarge;
             },
             .call_indirect => {
                 const ci = instr.imm.call_indirect;
@@ -1169,6 +1170,7 @@ const Compiler = struct {
                 try self.emitHostCallFromSlots(if (self.has_v128) "call_indirect_v128_fn" else "call_indirect_fn", tmp_base, 5);
                 try self.emitPropagateTrapInEax();
                 self.sp = arg_base + callee_results;
+                if (self.total_locals + self.sp > self.frame_slots) return error.FrameTooLarge;
             },
             .return_call => {
                 const target_idx = instr.imm.idx;

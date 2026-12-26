@@ -271,7 +271,7 @@ pub const Codec = struct {
     ) error{OutOfMemory}!DecodeResult {
         return switch (self.encoding) {
             .x_user_defined => self.decodeUserDefined(allocator, data),
-            .replacement => self.decodeReplacement(allocator),
+            .replacement => self.decodeReplacement(allocator, data),
             .iso_8859_3,
             .iso_8859_6,
             .iso_8859_7,
@@ -333,7 +333,13 @@ pub const Codec = struct {
     fn decodeReplacement(
         self: *Codec,
         allocator: std.mem.Allocator,
+        data: []const u8,
     ) error{OutOfMemory}!DecodeResult {
+        // WHATWG Encoding §14.1: end-of-queue (empty input) finishes cleanly
+        // without emitting U+FFFD or flagging an error (even in fatal mode).
+        // Non-empty calls after the first preserve WebKit/Home `TextCodecReplacement`
+        // semantics: return empty string with `saw_error = true`.
+        if (data.len == 0) return .{ .bytes = &.{}, .saw_error = false };
         if (self.replacement_sent) return .{ .bytes = &.{}, .saw_error = true };
         self.replacement_sent = true;
         return .{ .bytes = try allocator.dupe(u8, "\xef\xbf\xbd"), .saw_error = true };
@@ -1198,7 +1204,11 @@ test "TextCodec direct codecs preserve replacement and user-defined state" {
 
     var replacement = Codec.init(.replacement);
     defer replacement.deinit();
-    const first = try replacement.decode(allocator, &.{}, false, false);
+    const empty_res = try replacement.decode(allocator, &.{}, false, true);
+    defer empty_res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), empty_res.bytes.len);
+    try std.testing.expect(!empty_res.saw_error);
+    const first = try replacement.decode(allocator, "a", false, false);
     defer first.deinit(allocator);
     try std.testing.expectEqualStrings("\u{fffd}", first.bytes);
     try std.testing.expect(first.saw_error);

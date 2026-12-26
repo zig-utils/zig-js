@@ -44,6 +44,7 @@ pub const ThreadRecord = struct {
     gil: *gil_mod.Gil,
     ctx: *Context,
     thread: ?std.Thread = null,
+    live_thread_counted: bool = false,
     start_cancellation: runtime_threads.StartCancellation = .{},
     interpreter_registration: ?Context.ActiveInterpreterReservation = null,
     /// Precisely rooted before spawn and through the body call. An OS thread
@@ -850,6 +851,56 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
     // `threadMain` never silently fails on OOM.
     try g.reserveParkCapacity(1);
 
+    // Quick pre-check under `api_lock` before reserving OS thread quota so a
+    // capped or closed realm never touches runtime thread quota or burns a TID.
+    {
+        g.lockApi();
+        defer g.unlockApi();
+        if (g.thread_starts_closed)
+            return self.throwError("Error", "worker terminated");
+        if (ctx.max_js_threads) |cap| {
+            if (g.live_thread_count.load(.acquire) >= cap)
+                return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
+        }
+        if (g.next_thread_id > 0x7ffe)
+            return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
+    }
+
+    // Reserve runtime thread quota BEFORE pre-allocating `entry_args` so OOM
+    // during startup argument copy cancels the reservation and accounts the
+    // failure, while keeping all allocations outside spinlock `api_lock` (#244).
+    var spawn = runtime_threads.SpawnReservation(.javascript_thread).reserve(.{ .stack_size = 64 << 20 }) catch
+        return self.throwError("Error", "Thread: could not spawn OS thread");
+    var spawn_started = false;
+    errdefer if (!spawn_started) spawn.cancel();
+
+    // Pre-allocate ThreadRecord, microtask queue, entry_args, and JS wrapper
+    // BEFORE acquiring spinlock `g.api_lock` so no heap/GC allocation or
+    // sleepable mutex occurs under `api_lock` (#244).
+    const a = ctx.arena();
+    const entry_args = try ctx.gpa.dupe(Value, args[1..]);
+    var entry_args_owned = false;
+    errdefer if (!entry_args_owned) ctx.gpa.free(entry_args);
+    const r = try a.create(ThreadRecord);
+    r.* = .{ .id = 0, .gil = g, .ctx = ctx };
+    r.js_obj = makeWrapperWithProto(ctx, r, thread_proto) catch return error.OutOfMemory;
+    r.entry_function = fn_v;
+    r.entry_args = entry_args;
+    r.microtasks = try a.create(promise.MicrotaskQueue);
+    r.microtasks.?.* = .{};
+    r.interpreter_registration = try ctx.prepareActiveInterpreter();
+    var reg_owned = false;
+    errdefer if (!reg_owned) r.interpreter_registration.?.cancel();
+    const queue_alloc = if (ctx.gc != null) ctx.gpa else a;
+    if (ctx.parallel_js) ctx.microtasks.acquire();
+    ctx.microtasks.prepareTransfer(queue_alloc, &r.microtask_transfer) catch |err| {
+        if (ctx.parallel_js) ctx.microtasks.release();
+        return err;
+    };
+    if (ctx.parallel_js) ctx.microtasks.release();
+    var transfer_owned = false;
+    errdefer if (!transfer_owned) cancelUnusedThreadTransfer(r);
+
     // The cap-check → id-claim → list-append must be one atomic transaction:
     // two concurrent constructions (once the GIL is dropped during bytecode)
     // must not both pass the live cap or claim the same `next_thread_id`. The
@@ -857,56 +908,36 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
     // inside, so there is no reentrancy back into the lock.
     // Release the spinlock `api_lock` BEFORE starting the OS thread
     // so no spinlock is ever held across OS thread creation.
-    var spawn: runtime_threads.SpawnReservation(.javascript_thread) = undefined;
     const rec = blk: {
         g.lockApi();
         defer g.unlockApi();
 
-        // Live cap and id-space checks come BEFORE the id is consumed — a
-        // refused spawn must not burn a TID or leak a live entry (I17).
+        // Re-check live cap and id-space under `api_lock` after unlocked setup.
         if (g.thread_starts_closed)
             return self.throwError("Error", "worker terminated");
         if (ctx.max_js_threads) |cap| {
-            if (liveThreadCountLocked(ctx.js_threads.items) >= cap)
+            if (g.live_thread_count.load(.acquire) >= cap)
                 return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
         }
         if (g.next_thread_id > 0x7ffe)
             return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
 
-        // A quota refusal never runs the native cancellation callback. Check
-        // before allocating a permanent record or claiming its ID and roots.
-        spawn = @TypeOf(spawn).reserve(.{ .stack_size = 64 << 20 }) catch
-            return self.throwError("Error", "Thread: could not spawn OS thread");
-        errdefer spawn.cancel();
-        const a = ctx.arena();
         try ctx.reserveJsThreadsLocked(1);
-        const entry_args = try ctx.gpa.dupe(Value, args[1..]);
-        errdefer ctx.gpa.free(entry_args);
-        const r = try a.create(ThreadRecord);
-        r.* = .{ .id = g.next_thread_id, .gil = g, .ctx = ctx };
-        r.js_obj = makeWrapperWithProto(ctx, r, thread_proto) catch return error.OutOfMemory;
-        r.entry_function = fn_v;
-        r.entry_args = entry_args;
-        r.microtasks = try a.create(promise.MicrotaskQueue);
-        r.microtasks.?.* = .{};
-        r.interpreter_registration = try ctx.prepareActiveInterpreter();
-        errdefer r.interpreter_registration.?.cancel();
-        const queue_alloc = if (ctx.gc != null) ctx.gpa else a;
-        if (ctx.parallel_js) ctx.microtasks.acquire();
-        ctx.microtasks.prepareTransfer(queue_alloc, &r.microtask_transfer) catch |err| {
-            if (ctx.parallel_js) ctx.microtasks.release();
-            return err;
-        };
-        if (ctx.parallel_js) ctx.microtasks.release();
-        errdefer cancelUnusedThreadTransfer(r);
+        r.id = g.next_thread_id;
         g.next_thread_id += 1;
+        _ = g.live_thread_count.fetchAdd(1, .acq_rel);
+        r.live_thread_counted = true;
         gc_mod.barrierValue(r.entry_function);
         for (r.entry_args) |arg| gc_mod.barrierValue(arg);
         ctx.js_threads.appendAssumeCapacity(r);
+        entry_args_owned = true;
+        reg_owned = true;
+        transfer_owned = true;
         if (ctx.js_threads.items.len >= 3) ctx.enableCooperativeGcTracking();
         break :blk r;
     };
 
+    spawn_started = true;
     const spawned = spawn.start(
         &rec.start_cancellation,
         threadMain,
@@ -1141,6 +1172,10 @@ fn threadSpawnFailed(rec: *ThreadRecord) void {
     std.debug.assert(rec.pending_joins.items.len == 0);
     rec.js_obj = null;
     rec.done = true;
+    if (rec.live_thread_counted) {
+        rec.live_thread_counted = false;
+        _ = rec.gil.live_thread_count.fetchSub(1, .acq_rel);
+    }
     rec.exited = true;
     rec.done_cond.broadcast(io);
 }
@@ -1231,6 +1266,10 @@ fn publishThreadCompletion(rec: *ThreadRecord, threw: bool, result: Value) std.A
     rec.settling_joins = pending;
     rec.joins_settled = pending.items.len == 0;
     rec.done = true;
+    if (rec.live_thread_counted) {
+        rec.live_thread_counted = false;
+        _ = rec.gil.live_thread_count.fetchSub(1, .acq_rel);
+    }
     rec.done_cond.broadcast(io);
     return pending;
 }
@@ -2200,6 +2239,7 @@ const ThreadLocalValueMap = struct {
 
     index: Index = .empty,
     context: ?ThreadLocalHashContext = null,
+    seeded: std.atomic.Value(bool) = .init(false),
 
     fn get(self: *const @This(), tid: u64) ?Value {
         const context = self.context orelse return null;
@@ -2223,6 +2263,22 @@ const ThreadLocalValueMap = struct {
         const context = try context_provider();
         try self.index.putContext(allocator, tid, stored_value, context);
         self.context = context;
+        self.seeded.store(true, .release);
+    }
+
+    fn putWithPreseeded(
+        self: *@This(),
+        allocator: std.mem.Allocator,
+        tid: u64,
+        stored_value: Value,
+        preseeded: ?ThreadLocalHashContext,
+    ) std.mem.Allocator.Error!void {
+        if (self.context) |context|
+            return self.index.putContext(allocator, tid, stored_value, context);
+        const context = preseeded orelse try newThreadLocalHashContext();
+        try self.index.putContext(allocator, tid, stored_value, context);
+        self.context = context;
+        self.seeded.store(true, .release);
     }
 
     fn put(self: *@This(), allocator: std.mem.Allocator, tid: u64, stored_value: Value) std.mem.Allocator.Error!void {
@@ -2624,7 +2680,16 @@ test "jsthread native private relocation mirrors every traced payload" {
     lock.pending = .fromOwnedSlice(&pending);
 
     var waiter_lock = LockRecord{ .gil = undefined, .owner = &old_objects[4] };
-    var waiter = AsyncCondWaiter{ .lock = &waiter_lock, .outer = &old_objects[5] };
+    var waiter = AsyncCondWaiter{
+        .lock = &waiter_lock,
+        .outer = &old_objects[5],
+        .job = .{
+            .lock = &waiter_lock,
+            .outer = &old_objects[5],
+            .cb = Value.undef(),
+            .release_state = .{ .lock = &waiter_lock },
+        },
+    };
     var queue = [_]CondEntry{.{ .asynchronous = &waiter }};
     var condition = CondRecord{
         .gil = undefined,
@@ -2914,8 +2979,22 @@ fn installMutexStaticAPI(ctx: *Context, lock_ctor: *value.Object) !void {
 
     try lock_ctor.setOwn(a, rs, "UnlockToken", Value.obj(token_ctor));
     try lock_ctor.setAttr(a, "UnlockToken", .{ .writable = true, .enumerable = false, .configurable = true });
-    try interp.setNative(a, rs, lock_ctor, "lock", 1, mutexStaticLockFn);
-    try interp.setNative(a, rs, lock_ctor, "lockIfAvailable", 2, mutexStaticLockIfAvailableFn);
+    // Store immutable %Atomics.Mutex.UnlockToken.prototype% on each static lock
+    // function's internal element 0 so GC traces/relocates it and `unlockTokenCreate`
+    // never runs user-observable property lookups while holding a LockRecord (#247).
+    const lock_fn = try gc_mod.allocObj(a);
+    lock_fn.* = .{ .native = mutexStaticLockFn };
+    try interp.installNativeProps(a, rs, lock_fn, "lock", 1);
+    try lock_fn.appendInternalElement(a, Value.obj(token_proto));
+    try lock_ctor.setOwn(a, rs, "lock", Value.obj(lock_fn));
+    try lock_ctor.setAttr(a, "lock", .{ .writable = true, .enumerable = false, .configurable = true });
+
+    const lock_if_fn = try gc_mod.allocObj(a);
+    lock_if_fn.* = .{ .native = mutexStaticLockIfAvailableFn };
+    try interp.installNativeProps(a, rs, lock_if_fn, "lockIfAvailable", 2);
+    try lock_if_fn.appendInternalElement(a, Value.obj(token_proto));
+    try lock_ctor.setOwn(a, rs, "lockIfAvailable", Value.obj(lock_if_fn));
+    try lock_ctor.setAttr(a, "lockIfAvailable", .{ .writable = true, .enumerable = false, .configurable = true });
 }
 
 fn installConditionStaticAPI(ctx: *Context, cond_ctor: *value.Object) !void {
@@ -3004,20 +3083,24 @@ fn timeoutMillisToNs(ms: f64) value.HostError!?u64 {
 
 fn waitOnLockCond(self: *Interpreter, rec: *LockRecord, timeout: std.Io.Timeout) void {
     const io = agent.engineIo();
+    stack_scan.beginPark();
+    self.gc_parked.store(true, .release);
     var blocking = runtime_threads.beginBlocking();
     if (self.use_thread_gil) {
         const g = rec.gil;
-        stack_scan.beginPark();
         g.release();
         io_compat.conditionWaitTimeout(&rec.cond, io, &rec.mutex, timeout) catch {};
         rec.mutex.unlock(io);
         blocking.end();
         g.acquire();
+        self.leaveGcPark();
         stack_scan.endPark();
         rec.mutex.lockUncancelable(io);
     } else {
         io_compat.conditionWaitTimeout(&rec.cond, io, &rec.mutex, timeout) catch {};
         blocking.endWithMutex(&rec.mutex, io);
+        self.leaveGcPark();
+        stack_scan.endPark();
     }
 }
 
@@ -3072,7 +3155,7 @@ fn acquireLock(self: *Interpreter, rec: *LockRecord, timeout_ns: ?u64, err_name:
             self.serviceMutatorStopSafepoint();
             self.serviceGcSafepoint();
             pumpTasks(self);
-            const stopped = if (self.stop_flag) |sf| sf.load(.monotonic) else false;
+            const stopped = if (self.stop_flag) |sf| sf.load(.acquire) else false;
             rec.mutex.lockUncancelable(io);
             if (stopped)
                 return self.throwError("Error", "worker terminated");
@@ -3113,7 +3196,7 @@ fn acquireLockPreRegistered(self: *Interpreter, rec: *LockRecord, my_generation:
         self.serviceMutatorStopSafepoint();
         self.serviceGcSafepoint();
         pumpTasks(self);
-        const stopped = if (self.stop_flag) |sf| sf.load(.monotonic) else false;
+        const stopped = if (self.stop_flag) |sf| sf.load(.acquire) else false;
         rec.mutex.lockUncancelable(io);
         if (stopped)
             return self.throwError("Error", "worker terminated");
@@ -3132,7 +3215,24 @@ fn acquireLockPreRegistered(self: *Interpreter, rec: *LockRecord, my_generation:
     rec.holder = currentTid();
 }
 
-fn unlockTokenCreate(self: *Interpreter, token_v: Value, lock: *LockRecord) value.HostError!Value {
+fn validateUnlockTokenBeforeAcquire(self: *Interpreter, token_v: Value) value.HostError!void {
+    if (token_v.isUndefined()) return;
+    const rec = recOf(UnlockTokenRecord, token_v) orelse
+        return self.throwError("TypeError", "Atomics.Mutex expected an UnlockToken");
+    if (rec.lock.load(.acquire) != null)
+        return self.throwError("TypeError", "Atomics.Mutex UnlockToken is already locked");
+}
+
+fn unlockTokenProtoFor(self: *Interpreter) ?*value.Object {
+    if (self.active_native) |native| {
+        if (native.elementAt(0)) |proto_v| {
+            if (proto_v.isObject()) return proto_v.asObj();
+        }
+    }
+    return null;
+}
+
+fn unlockTokenCreate(self: *Interpreter, token_v: Value, lock: *LockRecord, cached_proto: ?*value.Object) value.HostError!Value {
     const token = if (token_v.isUndefined()) blk: {
         const rec_alloc = self.gc_side_storage orelse self.arena;
         const gc_owned = self.gc_side_storage != null;
@@ -3141,23 +3241,13 @@ fn unlockTokenCreate(self: *Interpreter, token_v: Value, lock: *LockRecord) valu
         errdefer if (!rec_owned_by_obj and gc_owned) rec_alloc.destroy(rec);
         rec.* = .{ .gc_owned = gc_owned };
         const obj = try gc_mod.allocObj(self.arena);
-        obj.* = .{ .private_data = rec, .private_data_tag = .jsthread_unlock_token };
-        rec_owned_by_obj = true;
-        var obj_root = [1]Value{Value.obj(obj)};
-        var roots = interp.OperandRoots{ .previous = self.gc_operand_roots, .values = &obj_root };
-        self.gc_operand_roots = &roots;
-        defer self.gc_operand_roots = roots.previous;
-        if (self.env.get("Atomics")) |atomics_v| if (atomics_v.isObject()) {
-            const mutex_v = try self.getProperty(Value.obj(atomics_v.asObj()), "Mutex");
-            if (mutex_v.isObject()) {
-                const token_ctor_v = try self.getProperty(mutex_v, "UnlockToken");
-                if (token_ctor_v.isObject()) {
-                    const proto_v = try self.getProperty(token_ctor_v, "prototype");
-                    if (proto_v.isObject()) obj_root[0].asObj().proto = proto_v.asObj();
-                }
-            }
+        obj.* = .{
+            .proto = cached_proto,
+            .private_data = rec,
+            .private_data_tag = .jsthread_unlock_token,
         };
-        break :blk obj_root[0].asObj();
+        rec_owned_by_obj = true;
+        break :blk obj;
     } else blk: {
         const rec = recOf(UnlockTokenRecord, token_v) orelse
             return self.throwError("TypeError", "Atomics.Mutex expected an UnlockToken");
@@ -3252,8 +3342,12 @@ fn mutexStaticLockFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) valu
     const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
     const rec = recOf(LockRecord, if (args.len > 0) args[0] else Value.undef()) orelse
         return self.throwError("TypeError", "Atomics.Mutex.lock requires a Mutex argument");
+    const token_v = if (args.len > 1) args[1] else Value.undef();
+    try validateUnlockTokenBeforeAcquire(self, token_v);
+    const root_mark = try self.pushTempRoot(token_v);
+    defer self.restoreTempRoots(root_mark);
     _ = try acquireLock(self, rec, null, "Atomics.Mutex.lock cannot acquire the mutex");
-    return unlockTokenCreate(self, if (args.len > 1) args[1] else Value.undef(), rec) catch |err| {
+    return unlockTokenCreate(self, self.tempRoot(root_mark, token_v), rec, unlockTokenProtoFor(self)) catch |err| {
         lockReleaseIfHeldByCurrent(self, rec);
         return err;
     };
@@ -3267,9 +3361,18 @@ fn mutexStaticLockIfAvailableFn(ctx_ptr: *anyopaque, this: Value, args: []const 
     const timeout_v = if (args.len > 1) args[1] else Value.undef();
     if (timeout_v.isUndefined())
         return self.throwError("TypeError", "Atomics.Mutex.lockIfAvailable requires a timeout");
+    const token_v = if (args.len > 2) args[2] else Value.undef();
+    const root_mark = try self.pushTempRoot(token_v);
+    defer self.restoreTempRoots(root_mark);
     const timeout_ns = try timeoutMillisToNs(try self.toNumberV(timeout_v));
+    const live_token = self.tempRoot(root_mark, token_v);
+    // Validate the UnlockToken brand before acquiring (non-UnlockToken throws
+    // TypeError without locking), while deferring the already-locked check
+    // until acquisition succeeds so contended calls still return `null`.
+    if (!live_token.isUndefined() and recOf(UnlockTokenRecord, live_token) == null)
+        return self.throwError("TypeError", "Atomics.Mutex expected an UnlockToken");
     switch (try acquireLock(self, rec, timeout_ns, "Atomics.Mutex.lockIfAvailable cannot acquire the mutex")) {
-        .acquired => return unlockTokenCreate(self, if (args.len > 2) args[2] else Value.undef(), rec) catch |err| {
+        .acquired => return unlockTokenCreate(self, self.tempRoot(root_mark, token_v), rec, unlockTokenProtoFor(self)) catch |err| {
             lockReleaseIfHeldByCurrent(self, rec);
             return err;
         },
@@ -3330,20 +3433,24 @@ fn ackSyncCondTicketLocked(rec: *CondRecord, ticket: *SyncCondTicket) void {
 
 fn waitOnCondRecord(self: *Interpreter, rec: *CondRecord, timeout: std.Io.Timeout) void {
     const io = agent.engineIo();
+    stack_scan.beginPark();
+    self.gc_parked.store(true, .release);
     var blocking = runtime_threads.beginBlocking();
     if (self.use_thread_gil) {
         const g = rec.gil;
-        stack_scan.beginPark();
         g.release();
         io_compat.conditionWaitTimeout(&rec.cond, io, &rec.mutex, timeout) catch {};
         rec.mutex.unlock(io);
         blocking.end();
         g.acquire();
+        self.leaveGcPark();
         stack_scan.endPark();
         rec.mutex.lockUncancelable(io);
     } else {
         io_compat.conditionWaitTimeout(&rec.cond, io, &rec.mutex, timeout) catch {};
         blocking.endWithMutex(&rec.mutex, io);
+        self.leaveGcPark();
+        stack_scan.endPark();
     }
 }
 
@@ -3358,7 +3465,9 @@ fn condWaitCore(self: *Interpreter, rec: *CondRecord, lock: *LockRecord, timeout
         rec.mutex.unlock(io);
         return self.throwError("TypeError", "Condition wait requires the lock to be held by the caller");
     }
-    if ((timeout_ns == null or timeout_ns.? != 0) and !self.main_can_block) {
+    if (!self.main_can_block and
+        (timeout_ns == null or timeout_ns.? != 0 or lock.sync_waiting > 0 or lock.hasPending()))
+    {
         lock.mutex.unlock(io);
         rec.mutex.unlock(io);
         return self.throwError("TypeError", "Condition wait cannot block the current thread");
@@ -3409,7 +3518,7 @@ fn condWaitCore(self: *Interpreter, rec: *CondRecord, lock: *LockRecord, timeout
         self.serviceMutatorStopSafepoint();
         self.serviceGcSafepoint();
         pumpTasks(self);
-        const stopped = if (self.stop_flag) |sf| sf.load(.monotonic) else false;
+        const stopped = if (self.stop_flag) |sf| sf.load(.acquire) else false;
         rec.mutex.lockUncancelable(io);
         if (stopped) {
             if (ticket.woken) {
@@ -3542,16 +3651,28 @@ fn condNotify(self: *Interpreter, rec: *CondRecord, count: usize) value.HostErro
     }
     rec.sync_handoff_pending += sync_count;
 
-    // Mixed wakeups keep the old ordering shape: async regrants are prepared
-    // before the sync handoff wait, while the condition mutex still serializes
-    // the notify operation. Hold trace-sensitive lock scope while allocating
-    // HoldJobs under `rec.mutex` so OOM recovery cannot re-enter `rec.mutex`.
+    // Mixed wakeups keep FIFO lock-regrant ordering against sync handoff while
+    // never acquiring `gil.tasks` locks under `CondRecord.mutex` (#243): install
+    // embedded HoldJobs onto `LockRecord` under `rec.mutex -> lock.mutex`, then
+    // release `rec.mutex` before enqueueing ready jobs onto `gil.tasks`.
+    var ready_stack: [64]*HoldJob = undefined;
+    var ready_stack_len: usize = 0;
+    var ready_heap: std.ArrayListUnmanaged(*HoldJob) = .empty;
+    defer ready_heap.deinit(woken_alloc);
     {
         gc_runtime.enterTraceSensitiveLock();
         defer gc_runtime.leaveTraceSensitiveLock();
-        wakeAsyncCondWaiters(self, woken);
+        collectAsyncCondRegrants(self, woken, woken_alloc, &ready_stack, &ready_stack_len, &ready_heap);
     }
     rec.cond.broadcast(io);
+    if (ready_stack_len > 0 or ready_heap.items.len > 0) {
+        rec.mutex.unlock(io);
+        locked = false;
+        if (ready_stack_len > 0) enqueueHoldJobsOrRollback(self, ready_stack[0..ready_stack_len]);
+        if (ready_heap.items.len > 0) enqueueHoldJobsOrRollback(self, ready_heap.items);
+        rec.mutex.lockUncancelable(io);
+        locked = true;
+    }
     // Depth-free handoff (notify-all-shared-lock) + FIFO against
     // async regrants (condition-async-wait): loop until every woken
     // sync waiter has re-registered on its lock.
@@ -3596,6 +3717,17 @@ fn lockFromToken(self: *Interpreter, token_v: Value, name: []const u8) value.Hos
     return token.lock.load(.acquire) orelse self.throwError("TypeError", name);
 }
 
+fn syncTokenAfterWaitError(token_v: Value, lock: *LockRecord) void {
+    const token = recOf(UnlockTokenRecord, token_v) orelse return;
+    const io = agent.engineIo();
+    lock.mutex.lockUncancelable(io);
+    const held_by_me = lock.locked and lock.holder == currentTid();
+    lock.mutex.unlock(io);
+    if (!held_by_me) {
+        _ = token.lock.cmpxchgStrong(lock, null, .acq_rel, .acquire);
+    }
+}
+
 fn conditionStaticWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
@@ -3606,8 +3738,11 @@ fn conditionStaticWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) 
     const lock = try lockFromToken(self, token_v, "Atomics.Condition.wait requires a locked UnlockToken");
     const root_mark = try self.pushTempRoot(cond_v);
     defer self.restoreTempRoots(root_mark);
-    _ = try self.pushTempRoot(token_v);
-    _ = try condWaitCore(self, rec, lock, null);
+    const token_slot = try self.pushTempRoot(token_v);
+    _ = condWaitCore(self, rec, lock, null) catch |err| {
+        syncTokenAfterWaitError(self.tempRoot(token_slot, token_v), lock);
+        return err;
+    };
     return Value.undef();
 }
 
@@ -3628,7 +3763,7 @@ fn conditionStaticWaitForFn(ctx_ptr: *anyopaque, this: Value, args: []const Valu
         return self.throwError("TypeError", "Atomics.Condition.waitFor predicate must be callable");
     const root_mark = try self.pushTempRoot(cond_v);
     defer self.restoreTempRoots(root_mark);
-    _ = try self.pushTempRoot(token_v);
+    const token_slot = try self.pushTempRoot(token_v);
     const pred_slot: ?usize = if (!pred.isUndefined()) try self.pushTempRoot(pred) else null;
 
     const start = std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds;
@@ -3643,7 +3778,10 @@ fn conditionStaticWaitForFn(ctx_ptr: *anyopaque, this: Value, args: []const Valu
             if (elapsed >= ns) return Value.boolVal(false);
             break :blk ns - elapsed;
         } else null;
-        const notified = try condWaitCore(self, rec, lock, remaining);
+        const notified = condWaitCore(self, rec, lock, remaining) catch |err| {
+            syncTokenAfterWaitError(self.tempRoot(token_slot, token_v), lock);
+            return err;
+        };
         if (!pred.isCallable()) return Value.boolVal(notified);
     }
 }
@@ -3687,9 +3825,14 @@ fn tlValueSetFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         return Value.undef();
     }
     try rememberThreadLocalForCurrentThread(self, rec);
+    // Generate initial hash seed outside spinlock `rec.map_lock` (#248).
+    const preseeded: ?ThreadLocalHashContext = if (!rec.map.seeded.load(.acquire))
+        try newThreadLocalHashContext()
+    else
+        null;
     rec.lockMap();
     defer rec.unlockMap();
-    try rec.map.put(rec.arena, currentTid(), v);
+    try rec.map.putWithPreseeded(rec.arena, currentTid(), v, preseeded);
     gc_mod.barrierValueFrom(if (rec.owner) |o| @ptrCast(o) else null, v);
     return Value.undef();
 }
@@ -3737,7 +3880,11 @@ fn isLockedNamedAtomicsKey(key: []const u8) bool {
 
 fn denseAtomicsIndex(o: *value.Object, key: []const u8) ?usize {
     const i = value.canonicalIndex(key) orelse return null;
-    if (!o.is_array or o.is_arguments or o.accessorsMap() != null or o.attrsMap() != null) return null;
+    if (!o.is_array or o.is_arguments) return null;
+    o.lockProperties();
+    const has_meta = o.accessorsMap() != null or o.attrsMap() != null;
+    o.unlockProperties();
+    if (has_meta) return null;
     return i;
 }
 
@@ -3758,6 +3905,12 @@ fn namedSlotUnlocked(o: *const value.Object, key: []const u8) ?usize {
     return @intCast(sh.lookup(key) orelse return null);
 }
 
+fn hasNamedSlotLocked(o: *value.Object, key: []const u8) bool {
+    o.lockProperties();
+    defer o.unlockProperties();
+    return namedSlotUnlocked(o, key) != null;
+}
+
 fn lockIndexedAtomicsProperty(o: *value.Object, key: []const u8) bool {
     if (value.canonicalIndex(key) == null) return false;
     o.lockIndexedProperty();
@@ -3766,7 +3919,7 @@ fn lockIndexedAtomicsProperty(o: *value.Object, key: []const u8) bool {
 
 fn writeOwnDataAtomic(self: *Interpreter, o: *value.Object, key: []const u8, val: Value) value.HostError!void {
     if (value.canonicalIndex(key)) |idx| {
-        if ((o.is_array or o.is_arguments) and o.denseElementPresent(idx) and namedSlotUnlocked(o, key) == null) {
+        if ((o.is_array or o.is_arguments) and o.denseElementPresent(idx) and !hasNamedSlotLocked(o, key)) {
             _ = o.atomicDenseElementStore(idx, val);
             if (o.is_arguments) interp.argMapSet(o, idx, val);
             return;
@@ -3799,10 +3952,12 @@ fn argAt(args: []const Value, i: usize) Value {
 }
 
 pub fn propLoad(self: *Interpreter, args: []const Value) value.HostError!Value {
-    const obj_root = try self.pushTempRoot(args[0]);
-    defer self.restoreTempRoots(obj_root);
-    const key = try self.keyOf(argAt(args, 1));
-    const o = self.tempRoot(obj_root, args[0]).asObj();
+    const roots = try self.pushTempRootSlice(&.{ args[0], Value.undef() });
+    defer self.restoreTempRoots(roots);
+    const key_value = try propertyKeyRootValue(self, argAt(args, 1));
+    self.setTempRoot(roots + 1, key_value);
+    const key = try self.keyOf(self.tempRoot(roots + 1, key_value));
+    const o = self.tempRoot(roots, args[0]).asObj();
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
     defer if (indexed_locked) o.unlockIndexedProperty();
     if (denseAtomicsIndex(o, key)) |i| {
@@ -3813,9 +3968,11 @@ pub fn propLoad(self: *Interpreter, args: []const Value) value.HostError!Value {
 
 pub fn propStore(self: *Interpreter, args: []const Value) value.HostError!Value {
     const raw_v = argAt(args, 2);
-    const roots = try self.pushTempRootSlice(&.{ args[0], raw_v });
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_v, Value.undef() });
     defer self.restoreTempRoots(roots);
-    const key = try self.keyOf(argAt(args, 1));
+    const key_value = try propertyKeyRootValue(self, argAt(args, 1));
+    self.setTempRoot(roots + 2, key_value);
+    const key = try self.keyOf(self.tempRoot(roots + 2, key_value));
     const o = self.tempRoot(roots, args[0]).asObj();
     const v = self.tempRoot(roots + 1, raw_v);
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
@@ -3839,7 +3996,7 @@ pub fn propStore(self: *Interpreter, args: []const Value) value.HostError!Value 
     }
     if (isAccessor(o, key)) return self.throwError("TypeError", "Atomics.store: property is an accessor");
     if (value.canonicalIndex(key)) |idx| {
-        if ((o.is_array or o.is_arguments) and o.denseElementPresent(idx) and namedSlotUnlocked(o, key) == null) {
+        if ((o.is_array or o.is_arguments) and o.denseElementPresent(idx) and !hasNamedSlotLocked(o, key)) {
             try writableOrThrow(self, o, key, "Atomics.store: property is not writable");
             _ = o.atomicDenseElementStore(idx, v);
             if (o.is_arguments) interp.argMapSet(o, idx, v);
@@ -3861,9 +4018,9 @@ pub fn propStore(self: *Interpreter, args: []const Value) value.HostError!Value 
         if (value.canonicalIndex(key)) |i_u32| {
             const i: usize = i_u32;
             const old_len = o.arrayLength();
-            if (i >= old_len and o.attrsMap() != null and !o.getAttr("length").writable)
+            if (i >= old_len and !o.getAttr("length").writable)
                 return self.throwError("TypeError", "Atomics.store: array length is not writable");
-            if (o.attrsMap() != null and !o.getAttr(key).writable)
+            if (!o.getAttr(key).writable)
                 return self.throwError("TypeError", "Atomics.store: property is not writable");
             const dense_cap: usize = 1 << 24;
             const dense_len = o.elementsLen();
@@ -3883,9 +4040,11 @@ pub fn propStore(self: *Interpreter, args: []const Value) value.HostError!Value 
 
 pub fn propExchange(self: *Interpreter, args: []const Value) value.HostError!Value {
     const raw_v = argAt(args, 2);
-    const roots = try self.pushTempRootSlice(&.{ args[0], raw_v });
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_v, Value.undef() });
     defer self.restoreTempRoots(roots);
-    const key = try self.keyOf(argAt(args, 1));
+    const key_value = try propertyKeyRootValue(self, argAt(args, 1));
+    self.setTempRoot(roots + 2, key_value);
+    const key = try self.keyOf(self.tempRoot(roots + 2, key_value));
     const o = self.tempRoot(roots, args[0]).asObj();
     const v = self.tempRoot(roots + 1, raw_v);
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
@@ -3913,9 +4072,11 @@ pub fn propExchange(self: *Interpreter, args: []const Value) value.HostError!Val
 pub fn propCompareExchange(self: *Interpreter, args: []const Value) value.HostError!Value {
     const raw_exp = argAt(args, 2);
     const raw_rep = argAt(args, 3);
-    const roots = try self.pushTempRootSlice(&.{ args[0], raw_exp, raw_rep });
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_exp, raw_rep, Value.undef() });
     defer self.restoreTempRoots(roots);
-    const key = try self.keyOf(argAt(args, 1));
+    const key_value = try propertyKeyRootValue(self, argAt(args, 1));
+    self.setTempRoot(roots + 3, key_value);
+    const key = try self.keyOf(self.tempRoot(roots + 3, key_value));
     const o = self.tempRoot(roots, args[0]).asObj();
     const exp = self.tempRoot(roots + 1, raw_exp);
     const rep = self.tempRoot(roots + 2, raw_rep);
@@ -3951,10 +4112,14 @@ pub const PropRmwOp = enum { add, sub, and_, or_, xor };
 
 pub fn propRmw(self: *Interpreter, op: PropRmwOp, args: []const Value) value.HostError!Value {
     const raw_op = argAt(args, 2);
-    const roots = try self.pushTempRootSlice(&.{ args[0], raw_op });
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_op, Value.undef() });
     defer self.restoreTempRoots(roots);
-    const key = try self.keyOf(argAt(args, 1));
+    const key_value = try propertyKeyRootValue(self, argAt(args, 1));
+    self.setTempRoot(roots + 2, key_value);
     const operand = try self.toNumberV(self.tempRoot(roots + 1, raw_op));
+    // Re-derive key bytes from the rooted key value AFTER `toNumberV` so a
+    // moving GC triggered by user `valueOf`/`toString` cannot dangle `key` (#240).
+    const key = try self.keyOf(self.tempRoot(roots + 2, key_value));
     const o = self.tempRoot(roots, args[0]).asObj();
     const indexed_locked = lockIndexedAtomicsProperty(o, key);
     defer if (indexed_locked) o.unlockIndexedProperty();
@@ -4747,10 +4912,11 @@ test "property waiter metadata counts against heap budget" {
 
 fn waitPropTicketTimeout(self: *Interpreter, g: *gil_mod.Gil, ticket: *PropTicket, timeout: std.Io.Timeout) error{Timeout}!void {
     const io = agent.engineIo();
+    stack_scan.beginPark();
+    self.gc_parked.store(true, .release);
     var blocking = runtime_threads.beginBlocking();
     if (self.use_thread_gil) {
         var timed_out = false;
-        stack_scan.beginPark();
         g.release();
         io_compat.conditionWaitTimeout(&ticket.cond, io, &g.prop_mutex, timeout) catch |err| {
             switch (err) {
@@ -4764,6 +4930,7 @@ fn waitPropTicketTimeout(self: *Interpreter, g: *gil_mod.Gil, ticket: *PropTicke
         g.unlockPropWaiters();
         blocking.end();
         g.acquire();
+        self.leaveGcPark();
         stack_scan.endPark();
         g.lockPropWaiters();
         if (timed_out) return error.Timeout;
@@ -4774,6 +4941,8 @@ fn waitPropTicketTimeout(self: *Interpreter, g: *gil_mod.Gil, ticket: *PropTicke
             error.Canceled => {},
         };
         blocking.endWithMutex(&g.prop_mutex, io);
+        self.leaveGcPark();
+        stack_scan.endPark();
         if (timed_out) return error.Timeout;
     }
 }
@@ -4838,7 +5007,7 @@ pub fn propWait(self: *Interpreter, args: []const Value, timeout_ns: ?u64) value
         self.serviceMutatorStopSafepoint();
         self.serviceGcSafepoint();
         pumpTasks(self);
-        const stopped = if (self.stop_flag) |sf| sf.load(.monotonic) else false;
+        const stopped = if (self.stop_flag) |sf| sf.load(.acquire) else false;
         g.lockPropWaiters();
         if (stopped) return self.throwError("Error", "worker terminated");
         if (ticket.woken) break;
@@ -5326,7 +5495,7 @@ pub fn waitForTaskStateChange(self: *Interpreter) void {
 /// quantum checks), then wait on `cond` briefly.
 fn parkPump(self: *Interpreter, g: *gil_mod.Gil, cond: *std.Io.Condition) value.HostError!void {
     pumpTasks(self);
-    if (self.stop_flag) |sf| if (sf.load(.monotonic))
+    if (self.stop_flag) |sf| if (sf.load(.acquire))
         return self.throwError("Error", "worker terminated");
     g.waitTimeout(cond, .{ .duration = .{
         .raw = .fromMilliseconds(5),
@@ -5349,7 +5518,7 @@ fn parkPumpThreadJoin(self: *Interpreter, rec: *ThreadRecord) value.HostError!vo
     // generation handshake keeps the waiter frozen through sweep.
     self.serviceMutatorStopSafepoint();
     self.serviceGcSafepoint();
-    const stopped = if (self.stop_flag) |sf| sf.load(.monotonic) else false;
+    const stopped = if (self.stop_flag) |sf| sf.load(.acquire) else false;
     rec.join_mutex.lockUncancelable(io);
     if (stopped)
         return self.throwError("Error", "worker terminated");
@@ -5413,6 +5582,18 @@ test "jsthread join park termination leaves parked state and mutex balanced" {
 }
 
 fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
+    var delivered = false;
+    errdefer if (!delivered) {
+        const io = agent.engineIo();
+        var next_job: ?*HoldJob = null;
+        job.lock.mutex.lockUncancelable(io);
+        if (job.lock.locked and job.lock.grant_pending and job.lock.holder == async_holder) {
+            job.lock.grant_pending = false;
+            next_job = lockReleaseLocked(job.lock);
+        }
+        job.lock.mutex.unlock(io);
+        if (next_job) |nj| enqueueHoldJobOrRollback(self, nj);
+    };
     const roots = try self.pushTempRootSlice(&.{
         Value.obj(job.outer),
         job.cb orelse Value.undef(),
@@ -5439,11 +5620,13 @@ fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
             job.lock.mutex.unlock(agent.engineIo());
             return err;
         };
+        delivered = true;
         job.lock.mutex.unlock(agent.engineIo());
         return;
     }
     // The grant is now DELIVERED.
     job.lock.grant_pending = false;
+    delivered = true;
     if (job.cb != null) {
         // A live with-fn grant is async-held by the thread running fn (D12):
         // cond.asyncWait may consume it, but sync cond.wait still requires a
@@ -5479,10 +5662,23 @@ fn runHoldJob(self: *Interpreter, job: *HoldJob) value.HostError!void {
         return;
     }
     // no-fn arity: resolve with a once-only release() function.
+    // Roll back `active_release` and hand off the lock on OOM so a failed
+    // promise settlement never leaves the lock permanently deadlocked (#242).
     job.lock.active_release = &job.release_state;
     job.lock.mutex.unlock(agent.engineIo());
     const outer_pp = promise.promiseOf(self.tempRoot(roots, Value.obj(job.outer))).?;
-    try promise.resolve(self, outer_pp, self.tempRoot(roots + 2, Value.obj(release_fn.?)));
+    promise.resolve(self, outer_pp, self.tempRoot(roots + 2, Value.obj(release_fn.?))) catch |err| {
+        var next_job: ?*HoldJob = null;
+        job.lock.mutex.lockUncancelable(agent.engineIo());
+        if (!job.release_state.used) {
+            job.release_state.used = true;
+            if (job.lock.active_release == &job.release_state) job.lock.active_release = null;
+            next_job = lockReleaseLocked(job.lock);
+        }
+        job.lock.mutex.unlock(agent.engineIo());
+        if (next_job) |nj| enqueueHoldJobOrRollback(self, nj);
+        return err;
+    };
     if (job.condition_async_reacquire) bumpContention("condition_async_settled");
 }
 
@@ -5532,6 +5728,12 @@ fn lockAsyncHoldFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
         rec.mutex.unlock(agent.engineIo());
         return self.throwError("Error", "Lock is not recursive");
     }
+    // Pre-reserve a retry slot in `pending_front` so `runHoldJob` can never
+    // drop this job on OOM if it must defer (#242).
+    LockRecord.reservePending(rec.backing_allocator orelse self.arena, &rec.pending_front, 1) catch |err| {
+        rec.mutex.unlock(agent.engineIo());
+        return err;
+    };
     if (!rec.locked and rec.sync_waiting == 0) {
         rec.locked = true; // the grant happens at registration (5.5a)
         rec.holder = async_holder;
@@ -5562,7 +5764,13 @@ fn lockAsyncHoldFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
     return self.tempRoot(roots + 2, Value.obj(live_outer));
 }
 
-const AsyncCondWaiter = struct { lock: *LockRecord, outer: *value.Object };
+const AsyncCondWaiter = struct {
+    lock: *LockRecord,
+    outer: *value.Object,
+    /// Embedded reacquire HoldJob so `wakeAsyncCondWaiters` never allocates or
+    /// drops a waiter on OOM (#243).
+    job: HoldJob,
+};
 
 /// `Condition.prototype.asyncWait(lock)` — releases the lock, parks as an
 /// async waiter; the promise resolves holding the lock again.
@@ -5585,11 +5793,22 @@ fn condAsyncWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
         return self.throwError("TypeError", "Condition.prototype.asyncWait requires the lock to be held");
     }
     lock.mutex.unlock(agent.engineIo());
+    if (self.gil) |g| try g.reserveTasks(self.arena, 1);
     const outer = try promise.newPromise(self);
     self.setTempRoot(roots + 2, Value.obj(outer));
     const w = try self.arena.create(AsyncCondWaiter);
     const live_outer = self.tempRoot(roots + 2, Value.obj(outer)).asObj();
-    w.* = .{ .lock = lock, .outer = live_outer };
+    w.* = .{
+        .lock = lock,
+        .outer = live_outer,
+        .job = .{
+            .lock = lock,
+            .outer = live_outer,
+            .cb = null,
+            .release_state = .{ .lock = lock },
+            .condition_async_reacquire = true,
+        },
+    };
     const cond_owner: ?*anyopaque = if (rec.owner) |o| @ptrCast(o) else null;
     gc_mod.barrierCellFrom(cond_owner, @ptrCast(live_outer));
     gc_mod.barrierCellFrom(cond_owner, if (lock.owner) |o| @ptrCast(o) else null);
@@ -5609,6 +5828,20 @@ fn condAsyncWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
         rec.mutex.unlock(io);
         return self.throwError("TypeError", "Condition.prototype.asyncWait requires the lock to be held");
     }
+    // Pre-reserve `lock.pending` and `lock.pending_front` BEFORE consuming
+    // lock ownership so notify-side regrants and runHoldJob deferrals cannot
+    // fail on OOM (#242, #243).
+    const lock_alloc = lock.backing_allocator orelse self.arena;
+    LockRecord.reservePending(lock_alloc, &lock.pending, 1) catch |err| {
+        lock.mutex.unlock(io);
+        rec.mutex.unlock(io);
+        return err;
+    };
+    LockRecord.reservePending(lock_alloc, &lock.pending_front, 1) catch |err| {
+        lock.mutex.unlock(io);
+        rec.mutex.unlock(io);
+        return err;
+    };
     // Append waiter BEFORE consuming lock ownership so OOM never leaves the
     // lock permanently locked with no remaining owner able to release it.
     rec.appendWaiter(self.arena, .{ .asynchronous = w }) catch |err| {
@@ -5630,18 +5863,18 @@ fn condAsyncWaitFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.
     return self.tempRoot(roots + 2, Value.obj(live_outer));
 }
 
-/// Notify-side wake of an async cond waiter: the wake is a no-fn asyncHold
-/// grant — the promise resolves holding the lock again, with a release()
-/// function (the corpus consumes `p.then(release => ...)`).
-fn createAsyncCondReacquireJob(self: *Interpreter, w: *AsyncCondWaiter, outer_root_idx: ?usize) ?*HoldJob {
-    const job = self.arena.create(HoldJob) catch return null;
-    const live_outer = if (outer_root_idx) |idx|
-        self.tempRoot(idx, Value.obj(w.outer)).asObj()
-    else
-        w.outer;
-    job.* = .{ .lock = w.lock, .outer = live_outer, .cb = null, .release_state = .{ .lock = w.lock }, .condition_async_reacquire = true };
-    barrierHoldJob(job);
-    return job;
+/// Prepare the waiter's embedded reacquire `HoldJob` with zero heap allocation
+/// so an `AsyncCondWaiter` can never be silently dropped on OOM (#243).
+fn prepareAsyncCondReacquireJob(w: *AsyncCondWaiter) *HoldJob {
+    w.job = .{
+        .lock = w.lock,
+        .outer = w.outer,
+        .cb = null,
+        .release_state = .{ .lock = w.lock },
+        .condition_async_reacquire = true,
+    };
+    barrierHoldJob(&w.job);
+    return &w.job;
 }
 
 fn grantAsyncCondReacquireLocked(lock: *LockRecord, arena: std.mem.Allocator, job: *HoldJob) bool {
@@ -5655,39 +5888,19 @@ fn grantAsyncCondReacquireLocked(lock: *LockRecord, arena: std.mem.Allocator, jo
     return false;
 }
 
-fn wakeAsyncCondWaiters(self: *Interpreter, entries: []const CondEntry) void {
-    // Keep detached async waiters' Promise and Lock owners rooted across
-    // `HoldJob` allocations until every job is installed in `lock.pending`
-    // or `g.tasks`. `condNotify` pre-reserved `2 * wake_cap` slots in
-    // `gc_temp_roots`, and we reload `w.outer` from its root slot after each
-    // allocation so moving GC cannot leave stale `job.outer` pointers.
-    const root_mark = self.gc_temp_roots.items.len;
-    defer self.restoreTempRoots(root_mark);
-    var outer_roots_stack: [64]?usize = undefined;
-    var outer_roots_heap: ?[]?usize = null;
-    defer if (outer_roots_heap) |sl| self.gcRootAllocator().free(sl);
-    const outer_roots: []?usize = if (entries.len <= outer_roots_stack.len)
-        outer_roots_stack[0..entries.len]
-    else blk: {
-        const allocated = self.gcRootAllocator().alloc(?usize, entries.len) catch break :blk &.{};
-        outer_roots_heap = allocated;
-        break :blk allocated;
-    };
-    for (entries, 0..) |entry, idx| switch (entry) {
-        .sync => if (idx < outer_roots.len) {
-            outer_roots[idx] = null;
-        },
-        .asynchronous => |w| {
-            const root_idx: ?usize = self.pushTempRoot(Value.obj(w.outer)) catch null;
-            if (idx < outer_roots.len) outer_roots[idx] = root_idx;
-            if (w.lock.owner) |owner| _ = self.pushTempRoot(Value.obj(owner)) catch {};
-        },
-    };
-    var batch: [256]*HoldJob = undefined;
-    var ready_batch: [256]*HoldJob = undefined;
-    var ready_len: usize = 0;
-    var i: usize = 0;
+/// Install embedded reacquire jobs onto their `LockRecord`s and collect any
+/// immediately granted jobs into `ready_stack`/`ready_heap` so the caller can
+/// enqueue them onto `gil.tasks` AFTER releasing `CondRecord.mutex` (#243).
+fn collectAsyncCondRegrants(
+    self: *Interpreter,
+    entries: []const CondEntry,
+    ready_alloc: std.mem.Allocator,
+    ready_stack: *[64]*HoldJob,
+    ready_stack_len: *usize,
+    ready_heap: *std.ArrayListUnmanaged(*HoldJob),
+) void {
     const io = agent.engineIo();
+    var i: usize = 0;
     while (i < entries.len) {
         const first = switch (entries[i]) {
             .sync => {
@@ -5697,6 +5910,7 @@ fn wakeAsyncCondWaiters(self: *Interpreter, entries: []const CondEntry) void {
             .asynchronous => |w| w,
         };
         const lock = first.lock;
+        var batch: [256]*HoldJob = undefined;
         var batch_len: usize = 0;
         while (i < entries.len and batch_len < batch.len) {
             const w = switch (entries[i]) {
@@ -5704,11 +5918,8 @@ fn wakeAsyncCondWaiters(self: *Interpreter, entries: []const CondEntry) void {
                 .asynchronous => |w| w,
             };
             if (w.lock != lock) break;
-            const outer_root_idx = if (i < outer_roots.len) outer_roots[i] else null;
-            if (createAsyncCondReacquireJob(self, w, outer_root_idx)) |job| {
-                batch[batch_len] = job;
-                batch_len += 1;
-            }
+            batch[batch_len] = prepareAsyncCondReacquireJob(w);
+            batch_len += 1;
             i += 1;
         }
         if (batch_len == 0) continue;
@@ -5721,15 +5932,36 @@ fn wakeAsyncCondWaiters(self: *Interpreter, entries: []const CondEntry) void {
         }
         lock.mutex.unlock(io);
         if (ready) |job| {
-            ready_batch[ready_len] = job;
-            ready_len += 1;
-            if (ready_len == ready_batch.len) {
-                enqueueHoldJobsOrRollback(self, ready_batch[0..ready_len]);
-                ready_len = 0;
+            if (ready_stack_len.* < ready_stack.len) {
+                ready_stack[ready_stack_len.*] = job;
+                ready_stack_len.* += 1;
+            } else {
+                ready_heap.append(ready_alloc, job) catch {
+                    // Fallback: return job to `lock.pending_front` (pre-reserved)
+                    // rather than dropping it.
+                    lock.mutex.lockUncancelable(io);
+                    if (lock.holder == async_holder and lock.grant_pending) {
+                        lock.grant_pending = false;
+                        lock.locked = false;
+                        lock.holder = 0;
+                    }
+                    lock.pushFrontPending(self.arena, job) catch {};
+                    lock.mutex.unlock(io);
+                };
             }
         }
     }
-    if (ready_len > 0) enqueueHoldJobsOrRollback(self, ready_batch[0..ready_len]);
+}
+
+fn wakeAsyncCondWaiters(self: *Interpreter, entries: []const CondEntry) void {
+    var ready_stack: [64]*HoldJob = undefined;
+    var ready_stack_len: usize = 0;
+    const ready_alloc = self.gc_side_storage orelse self.arena;
+    var ready_heap: std.ArrayListUnmanaged(*HoldJob) = .empty;
+    defer ready_heap.deinit(ready_alloc);
+    collectAsyncCondRegrants(self, entries, ready_alloc, &ready_stack, &ready_stack_len, &ready_heap);
+    if (ready_stack_len > 0) enqueueHoldJobsOrRollback(self, ready_stack[0..ready_stack_len]);
+    if (ready_heap.items.len > 0) enqueueHoldJobsOrRollback(self, ready_heap.items);
 }
 
 test "Thread capped admission counts completion under its publication mutex" {

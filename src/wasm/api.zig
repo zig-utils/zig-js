@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const value = @import("../value.zig");
 const shape = @import("../shape.zig");
 const gc = @import("../gc.zig");
+const gc_relocation = @import("../gc_relocation.zig");
 const interpreter = @import("../interpreter.zig");
 const context = @import("../context.zig");
 const promise = @import("../promise.zig");
@@ -333,12 +334,22 @@ fn executionWaitInterrupted(raw: *anyopaque) bool {
     return store.terminationRequested();
 }
 
-fn barrierGlobalReference(raw: *anyopaque, slot: exec.ValueSlot) void {
-    const owner: *Object = @ptrCast(@alignCast(raw));
+fn barrierValueCallback(raw_owner: *anyopaque, val: Value) void {
+    const owner: *Object = @ptrCast(@alignCast(raw_owner));
+    gc.barrierValueFrom(owner, val);
+}
+
+fn barrierWasmReferenceFrom(owner: *Object, slot: exec.ValueSlot) void {
     switch (slot) {
         .externref, .hostref => |root| gc.barrierValueFrom(owner, root),
+        .gcref, .externalized_gcref, .exnref => exec.traceGcRootSlot(slot, @ptrCast(owner), barrierValueCallback),
         else => {},
     }
+}
+
+fn barrierGlobalReference(raw: *anyopaque, slot: exec.ValueSlot) void {
+    const owner: *Object = @ptrCast(@alignCast(raw));
+    barrierWasmReferenceFrom(owner, slot);
 }
 
 const ErrorDescriptor = struct { name: []const u8, proto: *Object };
@@ -566,7 +577,11 @@ fn tableHostSync(raw: *anyopaque, table: *exec.TableInst, start: usize, len: usi
             if (!mirroredFunctionMatches(current, func))
                 owner.refs[index].store(Value.nul().bits, .release);
         } else owner.refs[index].store(Value.nul().bits, .release),
-        .i31ref, .gcref, .externalized_gcref, .externalized_i31 => owner.refs[index].store(Value.nul().bits, .release),
+        .i31ref, .externalized_i31 => owner.refs[index].store(Value.nul().bits, .release),
+        .gcref, .externalized_gcref => {
+            owner.refs[index].store(Value.nul().bits, .release);
+            barrierWasmReferenceFrom(owner.wrapper, slot);
+        },
         .hostref => |ref| {
             owner.refs[index].store(ref.bits, .release);
             gc.barrierValueFrom(owner.wrapper, ref);
@@ -580,6 +595,7 @@ fn tableHostSync(raw: *anyopaque, table: *exec.TableInst, start: usize, len: usi
                 } else {
                     owner.refs[index].store(Value.nul().bits, .release);
                 }
+                barrierWasmReferenceFrom(owner.wrapper, slot);
             } else {
                 owner.refs[index].store(Value.nul().bits, .release);
             }
@@ -898,6 +914,9 @@ fn compileModuleObject(
 ) value.HostError!Value {
     var work = runtime_threads.beginInternalWork(.wasm_compilation);
     defer work.end();
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const proto_root = try self.pushTempRoot(Value.obj(prototype));
     const copy = try copyBufferSource(self, input);
     defer copy.deinit();
     const owner = self.wasm_store_ctx orelse return self.throwError("TypeError", "WebAssembly store is unavailable");
@@ -910,13 +929,15 @@ fn compileModuleObject(
         error.OutOfMemory => return error.OutOfMemory,
     };
     errdefer decode.destroyModule(store.gpa, module);
-    validate_mod.validateWithAllocator(module, &diag, scratch.allocator()) catch
+    validate_mod.validateWithAllocator(module, &diag, scratch.allocator()) catch {
         return throwCompileError(self, descriptor.compile_error_proto, &diag);
+    };
     const object = try gc.allocObj(self.arena);
-    object.* = .{ .proto = prototype };
+    object.* = .{ .proto = self.tempRoot(proto_root, Value.obj(prototype)).asObj() };
+    const obj_root = try self.pushTempRoot(Value.obj(object));
     try object.setWasmModule(self.arena, @ptrCast(module));
     try store.appendWasmOwned(.{ .module = @ptrCast(module) });
-    return Value.obj(object);
+    return self.tempRoot(obj_root, Value.obj(object));
 }
 
 fn moduleConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
@@ -924,7 +945,11 @@ fn moduleConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     const descriptor: *ModuleDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "WebAssembly.Module must be called with new");
     if (args.len == 0) return self.throwError("TypeError", "WebAssembly.Module requires a BufferSource");
-    return compileModuleObject(self, args[0], descriptor, try constructedPrototype(self, descriptor.proto));
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const arg0_root = try self.pushTempRoot(args[0]);
+    const proto = try constructedPrototype(self, descriptor.proto);
+    return compileModuleObject(self, self.tempRoot(arg0_root, args[0]), descriptor, proto);
 }
 
 fn validate(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
@@ -945,44 +970,75 @@ fn validate(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Valu
         error.OutOfMemory => error.OutOfMemory,
     };
     defer decode.destroyModule(scratch_allocator, module);
-    validate_mod.validateWithAllocator(module, &diag, scratch_allocator) catch return Value.boolVal(false);
+    validate_mod.validateWithAllocator(module, &diag, scratch_allocator) catch {
+        if (std.mem.eql(u8, diag.message(), "out of memory")) return error.OutOfMemory;
+        return Value.boolVal(false);
+    };
     return Value.boolVal(true);
 }
 
 fn appendDescriptor(self: *Interpreter, array: *Object, fields: []const struct { []const u8, []const u8 }) value.HostError!void {
-    const item = (try self.newObject()).asObj();
-    for (fields) |field| try self.setProp(item, field[0], try Value.strAlloc(self.arena, field[1]));
-    try array.appendElement(self.arena, Value.obj(item));
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const array_root = try self.pushTempRoot(Value.obj(array));
+    const item = try self.newObject();
+    const item_root = try self.pushTempRoot(item);
+    for (fields) |field| {
+        const str_val = try Value.strAlloc(self.arena, field[1]);
+        try self.setProp(self.tempRoot(item_root, item).asObj(), field[0], str_val);
+    }
+    const live_array = self.tempRoot(array_root, Value.obj(array)).asObj();
+    const live_item = self.tempRoot(item_root, item);
+    try live_array.appendElement(self.arena, live_item);
+    gc.barrierValueFrom(live_array, live_item);
 }
 
 fn moduleImports(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const module = try moduleFromValue(self, if (args.len > 0) args[0] else Value.undef());
-    const result = (try self.newArray()).asObj();
-    for (module.imports) |entry| try appendDescriptor(self, result, &.{ .{ "module", entry.module }, .{ "name", entry.name }, .{ "kind", entry.desc.kind().name() } });
-    return Value.obj(result);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const result = try self.newArray();
+    const result_root = try self.pushTempRoot(result);
+    for (module.imports) |entry| try appendDescriptor(self, self.tempRoot(result_root, result).asObj(), &.{ .{ "module", entry.module }, .{ "name", entry.name }, .{ "kind", entry.desc.kind().name() } });
+    return self.tempRoot(result_root, result);
 }
 
 fn moduleExports(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const module = try moduleFromValue(self, if (args.len > 0) args[0] else Value.undef());
-    const result = (try self.newArray()).asObj();
-    for (module.exports) |entry| try appendDescriptor(self, result, &.{ .{ "name", entry.name }, .{ "kind", entry.kind.name() } });
-    return Value.obj(result);
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const result = try self.newArray();
+    const result_root = try self.pushTempRoot(result);
+    for (module.exports) |entry| try appendDescriptor(self, self.tempRoot(result_root, result).asObj(), &.{ .{ "name", entry.name }, .{ "kind", entry.kind.name() } });
+    return self.tempRoot(result_root, result);
 }
 
 fn moduleCustomSections(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const module = try moduleFromValue(self, if (args.len > 0) args[0] else Value.undef());
-    const requested = try self.toStringV(if (args.len > 1) args[1] else Value.undef());
-    const result = (try self.newArray()).asObj();
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const requested_raw = try self.toStringV(if (args.len > 1) args[1] else Value.undef());
+    const store = if (self.wasm_store_ctx) |store_ptr| @as(?*context.Context, @ptrCast(@alignCast(store_ptr))) else null;
+    const requested_alloc = if (store) |s| s.gpa else self.arena;
+    const requested = try requested_alloc.dupe(u8, requested_raw);
+    defer if (store != null) requested_alloc.free(requested);
+    const result = try self.newArray();
+    const result_root = try self.pushTempRoot(result);
     for (module.custom_sections) |section| {
         if (!std.mem.eql(u8, section.name, requested)) continue;
         const buffer = try self.makeArrayBuffer(section.bytes.len);
+        const buf_root = try self.pushTempRoot(Value.obj(buffer));
         @memcpy(buffer.arrayBuffer().?.bytes(), section.bytes);
-        try result.appendElement(self.arena, Value.obj(buffer));
+        const live_result = self.tempRoot(result_root, result).asObj();
+        const live_buf = self.tempRoot(buf_root, Value.obj(buffer));
+        try live_result.appendElement(self.arena, live_buf);
+        gc.barrierValueFrom(live_result, live_buf);
+        self.restoreTempRoots(buf_root);
     }
-    return Value.obj(result);
+    return self.tempRoot(result_root, result);
 }
 
 fn makeMemoryBuffer(self: *Interpreter, store: *context.Context, mem: *exec.MemoryInst) value.HostError!*Object {
@@ -1243,16 +1299,9 @@ fn memoryGrow(ctx: *anyopaque, this: Value, args: []const Value) value.HostError
     const previous = active_wasm_interp;
     active_wasm_interp = @ptrCast(self);
     defer active_wasm_interp = previous;
-    // Shared growth keeps historical SAB wrappers live. Ordinary growth must
-    // detach its historical ArrayBuffer, so stop peer mutators at complete
-    // statement/native boundaries before changing the exposed mapping. This is
-    // deliberately realm-scoped rather than a hidden execution GIL: unrelated
-    // JavaScript continues normally except during the relocating operation.
-    var mutator_stop: ?context.Context.MutatorStop = if (!owner.mem.isShared() and self.mutator_stop_request != null)
-        owner.store.beginMutatorStop(self)
-    else
-        null;
-    defer if (mutator_stop) |*stop| stop.end();
+    // Rely on `exec.memoryGrowAddressed`'s prepare-then-stop hooks so
+    // `memoryGrowPrepare` allocates the fresh JS ArrayBuffer outside the
+    // mutator stop and avoids lock-ordering inversion with OOM recovery GC (#222).
     const result = exec.memoryGrowAddressed(owner.mem, delta) orelse
         return self.throwError("RangeError", "WebAssembly.Memory could not grow");
     return addressValueFromU64(self, owner.mem.address, result);
@@ -1334,6 +1383,28 @@ fn defaultWasmRefValue(self: *Interpreter, elem_type: types.ValType) value.HostE
     return Value.nul();
 }
 
+fn parseJsRefValType(store: *const context.Context, name: []const u8) ?types.ValType {
+    if (std.mem.eql(u8, name, "anyfunc") or std.mem.eql(u8, name, "funcref"))
+        return .funcref;
+    if (store.wasm_features.reference_types and std.mem.eql(u8, name, "externref"))
+        return .externref;
+    if (store.wasm_features.exception_handling and std.mem.eql(u8, name, "exnref"))
+        return .exnref;
+    if (store.wasm_features.gc) {
+        if (std.mem.eql(u8, name, "anyref")) return .anyref;
+        if (std.mem.eql(u8, name, "eqref")) return .eqref;
+        if (std.mem.eql(u8, name, "i31ref")) return .i31ref;
+        if (std.mem.eql(u8, name, "structref")) return .structref;
+        if (std.mem.eql(u8, name, "arrayref")) return .arrayref;
+        if (std.mem.eql(u8, name, "nullref")) return .nullref;
+        if (std.mem.eql(u8, name, "nullfuncref")) return .nofuncref;
+        if (std.mem.eql(u8, name, "nullexternref")) return .noexternref;
+        if (store.wasm_features.exception_handling and std.mem.eql(u8, name, "nullexnref"))
+            return .nullexnref;
+    }
+    return null;
+}
+
 fn tableConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const native: *TableDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
@@ -1349,11 +1420,7 @@ fn tableConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostEr
     // semantic range checks.
     const address = try addressTypeFromDescriptor(self, store, self.tempRoot(desc_root, Value.obj(descriptor)).asObj(), "WebAssembly.Table address must be i32 or i64");
     const element = try self.toStringV(try self.getProperty(self.tempRoot(desc_root, Value.obj(descriptor)), "element"));
-    const elem_type: types.ValType = if (std.mem.eql(u8, element, "anyfunc") or std.mem.eql(u8, element, "funcref"))
-        .funcref
-    else if (std.mem.eql(u8, element, "externref") and store.wasm_features.reference_types)
-        .externref
-    else
+    const elem_type: types.ValType = parseJsRefValType(store, element) orelse
         return self.throwError("TypeError", "WebAssembly.Table descriptor has an unsupported element type");
     const raw_initial = try self.getProperty(self.tempRoot(desc_root, Value.obj(descriptor)), "initial");
     if (raw_initial.isUndefined()) return self.throwError("TypeError", "WebAssembly.Table descriptor requires initial");
@@ -1379,6 +1446,7 @@ fn tableConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostEr
     const live_fill_val = self.tempRoot(fill_root, fill.value);
     var fill_slot = fill.slot;
     if (fill_slot == .externref) fill_slot = .{ .externref = live_fill_val };
+    if (fill_slot == .hostref) fill_slot = .{ .hostref = live_fill_val };
     const table = exec.createTableAddressed(store.gpa, address, elem_type, initial, maximum) catch
         return self.throwError("RangeError", "WebAssembly.Table could not be allocated");
     errdefer exec.destroyTable(store.gpa, table);
@@ -1390,6 +1458,7 @@ fn tableConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostEr
     owner.* = .{ .store = store, .arena = self.arena, .table = table, .wrapper = object, .refs = refs };
     owner.gc_state = .{
         .context = @ptrCast(owner),
+        .trace = traceTableOwnerGcRoots,
         .verify = traceTableOwnerGcRoots,
         .relocate = relocateTableOwnerGcRoots,
     };
@@ -1400,6 +1469,7 @@ fn tableConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostEr
     state.gc_state = &owner.gc_state;
     try store.appendWasmOwned(.{ .table = @ptrCast(owner) });
     gc.barrierValueFrom(object, live_fill_val);
+    barrierWasmReferenceFrom(object, fill_slot);
     return Value.obj(object);
 }
 
@@ -1486,6 +1556,7 @@ fn tableSet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
     owner.table.unlockTable();
     owner.refs[@intCast(index)].store(replacement.value.bits, .release);
     gc.barrierValueFrom(owner.wrapper, replacement.value);
+    barrierWasmReferenceFrom(owner.wrapper, replacement.slot);
     return Value.undef();
 }
 
@@ -1498,6 +1569,9 @@ fn tableGrow(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!
     else
         try defaultWasmRefValue(self, owner.table.type);
     const fill = try tableRefFromValue(self, owner.store, owner.table.owner_instance, owner.table.type, raw_fill);
+    // Ensure rare wasm_table storage exists before committing growth so
+    // replacing `refs` cannot fail after `tableGrowAddressed` commits (#224).
+    _ = try owner.wrapper.wasmTableState(self.arena);
     owner.lockOwner();
     defer owner.unlockOwner();
     const old_len: u64 = @intCast(owner.refs.len);
@@ -1516,8 +1590,9 @@ fn tableGrow(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!
         return self.throwError("RangeError", "WebAssembly.Table could not grow");
     owner.retired_refs.appendAssumeCapacity(owner.refs);
     owner.refs = fresh;
-    owner.wrapper.setWasmTableRefs(self.arena, fresh) catch unreachable;
+    owner.wrapper.replaceWasmTableRefs(fresh);
     gc.barrierValueFrom(owner.wrapper, fill.value);
+    barrierWasmReferenceFrom(owner.wrapper, fill.slot);
     return addressValueFromU64(self, owner.table.address, old_len);
 }
 
@@ -1528,12 +1603,11 @@ fn globalTypeFromDescriptor(self: *Interpreter, descriptor: *Object) value.HostE
         if (std.mem.eql(u8, name, kind.name())) return kind;
     }
     const store = try storeFor(self);
-    if (store.wasm_features.reference_types) {
-        if (std.mem.eql(u8, name, "externref")) return .externref;
-        if (std.mem.eql(u8, name, "funcref") or std.mem.eql(u8, name, "anyfunc")) return .funcref;
+    if (store.wasm_features.reference_types or store.wasm_features.exception_handling or store.wasm_features.gc) {
+        if (parseJsRefValType(store, name)) |ref_kind| {
+            if (ref_kind != .funcref or store.wasm_features.reference_types) return ref_kind;
+        }
     }
-    if (store.wasm_features.exception_handling and std.mem.eql(u8, name, "exnref"))
-        return .exnref;
     return self.throwError("TypeError", "WebAssembly.Global descriptor has an unsupported value type");
 }
 
@@ -2014,10 +2088,17 @@ fn wasmSpecInvokeBits(ctx: *anyopaque, _: Value, args: []const Value) value.Host
         if (raw_results.len == 0) return Value.undef();
         if (raw_results.len == 1)
             return rawSlotString(self, owner.function_type.results[0], raw_results[0]);
-        const result = (try self.newArray()).asObj();
-        for (owner.function_type.results, raw_results) |kind, slot|
-            try result.appendElement(self.arena, try rawSlotString(self, kind, slot));
-        return Value.obj(result);
+        const root_mark = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(root_mark);
+        const result = try self.newArray();
+        const result_root = try self.pushTempRoot(result);
+        for (owner.function_type.results, raw_results) |kind, slot| {
+            const elem = try rawSlotString(self, kind, slot);
+            const live_result = self.tempRoot(result_root, result).asObj();
+            try live_result.appendElement(self.arena, elem);
+            gc.barrierValueFrom(live_result, elem);
+        }
+        return self.tempRoot(result_root, result);
     }
 
     if (target.wasmGlobal()) |global_state| {
@@ -2065,10 +2146,10 @@ fn globalConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     const mutable = (try self.getProperty(self.tempRoot(desc_root, Value.obj(descriptor)), "mutable")).toBoolean();
     const kind = try globalTypeFromDescriptor(self, self.tempRoot(desc_root, Value.obj(descriptor)).asObj());
     const has_explicit = args.len > 1 and !self.tempRoot(arg1_root, args[1]).isUndefined();
-    const initial = if (has_explicit) self.tempRoot(arg1_root, args[1]) else switch (kind) {
+    const initial = if (has_explicit) self.tempRoot(arg1_root, args[1]) else if (kind.refType() != null)
+        try defaultWasmRefValue(self, kind)
+    else switch (kind) {
         .i64 => try self.makeBigInt(0),
-        .externref => Value.undef(),
-        .funcref, .exnref => Value.nul(),
         else => Value.num(0),
     };
     const init_root = try self.pushTempRoot(initial);
@@ -2089,6 +2170,7 @@ fn globalConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     owner.* = .{ .store = store, .glob = glob, .wrapper = object };
     owner.gc_state = .{
         .context = @ptrCast(owner),
+        .trace = traceGlobalOwnerGcRoots,
         .verify = traceGlobalOwnerGcRoots,
         .relocate = relocateGlobalOwnerGcRoots,
     };
@@ -2100,6 +2182,7 @@ fn globalConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostE
     glob.barrier = barrierGlobalReference;
     try store.appendWasmOwned(.{ .global = @ptrCast(owner) });
     gc.barrierValueFrom(object, .{ .bits = glob.ref_root.load(.acquire) });
+    barrierWasmReferenceFrom(object, slot_buf[0]);
     return Value.obj(object);
 }
 
@@ -2111,8 +2194,9 @@ fn globalValueGetter(ctx: *anyopaque, this: Value, _: []const Value) value.HostE
 fn globalValueSetter(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const owner = try globalFromThis(self, this, "WebAssembly.Global.prototype.value setter requires a Global");
+    if (args.len == 0) return self.throwError("TypeError", "WebAssembly.Global.prototype.value setter requires a value");
     if (!owner.glob.type.mutable) return self.throwError("TypeError", "WebAssembly.Global is immutable");
-    exec.setGlobalValue(owner.glob, try coerceGlobalSlot(self, owner.glob.owner_instance, owner.glob.type.val, if (args.len > 0) args[0] else Value.undef()));
+    exec.setGlobalValue(owner.glob, try coerceGlobalSlot(self, owner.glob.owner_instance, owner.glob.type.val, args[0]));
     return Value.undef();
 }
 
@@ -2127,13 +2211,11 @@ fn tagValueType(self: *Interpreter, input: Value) value.HostError!types.ValType 
         if (std.mem.eql(u8, name, kind.name())) return kind;
     const store = try storeFor(self);
     if (store.wasm_features.fixed_width_simd and std.mem.eql(u8, name, "v128")) return .v128;
-    if (store.wasm_features.reference_types) {
-        if (std.mem.eql(u8, name, "externref")) return .externref;
-        // `anyfunc` is the historical JS spelling retained by the pinned proposal
-        // tests; type() always reflects the canonical core spelling `funcref`.
-        if (std.mem.eql(u8, name, "funcref") or std.mem.eql(u8, name, "anyfunc")) return .funcref;
+    if (store.wasm_features.reference_types or store.wasm_features.exception_handling or store.wasm_features.gc) {
+        if (parseJsRefValType(store, name)) |ref_kind| {
+            if (ref_kind != .funcref or store.wasm_features.reference_types) return ref_kind;
+        }
     }
-    if (store.wasm_features.exception_handling and std.mem.eql(u8, name, "exnref")) return .exnref;
     return self.throwError("TypeError", "WebAssembly.Tag descriptor has an unsupported parameter type");
 }
 
@@ -2236,11 +2318,24 @@ fn tagConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.HostErro
 fn tagType(ctx: *anyopaque, this: Value, _: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const tag = try tagFromValue(self, this, null, "WebAssembly.Tag.prototype.type requires a Tag");
-    const parameters = (try self.newArray()).asObj();
-    for (tag.type.params) |kind| try parameters.appendElement(self.arena, try Value.strAlloc(self.arena, kind.name()));
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const parameters = try self.newArray();
+    const params_root = try self.pushTempRoot(parameters);
+    for (tag.type.params) |kind| {
+        const name_val = try Value.strAlloc(self.arena, kind.name());
+        const live_params = self.tempRoot(params_root, parameters).asObj();
+        try live_params.appendElement(self.arena, name_val);
+        gc.barrierValueFrom(live_params, name_val);
+    }
     const result = try self.newObject();
-    try self.setProp(result.asObj(), "parameters", Value.obj(parameters));
-    return result;
+    const result_root = try self.pushTempRoot(result);
+    try self.setProp(
+        self.tempRoot(result_root, result).asObj(),
+        "parameters",
+        self.tempRoot(params_root, parameters),
+    );
+    return self.tempRoot(result_root, result);
 }
 
 fn jsTagGetter(ctx: *anyopaque, _: Value, _: []const Value) value.HostError!Value {
@@ -2352,9 +2447,14 @@ fn exceptionIs(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
 
 fn exceptionIndex(self: *Interpreter, input: Value) value.HostError!u32 {
     const number = try self.toNumberV(input);
-    if (!std.math.isFinite(number) or number < 0 or number > @as(f64, @floatFromInt(std.math.maxInt(u32))))
+    // WebIDL [EnforceRange] unsigned long: truncate before range check so
+    // values in (-1, 0) such as -0.5 convert to 0 (#228).
+    if (!std.math.isFinite(number))
         return self.throwError("TypeError", "WebAssembly.Exception argument index is out of range");
-    return @intFromFloat(@trunc(number));
+    const integer = if (number == 0) 0 else @trunc(number);
+    if (integer < 0 or integer > @as(f64, @floatFromInt(std.math.maxInt(u32))))
+        return self.throwError("TypeError", "WebAssembly.Exception argument index is out of range");
+    return @intFromFloat(integer);
 }
 
 fn exceptionGetArg(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -2517,8 +2617,10 @@ fn resolveImports(self: *Interpreter, store: *context.Context, module: *types.Mo
                 const function_type = module.funcTypeAt(type_index) orelse
                     return throwWasmWithProto(self, "LinkError", "WebAssembly function import references a non-function type", descriptor.link_error_proto);
                 if (!imported.isCallable()) return throwWasmWithProto(self, "LinkError", "WebAssembly function import is not callable", descriptor.link_error_proto);
-                var nominal_type_owner: ?*const types.Module = null;
-                var nominal_type_index: ?u32 = null;
+                // For host JS functions imported at a concrete function type, bind the
+                // target module's concrete type so Wasm GC `ref.test`/`ref.cast` succeed (#215).
+                var nominal_type_owner: ?*const types.Module = module;
+                var nominal_type_index: ?u32 = type_index;
                 if (imported.isObject()) if (imported.asObj().wasmFunction()) |state| {
                     const owner: *FunctionOwner = @ptrCast(@alignCast(state.func orelse return throwWasmWithProto(self, "LinkError", "WebAssembly function import is unavailable", descriptor.link_error_proto)));
                     if (owner.store != store or !validate_mod.heapTypeMatchesAcross(
@@ -2686,9 +2788,13 @@ fn functionValueFor(
             break;
         }
     };
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const inst_root = try self.pushTempRoot(Value.obj(instance_object));
     const object = try gc.allocObj(self.arena);
     object.* = .{ .native = wasmExportCall, .proto = descriptor.function_proto };
-    try interpreter.installNativeProps(self.arena, self.root_shape, object, function_name, function_type.params.len);
+    const obj_root = try self.pushTempRoot(Value.obj(object));
+    try interpreter.installNativeProps(self.arena, self.root_shape, self.tempRoot(obj_root, Value.obj(object)).asObj(), function_name, function_type.params.len);
     const owner = try self.arena.create(FunctionOwner);
     owner.* = .{
         .store = store,
@@ -2699,11 +2805,14 @@ fn functionValueFor(
         .nominal_type_index = nominal_type.index,
         .runtime_error_proto = descriptor.runtime_error_proto,
     };
-    const state = try object.wasmFunctionState(self.arena);
+    const live_object = self.tempRoot(obj_root, Value.obj(object)).asObj();
+    const live_inst = self.tempRoot(inst_root, Value.obj(instance_object)).asObj();
+    const state = try live_object.wasmFunctionState(self.arena);
     state.func = @ptrCast(owner);
-    state.owner_obj = instance_object;
-    cache[index] = Value.obj(object);
-    gc.barrierCellFrom(instance_object, object);
+    state.owner_obj = live_inst;
+    cache[index] = Value.obj(live_object);
+    gc.barrierCellFrom(live_object, live_inst);
+    gc.barrierCellFrom(live_inst, live_object);
     return cache[index];
 }
 
@@ -2746,33 +2855,48 @@ fn wrapDefinedMemory(self: *Interpreter, descriptor: *InstanceDescriptor, store:
 }
 
 fn wrapDefinedGlobal(self: *Interpreter, descriptor: *InstanceDescriptor, store: *context.Context, instance_object: *Object, glob: *exec.GlobalInst) value.HostError!Value {
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const inst_root = try self.pushTempRoot(Value.obj(instance_object));
     const object = try gc.allocObj(self.arena);
     object.* = .{ .proto = descriptor.global_proto };
+    const obj_root = try self.pushTempRoot(Value.obj(object));
     const owner = try store.gpa.create(GlobalOwner);
     errdefer store.gpa.destroy(owner);
-    owner.* = .{ .store = store, .glob = glob, .wrapper = object, .owns_native = false };
+    const live_object = self.tempRoot(obj_root, Value.obj(object)).asObj();
+    const live_inst = self.tempRoot(inst_root, Value.obj(instance_object)).asObj();
+    owner.* = .{ .store = store, .glob = glob, .wrapper = live_object, .owns_native = false };
     owner.gc_state = .{
         .context = @ptrCast(owner),
+        .trace = traceGlobalOwnerGcRoots,
         .verify = traceGlobalOwnerGcRoots,
         .relocate = relocateGlobalOwnerGcRoots,
     };
-    const state = try object.wasmGlobalState(self.arena);
+    const state = try live_object.wasmGlobalState(self.arena);
     state.glob = @ptrCast(owner);
     state.ref = &glob.ref_root;
-    state.owner_obj = instance_object;
+    state.owner_obj = live_inst;
     state.gc_state = &owner.gc_state;
+    gc.barrierCellFrom(live_object, live_inst);
     try store.appendWasmOwned(.{ .global = @ptrCast(owner) });
-    return Value.obj(object);
+    return Value.obj(live_object);
 }
 
 fn wrapDefinedTag(self: *Interpreter, descriptor: *InstanceDescriptor, store: *context.Context, instance_object: *Object, tag: *exec.TagInst) value.HostError!Value {
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const inst_root = try self.pushTempRoot(Value.obj(instance_object));
     const object = try gc.allocObj(self.arena);
     object.* = .{ .proto = descriptor.tag_proto };
-    const state = try object.wasmTagState(self.arena);
+    const obj_root = try self.pushTempRoot(Value.obj(object));
+    const live_object = self.tempRoot(obj_root, Value.obj(object)).asObj();
+    const live_inst = self.tempRoot(inst_root, Value.obj(instance_object)).asObj();
+    const state = try live_object.wasmTagState(self.arena);
     state.tag = @ptrCast(tag);
     state.store = @ptrCast(store);
-    state.owner_obj = instance_object;
-    return Value.obj(object);
+    state.owner_obj = live_inst;
+    gc.barrierCellFrom(live_object, live_inst);
+    return Value.obj(live_object);
 }
 
 fn wrapDefinedTable(
@@ -2835,6 +2959,7 @@ fn wrapDefinedTable(
     owner.* = .{ .store = store, .arena = self.arena, .table = table, .wrapper = object, .owns_native = false, .refs = refs };
     owner.gc_state = .{
         .context = @ptrCast(owner),
+        .trace = traceTableOwnerGcRoots,
         .verify = traceTableOwnerGcRoots,
         .relocate = relocateTableOwnerGcRoots,
     };
@@ -2858,8 +2983,13 @@ fn syncImportedTables(
     resolved: *ResolvedImports,
     function_cache: []Value,
 ) value.HostError!void {
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const inst_root = try self.pushTempRoot(Value.obj(instance_object));
     for (resolved.table_values) |table_value| {
-        const table_object = table_value.asObj();
+        const table_root = try self.pushTempRoot(table_value);
+        defer self.restoreTempRoots(table_root);
+        const table_object = self.tempRoot(table_root, table_value).asObj();
         const owner: *TableOwner = @ptrCast(@alignCast(table_object.wasmTable().?.table.?));
         owner.lockOwner();
         const native_snapshot = store.gpa.alloc(exec.ValueSlot, owner.table.elems.len) catch {
@@ -2872,35 +3002,73 @@ fn syncImportedTables(
         owner.unlockOwner();
         defer store.gpa.free(native_snapshot);
         for (native_snapshot, 0..) |slot, element_index| {
-            if (slot == .externref) {
-                owner.lockOwner();
-                if (element_index < owner.refs.len)
-                    owner.refs[element_index].store(slot.externref.bits, .release);
-                owner.unlockOwner();
-                gc.barrierValueFrom(table_object, slot.externref);
-                continue;
+            switch (slot) {
+                .externref, .hostref => |ref| {
+                    const live_table = self.tempRoot(table_root, table_value).asObj();
+                    owner.lockOwner();
+                    if (element_index < owner.refs.len)
+                        owner.refs[element_index].store(ref.bits, .release);
+                    owner.unlockOwner();
+                    gc.barrierValueFrom(live_table, ref);
+                },
+                .exnref => |maybe_exn| {
+                    const live_table = self.tempRoot(table_root, table_value).asObj();
+                    if (maybe_exn) |exn| {
+                        if (exn.wrapper.load(.acquire)) |wrapper| {
+                            const wval = Value.obj(wrapper);
+                            owner.lockOwner();
+                            if (element_index < owner.refs.len)
+                                owner.refs[element_index].store(wval.bits, .release);
+                            owner.unlockOwner();
+                            gc.barrierValueFrom(live_table, wval);
+                        } else {
+                            owner.lockOwner();
+                            if (element_index < owner.refs.len)
+                                owner.refs[element_index].store(Value.nul().bits, .release);
+                            owner.unlockOwner();
+                        }
+                        barrierWasmReferenceFrom(live_table, slot);
+                    } else {
+                        owner.lockOwner();
+                        if (element_index < owner.refs.len)
+                            owner.refs[element_index].store(Value.nul().bits, .release);
+                        owner.unlockOwner();
+                    }
+                },
+                .gcref, .externalized_gcref => {
+                    const live_table = self.tempRoot(table_root, table_value).asObj();
+                    owner.lockOwner();
+                    if (element_index < owner.refs.len)
+                        owner.refs[element_index].store(Value.nul().bits, .release);
+                    owner.unlockOwner();
+                    barrierWasmReferenceFrom(live_table, slot);
+                },
+                .funcref => |maybe_func| {
+                    const raw_func = maybe_func orelse continue;
+                    const func: *exec.FuncInst = @ptrCast(@alignCast(raw_func));
+                    const index = findInstanceFunctionIndex(inst, func) orelse continue;
+                    const live_inst = self.tempRoot(inst_root, Value.obj(instance_object)).asObj();
+                    const function_value = try functionValueFor(self, descriptor, store, live_inst, inst, function_cache, index, "wasm-function");
+                    const live_table = self.tempRoot(table_root, table_value).asObj();
+                    owner.lockOwner();
+                    owner.table.lockTable();
+                    const still_current = element_index < owner.table.elems.len and
+                        owner.table.elems[element_index] == .funcref and
+                        owner.table.elems[element_index].funcref == raw_func;
+                    owner.table.unlockTable();
+                    if (still_current and element_index < owner.refs.len)
+                        owner.refs[element_index].store(function_value.bits, .release);
+                    owner.unlockOwner();
+                    if (still_current) gc.barrierValueFrom(live_table, function_value);
+                },
+                .i31ref, .externalized_i31 => {
+                    owner.lockOwner();
+                    if (element_index < owner.refs.len)
+                        owner.refs[element_index].store(Value.nul().bits, .release);
+                    owner.unlockOwner();
+                },
+                .numeric, .vector => unreachable,
             }
-            if (slot != .funcref) {
-                owner.lockOwner();
-                if (element_index < owner.refs.len)
-                    owner.refs[element_index].store(Value.nul().bits, .release);
-                owner.unlockOwner();
-                continue;
-            }
-            const raw_func = slot.funcref orelse continue;
-            const func: *exec.FuncInst = @ptrCast(@alignCast(raw_func));
-            const index = findInstanceFunctionIndex(inst, func) orelse continue;
-            const function_value = try functionValueFor(self, descriptor, store, instance_object, inst, function_cache, index, "wasm-function");
-            owner.lockOwner();
-            owner.table.lockTable();
-            const still_current = element_index < owner.table.elems.len and
-                owner.table.elems[element_index] == .funcref and
-                owner.table.elems[element_index].funcref == raw_func;
-            owner.table.unlockTable();
-            if (still_current and element_index < owner.refs.len)
-                owner.refs[element_index].store(function_value.bits, .release);
-            owner.unlockOwner();
-            if (still_current) gc.barrierValueFrom(table_object, function_value);
         }
     }
 }
@@ -3004,7 +3172,6 @@ fn instantiateModuleObject(
         global.barrier_ctx = @ptrCast(object);
         global.barrier = barrierGlobalReference;
     }
-    try descriptor.roots.appendInternalElement(self.arena, Value.obj(object));
     try store.appendWasmOwned(.{ .instance = @ptrCast(owner) });
     owner_registered = true;
     inst_transferred = true;
@@ -3168,34 +3335,57 @@ fn queueAsyncJob(
     descriptor: *AsyncDescriptor,
     elements: []const Value,
 ) value.HostError!void {
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const elems_mark = try self.pushTempRootSlice(elements);
     const job = try gc.allocObj(self.arena);
     job.* = .{ .native = native, .private_data = descriptor };
-    for (elements) |element| try job.appendInternalElement(self.arena, element);
-    try promise.enqueueCallback(self, Value.obj(job));
+    const job_root = try self.pushTempRoot(Value.obj(job));
+    for (elements, 0..) |element, i| {
+        const live_job = self.tempRoot(job_root, Value.obj(job)).asObj();
+        const live_elem = self.tempRoot(elems_mark + i, element);
+        try live_job.appendInternalElement(self.arena, live_elem);
+        gc.barrierValueFrom(live_job, live_elem);
+    }
+    try promise.enqueueCallback(self, self.tempRoot(job_root, Value.obj(job)));
 }
 
 fn asyncCompile(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const descriptor: *AsyncDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const input = if (args.len > 0) args[0] else Value.undef();
+    const input_root = try self.pushTempRoot(input);
     const promise_object = try promise.newPromise(self);
-    const target = promise.promiseOf(Value.obj(promise_object)).?;
-    const stable = stableBufferSource(self, if (args.len > 0) args[0] else Value.undef()) catch |failure| {
-        try rejectAsyncFailure(self, target, failure);
-        return Value.obj(promise_object);
+    const promise_root = try self.pushTempRoot(Value.obj(promise_object));
+    const stable = stableBufferSource(self, self.tempRoot(input_root, input)) catch |failure| {
+        const live_promise = self.tempRoot(promise_root, Value.obj(promise_object));
+        try rejectAsyncFailure(self, promise.promiseOf(live_promise).?, failure);
+        return self.tempRoot(promise_root, Value.obj(promise_object));
     };
-    try queueAsyncJob(self, asyncCompileJob, descriptor, &.{ Value.obj(promise_object), stable });
-    return Value.obj(promise_object);
+    const stable_root = try self.pushTempRoot(stable);
+    try queueAsyncJob(self, asyncCompileJob, descriptor, &.{
+        self.tempRoot(promise_root, Value.obj(promise_object)),
+        self.tempRoot(stable_root, stable),
+    });
+    return self.tempRoot(promise_root, Value.obj(promise_object));
 }
 
 fn asyncCompileJob(ctx: *anyopaque, _: Value, _: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const job = self.active_native.?;
     const descriptor: *AsyncDescriptor = @ptrCast(@alignCast(job.private_data.?));
-    const target = promise.promiseOf(job.elementAt(0).?).?;
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const target_val = job.elementAt(0).?;
+    const target_root = try self.pushTempRoot(target_val);
     const result = compileModuleObject(self, job.elementAt(1).?, descriptor.module, descriptor.module.proto) catch |failure| {
+        const target = promise.promiseOf(self.tempRoot(target_root, target_val)).?;
         try rejectAsyncFailure(self, target, failure);
         return Value.undef();
     };
+    const target = promise.promiseOf(self.tempRoot(target_root, target_val)).?;
     try promise.resolve(self, target, result);
     return Value.undef();
 }
@@ -3203,37 +3393,59 @@ fn asyncCompileJob(ctx: *anyopaque, _: Value, _: []const Value) value.HostError!
 fn asyncInstantiate(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const descriptor: *AsyncDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
-    const promise_object = try promise.newPromise(self);
-    const target = promise.promiseOf(Value.obj(promise_object)).?;
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
     const source = if (args.len > 0) args[0] else Value.undef();
     const imports = if (args.len > 1) args[1] else Value.undef();
-    if (source.isObject() and source.asObj().wasmModule() != null) {
-        if (!imports.isUndefined() and languageObject(imports) == null) {
+    const source_root = try self.pushTempRoot(source);
+    const imports_root = try self.pushTempRoot(imports);
+    const promise_object = try promise.newPromise(self);
+    const promise_root = try self.pushTempRoot(Value.obj(promise_object));
+    const live_source = self.tempRoot(source_root, source);
+    const live_imports = self.tempRoot(imports_root, imports);
+    if (live_source.isObject() and live_source.asObj().wasmModule() != null) {
+        if (!live_imports.isUndefined() and languageObject(live_imports) == null) {
             const failure = self.throwError("TypeError", "WebAssembly imports must be an object");
-            try rejectAsyncFailure(self, target, failure);
-            return Value.obj(promise_object);
+            const live_promise = self.tempRoot(promise_root, Value.obj(promise_object));
+            try rejectAsyncFailure(self, promise.promiseOf(live_promise).?, failure);
+            return self.tempRoot(promise_root, Value.obj(promise_object));
         }
-        try queueAsyncJob(self, asyncInstantiateModuleJob, descriptor, &.{ Value.obj(promise_object), source, imports });
-        return Value.obj(promise_object);
+        try queueAsyncJob(self, asyncInstantiateModuleJob, descriptor, &.{
+            self.tempRoot(promise_root, Value.obj(promise_object)),
+            self.tempRoot(source_root, source),
+            self.tempRoot(imports_root, imports),
+        });
+        return self.tempRoot(promise_root, Value.obj(promise_object));
     }
-    const stable = stableBufferSource(self, source) catch |failure| {
-        try rejectAsyncFailure(self, target, failure);
-        return Value.obj(promise_object);
+    const stable = stableBufferSource(self, live_source) catch |failure| {
+        const live_promise = self.tempRoot(promise_root, Value.obj(promise_object));
+        try rejectAsyncFailure(self, promise.promiseOf(live_promise).?, failure);
+        return self.tempRoot(promise_root, Value.obj(promise_object));
     };
-    if (!imports.isUndefined() and languageObject(imports) == null) {
+    const stable_root = try self.pushTempRoot(stable);
+    const live_imports_after = self.tempRoot(imports_root, imports);
+    if (!live_imports_after.isUndefined() and languageObject(live_imports_after) == null) {
         const failure = self.throwError("TypeError", "WebAssembly imports must be an object");
-        try rejectAsyncFailure(self, target, failure);
-        return Value.obj(promise_object);
+        const live_promise = self.tempRoot(promise_root, Value.obj(promise_object));
+        try rejectAsyncFailure(self, promise.promiseOf(live_promise).?, failure);
+        return self.tempRoot(promise_root, Value.obj(promise_object));
     }
-    try queueAsyncJob(self, asyncInstantiateBytesJob, descriptor, &.{ Value.obj(promise_object), stable, imports });
-    return Value.obj(promise_object);
+    try queueAsyncJob(self, asyncInstantiateBytesJob, descriptor, &.{
+        self.tempRoot(promise_root, Value.obj(promise_object)),
+        self.tempRoot(stable_root, stable),
+        self.tempRoot(imports_root, imports),
+    });
+    return self.tempRoot(promise_root, Value.obj(promise_object));
 }
 
 fn asyncInstantiateModuleJob(ctx: *anyopaque, _: Value, _: []const Value) value.HostError!Value {
     const self = activeInterpreter(ctx);
     const job = self.active_native.?;
     const descriptor: *AsyncDescriptor = @ptrCast(@alignCast(job.private_data.?));
-    const target = promise.promiseOf(job.elementAt(0).?).?;
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const target_val = job.elementAt(0).?;
+    const target_root = try self.pushTempRoot(target_val);
     const instance = instantiateModuleObject(
         self,
         job.elementAt(1).?,
@@ -3241,9 +3453,11 @@ fn asyncInstantiateModuleJob(ctx: *anyopaque, _: Value, _: []const Value) value.
         descriptor.instance,
         descriptor.instance.proto,
     ) catch |failure| {
+        const target = promise.promiseOf(self.tempRoot(target_root, target_val)).?;
         try rejectAsyncFailure(self, target, failure);
         return Value.undef();
     };
+    const target = promise.promiseOf(self.tempRoot(target_root, target_val)).?;
     try promise.resolve(self, target, instance);
     return Value.undef();
 }
@@ -3353,10 +3567,13 @@ fn createWasmStreamingSink(self: *Interpreter) value.HostError!*WasmStreamingSin
 }
 
 fn streamingHandler(self: *Interpreter, native: value.NativeFn, descriptor: *AsyncDescriptor, name: []const u8) value.HostError!Value {
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
     const handler = try gc.allocObj(self.arena);
     handler.* = .{ .native = native, .private_data = @ptrCast(descriptor) };
-    try interpreter.installNativeProps(self.arena, self.root_shape, handler, name, 2);
-    return Value.obj(handler);
+    const handler_root = try self.pushTempRoot(Value.obj(handler));
+    try interpreter.installNativeProps(self.arena, self.root_shape, self.tempRoot(handler_root, Value.obj(handler)).asObj(), name, 2);
+    return self.tempRoot(handler_root, Value.obj(handler));
 }
 
 fn streamingState(args: []const Value) ?*Object {
@@ -3391,19 +3608,24 @@ fn streamingBodyFulfilled(ctx: *anyopaque, _: Value, args: []const Value) value.
     const self = activeInterpreter(ctx);
     const state = streamingState(args) orelse return Value.undef();
     const descriptor: *AsyncDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const state_root = try self.pushTempRoot(Value.obj(state));
     const stable = if (args.len > 0) args[0] else Value.undef();
+    const stable_root = try self.pushTempRoot(stable);
     if (!stable.isObject() or stable.asObj().arrayBuffer() == null) {
         const reason = try self.makeError("TypeError", "WebAssembly streaming compiler did not produce an ArrayBuffer");
-        try rejectStreamingState(self, state, reason);
+        try rejectStreamingState(self, self.tempRoot(state_root, Value.obj(state)).asObj(), reason);
         return Value.undef();
     }
-    const output = state.elementAt(0) orelse return Value.undef();
-    const mode_value = state.elementAt(2) orelse Value.undef();
+    const live_state = self.tempRoot(state_root, Value.obj(state)).asObj();
+    const output = live_state.elementAt(0) orelse return Value.undef();
+    const mode_value = live_state.elementAt(2) orelse Value.undef();
     if (mode_value.toBoolean()) {
-        const imports = state.elementAt(1) orelse Value.undef();
-        try queueAsyncJob(self, asyncInstantiateBytesJob, descriptor, &.{ output, stable, imports });
+        const imports = live_state.elementAt(1) orelse Value.undef();
+        try queueAsyncJob(self, asyncInstantiateBytesJob, descriptor, &.{ output, self.tempRoot(stable_root, stable), imports });
     } else {
-        try queueAsyncJob(self, asyncCompileJob, descriptor, &.{ output, stable });
+        try queueAsyncJob(self, asyncCompileJob, descriptor, &.{ output, self.tempRoot(stable_root, stable) });
     }
     return Value.undef();
 }
@@ -3412,43 +3634,95 @@ fn streamingSourceFulfilled(ctx: *anyopaque, _: Value, args: []const Value) valu
     const self = activeInterpreter(ctx);
     const state = streamingState(args) orelse return Value.undef();
     const descriptor: *AsyncDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const state_root = try self.pushTempRoot(Value.obj(state));
+    const arg0 = if (args.len > 0) args[0] else Value.undef();
+    const arg0_root = try self.pushTempRoot(arg0);
     const sink = createWasmStreamingSink(self) catch |failure| {
-        try rejectStreamingFailure(self, state, failure);
+        try rejectStreamingFailure(self, self.tempRoot(state_root, Value.obj(state)).asObj(), failure);
         return Value.undef();
     };
-    const body = interpreter.wasmStreamingResponseToSink(self, if (args.len > 0) args[0] else Value.undef(), &sink.callbacks) catch |failure| {
+    const body = interpreter.wasmStreamingResponseToSink(self, self.tempRoot(arg0_root, arg0), &sink.callbacks) catch |failure| {
         wasmStreamingSinkAbort(sink);
-        try rejectStreamingFailure(self, state, failure);
+        try rejectStreamingFailure(self, self.tempRoot(state_root, Value.obj(state)).asObj(), failure);
         return Value.undef();
     };
-    const body_promise = promise.promiseOf(body) orelse {
+    const body_root = try self.pushTempRoot(body);
+    if (promise.promiseOf(body) == null) {
         wasmStreamingSinkAbort(sink);
         const reason = try self.makeError("TypeError", "WebAssembly streaming body conversion did not return a Promise");
-        try rejectStreamingState(self, state, reason);
+        try rejectStreamingState(self, self.tempRoot(state_root, Value.obj(state)).asObj(), reason);
         return Value.undef();
-    };
+    }
     const fulfilled = try streamingHandler(self, streamingBodyFulfilled, descriptor, "WebAssembly streaming body fulfilled");
+    const fulfilled_root = try self.pushTempRoot(fulfilled);
     const rejected = try streamingHandler(self, streamingRejected, descriptor, "WebAssembly streaming body rejected");
-    try promise.performThenDetached(self, body_promise, fulfilled, rejected, Value.obj(state));
+    const rejected_root = try self.pushTempRoot(rejected);
+    const body_promise = promise.promiseOf(self.tempRoot(body_root, body)).?;
+    try promise.performThenDetached(
+        self,
+        body_promise,
+        self.tempRoot(fulfilled_root, fulfilled),
+        self.tempRoot(rejected_root, rejected),
+        self.tempRoot(state_root, Value.obj(state)),
+    );
     return Value.undef();
 }
 
 fn asyncStreaming(self: *Interpreter, descriptor: *AsyncDescriptor, args: []const Value, mode: StreamingMode) value.HostError!Value {
+    const root_mark = self.gc_temp_roots.items.len;
+    defer self.restoreTempRoots(root_mark);
+    const raw_source = if (args.len > 0) args[0] else Value.undef();
+    const raw_imports = if (args.len > 1) args[1] else Value.undef();
+    const raw_source_root = try self.pushTempRoot(raw_source);
+    const raw_imports_root = try self.pushTempRoot(raw_imports);
     const output = try promise.newPromise(self);
-    const target = promise.promiseOf(Value.obj(output)).?;
+    const output_root = try self.pushTempRoot(Value.obj(output));
+    // WebAssembly Web API: `instantiateStreaming` validates `importObject`
+    // eagerly before awaiting the response promise (#228).
+    const live_imports = self.tempRoot(raw_imports_root, raw_imports);
+    if (mode == .instantiate and !live_imports.isUndefined() and languageObject(live_imports) == null) {
+        const failure = self.throwError("TypeError", "WebAssembly imports must be an object");
+        const live_output = self.tempRoot(output_root, Value.obj(output));
+        try rejectAsyncFailure(self, promise.promiseOf(live_output).?, failure);
+        return self.tempRoot(output_root, Value.obj(output));
+    }
     const state = try gc.allocObj(self.arena);
     state.* = .{ .proto = null, .proto_explicit_null = true };
-    try state.appendInternalElement(self.arena, Value.obj(output));
-    try state.appendInternalElement(self.arena, if (args.len > 1) args[1] else Value.undef());
-    try state.appendInternalElement(self.arena, Value.boolVal(mode == .instantiate));
-    const source = interpreter.promiseResolveValue(self, if (args.len > 0) args[0] else Value.undef()) catch |failure| {
-        try rejectAsyncFailure(self, target, failure);
-        return Value.obj(output);
+    const state_root = try self.pushTempRoot(Value.obj(state));
+    {
+        const live_state = self.tempRoot(state_root, Value.obj(state)).asObj();
+        const live_output = self.tempRoot(output_root, Value.obj(output));
+        try live_state.appendInternalElement(self.arena, live_output);
+        gc.barrierValueFrom(live_state, live_output);
+    }
+    {
+        const live_state = self.tempRoot(state_root, Value.obj(state)).asObj();
+        const live_imp = self.tempRoot(raw_imports_root, raw_imports);
+        try live_state.appendInternalElement(self.arena, live_imp);
+        gc.barrierValueFrom(live_state, live_imp);
+    }
+    try self.tempRoot(state_root, Value.obj(state)).asObj().appendInternalElement(self.arena, Value.boolVal(mode == .instantiate));
+    const source = interpreter.promiseResolveValue(self, self.tempRoot(raw_source_root, raw_source)) catch |failure| {
+        const live_output = self.tempRoot(output_root, Value.obj(output));
+        try rejectAsyncFailure(self, promise.promiseOf(live_output).?, failure);
+        return self.tempRoot(output_root, Value.obj(output));
     };
+    const source_root = try self.pushTempRoot(source);
     const fulfilled = try streamingHandler(self, streamingSourceFulfilled, descriptor, "WebAssembly streaming source fulfilled");
+    const fulfilled_root = try self.pushTempRoot(fulfilled);
     const rejected = try streamingHandler(self, streamingRejected, descriptor, "WebAssembly streaming source rejected");
-    try promise.performThenDetached(self, promise.promiseOf(source).?, fulfilled, rejected, Value.obj(state));
-    return Value.obj(output);
+    const rejected_root = try self.pushTempRoot(rejected);
+    const source_promise = promise.promiseOf(self.tempRoot(source_root, source)).?;
+    try promise.performThenDetached(
+        self,
+        source_promise,
+        self.tempRoot(fulfilled_root, fulfilled),
+        self.tempRoot(rejected_root, rejected),
+        self.tempRoot(state_root, Value.obj(state)),
+    );
+    return self.tempRoot(output_root, Value.obj(output));
 }
 
 fn asyncCompileStreaming(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
@@ -3461,6 +3735,173 @@ fn asyncInstantiateStreaming(ctx: *anyopaque, _: Value, args: []const Value) val
     const self = activeInterpreter(ctx);
     const descriptor: *AsyncDescriptor = @ptrCast(@alignCast(self.active_native.?.private_data.?));
     return asyncStreaming(self, descriptor, args, .instantiate);
+}
+
+fn traceModuleDescriptor(desc: *ModuleDescriptor, v: anytype) void {
+    v.mark(desc.proto);
+    v.mark(desc.compile_error_proto);
+}
+
+fn relocateModuleDescriptor(desc: *ModuleDescriptor, v: anytype) void {
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.compile_error_proto);
+}
+
+fn traceInstanceDescriptor(desc: *InstanceDescriptor, v: anytype) void {
+    v.mark(desc.proto);
+    v.mark(desc.roots);
+    v.mark(desc.function_proto);
+    v.mark(desc.memory_proto);
+    v.mark(desc.table_proto);
+    v.mark(desc.global_proto);
+    v.mark(desc.tag_proto);
+    v.mark(desc.exception_proto);
+    v.mark(desc.link_error_proto);
+    v.mark(desc.runtime_error_proto);
+}
+
+fn relocateInstanceDescriptor(desc: *InstanceDescriptor, v: anytype) void {
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.roots);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.function_proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.memory_proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.table_proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.global_proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.tag_proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.exception_proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.link_error_proto);
+    gc_relocation.rewriteRequiredSlot(v, Object, &desc.runtime_error_proto);
+}
+
+fn isAsyncDescriptorNative(nf: value.NativeFn) bool {
+    return nf == asyncCompile or
+        nf == asyncInstantiate or
+        nf == asyncCompileStreaming or
+        nf == asyncInstantiateStreaming or
+        nf == asyncCompileJob or
+        nf == asyncInstantiateModuleJob or
+        nf == asyncInstantiateBytesJob or
+        nf == streamingBodyFulfilled or
+        nf == streamingSourceFulfilled or
+        nf == streamingRejected;
+}
+
+pub fn traceNativePrivateData(o: *Object, v: anytype) void {
+    const nf = o.native orelse return;
+    if (nf == wasmExportCall) {
+        if (o.wasmFunction()) |state| if (state.func) |raw| {
+            const owner: *FunctionOwner = @ptrCast(@alignCast(raw));
+            v.mark(owner.runtime_error_proto);
+        };
+        return;
+    }
+    const pd = o.private_data orelse return;
+    if (nf == jsTagGetter) {
+        v.mark(@as(*Object, @ptrCast(@alignCast(pd))));
+        return;
+    }
+    if (nf == errorConstructor) {
+        const desc: *ErrorDescriptor = @ptrCast(@alignCast(pd));
+        v.mark(desc.proto);
+        return;
+    }
+    if (nf == moduleConstructor) {
+        traceModuleDescriptor(@ptrCast(@alignCast(pd)), v);
+        return;
+    }
+    if (nf == memoryConstructor) {
+        const desc: *MemoryDescriptor = @ptrCast(@alignCast(pd));
+        v.mark(desc.proto);
+        return;
+    }
+    if (nf == tableConstructor) {
+        const desc: *TableDescriptor = @ptrCast(@alignCast(pd));
+        v.mark(desc.proto);
+        return;
+    }
+    if (nf == globalConstructor) {
+        const desc: *GlobalDescriptor = @ptrCast(@alignCast(pd));
+        v.mark(desc.proto);
+        return;
+    }
+    if (nf == tagConstructor) {
+        const desc: *TagDescriptor = @ptrCast(@alignCast(pd));
+        v.mark(desc.proto);
+        return;
+    }
+    if (nf == exceptionConstructor) {
+        const desc: *ExceptionDescriptor = @ptrCast(@alignCast(pd));
+        v.mark(desc.proto);
+        return;
+    }
+    if (nf == instanceConstructor) {
+        traceInstanceDescriptor(@ptrCast(@alignCast(pd)), v);
+        return;
+    }
+    if (isAsyncDescriptorNative(nf)) {
+        const desc: *AsyncDescriptor = @ptrCast(@alignCast(pd));
+        traceModuleDescriptor(desc.module, v);
+        traceInstanceDescriptor(desc.instance, v);
+    }
+}
+
+pub fn relocateNativePrivateData(o: *Object, v: anytype) void {
+    const nf = o.native orelse return;
+    if (nf == wasmExportCall) {
+        if (o.wasmFunction()) |state| if (state.func) |raw| {
+            const owner: *FunctionOwner = @ptrCast(@alignCast(raw));
+            gc_relocation.rewriteRequiredSlot(v, Object, &owner.runtime_error_proto);
+        };
+        return;
+    }
+    const pd = o.private_data orelse return;
+    if (nf == jsTagGetter) {
+        gc_relocation.rewriteOptionalSlot(v, anyopaque, &o.private_data);
+        return;
+    }
+    if (nf == errorConstructor) {
+        const desc: *ErrorDescriptor = @ptrCast(@alignCast(pd));
+        gc_relocation.rewriteRequiredSlot(v, Object, &desc.proto);
+        return;
+    }
+    if (nf == moduleConstructor) {
+        relocateModuleDescriptor(@ptrCast(@alignCast(pd)), v);
+        return;
+    }
+    if (nf == memoryConstructor) {
+        const desc: *MemoryDescriptor = @ptrCast(@alignCast(pd));
+        gc_relocation.rewriteRequiredSlot(v, Object, &desc.proto);
+        return;
+    }
+    if (nf == tableConstructor) {
+        const desc: *TableDescriptor = @ptrCast(@alignCast(pd));
+        gc_relocation.rewriteRequiredSlot(v, Object, &desc.proto);
+        return;
+    }
+    if (nf == globalConstructor) {
+        const desc: *GlobalDescriptor = @ptrCast(@alignCast(pd));
+        gc_relocation.rewriteRequiredSlot(v, Object, &desc.proto);
+        return;
+    }
+    if (nf == tagConstructor) {
+        const desc: *TagDescriptor = @ptrCast(@alignCast(pd));
+        gc_relocation.rewriteRequiredSlot(v, Object, &desc.proto);
+        return;
+    }
+    if (nf == exceptionConstructor) {
+        const desc: *ExceptionDescriptor = @ptrCast(@alignCast(pd));
+        gc_relocation.rewriteRequiredSlot(v, Object, &desc.proto);
+        return;
+    }
+    if (nf == instanceConstructor) {
+        relocateInstanceDescriptor(@ptrCast(@alignCast(pd)), v);
+        return;
+    }
+    if (isAsyncDescriptorNative(nf)) {
+        const desc: *AsyncDescriptor = @ptrCast(@alignCast(pd));
+        relocateModuleDescriptor(desc.module, v);
+        relocateInstanceDescriptor(desc.instance, v);
+    }
 }
 
 pub fn installWebAssembly(env: *Environment, rs: *Shape) value.HostError!void {
@@ -5020,9 +5461,9 @@ test "wasm api Memory grows failure-atomically and detaches the old buffer" {
         \\const grown = memory.buffer;
         \\let limit = false, transfer = false;
         \\try { memory.grow(1); } catch (e) { limit = e instanceof RangeError && memory.buffer === grown; }
-        \\try { grown.transfer(); } catch (e) { transfer = e instanceof TypeError && !grown.detached; }
+        \\try { grown.transfer(); } catch (e) { transfer = e instanceof TypeError && e.message === 'Receiver cannot be detached because it is WebAssembly.Memory' && !grown.detached; }
         \\let clone = false, hostDetach = false;
-        \\try { structuredClone(grown, { transfer: [grown] }); } catch (e) { clone = e.name === 'DataCloneError' && !grown.detached; }
+        \\try { structuredClone(grown, { transfer: [grown] }); } catch (e) { clone = e.name === 'TypeError' && e.message === 'Cannot transfer a WebAssembly.Memory' && !grown.detached; }
         \\try { $262.detachArrayBuffer(grown); } catch (e) { hostDetach = e instanceof TypeError && !grown.detached; }
         \\previous === 1 && old.detached && old.byteLength === 0 && grown !== old &&
         \\grown.byteLength === 131072 && new Uint8Array(grown)[0] === 0x2a &&
