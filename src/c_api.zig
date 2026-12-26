@@ -5896,17 +5896,17 @@ export fn BunString__createArray(
     };
     defer context.popActiveInterpreter(&machine);
 
-    // Root every decoded StringCell in `machine.gc_temp_roots` across subsequent
-    // allocations so moving GC cannot collect or stale-alias earlier elements (#284).
-    const values_root = machine.gc_temp_roots.items.len;
-    defer machine.restoreTempRoots(values_root);
-    for (strings[0..len]) |*string| {
-        const val = privateBunStringValue(context, string, null) catch |err| {
+    // Root every decoded StringCell in a RootedArgBuffer so moving GC relocates
+    // earlier elements AND non-GC arena mode retains the exact values (#284).
+    var values_buf: interp.Interpreter.RootedArgBuffer = .{};
+    defer values_buf.deinit(&machine);
+    const dest = values_buf.prepare(&machine, len) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    for (strings[0..len], 0..) |*string, index| {
+        dest[index] = privateBunStringValue(context, string, null) catch |err| {
             privatePublishBunStringError(context, err);
-            return .empty;
-        };
-        _ = machine.pushTempRoot(val) catch |err| {
-            privateSetPendingAbrupt(context, &machine, err);
             return .empty;
         };
     }
@@ -5919,8 +5919,7 @@ export fn BunString__createArray(
         return .empty;
     };
     defer machine.restoreTempRoots(array_root);
-    for (0..len) |index| {
-        const item = machine.tempRoot(values_root + index, Value.undef());
+    for (values_buf.slice()) |item| {
         machine.tempRoot(array_root, array).asObj().appendElement(context.arena(), item) catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return .empty;
@@ -12178,8 +12177,10 @@ export fn Bun__ProxyObject__getInternalField(
 }
 
 const PrivateDeepPair = struct {
-    // Indices into `machine.gc_temp_roots` so moving GC relocates ancestor
-    // identities without breaking cycle detection (#287).
+    // Store both direct pointers (for non-GC mode where `pushTempRoot` is a
+    // no-op) and `gc_temp_roots` indices (for moving GC relocation, #287).
+    left: *Object,
+    right: *Object,
     left_root: usize,
     right_root: usize,
 };
@@ -12316,37 +12317,47 @@ fn privateDeepCompareMap(
     const left_raw = try privateDeepElementSnapshot(machine, roots_buf[0].asObj());
     const right_raw = try privateDeepElementSnapshot(machine, roots_buf[1].asObj());
 
-    // Store all snapshotted Map keys/values in `gc_temp_roots` so moving GC
-    // relocates every entry across recursive `privateDeepCompare` calls (#287).
-    const mark = machine.gc_temp_roots.items.len;
-    defer machine.restoreTempRoots(mark);
-    const left_base = mark;
+    // Store all snapshotted Map keys/values in RootedArgBuffers so moving GC
+    // relocates every entry AND non-GC mode retains exact values (#287).
     var left_count: usize = 0;
+    for (left_raw) |item| if (privateDeepMapEntry(item) != null) {
+        left_count += 1;
+    };
+    var right_count: usize = 0;
+    for (right_raw) |item| if (privateDeepMapEntry(item) != null) {
+        right_count += 1;
+    };
+    if (left_count != right_count) return false;
+    var left_entries: interp.Interpreter.RootedArgBuffer = .{};
+    defer left_entries.deinit(machine);
+    const left_dest = try left_entries.prepare(machine, left_count * 2);
+    var li_write: usize = 0;
     for (left_raw) |item| {
         if (privateDeepMapEntry(item)) |entry| {
-            _ = try machine.pushTempRoot(entry.key);
-            _ = try machine.pushTempRoot(entry.value_);
-            left_count += 1;
+            left_dest[li_write * 2] = entry.key;
+            left_dest[li_write * 2 + 1] = entry.value_;
+            li_write += 1;
         }
     }
-    const right_base = machine.gc_temp_roots.items.len;
-    var right_count: usize = 0;
+    var right_entries: interp.Interpreter.RootedArgBuffer = .{};
+    defer right_entries.deinit(machine);
+    const right_dest = try right_entries.prepare(machine, right_count * 2);
+    var ri_write: usize = 0;
     for (right_raw) |item| {
         if (privateDeepMapEntry(item)) |entry| {
-            _ = try machine.pushTempRoot(entry.key);
-            _ = try machine.pushTempRoot(entry.value_);
-            right_count += 1;
+            right_dest[ri_write * 2] = entry.key;
+            right_dest[ri_write * 2 + 1] = entry.value_;
+            ri_write += 1;
         }
     }
-    if (left_count != right_count) return false;
     for (0..left_count) |li| {
-        const lkey_idx = left_base + li * 2;
+        const lkey_idx = li * 2;
         const lval_idx = lkey_idx + 1;
         var right_val_idx: ?usize = null;
         var found_direct = false;
         for (0..right_count) |ri| {
-            const rkey_idx = right_base + ri * 2;
-            if (value.sameValueZero(machine.tempRoot(lkey_idx, Value.undef()), machine.tempRoot(rkey_idx, Value.undef()))) {
+            const rkey_idx = ri * 2;
+            if (value.sameValueZero(left_entries.slice()[lkey_idx], right_entries.slice()[rkey_idx])) {
                 right_val_idx = rkey_idx + 1;
                 found_direct = true;
                 break;
@@ -12355,14 +12366,14 @@ fn privateDeepCompareMap(
         // Bun falls back to a linear structural-key search when Map#get yields
         // undefined, including when the direct key exists with an undefined
         // value. Preserve that observable candidate-selection order.
-        if (!found_direct or machine.tempRoot(right_val_idx.?, Value.undef()).isUndefined()) {
+        if (!found_direct or right_entries.slice()[right_val_idx.?].isUndefined()) {
             var found_structural = false;
             for (0..right_count) |ri| {
-                const rkey_idx = right_base + ri * 2;
+                const rkey_idx = ri * 2;
                 if (try privateDeepCompare(
                     machine,
-                    machine.tempRoot(lkey_idx, Value.undef()),
-                    machine.tempRoot(rkey_idx, Value.undef()),
+                    left_entries.slice()[lkey_idx],
+                    right_entries.slice()[rkey_idx],
                     strict,
                     enable_asymmetric,
                     stack,
@@ -12377,8 +12388,8 @@ fn privateDeepCompareMap(
         }
         if (!try privateDeepCompare(
             machine,
-            machine.tempRoot(lval_idx, Value.undef()),
-            machine.tempRoot(right_val_idx.?, Value.undef()),
+            left_entries.slice()[lval_idx],
+            right_entries.slice()[right_val_idx.?],
             strict,
             enable_asymmetric,
             stack,
@@ -12404,30 +12415,39 @@ fn privateDeepCompareSet(
     const left_raw = try privateDeepElementSnapshot(machine, roots_buf[0].asObj());
     const right_raw = try privateDeepElementSnapshot(machine, roots_buf[1].asObj());
 
-    const mark = machine.gc_temp_roots.items.len;
-    defer machine.restoreTempRoots(mark);
-    const left_base = mark;
     var left_count: usize = 0;
+    for (left_raw) |item| if (privateDeepSetEntry(item) != null) {
+        left_count += 1;
+    };
+    var right_count: usize = 0;
+    for (right_raw) |item| if (privateDeepSetEntry(item) != null) {
+        right_count += 1;
+    };
+    if (left_count != right_count) return false;
+    var left_entries: interp.Interpreter.RootedArgBuffer = .{};
+    defer left_entries.deinit(machine);
+    const left_dest = try left_entries.prepare(machine, left_count);
+    var li_write: usize = 0;
     for (left_raw) |item| {
         if (privateDeepSetEntry(item)) |entry| {
-            _ = try machine.pushTempRoot(entry);
-            left_count += 1;
+            left_dest[li_write] = entry;
+            li_write += 1;
         }
     }
-    const right_base = machine.gc_temp_roots.items.len;
-    var right_count: usize = 0;
+    var right_entries: interp.Interpreter.RootedArgBuffer = .{};
+    defer right_entries.deinit(machine);
+    const right_dest = try right_entries.prepare(machine, right_count);
+    var ri_write: usize = 0;
     for (right_raw) |item| {
         if (privateDeepSetEntry(item)) |entry| {
-            _ = try machine.pushTempRoot(entry);
-            right_count += 1;
+            right_dest[ri_write] = entry;
+            ri_write += 1;
         }
     }
-    if (left_count != right_count) return false;
     for (0..left_count) |li| {
-        const l_idx = left_base + li;
         var found = false;
         for (0..right_count) |ri| {
-            if (value.sameValueZero(machine.tempRoot(l_idx, Value.undef()), machine.tempRoot(right_base + ri, Value.undef()))) {
+            if (value.sameValueZero(left_entries.slice()[li], right_entries.slice()[ri])) {
                 found = true;
                 break;
             }
@@ -12436,8 +12456,8 @@ fn privateDeepCompareSet(
         for (0..right_count) |ri| {
             if (try privateDeepCompare(
                 machine,
-                machine.tempRoot(l_idx, Value.undef()),
-                machine.tempRoot(right_base + ri, Value.undef()),
+                left_entries.slice()[li],
+                right_entries.slice()[ri],
                 strict,
                 enable_asymmetric,
                 stack,
@@ -12535,10 +12555,16 @@ const PrivateAsymmetricMatcher = struct {
     promise_mode: PrivateAsymmetricPromise = .none,
 };
 
+const PrivateDeepVisitedEntry = struct {
+    obj: *Object,
+    root_idx: usize,
+};
+
 const PrivateDeepVisited = struct {
-    // Indices into `machine.gc_temp_roots` so visited identities survive moving GC (#287).
-    object_roots: std.ArrayListUnmanaged(usize) = .empty,
-    subset_roots: std.ArrayListUnmanaged(usize) = .empty,
+    // Store both direct pointer (for non-GC mode) and `gc_temp_roots` index
+    // (for moving GC relocation, #287).
+    object_roots: std.ArrayListUnmanaged(PrivateDeepVisitedEntry) = .empty,
+    subset_roots: std.ArrayListUnmanaged(PrivateDeepVisitedEntry) = .empty,
 
     fn deinit(self: *PrivateDeepVisited) void {
         self.object_roots.deinit(gpa);
@@ -12811,12 +12837,17 @@ fn privateDeepCompare(
     const right0 = privateDeepObject(right_val0) orelse return false;
 
     for (stack.items) |pair| {
-        const pair_left = machine.tempRoot(pair.left_root, Value.undef()).asObj();
-        const pair_right = machine.tempRoot(pair.right_root, Value.undef()).asObj();
+        const pair_left = machine.tempRoot(pair.left_root, Value.obj(pair.left)).asObj();
+        const pair_right = machine.tempRoot(pair.right_root, Value.obj(pair.right)).asObj();
         if (pair_left == left0) return pair_right == right0;
         if (pair_right == right0) return false;
     }
-    if (add_to_stack) try stack.append(gpa, .{ .left_root = left_root_idx, .right_root = right_root_idx });
+    if (add_to_stack) try stack.append(gpa, .{
+        .left = left0,
+        .right = right0,
+        .left_root = left_root_idx,
+        .right_root = right_root_idx,
+    });
     defer {
         if (add_to_stack) _ = stack.pop();
     }
@@ -12966,9 +12997,9 @@ fn privateDeepCompare(
     );
 }
 
-fn privateDeepSeen(machine: *interp.Interpreter, roots: []const usize, needle: *Object) bool {
-    for (roots) |root_idx| {
-        if (machine.tempRoot(root_idx, Value.undef()).asObj() == needle) return true;
+fn privateDeepSeen(machine: *interp.Interpreter, roots: []const PrivateDeepVisitedEntry, needle: *Object) bool {
+    for (roots) |entry| {
+        if (machine.tempRoot(entry.root_idx, Value.obj(entry.obj)).asObj() == needle) return true;
     }
     return false;
 }
@@ -13048,11 +13079,11 @@ fn privateDeepMatch(
                 const subset_seen = privateDeepSeen(machine, visited.subset_roots.items, nested_subset.?);
                 if (!object_seen) {
                     const obj_root = try machine.pushTempRoot(roots_buf[2]);
-                    try visited.object_roots.append(gpa, obj_root);
+                    try visited.object_roots.append(gpa, .{ .obj = nested_object.?, .root_idx = obj_root });
                 }
                 if (!subset_seen) {
                     const sub_root = try machine.pushTempRoot(roots_buf[3]);
-                    try visited.subset_roots.append(gpa, sub_root);
+                    try visited.subset_roots.append(gpa, .{ .obj = nested_subset.?, .root_idx = sub_root });
                 }
                 if (object_seen or subset_seen) continue;
                 if (!try privateDeepMatch(
@@ -24237,11 +24268,6 @@ export fn Bun__makeTypedArrayWithBytesNoCopy(
         privateReleaseTransferredInput(bytes, deallocator, deallocator_context);
         return privateRejectUint8Array(context, "TypeError", "invalid external TypedArray type");
     };
-    // Reject unaligned byte lengths before adopting external memory (#296).
-    if (byte_length % kind.byteSize() != 0) {
-        privateReleaseTransferredInput(bytes, deallocator, deallocator_context);
-        return privateRejectUint8Array(context, "RangeError", "external byte length is not a multiple of the element size");
-    }
     return privateMakeExternalBufferValue(context, bytes, byte_length, deallocator, deallocator_context, kind);
 }
 

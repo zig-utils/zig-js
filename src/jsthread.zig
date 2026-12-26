@@ -851,6 +851,29 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
     // `threadMain` never silently fails on OOM.
     try g.reserveParkCapacity(1);
 
+    // Quick pre-check under `api_lock` before reserving OS thread quota so a
+    // capped or closed realm never touches runtime thread quota or burns a TID.
+    {
+        g.lockApi();
+        defer g.unlockApi();
+        if (g.thread_starts_closed)
+            return self.throwError("Error", "worker terminated");
+        if (ctx.max_js_threads) |cap| {
+            if (g.live_thread_count.load(.acquire) >= cap)
+                return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
+        }
+        if (g.next_thread_id > 0x7ffe)
+            return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
+    }
+
+    // Reserve runtime thread quota BEFORE pre-allocating `entry_args` so OOM
+    // during startup argument copy cancels the reservation and accounts the
+    // failure, while keeping all allocations outside spinlock `api_lock` (#244).
+    var spawn = runtime_threads.SpawnReservation(.javascript_thread).reserve(.{ .stack_size = 64 << 20 }) catch
+        return self.throwError("Error", "Thread: could not spawn OS thread");
+    var spawn_started = false;
+    errdefer if (!spawn_started) spawn.cancel();
+
     // Pre-allocate ThreadRecord, microtask queue, entry_args, and JS wrapper
     // BEFORE acquiring spinlock `g.api_lock` so no heap/GC allocation or
     // sleepable mutex occurs under `api_lock` (#244).
@@ -885,13 +908,11 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
     // inside, so there is no reentrancy back into the lock.
     // Release the spinlock `api_lock` BEFORE starting the OS thread
     // so no spinlock is ever held across OS thread creation.
-    var spawn: runtime_threads.SpawnReservation(.javascript_thread) = undefined;
     const rec = blk: {
         g.lockApi();
         defer g.unlockApi();
 
-        // Live cap and id-space checks come BEFORE the id is consumed — a
-        // refused spawn must not burn a TID or leak a live entry (I17).
+        // Re-check live cap and id-space under `api_lock` after unlocked setup.
         if (g.thread_starts_closed)
             return self.throwError("Error", "worker terminated");
         if (ctx.max_js_threads) |cap| {
@@ -901,11 +922,6 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         if (g.next_thread_id > 0x7ffe)
             return self.throwError("RangeError", "too many live Threads (or thread-ID space exhausted)");
 
-        // A quota refusal never runs the native cancellation callback. Check
-        // before claiming an ID and publishing roots.
-        spawn = @TypeOf(spawn).reserve(.{ .stack_size = 64 << 20 }) catch
-            return self.throwError("Error", "Thread: could not spawn OS thread");
-        errdefer spawn.cancel();
         try ctx.reserveJsThreadsLocked(1);
         r.id = g.next_thread_id;
         g.next_thread_id += 1;
@@ -921,6 +937,7 @@ fn threadCtorFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value.Hos
         break :blk r;
     };
 
+    spawn_started = true;
     const spawned = spawn.start(
         &rec.start_cancellation,
         threadMain,

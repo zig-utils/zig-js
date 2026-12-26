@@ -3233,7 +3233,6 @@ fn optimizeValueGraph(
                     any_replaced = true;
                     builder.stats.gvn_eliminated += 1;
                 } else {
-                    builder.nodes.items[id].may_have_effect = false;
                     try gvn_table.put(allocator, .{ .block = b, .kind = node.kind, .lhs = k_lhs, .rhs = k_rhs }, id);
                 }
             }
