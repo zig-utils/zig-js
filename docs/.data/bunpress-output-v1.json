@@ -115,8 +115,8 @@
     },
     {
       "path": "features/intl-temporal/index.html",
-      "bytes": 219276,
-      "sha256": "bf8944943ba56ab89a4e29de2667ac44cccc164b36a3cf176aa94b860d3126ac"
+      "bytes": 219654,
+      "sha256": "d5ef8f3546766bbfd90edb2d40e9c46abfaf9c4d04c3106b590107ec00ebbab9"
     },
     {
       "path": "features/language/index.html",
@@ -180,8 +180,8 @@
     },
     {
       "path": "search-index.json",
-      "bytes": 277280,
-      "sha256": "4034ab5c3240f327e7048601f83b487717b05fd29253d6fb2b016e483c65fd29"
+      "bytes": 277299,
+      "sha256": "0982b8d343176501ef75bb48dd4f2cf08de320a56de472ba420c7a5f91a26220"
     },
     {
       "path": "sitemap.xml",
@@ -195,8 +195,8 @@
     },
     {
       "path": "threads/bindings/index.html",
-      "bytes": 276044,
-      "sha256": "a527680b9c53d0b0ae00ced5c66c8714eade655238e6c612eab4e35655696e43"
+      "bytes": 276041,
+      "sha256": "0e8d0759489c3281a4e2382b4c13c357f6b78f43560aa270fffea1eac7839a25"
     },
     {
       "path": "threads/gc-relocation/index.html",
@@ -279,5 +279,5 @@
       "sha256": "51a1b101a171cb21eb88f49b2b3a8c2bd032da92bcec26589423924de7f8785a"
     }
   ],
-  "tree_sha256": "47ac63ab84fc95b2d79756fec197263f71e27e94d663bca90d75dfa5de56076a"
+  "tree_sha256": "d4a3166c9a8d95771705d60970b02922ce06364b4ccd1adae834f93f9adf85b6"
 }

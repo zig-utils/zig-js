@@ -41378,6 +41378,21 @@ fn nfPluralCategoryExact(locale: []const u8, integer: []const u8, fraction: []co
     return "other";
 }
 
+/// The category of a number that compact notation writes with `exponent` digits
+/// fewer: "1K days" is about a thousand days.
+fn nfScaledPluralCategory(locale: []const u8, integer: []const u8, fraction: []const u8, exponent: u8) []const u8 {
+    var buffer: [512]u8 = undefined;
+    const integer_len = integer.len + exponent;
+    if (exponent == 0 or @max(integer_len, integer.len + fraction.len) > buffer.len)
+        return nfPluralCategoryExact(locale, integer, fraction, exponent);
+    @memcpy(buffer[0..integer.len], integer);
+    @memcpy(buffer[integer.len..][0..fraction.len], fraction);
+    if (fraction.len < exponent) @memset(buffer[integer.len + fraction.len .. integer_len], '0');
+    const all = buffer[0..@max(integer_len, integer.len + fraction.len)];
+    const first = std.mem.indexOfNone(u8, all[0 .. integer_len - 1], "0") orelse integer_len - 1;
+    return nfPluralCategoryExact(locale, all[first..integer_len], all[integer_len..], exponent);
+}
+
 fn nfResolvedCompactPattern(locale: []const u8, compact_display: []const u8, magnitude: usize, fallback: NfCompactPattern, integer: []const u8, fraction: []const u8) NfCompactPattern {
     if (!fallback.plural_sensitive) return fallback;
     const exact_one = std.mem.eql(u8, integer, "1") and fraction.len == 0;
@@ -41842,7 +41857,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         const unit_cat = if (!finite)
             "other"
         else if (!sci)
-            nfPluralCategoryExact(unit_locale, digits, frac_str, compact_pattern.exponent)
+            nfScaledPluralCategory(unit_locale, digits, frac_str, compact_pattern.exponent)
         else if (big != null)
             nfPluralCategoryExact(unit_locale, big_digits, "", 0)
         else
@@ -67108,6 +67123,10 @@ test "Intl units choose their plural and their parts as ICU does" {
         .{ "1.00 days", day ++ "('en', {minimumFractionDigits:2}, 1)" },
         .{ "1 day", day ++ "('en', {minimumFractionDigits:2, trailingZeroDisplay:'stripIfInteger'}, 1)" },
         .{ "1K days", day ++ "('en', {notation:'compact'}, 1000)" },
+        .{ "1.2K days", day ++ "('en', {notation:'compact'}, 1234)" },
+        .{ "21\u{a0}тыс. дней", day ++ "('ru', {notation:'compact'}, 21000)" },
+        .{ "1\u{a0}M\u{a0}jours", day ++ "('fr', {notation:'compact'}, 1e6)" },
+        .{ "1 day", day ++ "('en', {notation:'compact'}, 1)" },
         .{ "1E0 day", day ++ "('en', {notation:'scientific'}, 1)" },
         .{ "NaN days", day ++ "('en', {}, NaN)" },
         .{ "2 дня", day ++ "('ru', {maximumFractionDigits:0}, 1.7)" },
