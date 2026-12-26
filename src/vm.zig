@@ -1304,6 +1304,10 @@ var quick_typed_array_store_hits: std.atomic.Value(u64) = .init(0);
 var quick_arguments_index_hits: std.atomic.Value(u64) = .init(0);
 var quick_string_index_hits: std.atomic.Value(u64) = .init(0);
 var quick_string_method_hits: std.atomic.Value(u64) = .init(0);
+var light_call_hits: std.atomic.Value(u64) = .init(0);
+var light_call_suspensions: std.atomic.Value(u64) = .init(0);
+/// Tests run a program with and without light calls and compare the two.
+var light_calls_off: std.atomic.Value(bool) = .init(false);
 var quick_arguments_store_hits: std.atomic.Value(u64) = .init(0);
 var quick_array_length_hits: std.atomic.Value(u64) = .init(0);
 var quick_array_prototype_data_hits: std.atomic.Value(u64) = .init(0);
@@ -10822,6 +10826,23 @@ fn runChunk(
             .call => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
+                // Before anything is read off the stack: an attempt may allocate,
+                // which can grow the stack and move what it holds.
+                if (!parallel_sync and !debug_execution) light: {
+                    const outcome = try light_calls.call(vm, stack, stack_alloc, base - 1, null, base);
+                    if (outcome == .refused) break :light;
+                    stack.shrinkRetainingCapacity(base - 1);
+                    if (outcome == .suspended and vm.driver_active) {
+                        outcome.suspended.result_base = base - 1;
+                        exec.acc = acc;
+                        exec.ip = ip;
+                        vm.pending_activation = outcome.suspended;
+                        return acc;
+                    }
+                    try stack.append(stack_alloc, if (outcome == .value) outcome.value else try runSuspended(vm, outcome.suspended));
+                    inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                    continue :sw inst.op;
+                }
                 const callee = stack.items[base - 1];
                 if (!debug_execution) {
                     if (jsPlainFunction(callee)) |function| {
@@ -10886,6 +10907,21 @@ fn runChunk(
             .tail_call => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
+                // Before anything is read off the stack: an attempt may allocate,
+                // which can grow the stack and move what it holds.
+                if (!parallel_sync and !debug_execution) switch (try light_calls.call(vm, stack, stack_alloc, base - 1, null, base)) {
+                    .refused => {},
+                    .value => |result| return result,
+                    .suspended => |act| {
+                        stack.shrinkRetainingCapacity(base - 1);
+                        if (!vm.driver_active) return runSuspended(vm, act);
+                        exec.acc = acc;
+                        exec.ip = ip;
+                        vm.pending_activation = act;
+                        vm.pending_tail_call = true;
+                        return acc;
+                    },
+                };
                 const callee = stack.items[base - 1];
                 if (vm.driver_active) {
                     if (jsChunkFn(callee)) |func| {
@@ -11334,6 +11370,23 @@ fn runChunk(
             .call_with_this => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
+                // Before anything is read off the stack: an attempt may allocate,
+                // which can grow the stack and move what it holds.
+                if (!parallel_sync and !debug_execution) light: {
+                    const outcome = try light_calls.call(vm, stack, stack_alloc, base - 2, base - 1, base);
+                    if (outcome == .refused) break :light;
+                    stack.shrinkRetainingCapacity(base - 2);
+                    if (outcome == .suspended and vm.driver_active) {
+                        outcome.suspended.result_base = base - 2;
+                        exec.acc = acc;
+                        exec.ip = ip;
+                        vm.pending_activation = outcome.suspended;
+                        return acc;
+                    }
+                    try stack.append(stack_alloc, if (outcome == .value) outcome.value else try runSuspended(vm, outcome.suspended));
+                    inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                    continue :sw inst.op;
+                }
                 const args = stack.items[base..];
                 const this_val = stack.items[base - 1];
                 const callee = stack.items[base - 2];
@@ -11404,6 +11457,21 @@ fn runChunk(
             .tail_call_with_this => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
+                // Before anything is read off the stack: an attempt may allocate,
+                // which can grow the stack and move what it holds.
+                if (!parallel_sync and !debug_execution) switch (try light_calls.call(vm, stack, stack_alloc, base - 2, base - 1, base)) {
+                    .refused => {},
+                    .value => |result| return result,
+                    .suspended => |act| {
+                        stack.shrinkRetainingCapacity(base - 2);
+                        if (!vm.driver_active) return runSuspended(vm, act);
+                        exec.acc = acc;
+                        exec.ip = ip;
+                        vm.pending_activation = act;
+                        vm.pending_tail_call = true;
+                        return acc;
+                    },
+                };
                 const args = stack.items[base..];
                 const this_val = stack.items[base - 1];
                 const callee = stack.items[base - 2];
@@ -15108,6 +15176,9 @@ const Activation = struct {
     /// The legacy argument buffers hold values that release must clear.
     legacy_arguments_used: bool = false,
     next_free: ?*Activation = null,
+    /// The activation of a call this one had already made when both were built
+    /// from light calls. The driver enters the pair in this order.
+    nested: ?*Activation = null,
     // The operand-stack index in the *caller* where this call's result lands
     // (callee + args were popped off before the call ran). Unused for the
     // driver's initial activation.
@@ -15142,6 +15213,7 @@ fn releaseActivation(vm: *Interpreter, act: *Activation) void {
         act.legacy_arguments_used = false;
     }
     act.legacy_call_frame_active = false;
+    act.nested = null;
     act.exec.stack.clearRetainingCapacity();
     act.exec.handlers.clearRetainingCapacity();
     act.exec.acc = Value.undef();
@@ -15765,6 +15837,581 @@ inline fn jsChunkFn(callee: Value) ?*Function {
     return func;
 }
 
+/// Calls of small functions without an activation.
+///
+/// A tokenizer calls helpers like `isDigit(c)`, `at(text, i)` or `this.next()`
+/// once or more per character, and building an activation costs many times the
+/// work such a body does. A light call runs the bytecode on the operand stack of
+/// its caller: the arguments are there already, the locals and operands of the
+/// body go on top of them, and all of it is rooted as the caller's operands are.
+///
+/// Only operations that cannot throw, run other code or look at the activation
+/// are performed here. At any other instruction, or when the operands need more
+/// than that, the call is suspended: its activation, and those of the light calls
+/// around it, are built as `buildActivation` would have at the call, given the
+/// locals and operands reached so far, and continue at that very instruction.
+/// Nothing runs twice, and whatever can observe a frame finds an ordinary one:
+/// error stacks, host callbacks, getters, the step budget and termination.
+///
+/// Roots: the callee, receiver, arguments, locals and operands are all entries of
+/// the caller's `exec.stack`, which the collector traces and rewrites. A `Call`
+/// keeps their indices, never the values. The caller's environment is a temporary
+/// environment root, and `vm.env` is read again from the callee on the stack after
+/// each nested call. Scheduled collections belong to the ordinary loop's service
+/// points, which a light call never crosses; only a recovery collection inside an
+/// allocation can happen while one is running.
+const light_calls = struct {
+    const max_code = 256;
+    const max_locals = 32;
+    const max_nesting = 6;
+    const max_tail_calls = 16;
+
+    const Outcome = union(enum) {
+        /// Nothing happened; make the ordinary call.
+        refused,
+        value: Value,
+        /// Installed as `buildActivation` leaves it, with the calls inside it in
+        /// `nested`. Everything it needs has left the operand stack.
+        suspended: *Activation,
+    };
+
+    /// One light call: where its parts are on the operand stack, and how far it got.
+    const Call = struct {
+        chunk: *Chunk,
+        /// Where the operands of the call that made this one end.
+        floor: usize,
+        callee: usize,
+        receiver: ?usize,
+        arguments: usize,
+        locals: usize,
+        ip: usize,
+        /// The last statement begun, for stack traces.
+        location: ?*const ast.Node,
+    };
+
+    /// The light calls under way from one ordinary call.
+    const Attempt = struct {
+        vm: *Interpreter,
+        stack: *OperandStack,
+        allocator: std.mem.Allocator,
+        calls: [max_nesting]Call = undefined,
+        depth: usize = 0,
+        tail_calls: u8 = 0,
+    };
+
+    const Step = enum { returned, suspended, refused };
+
+    /// Call the function at `stack[callee]` with the arguments `stack[arguments..]`
+    /// and the receiver at `stack[receiver]`, undefined without one. They stay on
+    /// the stack for the caller to drop.
+    fn call(vm: *Interpreter, stack: *OperandStack, allocator: std.mem.Allocator, callee: usize, receiver: ?usize, arguments: usize) EvalError!Outcome {
+        // A debugger, sampling profiler or host hook looks at every statement with
+        // its activation, and may have been attached since the caller started.
+        // None can be attached during a light call, which runs no other code.
+        if (statementHooksRequireBytecode(vm) or vm.profile_statement_hook != null or
+            vm.execution_tier_inventory != null) return .refused;
+        // Without the GIL a safepoint request is answered at each statement.
+        if (vm.mutator_stop_request != null) return .refused;
+        if (builtin.is_test and light_calls_off.load(.monotonic)) return .refused;
+        const func = jsChunkFn(stack.items[callee]) orelse return .refused;
+        if (!eligible(vm, func.compiledChunk().?) or vm.depth + max_nesting >= interp.max_call_depth) return .refused;
+        const height = stack.items.len;
+        var attempt: Attempt = attempt: {
+            // Filling `calls` with a pattern would cost more than a short body.
+            @setRuntimeSafety(false);
+            break :attempt .{ .vm = vm, .stack = stack, .allocator = allocator };
+        };
+        var answer: Value = undefined;
+        const step = step: {
+            const caller_env = vm.env;
+            const root = try vm.pushTempEnvRoot(caller_env);
+            defer {
+                vm.env = vm.tempEnvRoot(root, caller_env);
+                vm.restoreTempEnvRoots(root);
+            }
+            break :step try enter(&attempt, callee, callee, receiver, arguments, &answer);
+        };
+        defer stack.shrinkRetainingCapacity(height);
+        return switch (step) {
+            .refused => .refused,
+            .returned => .{ .value = answer },
+            .suspended => .{ .suspended = try suspend_(&attempt) },
+        };
+    }
+
+    /// Whether `chunk` has the simple entry and size of a light call. Its
+    /// instructions decide the rest as they are reached.
+    fn accepts(chunk: *const Chunk) bool {
+        const code = chunk.code.items;
+        if (code.len == 0 or code.len > max_code or chunk.local_count > max_locals or
+            chunk.parameter_slots.len != chunk.param_count or chunk.arguments_slot != null or
+            chunk.has_non_simple_parameters or chunk.is_derived_constructor or
+            chunk.parameter_direct_eval_plan != null)
+            return false;
+        for (chunk.parameter_slots) |slot| if (slot >= chunk.local_count) return false;
+        for (chunk.lexical_slots) |slot| if (slot >= chunk.local_count) return false;
+        for (code) |inst| switch (inst.op) {
+            // These are about the activation itself.
+            .load_new_target,
+            .enter_with,
+            .exit_with,
+            .import_call,
+            .gen_yield,
+            .gen_yield_star,
+            .await_op,
+            .call_eval,
+            .call_eval_with_this,
+            .call_eval_activation,
+            .call_eval_activation_with_this,
+            .call_eval_spread,
+            .call_eval_with_this_spread,
+            .call_eval_activation_spread,
+            .call_eval_activation_with_this_spread,
+            .tail_call_eval,
+            .tail_call_eval_with_this,
+            .tail_call_eval_activation,
+            .tail_call_eval_activation_with_this,
+            .tail_call_eval_activation_spread,
+            .tail_call_eval_activation_with_this_spread,
+            => return false,
+            else => {},
+        };
+        return true;
+    }
+
+    fn readsThis(chunk: *const Chunk) bool {
+        for (chunk.code.items) |inst| if (inst.op == .load_this) return true;
+        return false;
+    }
+
+    fn eligible(vm: *const Interpreter, chunk: *Chunk) bool {
+        if (chunk.light_state == .undecided) {
+            chunk.light_reads_this = readsThis(chunk);
+            chunk.light_state = if (accepts(chunk)) .accepted else .refused;
+        }
+        if (chunk.light_state == .refused) return false;
+        if (vm.jit_owner == null) return true;
+        // The native tiers compile what they see called. Turning the gate off
+        // asks for every body to be compiled; otherwise only number-only bodies
+        // and those with loops may be worth it, until both tiers have declined.
+        if (!vm.optimizer_profitability_gate) return false;
+        if (chunk.optimizer_tier.state.load(.monotonic) == .rejected) return chunk.tier.loadCode() == null;
+        if (chunk.light_compilable == null) chunk.light_compilable = jit_compiler.isCandidate(chunk) or hasLoop(chunk);
+        return !chunk.light_compilable.?;
+    }
+
+    fn hasLoop(chunk: *const Chunk) bool {
+        for (chunk.code.items, 0..) |inst, index| switch (inst.op) {
+            .jump, .jump_if_false, .jump_if_true_peek, .jump_if_false_peek, .jump_if_nullish_peek, .jump_if_not_nullish_peek => if (inst.a <= index) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// Start the call at `callee`. After `.suspended`, `attempt.calls` holds it and
+    /// the calls it made.
+    fn enter(attempt: *Attempt, floor: usize, callee: usize, receiver: ?usize, arguments: usize, answer: *Value) EvalError!Step {
+        const vm = attempt.vm;
+        const stack = attempt.stack;
+        const func = jsChunkFn(stack.items[callee]) orelse return .refused;
+        const chunk = func.compiledChunk().?;
+        if (attempt.depth > 0 and !eligible(vm, chunk)) return .refused;
+        if (func.uses_arguments or func.uses_direct_eval or func.params.len != chunk.param_count) return .refused;
+        if (func.realm_global) |global| if (vm.global_object != global) return .refused;
+        // An arrow function's `this` is its creator's, and a sloppy function
+        // converts one that is not an object.
+        if (chunk.light_reads_this and (func.is_arrow or (!func.is_strict and
+            (receiver == null or !builtins.isRealObject(stack.items[receiver.?]))))) return .refused;
+        if (attempt.depth == max_nesting) return .refused;
+
+        const locals = stack.items.len;
+        // An instruction pushes one value at most, but a loop may repeat it with
+        // nothing dropped in between only in malformed code; `evaluate` checks.
+        try stack.ensureTotalCapacity(attempt.allocator, locals + chunk.local_count + chunk.code.items.len + 1);
+        for (0..chunk.local_count) |_| stack.appendAssumeCapacity(Value.undef());
+        for (chunk.parameter_slots, 0..) |slot, index|
+            stack.items[locals + slot] = if (arguments + index < locals) stack.items[arguments + index] else Value.undef();
+        for (chunk.lexical_slots) |slot| stack.items[locals + slot] = Value.obj(vm.tdz_marker.?);
+
+        const record = &attempt.calls[attempt.depth];
+        record.* = .{
+            .chunk = chunk,
+            .floor = floor,
+            .callee = callee,
+            .receiver = receiver,
+            .arguments = arguments,
+            .locals = locals,
+            .ip = 0,
+            .location = null,
+        };
+        attempt.depth += 1;
+        // Growing the stack may have collected, which can move the Function.
+        vm.env = jsPlainFunction(stack.items[callee]).?.closure;
+        if (try evaluate(attempt, record)) |result| {
+            attempt.depth -= 1;
+            chunk.light_credit +|= 1;
+            if (builtin.is_test) _ = light_call_hits.fetchAdd(1, .monotonic);
+            answer.* = result;
+            return .returned;
+        }
+        // Reaching the step limit says nothing about the body,
+        // and a tail call has put another in its place.
+        if (vm.steps + 1 < vm.step_limit and record.chunk == chunk) {
+            chunk.light_credit -|= 16;
+            if (chunk.light_credit == 0) chunk.light_state = .refused;
+        }
+        return .suspended;
+    }
+
+    /// Build the activations of the suspended calls, outermost first, so that each
+    /// saves the state of the one that made it.
+    fn suspend_(attempt: *Attempt) EvalError!*Activation {
+        const vm = attempt.vm;
+        const stack = attempt.stack;
+        var built: [max_nesting]*Activation = undefined;
+        var count: usize = 0;
+        errdefer while (count > 0) {
+            count -= 1;
+            built[count].nested = null;
+            discardActivation(vm, built[count]);
+        };
+        for (attempt.calls[0..attempt.depth], 0..) |record, index| {
+            const func = jsPlainFunction(stack.items[record.callee]).?;
+            const act = try buildActivation(
+                vm,
+                func,
+                record.chunk,
+                stack.items[record.arguments..record.locals],
+                if (record.receiver) |slot| stack.items[slot] else Value.undef(),
+                Value.undef(),
+            );
+            built[count] = act;
+            count += 1;
+            const operands = record.locals + record.chunk.local_count;
+            // The operands of a call that is under way have been consumed by it.
+            const end = if (index + 1 < attempt.depth) attempt.calls[index + 1].floor else stack.items.len;
+            @memcpy(act.frame.?.slots, stack.items[record.locals..operands]);
+            try act.exec.stack.ensureTotalCapacity(execListAllocator(vm, &act.exec), end - operands);
+            for (stack.items[operands..end]) |operand| act.exec.stack.appendAssumeCapacity(operand);
+            act.exec.ip = record.ip;
+            act.stack_trace_call_frame.location_node = record.location;
+            if (record.location) |node| vm.debug_current_location_node = node;
+            // As the driver does before it runs a callee.
+            vm.stack_trace_call_frame = &act.stack_trace_call_frame;
+            if (index > 0) built[index - 1].nested = act;
+        }
+        if (builtin.is_test) _ = light_call_suspensions.fetchAdd(1, .monotonic);
+        return built[0];
+    }
+
+    fn discardChain(vm: *Interpreter, act: *Activation) void {
+        if (act.nested) |inner| discardChain(vm, inner);
+        act.nested = null;
+        discardActivation(vm, act);
+    }
+
+    /// Run from the start. Null suspends the call at `record.ip`, with the stack
+    /// as that instruction expects it.
+    fn evaluate(attempt: *Attempt, record: *Call) EvalError!?Value {
+        const vm = attempt.vm;
+        const stack = attempt.stack;
+        const chunk = record.chunk;
+        const code = chunk.code.items;
+        const nodes = chunk.debug_nodes;
+        const base = record.locals;
+        const floor = record.floor;
+        const callee = record.callee;
+        var ip: usize = 0;
+        while (true) {
+            record.ip = ip;
+            // The limit and its safepoints belong to the ordinary loop, which
+            // counts this instruction again.
+            if (vm.steps + 1 >= vm.step_limit or stack.items.len == stack.capacity) return null;
+            if (nodes.len != 0) if (nodes[ip]) |node| {
+                record.location = node;
+            };
+            const inst = code[ip];
+            ip += 1;
+            switch (inst.op) {
+                .nop => {},
+                .load_const => stack.appendAssumeCapacity(chunk.consts.items[inst.a]),
+                .load_undefined => stack.appendAssumeCapacity(Value.undef()),
+                .load_null => stack.appendAssumeCapacity(Value.nul()),
+                .load_true => stack.appendAssumeCapacity(Value.boolVal(true)),
+                .load_false => stack.appendAssumeCapacity(Value.boolVal(false)),
+                .pop => stack.items.len -= 1,
+                .dup => stack.appendAssumeCapacity(stack.items[stack.items.len - 1]),
+                .swap => std.mem.swap(Value, &stack.items[stack.items.len - 1], &stack.items[stack.items.len - 2]),
+                .load_local => stack.appendAssumeCapacity(stack.items[base + inst.a]),
+                .load_local_lexical => {
+                    const loaded = stack.items[base + inst.a];
+                    if (vm.isTdz(loaded)) return null;
+                    stack.appendAssumeCapacity(loaded);
+                },
+                .store_local => stack.items[base + inst.a] = stack.items[stack.items.len - 1],
+                .store_local_lexical => {
+                    if (inst.b != 0 or vm.isTdz(stack.items[base + inst.a])) return null;
+                    stack.items[base + inst.a] = stack.items[stack.items.len - 1];
+                },
+                .init_local_lexical => stack.items[base + inst.a] = Value.obj(vm.tdz_marker.?),
+                .load_upval, .load_upval_lexical => {
+                    const target = captured(stack.items[callee], inst.a, inst.b) orelse return null;
+                    const loaded = target.slots[inst.b];
+                    if (inst.op == .load_upval_lexical and vm.isTdz(loaded)) return null;
+                    stack.appendAssumeCapacity(loaded);
+                },
+                .store_upval, .store_upval_lexical => {
+                    // The high bit marks an immutable binding.
+                    if (inst.b >> 31 != 0) return null;
+                    const target = captured(stack.items[callee], inst.a, inst.b) orelse return null;
+                    if (inst.op == .store_upval_lexical and vm.isTdz(target.slots[inst.b])) return null;
+                    const stored = stack.items[stack.items.len - 1];
+                    target.slots[inst.b] = stored;
+                    gc_mod.barrierFrameStore(target, stored);
+                },
+                .load_var => stack.appendAssumeCapacity(quickGlobalBindingValue(chunk, ip - 1, vm) orelse found: {
+                    recordQuickGlobalBinding(chunk, ip - 1, vm, chunk.names.items[inst.a]);
+                    break :found quickGlobalBindingValue(chunk, ip - 1, vm) orelse return null;
+                }),
+                .load_this => {
+                    // `enter` refused a `this` that is not simply the receiver.
+                    stack.appendAssumeCapacity(if (record.receiver) |slot| stack.items[slot] else Value.undef());
+                },
+                .not => {
+                    const top = &stack.items[stack.items.len - 1];
+                    top.* = Value.boolVal(!quickToBoolean(top.*));
+                },
+                .neg, .pos, .typeof_op, .bit_not, .void_op => {
+                    const top = &stack.items[stack.items.len - 1];
+                    // `typeof` and `void` convert nothing; the others would.
+                    if (inst.op != .typeof_op and inst.op != .void_op and !top.isNumber()) return null;
+                    top.* = try vm.applyUnary(unaryOp(inst.op), top.*);
+                },
+                .to_numeric => if (!stack.items[stack.items.len - 1].isNumber()) return null,
+                .inc, .dec => {
+                    const top = &stack.items[stack.items.len - 1];
+                    if (!top.isNumber()) return null;
+                    top.* = Value.num(if (inst.op == .inc) top.asNum() + 1 else top.asNum() - 1);
+                },
+                inline .add, .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => |op| {
+                    const top = stack.items.len - 1;
+                    const result = try binary(vm, op, stack.items[top - 1], stack.items[top]) orelse return null;
+                    stack.items.len = top;
+                    stack.items[top - 1] = result;
+                },
+                .jump => ip = inst.a,
+                .jump_if_false => if (!quickToBoolean(stack.pop().?)) {
+                    ip = inst.a;
+                },
+                .jump_if_true_peek => if (quickToBoolean(stack.items[stack.items.len - 1])) {
+                    ip = inst.a;
+                },
+                .jump_if_false_peek => if (!quickToBoolean(stack.items[stack.items.len - 1])) {
+                    ip = inst.a;
+                },
+                .jump_if_nullish_peek, .jump_if_not_nullish_peek => {
+                    const top = stack.items[stack.items.len - 1];
+                    if ((top.isNull() or top.isUndefined()) == (inst.op == .jump_if_nullish_peek)) ip = inst.a;
+                },
+                .get_prop => {
+                    const top = &stack.items[stack.items.len - 1];
+                    top.* = namedGet(vm, chunk, ip - 1, chunk.names.items[inst.a], top.*) orelse return null;
+                },
+                .set_prop => {
+                    const top = stack.items.len - 1;
+                    if (!namedSet(vm, chunk, ip - 1, chunk.names.items[inst.a], stack.items[top - 1], stack.items[top])) return null;
+                    stack.items[top - 1] = stack.items[top];
+                    stack.items.len = top;
+                },
+                .get_index => {
+                    const top = stack.items.len - 1;
+                    const element = try indexedGet(vm, stack.items[top - 1], stack.items[top]) orelse return null;
+                    stack.items.len = top;
+                    stack.items[top - 1] = element;
+                },
+                .set_index => {
+                    const top = stack.items.len - 1;
+                    if (!indexedSet(stack.items[top - 2], stack.items[top - 1], stack.items[top])) return null;
+                    stack.items[top - 2] = stack.items[top];
+                    stack.items.len = top - 1;
+                },
+                .call, .call_with_this, .tail_call, .tail_call_with_this => {
+                    const with_receiver = inst.op == .call_with_this or inst.op == .tail_call_with_this;
+                    const tail = inst.op == .tail_call or inst.op == .tail_call_with_this;
+                    const arguments = stack.items.len - inst.a;
+                    const target = arguments - @as(usize, if (with_receiver) 2 else 1);
+                    var result: Value = undefined;
+                    answered: {
+                        if (with_receiver) {
+                            if (try vm.tryFastStringMethod(stack.items[target], stack.items[target + 1], stack.items[arguments..])) |unit| {
+                                result = unit;
+                                break :answered;
+                            }
+                            if (stack.items[target + 1].isObject() and stack.items[target + 1].asObj().restrictionOwner() == 0) {
+                                if (try vm.tryFastArrayPush(stack.items[target], stack.items[target + 1], stack.items[arguments..])) |length| {
+                                    result = length;
+                                    break :answered;
+                                }
+                            }
+                        }
+                        if (tail) {
+                            // The callee takes the place of this call. What is
+                            // left of it on the stack stays until both are done.
+                            if (attempt.tail_calls == max_tail_calls) return null;
+                            attempt.tail_calls += 1;
+                            attempt.depth -= 1;
+                            vm.steps += 1;
+                            const step = try enter(attempt, floor, target, if (with_receiver) target + 1 else null, arguments, &result);
+                            if (step == .refused) {
+                                vm.steps -= 1;
+                                attempt.depth += 1;
+                                return null;
+                            }
+                            if (step == .suspended) return null;
+                            attempt.depth += 1;
+                            return result;
+                        }
+                        // The caller resumes after the call, when it has a result.
+                        record.ip = ip;
+                        vm.steps += 1;
+                        const step = try enter(attempt, target, target, if (with_receiver) target + 1 else null, arguments, &result);
+                        if (step == .suspended) return null;
+                        vm.steps -= 1;
+                        if (step == .refused) {
+                            record.ip = ip - 1;
+                            return null;
+                        }
+                        vm.env = jsPlainFunction(stack.items[callee]).?.closure;
+                    }
+                    if (tail) {
+                        vm.steps += 1;
+                        return result;
+                    }
+                    stack.items.len = target;
+                    stack.appendAssumeCapacity(result);
+                },
+                .ret => {
+                    vm.steps += 1;
+                    return stack.pop().?;
+                },
+                .ret_undef => {
+                    vm.steps += 1;
+                    return Value.undef();
+                },
+                else => return null,
+            }
+            vm.steps += 1;
+        }
+    }
+
+    inline fn captured(callee: Value, depth: u32, slot: u32) ?*Frame {
+        const func = jsPlainFunction(callee).?;
+        const parent: ?*Frame = if (func.frame) |raw| @ptrCast(@alignCast(raw)) else null;
+        if (depth == 0) return null;
+        const target = capturedFrame(parent, depth - 1, slot) orelse return null;
+        return if (target.mapped_arguments == null) target else null;
+    }
+
+    /// A binary operation on primitives, which neither runs code nor throws.
+    inline fn binary(vm: *Interpreter, comptime op: bc.Op, lhs: Value, rhs: Value) EvalError!?Value {
+        if (quickNumberBinary(op, lhs, rhs)) |number| return number;
+        if (comptime isEqualityOp(op)) {
+            if (quickPrimitiveEquality(op, lhs, rhs)) |answer| return Value.boolVal(answer);
+            // Strict equality converts nothing whatever its operands are.
+            if (op == .eq_strict or op == .neq_strict) return Value.boolVal(value.strictEquals(lhs, rhs) == (op == .eq_strict));
+        }
+        if (lhs.isObject() or rhs.isObject()) return null;
+        // Only an oversized concatenation can throw.
+        if (op == .add) for ([_]Value{ lhs, rhs }) |operand|
+            if (operand.isString() and operand.asStr().len > 1 << 20) return null;
+        return try vm.applyBinary(binOp(op), lhs, rhs);
+    }
+
+    /// A named read that finds a data property (or its absence) by Shape alone.
+    fn namedGet(vm: *Interpreter, chunk: *Chunk, instruction: usize, name: []const u8, receiver: Value) ?Value {
+        if (value.isPrivateKey(name)) return null;
+        if (receiver.isString()) {
+            if (std.mem.eql(u8, name, "length")) return stringLengthValue(receiver);
+            return quickStringNamedGet(vm, chunk.icAt(instruction) orelse return null, name);
+        }
+        if (!receiver.isObject()) return null;
+        const object = receiver.asObj();
+        if (object.restrictionOwner() != 0 or object.is_arguments or object.cApiObjectOwner() != null or
+            object.proxyHandler() != null or object.proxy_revoked)
+            return null;
+        if (object.is_array) {
+            if (std.mem.eql(u8, name, "length"))
+                return Value.num(@floatFromInt(@max(object.elementsItems().len, object.arrayLengthFloor())));
+            return quickArrayPrototypeData(chunk, instruction, object, name, false);
+        }
+        if (object.moduleNs() != null) return null;
+        const ic = chunk.icAt(instruction) orelse return null;
+        if (ic.lookupSlotMode(object.shape, false)) |slot| {
+            if (object.accessorsMap() != null and object.hasOwnAccessorNamedUnlocked(name, siteNameBloom(ic, name))) return null;
+            return object.slotsItems()[slot];
+        }
+        return quickInheritedNamedGet(vm, ic, object, name) orelse quickResolveNamedGet(vm, ic, object, name);
+    }
+
+    /// A store to an own writable data property that exists already.
+    fn namedSet(vm: *Interpreter, chunk: *Chunk, instruction: usize, name: []const u8, receiver: Value, stored: Value) bool {
+        if (value.isPrivateKey(name) or !receiver.isObject()) return false;
+        const object = receiver.asObj();
+        if (object.is_array or object.is_arguments or object.is_symbol or object.is_bigint or
+            object.restrictionOwner() != 0 or object.cApiObjectOwner() != null or object.moduleNs() != null or
+            object.proxyHandler() != null or object.proxy_revoked or vm.global_object == object)
+            return false;
+        const ic = chunk.icAt(instruction) orelse return false;
+        const slot = ic.lookupSlotMode(object.shape, false) orelse resolved: {
+            const shape = object.shape orelse return false;
+            const slot = shape.lookup(name) orelse return false;
+            ic.recordMode(shape, slot, false);
+            break :resolved slot;
+        };
+        if ((object.accessorsMap() != null or object.attrsMap() != null) and
+            object.hasOwnAccessorOrAttrNamedUnlocked(name, siteNameBloom(ic, name)))
+            return false;
+        gc_mod.barrierValueFrom(object, stored);
+        object.slotsItems()[slot] = stored;
+        return true;
+    }
+
+    /// The elements of a plain Array without holes, accessors or attributes.
+    inline fn denseElements(object: *value.Object) ?[]Value {
+        if (!object.is_array or object.is_arguments or object.restrictionOwner() != 0 or
+            object.proxyHandler() != null or object.proxy_revoked or
+            object.accessorsMap() != null or object.attrsMap() != null or object.holesMap() != null)
+            return null;
+        return object.elementsItems();
+    }
+
+    /// A read of a unit of a String, or of a present element of a plain Array or
+    /// typed array.
+    fn indexedGet(vm: *Interpreter, receiver: Value, key: Value) EvalError!?Value {
+        if (receiver.isString()) return quickStringIndexLoad(vm, receiver, key);
+        if (!receiver.isObject()) return null;
+        if (denseElements(receiver.asObj())) |elements| {
+            const index = quickArrayIndex(key) orelse return null;
+            return if (index < elements.len) elements[index] else null;
+        }
+        return plainTypedArrayLoad(receiver, key);
+    }
+
+    /// A store over such an element.
+    fn indexedSet(receiver: Value, key: Value, stored: Value) bool {
+        if (!receiver.isObject()) return false;
+        const object = receiver.asObj();
+        if (denseElements(object)) |elements| {
+            const index = quickArrayIndex(key) orelse return false;
+            if (index >= elements.len) return false;
+            gc_mod.barrierValueFrom(object, stored);
+            elements[index] = stored;
+            return true;
+        }
+        return plainTypedArrayStore(receiver, key, stored);
+    }
+};
+
 /// Unwind a throw over the activation stack: pop activations that have no
 /// matching handler (restoring caller VM state and logical depth), and resume
 /// the first that does at its catch/finally. Returns true when a handler was
@@ -15864,6 +16511,35 @@ fn runActivationStep(vm: *Interpreter, act: *Activation) EvalError!Value {
     return runChunk(vm, &act.exec, act.chunk, act.frame, null, &act.optimizer_delta);
 }
 
+/// Put the calls `act` had already made above it on the driver's stack. Light
+/// calls leave room for their nesting below the depth limit before they start.
+fn enterNestedActivations(vm: *Interpreter, acts: *ActivationStack, act: *Activation) EvalError!void {
+    var next = act.nested;
+    act.nested = null;
+    while (next) |inner| {
+        next = inner.nested;
+        inner.nested = null;
+        acts.append(vm.arena, inner) catch |err| {
+            inner.nested = next;
+            light_calls.discardChain(vm, inner);
+            return err;
+        };
+        vm.depth += 1;
+    }
+}
+
+/// Run the activations of a suspended light call to completion, for a caller
+/// that has no driver to hand them to.
+fn runSuspended(vm: *Interpreter, act: *Activation) EvalError!Value {
+    vm.stackGuard() catch |err| {
+        light_calls.discardChain(vm, act);
+        return err;
+    };
+    vm.depth += 1;
+    defer vm.depth -= 1;
+    return runDriver(vm, act);
+}
+
 /// Drive an explicit stack of JS-chunk activations for `initial` and any nested
 /// plain JS→JS calls it makes, so deep recursion lives on the heap instead of
 /// the OS call stack. Native-fn boundaries still recurse natively (bounded) and
@@ -15890,6 +16566,7 @@ fn runDriver(vm: *Interpreter, initial: *Activation) EvalError!Value {
         return err;
     };
     defer discardActivationStack(vm, &acts);
+    try enterNestedActivations(vm, &acts, initial);
 
     while (acts.items.len > 0) {
         const cur = acts.items[acts.items.len - 1];
@@ -15916,13 +16593,21 @@ fn runDriver(vm: *Interpreter, initial: *Activation) EvalError!Value {
             if (tail_call) {
                 const current = acts.items[acts.items.len - 1];
                 inheritCallerState(callee, current);
-                vm.active_call_frame = if (callee.legacy_call_frame_active)
-                    &callee.legacy_call_frame
-                else
-                    callee.saved_active_call_frame;
+                // The callee, and any call inside it, was built while `current`
+                // was still the frame around it.
+                const retired = &current.legacy_call_frame;
+                const outer = current.saved_active_call_frame;
+                var inner = callee.nested;
+                while (inner) |act| : (inner = act.nested) {
+                    if (act.saved_active_call_frame == retired) act.saved_active_call_frame = outer;
+                    if (act.legacy_call_frame_active and act.legacy_call_frame.caller == retired)
+                        act.legacy_call_frame.caller = outer;
+                }
+                if (vm.active_call_frame == retired) vm.active_call_frame = outer;
                 vm.popExecRoot(&current.exec);
                 releaseActivation(vm, current);
                 acts.items[acts.items.len - 1] = callee;
+                try enterNestedActivations(vm, &acts, callee);
             } else {
                 if (vm.depth >= interp.max_call_depth) {
                     discardActivation(vm, callee);
@@ -15935,6 +16620,7 @@ fn runDriver(vm: *Interpreter, initial: *Activation) EvalError!Value {
                     return err;
                 };
                 vm.depth += 1;
+                try enterNestedActivations(vm, &acts, callee);
             }
             continue;
         }
@@ -26636,6 +27322,632 @@ test "vm: equality and branches decide primitives as the general operators do" {
         \\failures.join()
     );
     try std.testing.expectEqualStrings("true,true,true,false,true,true,true", result.asStr());
+}
+
+test "vm: small functions run on the operand stack of their caller" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const before = light_call_hits.load(.monotonic);
+    const result = try vmRun(arena.allocator(),
+        \\const out = [];
+        \\const isWord = unit => (unit >= 48 && unit <= 57) || (unit >= 65 && unit <= 90) || unit === 95 || (unit >= 97 && unit <= 122);
+        \\function words(text) { let n = 0; for (let i = 0; i < text.length; i++) if (isWord(text.charCodeAt(i))) n++; return n; }
+        \\out.push(words("one two_3 -- !"));
+        \\function at(text, i) { return text[i]; }
+        \\function peek(text, i) { return at(text, i + 1); }
+        \\out.push(peek("abc", 0), peek("abc", 5));
+        \\// Missing and surplus arguments, locals and lexical scopes.
+        \\function mixed(a, b) { let c = a; var d; { const e = b === undefined ? "none" : b; d = e; } return c + "/" + d + "/" + typeof e; }
+        \\out.push(mixed(1), mixed(1, 2, 3));
+        \\// Captured bindings are read live.
+        \\function counter() { let n = 0; const read = () => n; return { read, bump() { n++; } }; }
+        \\const one = counter(), two = counter();
+        \\one.bump(); one.bump(); two.bump();
+        \\out.push(one.read(), two.read());
+        \\// Receivers.
+        \\const strictThis = function () { "use strict"; return this; }, sloppyThis = function () { return typeof this; };
+        \\const holder = { strictThis, sloppyThis, x: 4, getX() { return this.x; } };
+        \\out.push(strictThis() === undefined, holder.strictThis() === holder, strictThis.call(5), sloppyThis.call(5), sloppyThis(), holder.getX());
+        \\function none() {}
+        \\out.push(none());
+        \\out.join()
+    );
+    try std.testing.expectEqualStrings("8,b,,1/none/undefined,1/2/undefined,2,1,true,true,5,object,object,4,", result.asStr());
+    try std.testing.expect(light_call_hits.load(.monotonic) > before + 20);
+}
+
+test "vm: a light call that needs an activation goes on in one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try vmRun(arena.allocator(),
+        \\const log = [];
+        \\const read = o => o.a + o.b;
+        \\const source = { a: 1, get b() { log.push("get"); return 2; } };
+        \\for (let i = 0; i < 3; i++) log.push(read(source));
+        \\const sum = (a, b) => a + b;
+        \\log.push(sum({ valueOf() { log.push("left"); return 1; } }, { valueOf() { log.push("right"); return 2; } }));
+        \\const proxied = new Proxy({}, { get(target, key) { log.push("trap " + key); return 1; } });
+        \\log.push(read(proxied));
+        \\// Errors name the function and its caller, and reading a binding too early throws.
+        \\function reads(o) { return o.a.b; }
+        \\function outer(o) { const r = reads(o); return r; }
+        \\try { outer({}); } catch (error) { log.push(error instanceof TypeError, /reads[^]*outer/.test(error.stack)); }
+        \\const early = () => later; let failed = "";
+        \\try { early(); } catch (error) { failed = error.name; }
+        \\let later = 5; log.push(failed, early());
+        \\const missing = () => notDefinedAnywhere;
+        \\try { missing(); } catch (error) { log.push(error.name); }
+        \\// A replaced helper, a changed binding and a changed shape are seen at once.
+        \\let helper = x => x + 1; const calls = x => helper(x);
+        \\log.push(calls(1)); helper = x => x * 10; log.push(calls(1));
+        \\const deep = n => n > 0 ? deep(n - 1) : "done"; log.push(deep(50), deep(3));
+        \\const name = o => o.name; class Base { get name() { return "getter"; } } const object = new Base;
+        \\log.push(name({ name: "own" }), name(object), name({}), name("text"), name([]), name(Object.create({ name: "inherited" })));
+        \\const length = o => o.length; log.push(length("\ud83d\ude00"), length([1, 2]), length({ length: 9 }), length(new Uint8Array(3)));
+        \\const pick = (o, i) => o[i]; log.push(pick([, 1], 0), pick([7], 0), pick([7], 1), pick({ 0: "zero" }, 0), pick(new Uint8Array([5]), 0));
+        \\log.join()
+    );
+    try std.testing.expectEqualStrings(
+        "get,3,get,3,get,3,left,right,3,trap a,trap b,2,true,true,ReferenceError,5,ReferenceError,2,10,done,done," ++
+            "own,getter,,,,inherited,2,2,9,3,,7,,zero,5",
+        result.asStr(),
+    );
+}
+
+test "vm: light calls suspended inside each other keep every effect and frame" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const before = light_call_suspensions.load(.monotonic);
+    const result = try vmRun(arena.allocator(),
+        \\"use strict";
+        \\const log = [];
+        \\class Reader {
+        \\  constructor(text) { this.text = text; this.at = 0; this.seen = []; }
+        \\  peek() { return this.text[this.at]; }
+        \\  next() { const unit = this.peek(); this.at++; this.seen.push(unit); return unit; }
+        \\  pair() { const first = this.next(); return first + this.next(); }
+        \\}
+        \\const reader = new Reader("abcdefgh");
+        \\log.push(reader.pair(), reader.pair(), reader.at, reader.seen.length);
+        \\// The effects before a suspension happen once, in the callers too, and
+        \\// operands under evaluation there are kept.
+        \\let count = 0, fail = false;
+        \\const noisy = { get value() { if (fail) throw new Error("no value"); return 10; } };
+        \\function inner(o) { count++; const v = o.value; count += 100; return v; }
+        \\function middle(o) { count += 1000; let local = 5; const r = local * 2 + inner(o); return r + local; }
+        \\function outer(o) { const held = [1, 2]; held[0] = 7; return held[0] + middle(o); }
+        \\const wrap = (o, k) => k + ":" + middle(o);
+        \\log.push(outer(noisy), count, wrap(noisy, "k"), count);
+        \\fail = true;
+        \\try { outer(noisy); } catch (error) { log.push(error.message, /inner[^]*middle[^]*outer/.test(error.stack), count); }
+        \\const caught = o => { count = 0; try { return middle(o); } catch { return "caught " + count; } };
+        \\log.push(caught(noisy));
+        \\// A suspended tail call replaces its caller.
+        \\fail = false;
+        \\const last = (o, n) => n === 0 ? inner(o) : last(o, n - 1);
+        \\log.push(last(noisy, 3), last({ value: 4 }, 40), 1 + last(noisy, 0));
+        \\// Writes that need more than a store.
+        \\const put = (o, v) => { o.x = v; return o.x; };
+        \\const sealed = Object.freeze({ x: 1 }); let through = 0;
+        \\try { put(sealed, 2); } catch (error) { log.push(error instanceof TypeError); }
+        \\log.push(put({ x: 1 }, 2), put({}, 3), put({ get x() { return through; }, set x(v) { through = v * 2; } }, 4), put(Object.create({ x: 1 }), 5));
+        \\const set = (o, i, v) => { o[i] = v; return o.length + "/" + o[i]; };
+        \\log.push(set([1], 0, 9), set([1], 1, 9), set(new Uint8Array(1), 0, 257), set([1], "length", 0));
+        \\const fixed = (() => { const c = 1; return () => { c = 2; }; })();
+        \\try { fixed(); } catch (error) { log.push(error instanceof TypeError); }
+        \\// Long enough to meet the step limit in the middle of a body.
+        \\const add = (a, b) => { const c = a + b; return c; };
+        \\const twice = x => add(add(x, 1), add(0, 1)); let total = 0;
+        \\for (let i = 0; i < 3000; i++) total = twice(total);
+        \\log.push(total);
+        \\log.join()
+    );
+    try std.testing.expectEqualStrings(
+        "ab,cd,4,4,32,1101,k:25,2202,no value,true,3203,caught 1001,10,4,11,true,2,3,8,5," ++
+            "1/9,2/9,1/1,0/0,true,6000",
+        result.asStr(),
+    );
+    try std.testing.expect(light_call_suspensions.load(.monotonic) > before + 10);
+}
+
+test "vm: errors in suspended light calls leave the caller usable at every allocation" {
+    const source =
+        \\const inner = o => { const r = o.value; return r; };
+        \\const outer = o => { const r = inner(o) + 1; return r; };
+        \\let sum = 0; const noisy = { get value() { return 1; } };
+        \\for (let i = 0; i < 4; i++) sum += outer(noisy);
+        \\sum
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    const chunk = try Compiler.compileProgram(arena.allocator(), try parser.parseProgram());
+    var completed = false;
+    for (0..400) |fail_index| {
+        var env = Environment{ .arena = arena.allocator(), .fn_scope = true };
+        const root_shape = try Shape.createRoot(arena.allocator());
+        try interp.installGlobals(&env, root_shape);
+        var machine = try initTestInterpreter(.{ .arena = arena.allocator(), .env = &env, .root_shape = root_shape });
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        machine.arena = failing.allocator();
+        const result = run(&machine, chunk, null);
+        machine.arena = arena.allocator();
+        if (result) |sum| {
+            try std.testing.expectEqual(@as(f64, 8), sum.asNum());
+            completed = true;
+            break;
+        } else |_| {}
+        try std.testing.expectEqual(@as(u32, 0), machine.depth);
+        try std.testing.expectEqual(@as(usize, 0), machine.gc_execs.items.len);
+        try std.testing.expectEqual(@as(usize, 0), machine.gc_env_roots.items.len);
+        try std.testing.expect(machine.pending_activation == null);
+        try std.testing.expect(machine.active_call_frame == null);
+        try std.testing.expect(machine.stack_trace_call_frame == null);
+    }
+    try std.testing.expect(completed);
+}
+
+/// Host functions that see what a debugger, profiler, module loader or embedder
+/// sees of the running calls, for comparing light calls with ordinary ones.
+const LightCallHost = struct {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var statements_in_small: usize = 0;
+
+    fn of(ctx: *anyopaque) *Interpreter {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    /// The running functions, innermost first, and the state an activation sets.
+    fn observe(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
+        const machine = of(ctx);
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        var frame = machine.stack_trace_call_frame;
+        while (frame) |current| : (frame = current.caller) try text.print(machine.arena, "{s}<", .{current.function_name});
+        var legacy: usize = 0;
+        var legacy_frame = machine.active_call_frame;
+        while (legacy_frame) |current| : (legacy_frame = current.caller) legacy += 1;
+        const context = machine.getAsyncContext();
+        try text.print(machine.arena, " depth {d} legacy {d} module {s} strict {} async {d} new.target {} arguments {d};", .{
+            machine.depth,
+            legacy,
+            machine.call_state.cur_module,
+            machine.strict,
+            if (context.isNumber()) context.asNum() else -1,
+            !machine.new_target.isUndefined(),
+            args.len,
+        });
+        return Value.strAlloc(machine.arena, text.items);
+    }
+
+    /// Make `args[0]` a function of the module `args[1]`, for `import()` in it.
+    fn moduleOf(_: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
+        Interpreter.funcOf(args[0]).?.module_referrer = args[1].asStr();
+        return args[0];
+    }
+
+    fn asyncContext(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
+        of(ctx).setAsyncContext(args[0]);
+        return Value.undef();
+    }
+
+    fn terminate(_: *anyopaque, _: Value, _: []const Value) value.HostError!Value {
+        stop.store(true, .monotonic);
+        return Value.undef();
+    }
+
+    fn sawStatement(machine: *Interpreter) void {
+        if (machine.stack_trace_call_frame) |frame| {
+            if (std.mem.eql(u8, frame.function_name, "small")) statements_in_small += 1;
+        }
+    }
+
+    fn profileHook(_: *anyopaque, machine: *Interpreter, _: interp.DebugStatementLocation) void {
+        sawStatement(machine);
+    }
+
+    fn debugHook(_: *anyopaque, machine: *Interpreter, _: interp.DebugStatementLocation) EvalError!void {
+        sawStatement(machine);
+    }
+
+    fn hostHook(_: *anyopaque, machine: *Interpreter) void {
+        sawStatement(machine);
+    }
+
+    /// Attach the hook of the kind `args[0]` to the running interpreter.
+    fn attach(ctx: *anyopaque, _: Value, args: []const Value) value.HostError!Value {
+        const machine = of(ctx);
+        const kind = args[0].asStr();
+        if (std.mem.eql(u8, kind, "profile")) {
+            machine.profile_statement_ctx = machine;
+            machine.profile_statement_hook = profileHook;
+        } else if (std.mem.eql(u8, kind, "debug")) {
+            machine.debug_statement_ctx = machine;
+            machine.debug_statement_hook = debugHook;
+        } else {
+            machine.host_statement_ctx = machine;
+            machine.host_statement_hook = hostHook;
+        }
+        return Value.undef();
+    }
+
+    const natives = .{
+        .{ "observe", observe },
+        .{ "moduleOf", moduleOf },
+        .{ "asyncContext", asyncContext },
+        .{ "terminate", terminate },
+        .{ "attach", attach },
+    };
+
+    fn native(allocator: std.mem.Allocator, function: value.NativeFn) !Value {
+        const object = try gc_mod.allocObj(allocator);
+        object.* = .{ .native = function };
+        return Value.obj(object);
+    }
+
+    /// How a program ended: its value or the message it threw, and its steps.
+    const End = struct { text: []const u8, steps: u64, light: u64 };
+
+    const Limits = struct { step_budget: ?u64 = null, depth: u32 = 0 };
+
+    fn runProgram(allocator: std.mem.Allocator, source: []const u8, limits: Limits) !End {
+        var parser = try Parser.init(allocator, source);
+        const chunk = try Compiler.compileProgram(allocator, try parser.parseProgram());
+        var env = Environment{ .arena = allocator, .fn_scope = true };
+        const root_shape = try Shape.createRoot(allocator);
+        try interp.installGlobals(&env, root_shape);
+        inline for (natives) |entry| try env.put(entry[0], try native(allocator, entry[1]));
+        var machine = try initTestInterpreter(.{ .arena = allocator, .env = &env, .root_shape = root_shape });
+        stop.store(false, .monotonic);
+        machine.stop_flag = &stop;
+        machine.depth = limits.depth;
+        if (limits.step_budget) |budget| machine.step_budget = budget;
+        const before = light_call_hits.load(.monotonic) + light_call_suspensions.load(.monotonic);
+        const text = if (run(&machine, chunk, null)) |result| result.asStr() else |err| thrown: {
+            try std.testing.expectEqual(error.Throw, err);
+            break :thrown (try machine.getProperty(machine.exception, "message")).asStr();
+        };
+        try std.testing.expectEqual(limits.depth, machine.depth);
+        try std.testing.expect(machine.stack_trace_call_frame == null and machine.active_call_frame == null);
+        return .{
+            .text = text,
+            .steps = machine.steps,
+            .light = light_call_hits.load(.monotonic) + light_call_suspensions.load(.monotonic) - before,
+        };
+    }
+
+    /// Run `source` with light calls and without. Everything it can observe, and
+    /// the number of steps it took, must be the same.
+    fn compare(allocator: std.mem.Allocator, source: []const u8, limits: Limits) !End {
+        const with = try runProgram(allocator, source, limits);
+        light_calls_off.store(true, .monotonic);
+        defer light_calls_off.store(false, .monotonic);
+        const without = try runProgram(allocator, source, limits);
+        try std.testing.expectEqual(@as(u64, 0), without.light);
+        try std.testing.expectEqualStrings(without.text, with.text);
+        try std.testing.expectEqual(without.steps, with.steps);
+        return with;
+    }
+};
+
+test "vm: host code sees the same calls whether or not they started light" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const end = try LightCallHost.compare(arena.allocator(),
+        \\"use strict";
+        \\const log = [];
+        \\// In a callee, under half-evaluated operands, in a getter, after a tail call.
+        \\const inner = moduleOf(function inner(x) { const held = x + 1; return held + observe(x); }, "inner.js");
+        \\const middle = moduleOf(function middle(x) { const y = x * 2; return y + ":" + inner(y) + y; }, "middle.js");
+        \\const outer = function outer(x) { const z = middle(x); return z + observe(); };
+        \\const reads = function reads(o) { const v = o.seen; return v; };
+        \\const tail = function tail(x) { return inner(x); };
+        \\const o = { get seen() { return observe(1, 2); }, method() { const v = this.seen; return v + observe(); } };
+        \\for (let i = 0; i < 2; i++) {
+        \\  asyncContext(i + 7);
+        \\  log.push(outer(i), reads(o), tail(i), o.method());
+        \\}
+        \\log.join("\n")
+    , .{});
+    try std.testing.expect(end.light > 0);
+    try std.testing.expect(std.mem.indexOf(u8, end.text, "inner<middle<outer<") != null);
+    try std.testing.expect(std.mem.indexOf(u8, end.text, "module inner.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, end.text, "async 8") != null);
+}
+
+test "vm: error stacks are the same whether or not a call started light" {
+    var texts: [2][]const u8 = undefined;
+    for (&texts, [_]bool{ false, true }) |*text, off| {
+        light_calls_off.store(off, .monotonic);
+        defer light_calls_off.store(false, .monotonic);
+        const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_jit = false,
+            .bytecode_execution_mode = .required,
+        });
+        defer ctx.destroy();
+        const before = light_call_suspensions.load(.monotonic);
+        text.* = try std.testing.allocator.dupe(u8, (try ctx.evaluate(
+            \\const stacks = [];
+            \\const make = x => {
+            \\  const held = x;
+            \\  return [held, new Error("made").stack];
+            \\};
+            \\const reads = o => {
+            \\  const first = 1;
+            \\  return first + o.value;
+            \\};
+            \\const calls = f => {
+            \\  let result = 0;
+            \\  result = f(null) +
+            \\    1;
+            \\  return result;
+            \\};
+            \\const captured = o => {
+            \\  Error.captureStackTrace(o);
+            \\  return o.stack;
+            \\};
+            \\for (let i = 0; i < 2; i++) {
+            \\  stacks.push(calls(make));
+            \\  stacks.push(reads({ get value() { return new Error("read").stack; } }));
+            \\  try { calls(reads); } catch (error) { stacks.push(error.stack); }
+            \\  try { reads(1n); calls(1); } catch (error) { stacks.push(error.stack); }
+            \\  stacks.push(captured({}));
+            \\}
+            \\stacks.join("\n")
+        )).asStr());
+        if (!off) try std.testing.expect(light_call_suspensions.load(.monotonic) > before);
+    }
+    defer for (texts) |text| std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(texts[1], texts[0]);
+    try std.testing.expect(std.mem.indexOf(u8, texts[0], "reads") != null);
+}
+
+test "vm: a hook attached to running code sees every statement of small functions" {
+    var counts: [2]usize = undefined;
+    inline for (.{ "profile", "debug", "host" }) |kind| {
+        for (&counts, [_]bool{ false, true }) |*count, off| {
+            light_calls_off.store(off, .monotonic);
+            defer light_calls_off.store(false, .monotonic);
+            const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+                .enable_jit = false,
+                .bytecode_execution_mode = .required,
+            });
+            defer ctx.destroy();
+            try ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "attach", try LightCallHost.native(ctx.arena(), LightCallHost.attach));
+            LightCallHost.statements_in_small = 0;
+            const before = light_call_hits.load(.monotonic);
+            // The loop is running already when the hook is attached.
+            const total = try ctx.evaluate(
+                \\const small = x => { const y = x + 1; return y; };
+                \\let total = 0;
+                \\for (let i = 0; i < 20; i++) { if (i === 10) attach("
+            ++ kind ++
+                \\"); total += small(i); }
+                \\total
+            );
+            try std.testing.expectEqual(@as(f64, 210), total.asNum());
+            count.* = LightCallHost.statements_in_small;
+            try std.testing.expectEqual(@as(u64, if (off) 0 else 10), light_call_hits.load(.monotonic) - before);
+        }
+        try std.testing.expect(counts[0] >= 10);
+        try std.testing.expectEqual(counts[1], counts[0]);
+    }
+}
+
+test "vm: the step budget, termination and depth limit stop light calls at the same step" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const nested =
+        \\const add = (a, b) => { const c = a + b; return c; };
+        \\const twice = x => add(add(x, 1), add(0, 1));
+        \\const cut = (text, i) => { const unit = text[i]; return unit + twice(i); };
+        \\cut("abc", 1) + cut("abc", 2)
+    ;
+    const whole = try LightCallHost.compare(arena.allocator(), nested, .{});
+    try std.testing.expectEqualStrings("b3c4", whole.text);
+    try std.testing.expect(whole.light >= 8);
+    // A budget that ends at each instruction in turn, callers and callees alike.
+    var budget: u64 = 1;
+    while (budget <= whole.steps + 1) : (budget += 1) {
+        // Every run has a realm of its own.
+        var realm = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer realm.deinit();
+        const end = try LightCallHost.compare(realm.allocator(), nested, .{ .step_budget = budget });
+        try std.testing.expectEqualStrings(if (budget < whole.steps) "evaluation step budget exceeded" else "b3c4", end.text);
+    }
+    // The room that is left for calls ends at each depth in turn.
+    var refused: usize = 0;
+    for (0..12) |room| {
+        var realm = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer realm.deinit();
+        const end = try LightCallHost.compare(realm.allocator(), nested, .{ .depth = interp.max_call_depth - @as(u32, @intCast(room)) });
+        if (!std.mem.eql(u8, end.text, "b3c4")) refused += 1;
+    }
+    try std.testing.expect(refused > 0 and refused < 12);
+    const ended = try LightCallHost.compare(arena.allocator(),
+        \\const add = (a, b) => { const c = a + b; return c; };
+        \\const twice = x => add(add(x, 1), 1);
+        \\let total = 0;
+        \\while (true) { total = twice(total); if (total === 600) terminate(); }
+    , .{});
+    try std.testing.expectEqualStrings("worker terminated", ended.text);
+    try std.testing.expect(ended.light > 100);
+}
+
+test "vm: functions that depend on their activation are not called lightly" {
+    var context_text: [256]u8 = undefined;
+    const Case = struct { source: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .source = "function f(a) { return arguments.length + a; } f(1, 2) + f(3, 4)", .expected = "9" },
+        .{ .source = "function f(a) { a = 5; return arguments[0]; } f(1) + f(2)", .expected = "10" },
+        .{ .source = "const f = (a, b = a + 1) => b; f(1) + f(1, 5)", .expected = "7" },
+        .{ .source = "const f = (a, ...rest) => rest.length; f(1, 2) + f(1)", .expected = "1" },
+        .{ .source = "const f = ([a], { b }) => a + b; f([1], { b: 2 }) + f([3], { b: 4 })", .expected = "10" },
+        .{ .source = "function f(a) { return eval('a + 1'); } f(1) + f(2)", .expected = "5" },
+        .{ .source = "function f(o) { with (o) { return x; } } f({ x: 1 }) + f({ x: 2 })", .expected = "3" },
+        .{ .source = "function f() { return new.target === undefined; } [f(), f()].join()", .expected = "true,true" },
+        .{ .source = "function f() { return typeof this; } [f(), f.call(1), f()].join()", .expected = "object,object,object" },
+        .{ .source = "String.prototype.f = function () { return typeof this; }; ['a'.f(), 'a'.f()].join()", .expected = "object,object" },
+        .{ .source = "(function () { const f = () => this.x; return f() + f(); }).call({ x: 4 })", .expected = "8" },
+        .{ .source = "function* f(a) { yield a; } f(1).next().value + f(2).next().value", .expected = "3" },
+        .{ .source = "async function f(a) { return a; } String(f(1)) + f(2)", .expected = "[object Promise][object Promise]" },
+        .{ .source = "async function* f(a) { yield a; } String(f(1))", .expected = "[object AsyncGenerator]" },
+        .{ .source = "class C {} let n = 0; for (const f of [C, C]) try { f(); } catch (e) { n += e instanceof TypeError; } n", .expected = "2" },
+    }) |case| {
+        const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{ .enable_jit = false });
+        defer ctx.destroy();
+        const before = light_call_hits.load(.monotonic) + light_call_suspensions.load(.monotonic);
+        const result = try ctx.evaluate(case.source);
+        const text = if (result.isString()) result.asStr() else try std.fmt.bufPrint(&context_text, "{d}", .{result.asNum()});
+        std.testing.expectEqualStrings(case.expected, text) catch |err| {
+            std.debug.print("in: {s}\n", .{case.source});
+            return err;
+        };
+        std.testing.expectEqual(before, light_call_hits.load(.monotonic) + light_call_suspensions.load(.monotonic)) catch |err| {
+            std.debug.print("light: {s}\n", .{case.source});
+            return err;
+        };
+    }
+    // The strict counterparts of a plain `this` do qualify.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const strict = try LightCallHost.compare(arena.allocator(),
+        \\"use strict"; function f() { return typeof this; }
+        \\const o = { f, x: 3, g() { return this.x; } };
+        \\String.prototype.f = f; [f(), o.f(), "a".f(), o.g()].join()
+    , .{});
+    try std.testing.expectEqualStrings("undefined,object,string,3", strict.text);
+    try std.testing.expect(strict.light >= 4);
+}
+
+test "vm: a light call suspended at any instruction survives a moving collection" {
+    const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .required,
+    });
+    defer ctx.destroy();
+    _ = try ctx.evaluate(
+        \\globalThis.lightTarget = (() => {
+        \\  const cut = (text, from, to) => { const part = text.slice(from, to); return part + "\u4e2d"; };
+        \\  const middle = (o, text) => {
+        \\    let count = o.count; count = count + 1; o.count = count;
+        \\    const first = cut(text, 0, 2); o.list[0] = first;
+        \\    return first + cut(text, 2, 4) + o.count;
+        \\  };
+        \\  return (o, text) => { const joined = middle(o, text); return joined + o.list[0]; };
+        \\})();
+    );
+    const saved_active_context = gc_mod.setActiveContext(ctx);
+    defer gc_mod.restoreActiveContext(saved_active_context);
+    const heap = ctx.gc.?;
+    var suspended: usize = 0;
+    var deepest: usize = 0;
+    var steps: ?u64 = null;
+    for (0..400) |limit| {
+        _ = try ctx.evaluate("globalThis.lightSubject = { count: 0, list: [0] }; globalThis.lightText = 'abcdef' + lightSubject.count;");
+        var machine = ctx.interpreter();
+        try ctx.pushActiveInterpreter(&machine);
+        defer ctx.popActiveInterpreter(&machine);
+        var caller: Exec = .{};
+        try machine.reserveExecRoot();
+        machine.publishExecRoot(&caller);
+        defer machine.popExecRoot(&caller);
+        defer caller.stack.deinit(std.testing.allocator);
+        for ([_][]const u8{ "lightTarget", "lightSubject", "lightText" }) |name|
+            try caller.stack.append(std.testing.allocator, ctx.global_object.getOwn(name).?);
+        machine.step_limit = machine.steps + 1 + limit;
+        const start = machine.steps;
+        const outcome = try light_calls.call(&machine, &caller.stack, std.testing.allocator, 0, null, 1);
+        try std.testing.expectEqual(@as(usize, 3), caller.stack.items.len);
+        const result = switch (outcome) {
+            .refused => return error.TestUnexpectedResult,
+            .value => |result| result,
+            .suspended => |act| resumed: {
+                suspended += 1;
+                var nesting: usize = 1;
+                var inner = act.nested;
+                while (inner) |next| : (inner = next.nested) nesting += 1;
+                deepest = @max(deepest, nesting);
+                const threshold = heap.nursery_threshold_bytes;
+                heap.nursery_threshold_bytes = 1;
+                const moving_before = heap.accounting().moving_minor_collections;
+                machine.gc_precise_safepoint = true;
+                machine.gc_moving_safepoint = true;
+                machine.gc_safepoint_fn.?(machine.gc_safepoint_ctx.?, &machine);
+                machine.gc_moving_safepoint = false;
+                machine.gc_precise_safepoint = false;
+                heap.nursery_threshold_bytes = threshold;
+                try std.testing.expectEqual(moving_before + 1, heap.accounting().moving_minor_collections);
+                break :resumed try runDriver(&machine, act);
+            },
+        };
+        try std.testing.expectEqualStrings("ab\u{4e2d}cd\u{4e2d}1ab\u{4e2d}", result.asStr());
+        try std.testing.expectEqual(@as(f64, 1), ctx.global_object.getOwn("lightSubject").?.asObj().getOwn("count").?.asNum());
+        try std.testing.expectEqual(@as(u32, 0), machine.depth);
+        // However it was split, the call took the same number of steps.
+        if (steps) |expected| try std.testing.expectEqual(expected, machine.steps - start);
+        steps = machine.steps - start;
+        if (outcome == .value) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(suspended > 40);
+    try std.testing.expectEqual(@as(usize, 3), deepest);
+}
+
+test "vm: a recovery collection inside a nested light call keeps the operands" {
+    const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .required,
+        .heap_limit_bytes = 8 * 1024 * 1024,
+    });
+    defer ctx.destroy();
+    const before = light_call_hits.load(.monotonic);
+    // Each round leaves about 100 KB behind, far more in all than the heap holds.
+    try std.testing.expectEqualStrings("3000", (try ctx.evaluate(
+        \\const grow = (text, tail) => { const all = text + tail; return all + tail; };
+        \\const both = (text, i) => { const a = grow(text, "x" + i), b = grow(text, "y" + i); return a.length === b.length && a !== b; };
+        \\const base = "0123456789abcdef".repeat(1600);
+        \\let right = 0;
+        \\for (let i = 0; i < 3000; i++) if (both(base, i)) right++;
+        \\String(right)
+    )).asStr());
+    try std.testing.expect(light_call_hits.load(.monotonic) > before + 3000);
+}
+
+test "vm: small functions on the caller's stack survive collections and the step budget" {
+    const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .required,
+    });
+    defer ctx.destroy();
+    try std.testing.expectEqualStrings("20000,ab\u{4e2d}cd,40000", (try ctx.evaluate(
+        \\const part = (text, from, to) => text.slice(from, to);
+        \\const join = (a, b) => part(a, 0, 2) + "\u4e2d" + part(b, 2, 4);
+        \\let last = "", count = 0, garbage = [];
+        \\for (let i = 0; i < 20000; i++) { last = join("abcd" + i, "abcd" + i); garbage[i % 64] = last + i; if (last === "ab\u4e2dcd") count++; }
+        \\// The accounting of steps does not depend on how a call is run.
+        \\const two = x => x + 2; let total = 0; for (let i = 0; i < 20000; i++) total = two(total);
+        \\count + "," + last + "," + total
+    )).asStr());
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var steps: [2]u64 = undefined;
+    for (&steps, [_]bool{ false, true }) |*taken, refuse| {
+        var parser = try Parser.init(arena.allocator(), "const f = (a, b) => a < b ? a[0] : b.length; let r; for (let i = 0; i < 300; i++) r = f(\"x\", \"y\"); r");
+        const chunk = try Compiler.compileProgram(arena.allocator(), try parser.parseProgram());
+        if (refuse) for (chunk.fns.items) |template| {
+            template.chunk.?.light_state = .refused;
+        };
+        var env = Environment{ .arena = arena.allocator(), .fn_scope = true };
+        const root_shape = try Shape.createRoot(arena.allocator());
+        try interp.installGlobals(&env, root_shape);
+        var machine = try initTestInterpreter(.{ .arena = arena.allocator(), .env = &env, .root_shape = root_shape });
+        try std.testing.expectEqualStrings("x", (try run(&machine, chunk, null)).asStr());
+        taken.* = machine.steps;
+    }
+    try std.testing.expectEqual(steps[0], steps[1]);
 }
 
 test "vm: quickens guarded dense array creation" {

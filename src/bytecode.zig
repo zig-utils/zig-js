@@ -956,6 +956,15 @@ pub const Chunk = struct {
     /// against. A call whose inputs all still match skips re-walking the
     /// formal AST (cold memory); any changed slice or count revalidates.
     vm_parameter_layout_checked: ?ParameterLayoutKey = null,
+    /// Whether `vm.light_calls` runs this body without an activation, decided at
+    /// its first call, and its record there: a call that finished earns a little
+    /// and one that needed an activation after all costs more. Isolated realms only.
+    light_state: enum(u8) { undecided, accepted, refused } = .undecided,
+    light_credit: u8 = 64,
+    /// Whether the body reads `this`, known once `light_state` is accepted.
+    light_reads_this: bool = false,
+    /// Whether a native tier may be the better place for this body, once asked.
+    light_compilable: ?bool = null,
     /// Frame slot initialized with this ordinary function's arguments exotic
     /// object. Strict functions use it directly; sloppy simple-parameter
     /// functions additionally route the exact mapped parameter slots below.

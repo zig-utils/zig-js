@@ -28183,6 +28183,17 @@ test "C-API: a host reads an error's frames and captures them below a caller" {
     try std.testing.expectEqualStrings("inner,outer,", try testEvaluateText(ctx, "outer()", null, &buffer));
     try std.testing.expectEqualStrings("outer,", try testEvaluateText(ctx, "outer(inner)", null, &buffer));
     try std.testing.expectEqualStrings("", try testEvaluateText(ctx, "outer(unused)", null, &buffer));
+    // Small callers, and a getter, that have nothing else to do before the host is called.
+    _ = try testEvaluateText(ctx,
+        \\var source = { get value() { capture(early); return 1; } };
+        \\function reads(object) { const one = 1; return one + object.value; }
+        \\function level(object) { const two = 2; return two * reads(object); }
+        \\function seen() { level(source); return names(early); }
+    , "small.js", &buffer);
+    for (0..3) |_| {
+        const text = try testEvaluateText(ctx, "seen()", null, &buffer);
+        try std.testing.expect(std.mem.endsWith(u8, text, ",reads,level,seen,"));
+    }
     try std.testing.expectEqualStrings("Error: early", try testEvaluateText(ctx, "early.stack", null, &buffer));
     try std.testing.expectEqualStrings("Made,frames.js,5,constructor", try testEvaluateText(ctx, "(frame => [frame[0], frame[1], frame[2], frame[4]].join())(JSON.parse(frames(new Made().error))[0])", null, &buffer));
     try std.testing.expectEqualStrings("null,false", try testEvaluateText(ctx, "[frames({}), capture({})].map(String).join()", null, &buffer));
