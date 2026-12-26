@@ -5635,7 +5635,7 @@ fn emitDirectNumericDataAccess(
     descriptor: jit.NativeOperationDescriptor,
 ) !?DirectRuntimeAccess {
     const op: bc.Op = @fromBackingInt(@intCast(descriptor.bytecode_op));
-    if (op != .get_prop and op != .load_binding_ref and op != .load_local and op != .load_local_mapped and op != .load_local_lexical and op != .store_local and op != .store_local_mapped and op != .store_local_lexical and op != .load_upval and op != .load_upval_mapped and op != .load_upval_lexical and
+    if (op != .get_prop and op != .get_index and op != .load_binding_ref and op != .load_local and op != .load_local_mapped and op != .load_local_lexical and op != .store_local and op != .store_local_mapped and op != .store_local_lexical and op != .load_upval and op != .load_upval_mapped and op != .load_upval_lexical and
         op != .store_upval and op != .store_upval_mapped and op != .store_upval_lexical) return null;
     var direct = DirectRuntimeAccess{};
     try assembler.load64(17, 19, frameOffset("numeric_data_access"));

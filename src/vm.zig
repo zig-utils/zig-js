@@ -44,6 +44,8 @@ const native_tier_entry_threshold: u32 = 3;
 const eager_native_tier_entry_threshold: u32 = 1;
 const optimizer_tier_entry_threshold: u64 = 8;
 const optimizer_osr_backedge_threshold: u64 = 64;
+/// The bytecode steps that repay one entry into a loop's native code.
+const osr_profitable_steps: u64 = 48;
 const inline_call_depth_limit: u8 = 32;
 
 fn tierTimingStarted(vm: *const Interpreter) i96 {
@@ -1807,9 +1809,40 @@ inline fn quickTypedArrayNumericKey(key: Value) ?f64 {
     return null;
 }
 
+/// A Number key that names an element. -0 is a property key of "0".
+inline fn plainElementIndex(key: Value) ?usize {
+    if (!key.isNumber()) return null;
+    const number = key.asNum();
+    if (!(number >= 0 and number < 4294967296)) return null;
+    const index: u32 = @intFromFloat(number);
+    return if (@as(f64, @floatFromInt(index)) == number) index else null;
+}
+
+/// The common element read: a Number index into a view whose buffer only this
+/// thread uses. Runs no user code, allocates nothing and cannot throw.
+inline fn plainTypedArrayLoad(receiver: Value, key: Value) ?Value {
+    if (!receiver.isObject()) return null;
+    const object = receiver.asObj();
+    const typed_array = object.typedArray() orelse return null;
+    const index = plainElementIndex(key) orelse return null;
+    if (object.restrictionOwner() != 0) return null;
+    return value.taReadPlain(typed_array, index);
+}
+
+/// The matching store of a Number, which needs no coercion.
+inline fn plainTypedArrayStore(receiver: Value, key: Value, stored: Value) bool {
+    if (!stored.isNumber() or !receiver.isObject()) return false;
+    const object = receiver.asObj();
+    const typed_array = object.typedArray() orelse return false;
+    const index = plainElementIndex(key) orelse return false;
+    if (object.restrictionOwner() != 0) return false;
+    return value.taWritePlain(typed_array, index, stored.asNum());
+}
+
 /// Primitive Number and canonical numeric String keys need no observable
 /// ToPropertyKey hook. Other key kinds retain the canonical coercion path.
 inline fn quickTypedArrayLoad(vm: *Interpreter, receiver: Value, key: Value) EvalError!?Value {
+    if (plainTypedArrayLoad(receiver, key)) |element| return element;
     if (!receiver.isObject()) return null;
     const object = receiver.asObj();
     const typed_array = object.typedArray() orelse return null;
@@ -1822,6 +1855,7 @@ inline fn quickTypedArrayLoad(vm: *Interpreter, receiver: Value, key: Value) Eva
 /// backing buffer. Delegate that whole sequence to Interpreter.taStore; this
 /// shortcut removes only unobservable primitive property-key dispatch.
 inline fn quickTypedArrayStore(vm: *Interpreter, receiver: Value, key: Value, stored: Value) EvalError!?Value {
+    if (plainTypedArrayStore(receiver, key, stored)) return stored;
     if (!receiver.isObject()) return null;
     if (receiver.asObj().typedArray() == null) return null;
     const number = quickTypedArrayNumericKey(key) orelse return null;
@@ -3049,6 +3083,8 @@ fn nativeGetIndexAtSite(vm: *Interpreter, object: Value, key: Value, site: inter
     // can run observable ToPropertyKey hooks.
     if (object.isNull() or object.isUndefined())
         return interp.throwNotAnObject(vm, object, site);
+    // An element needs no property key: making one allocates a string.
+    if (try quickTypedArrayLoad(vm, object, key)) |element| return element;
     const object_root = try vm.pushTempRoot(object);
     defer vm.restoreTempRoots(object_root);
     const property = try propKey(vm, key);
@@ -3266,6 +3302,7 @@ fn nativeSetIndexAtSite(vm: *Interpreter, object: Value, key: Value, value_word:
     // before an object key can run observable ToPropertyKey hooks.
     if (object.isNull() or object.isUndefined())
         return interp.throwNotAnObject(vm, object, site);
+    if (try quickTypedArrayStore(vm, object, key, value_word)) |stored| return stored;
     const object_root = try vm.pushTempRoot(object);
     defer vm.restoreTempRoots(object_root);
     const value_root = try vm.pushTempRoot(value_word);
@@ -5218,6 +5255,16 @@ fn nativeNumericDataAccess(frame: *jit.NativeFrame, operation_id: u32) callconv(
         frame.operation_value_bits = loaded.rawBits();
         return true;
     }
+    if (op == .get_index) {
+        // The generated code reads dense arrays itself; this is for the views.
+        if (descriptor.input_count != 2 or descriptor.first_input >= jit.numeric_scratch_capacity - 1) return false;
+        const loaded = plainTypedArrayLoad(
+            Value.fromRawBits(frame.scratch.?[descriptor.first_input]),
+            Value.fromRawBits(frame.scratch.?[descriptor.first_input + 1]),
+        ) orelse return false;
+        frame.operation_value_bits = loaded.rawBits();
+        return true;
+    }
     if (op == .load_binding_ref) {
         const active: *Exec = @ptrCast(@alignCast(frame.bytecode_execution orelse return false));
         const chunk = active.chunk orelse return false;
@@ -5989,6 +6036,24 @@ fn reconstructNativeSideExitWithVm(
     allocator: std.mem.Allocator,
     maybe_vm: ?*Interpreter,
 ) EvalError!bool {
+    // Safety checks fill undefined memory, several kilobytes here.
+    @setRuntimeSafety(false);
+    var recovered: [128]Value = undefined;
+    var recovered_handlers: [64]Handler = undefined;
+    return reconstructNativeSideExitIn(&recovered, &recovered_handlers, metadata, native_frame, slots, scratch, exec, allocator, maybe_vm);
+}
+
+fn reconstructNativeSideExitIn(
+    recovered: *[128]Value,
+    recovered_handlers: *[64]Handler,
+    metadata: *const jit.DeoptMetadata,
+    native_frame: *const jit.NativeFrame,
+    slots: []Value,
+    scratch: []const u64,
+    exec: *Exec,
+    allocator: std.mem.Allocator,
+    maybe_vm: ?*Interpreter,
+) EvalError!bool {
     if (native_frame.deopt_index >= metadata.points.len) return false;
     const point = metadata.points[native_frame.deopt_index];
     if (point.exit_ip != native_frame.exit_ip or point.local_count > slots.len or
@@ -6001,7 +6066,6 @@ fn reconstructNativeSideExitWithVm(
     const handler_count: usize = point.handler_count;
     if (first_handler > metadata.handlers.len or handler_count > metadata.handlers.len - first_handler) return false;
 
-    var recovered: [128]Value = undefined;
     for (metadata.values[first .. first + count], 0..) |recovery, index| {
         if (point.preserve_locals and index < point.local_count) {
             if (recovery.source != .frame_slot or recovery.index != index) return false;
@@ -6011,7 +6075,6 @@ fn reconstructNativeSideExitWithVm(
         recovered[index] = Value.fromRawBits(bits);
     }
     const accumulator_bits = point.accumulator.materialize(@ptrCast(slots), scratch) orelse return false;
-    var recovered_handlers: [64]Handler = undefined;
     for (metadata.handlers[first_handler .. first_handler + handler_count], 0..) |handler, index| {
         if ((handler.catch_ip == jit.RecoveryHandler.none and handler.finally_ip == jit.RecoveryHandler.none) or
             handler.stack_depth > point.stack_count)
@@ -7807,6 +7870,20 @@ fn tryRunManagedNativeWithProfileContext(
     exec: ?*Exec,
     profile_chunk: ?*const Chunk,
 ) EvalError!NativeRunOutcome {
+    // Safety checks fill undefined memory, a kilobyte here in every entry.
+    @setRuntimeSafety(false);
+    var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
+    return tryRunManagedNativeWithProfileContextIn(&scratch, vm, native, slots, exec, profile_chunk);
+}
+
+fn tryRunManagedNativeWithProfileContextIn(
+    scratch: *[jit.numeric_scratch_capacity]u64,
+    vm: *Interpreter,
+    native: *const jit.CompiledCode,
+    slots: []Value,
+    exec: ?*Exec,
+    profile_chunk: ?*const Chunk,
+) EvalError!NativeRunOutcome {
     if (native.canonical_locals) {
         const active = exec orelse return .miss;
         if (active.chunk == null or native.canonical_chunk == null or @as(*const anyopaque, active.chunk.?) != native.canonical_chunk.?) return .miss;
@@ -7824,7 +7901,6 @@ fn tryRunManagedNativeWithProfileContext(
     const frame_slots: usize = @intCast(native.frame_slots);
     const live_slots = slots[0..frame_slots];
 
-    var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
     var native_frame = jit.NativeFrame{
         .slots = if (frame_slots == 0) null else @ptrCast(live_slots.ptr),
         .scratch = scratch[0..].ptr,
@@ -7869,7 +7945,7 @@ fn tryRunManagedNativeWithProfileContext(
                 native,
                 &native_frame,
                 live_slots,
-                &scratch,
+                scratch,
                 target,
                 execListAllocator(vm, target),
                 vm,
@@ -7879,13 +7955,13 @@ fn tryRunManagedNativeWithProfileContext(
         },
         .finally_normal, .finally_throw, .finally_return, .finally_break, .finally_continue => |exit_status| {
             const target = exec orelse return error.OutOfMemory;
-            return resumeNativeFinallyDispatch(vm, native, &native_frame, live_slots, &scratch, target, exit_status, recovery_started_ns);
+            return resumeNativeFinallyDispatch(vm, native, &native_frame, live_slots, scratch, target, exit_status, recovery_started_ns);
         },
         .side_exit => side_exit: {
             std.debug.assert(native.has_side_exits);
             const target = exec orelse break :side_exit .miss;
             const metadata = native.deopt orelse return error.OutOfMemory;
-            if (!try reconstructNativeSideExitWithVm(metadata, &native_frame, live_slots, &scratch, target, execListAllocator(vm, target), vm))
+            if (!try reconstructNativeSideExitWithVm(metadata, &native_frame, live_slots, scratch, target, execListAllocator(vm, target), vm))
                 return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :side_exit .deoptimized;
@@ -7894,6 +7970,20 @@ fn tryRunManagedNativeWithProfileContext(
 }
 
 fn tryRunOsrNative(
+    vm: *Interpreter,
+    native: *const jit.CompiledCode,
+    chunk: *const Chunk,
+    slots: []Value,
+    exec: *Exec,
+) EvalError!NativeRunOutcome {
+    // Safety checks fill undefined memory, a kilobyte here in every entry.
+    @setRuntimeSafety(false);
+    var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
+    return tryRunOsrNativeIn(&scratch, vm, native, chunk, slots, exec);
+}
+
+fn tryRunOsrNativeIn(
+    scratch: *[jit.numeric_scratch_capacity]u64,
     vm: *Interpreter,
     native: *const jit.CompiledCode,
     chunk: *const Chunk,
@@ -7921,13 +8011,12 @@ fn tryRunOsrNative(
     const end_steps = std.math.add(u64, vm.steps, native.bytecode_steps) catch return .miss;
     if (end_steps > vm.step_budget or (vm.steps >> 10) != (end_steps >> 10)) return .miss;
 
-    var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
     const frame_words: []const u64 = @ptrCast(slots);
     const stack_words: []const u64 = @ptrCast(exec.stack.items);
-    if (!metadata.prepareScratch(entry_index, frame_words, stack_words, &scratch)) return .miss;
+    if (!metadata.prepareScratch(entry_index, frame_words, stack_words, scratch)) return .miss;
     var native_frame = jit.NativeFrame{
         .slots = if (slots.len == 0) null else @ptrCast(slots.ptr),
-        .scratch = &scratch,
+        .scratch = scratch,
         .steps = &vm.steps,
         .runtime_context = vm,
         .bytecode_frame = exec.frame,
@@ -7969,7 +8058,7 @@ fn tryRunOsrNative(
                 native,
                 &native_frame,
                 slots,
-                &scratch,
+                scratch,
                 exec,
                 execListAllocator(vm, exec),
                 vm,
@@ -7978,11 +8067,11 @@ fn tryRunOsrNative(
             break :operation_exception .deoptimized;
         },
         .finally_normal, .finally_throw, .finally_return, .finally_break, .finally_continue => |exit_status| {
-            return resumeNativeFinallyDispatch(vm, native, &native_frame, slots, &scratch, exec, exit_status, recovery_started_ns);
+            return resumeNativeFinallyDispatch(vm, native, &native_frame, slots, scratch, exec, exit_status, recovery_started_ns);
         },
         .side_exit => side_exit: {
             const deopt = native.deopt orelse return error.OutOfMemory;
-            if (!try reconstructNativeSideExitWithVm(deopt, &native_frame, slots, &scratch, exec, execListAllocator(vm, exec), vm))
+            if (!try reconstructNativeSideExitWithVm(deopt, &native_frame, slots, scratch, exec, execListAllocator(vm, exec), vm))
                 return error.OutOfMemory;
             recordDeoptimization(vm, recovery_started_ns);
             break :side_exit .deoptimized;
@@ -7994,6 +8083,13 @@ fn tryRunOsrNative(
 /// atomically. Guards run before step accounting, so a speculative mismatch
 /// falls through to baseline/interpreter with no observable partial entry.
 fn tryRunUnmanagedNative(vm: *Interpreter, native: *const jit.CompiledCode, slots: []Value) ?Value {
+    // Safety checks fill undefined memory, a kilobyte here in every entry.
+    @setRuntimeSafety(false);
+    var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
+    return tryRunUnmanagedNativeIn(&scratch, vm, native, slots);
+}
+
+fn tryRunUnmanagedNativeIn(scratch: *[jit.numeric_scratch_capacity]u64, vm: *Interpreter, native: *const jit.CompiledCode, slots: []Value) ?Value {
     if (native.manages_steps or native.has_side_exits or native.max_stack_depth > jit.numeric_scratch_capacity or
         !nativeSlotGuardsPass(native, slots)) return null;
 
@@ -8005,7 +8101,6 @@ fn tryRunUnmanagedNative(vm: *Interpreter, native: *const jit.CompiledCode, slot
 
     const frame_slots: usize = @intCast(native.frame_slots);
     const live_slots = slots[0..frame_slots];
-    var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
     var native_frame = jit.NativeFrame{
         .slots = if (frame_slots == 0) null else @ptrCast(live_slots.ptr),
         .scratch = scratch[0..].ptr,
@@ -8357,10 +8452,13 @@ fn tryRunLoopOsr(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, g
     const start_steps = vm.steps;
     const outcome = try tryRunOsrNative(vm, native, chunk, slots, exec);
     // OSR loops always resume in bytecode via `side_exit` (both on normal
-    // loop exit and at 1024-step checkpoints). Only count a side exit as an
-    // unprofitable deoptimization when the loop exited without advancing past
-    // entry (`vm.steps == start_steps`).
-    const profitable_osr_exit = outcome == .deoptimized and vm.steps > start_steps;
+    // loop exit and at 1024-step checkpoints). Entering and rebuilding the
+    // interpreter's state costs as much as interpreting a few dozen
+    // instructions, so a side exit that did less than that, and is not due to
+    // a checkpoint, is an unprofitable deoptimization: a loop that leaves
+    // native code in every iteration also advances a little each time.
+    const profitable_osr_exit = outcome == .deoptimized and
+        (vm.steps - start_steps >= osr_profitable_steps or (vm.steps > start_steps and vm.steps & 1023 == 0));
     noteOptimizerOutcome(vm, native, if (profitable_osr_exit) .{ .complete = Value.undef() } else outcome);
     if (builtin.is_test and outcome == .complete) _ = optimizer_native_hits.fetchAdd(1, .monotonic);
     if (builtin.is_test and outcome == .deoptimized) _ = optimizer_osr_entries.fetchAdd(1, .monotonic);
