@@ -3159,8 +3159,7 @@ pub const Compiler = struct {
     };
 
     /// Build the spelling-based binding inventory once for both shadow and TDZ
-    /// classification. Distinct lexical bindings still receive distinct slots;
-    /// repeated spellings conservatively enable checks for every lexical slot.
+    /// classification. Distinct lexical bindings still receive distinct slots.
     fn functionBindingInventory(arena: std.mem.Allocator, hash_state: *CompileHashState, fnode: *const ast.FunctionNode, floor: usize) CompileError!FunctionBindingInventory {
         var inventory: FunctionBindingInventory = .{ .bindings = .{ .state = hash_state } };
         for (fnode.params) |param| try shadowAdd(arena, &inventory.bindings, param.name, false);
@@ -3189,15 +3188,15 @@ pub const Compiler = struct {
         }
     };
 
-    /// Which lexical slots of `fnode` need TDZ checks. Shadowed spellings and
-    /// direct eval keep every slot checked; otherwise `TdzHazards` names the
-    /// bindings some read can reach before their initialization, and only
-    /// those get checked slots.
+    /// Which lexical slots of `fnode` need TDZ checks. Direct eval keeps every
+    /// slot checked; otherwise `TdzHazards` names the bindings some read can
+    /// reach before their initialization, and only those get checked slots. A
+    /// name declared in several scopes is checked in all of them or in none.
     fn functionTdzChecks(arena: std.mem.Allocator, hash_state: *CompileHashState, fnode: *const ast.FunctionNode, floor: usize) CompileError!TdzChecks {
         var scratch = scanScratch(arena);
         defer scratch.deinit();
         const binding_inventory = try functionBindingInventory(scratch.allocator(), hash_state, fnode, floor);
-        if (binding_inventory.has_shadowing or (binding_inventory.has_lexical and fnode.uses_direct_eval)) return .all;
+        if (binding_inventory.has_lexical and fnode.uses_direct_eval) return .all;
         if (!binding_inventory.has_lexical or fnode.is_expr_body) return .none;
         var analysis = TdzHazards{
             .arena = scratch.allocator(),
@@ -3240,7 +3239,10 @@ pub const Compiler = struct {
         floor: usize,
         state: *CompileHashState,
         bindings: *const SecureStringMapUnmanaged(ShadowBind),
-        declared: SecureStringMapUnmanaged(void),
+        /// Whether the binding a name has in the current scope is initialized here.
+        declared: SecureStringMapUnmanaged(bool),
+        /// What `declared` said about the names of the open scopes outside them.
+        outer: std.ArrayListUnmanaged(struct { name: []const u8, declared: bool }) = .empty,
         hazards: SecureStringMapUnmanaged(void),
         /// Hoisted function declarations of the scopes entered so far.
         hoisted: SecureStringMapUnmanaged(*const ast.FunctionNode),
@@ -3347,7 +3349,7 @@ pub const Compiler = struct {
         fn absorb(self: *TdzHazards, node: *const Node) CompileError!void {
             for (try self.identifiers(node)) |name| {
                 if (std.mem.eql(u8, name, "eval")) self.all = true;
-                if (self.isLexical(name) and !self.declared.contains(name)) try self.hazards.put(self.arena, name, {});
+                if (self.isLexical(name) and !self.isDeclared(name)) try self.hazards.put(self.arena, name, {});
                 try self.referenced.put(self.arena, name, {});
                 if (self.hoisted.get(name)) |function| try self.makeInvocable(function);
             }
@@ -3373,13 +3375,65 @@ pub const Compiler = struct {
         fn hoist(self: *TdzHazards, node: *Node) CompileError!void {
             const declaration = annex_b.functionDeclaration(node) orelse return;
             const function = declaration.func_decl;
-            try self.hoisted.put(self.arena, function.name, function);
+            const known = try self.hoisted.getOrPut(self.arena, function.name);
+            if (known.found_existing and known.value_ptr.* != function) {
+                // The name alone does not tell which of the two is meant.
+                const other = known.value_ptr.*;
+                known.value_ptr.* = function;
+                try self.makeInvocable(other);
+                try self.makeInvocable(function);
+            }
+            known.value_ptr.* = function;
             if (self.referenced.contains(function.name)) try self.makeInvocable(function);
         }
 
         fn declare(self: *TdzHazards, name: []const u8) CompileError!void {
             if (self.invocable_refs.contains(name)) try self.hazards.put(self.arena, name, {});
-            try self.declared.put(self.arena, name, {});
+            try self.declared.put(self.arena, name, true);
+        }
+
+        fn isDeclared(self: *const TdzHazards, name: []const u8) bool {
+            return self.declared.get(name) orelse false;
+        }
+
+        /// Enter a scope that binds `name`, whose binding outside is hidden and
+        /// whose own is not initialized yet.
+        fn hide(self: *TdzHazards, name: []const u8) CompileError!void {
+            try self.outer.append(self.arena, .{ .name = name, .declared = self.isDeclared(name) });
+            try self.declared.put(self.arena, name, false);
+        }
+
+        fn hidePattern(self: *TdzHazards, pattern: *const Node) CompileError!void {
+            switch (pattern.*) {
+                .identifier => |name| try self.hide(name),
+                .obj_pattern => |object| {
+                    for (object.props) |property| try self.hidePattern(property.target);
+                    if (object.rest) |rest| try self.hidePattern(rest);
+                },
+                .arr_pattern => |array| {
+                    for (array.elems) |element| if (element.target) |target| try self.hidePattern(target);
+                    if (array.rest) |rest| try self.hidePattern(rest);
+                },
+                else => {},
+            }
+        }
+
+        /// Enter a scope that directly contains `node`.
+        fn hideDeclarations(self: *TdzHazards, node: *const Node) CompileError!void {
+            switch (node.*) {
+                .var_decl => |declaration| if (declaration.kind != .@"var") try self.hide(declaration.name),
+                .destructure_decl => |declaration| if (declaration.kind != .@"var") try self.hidePattern(declaration.pattern),
+                .decl_group => |declarations| for (declarations) |declaration| try self.hideDeclarations(declaration),
+                else => {},
+            }
+        }
+
+        /// Leave the scopes entered since `outer` had this length.
+        fn leave(self: *TdzHazards, length: usize) CompileError!void {
+            while (self.outer.items.len > length) {
+                const binding = self.outer.pop().?;
+                try self.declared.put(self.arena, binding.name, binding.declared);
+            }
         }
 
         fn declarePattern(self: *TdzHazards, pattern: *const Node) CompileError!void {
@@ -3421,8 +3475,11 @@ pub const Compiler = struct {
         }
 
         fn scanList(self: *TdzHazards, stmts: []const *Node) CompileError!void {
+            const scope = self.outer.items.len;
+            for (stmts) |stmt| try self.hideDeclarations(stmt);
             for (stmts) |stmt| try self.hoist(stmt);
             for (stmts) |stmt| try self.scan(stmt);
+            try self.leave(scope);
         }
 
         fn scan(self: *TdzHazards, node: *Node) CompileError!void {
@@ -3456,15 +3513,23 @@ pub const Compiler = struct {
                     try self.absorb(statement.cond);
                 },
                 .for_stmt => |statement| {
+                    const scope = self.outer.items.len;
                     if (statement.init) |init| switch (init.*) {
-                        .var_decl, .destructure_decl, .decl_group => try self.scan(init),
+                        .var_decl, .destructure_decl, .decl_group => {
+                            try self.hideDeclarations(init);
+                            try self.scan(init);
+                        },
                         else => try self.absorb(init),
                     };
                     if (statement.cond) |cond| try self.absorb(cond);
                     if (statement.update) |update| try self.absorb(update);
                     try self.scan(statement.body);
+                    try self.leave(scope);
                 },
                 .for_in => |statement| {
+                    // The names of the head are in scope of the iterable too.
+                    const scope = self.outer.items.len;
+                    if (statement.decl_kind) |kind| if (kind != .@"var") try self.hidePattern(statement.target);
                     try self.absorb(statement.iterable);
                     if (statement.var_init) |init| try self.absorb(init);
                     if (statement.decl_kind) |kind| {
@@ -3472,9 +3537,12 @@ pub const Compiler = struct {
                         if (kind != .@"var") try self.declarePattern(statement.target);
                     } else try self.absorb(statement.target);
                     try self.scan(statement.body);
+                    try self.leave(scope);
                 },
                 .switch_stmt => |statement| {
                     try self.absorb(statement.disc);
+                    const scope = self.outer.items.len;
+                    for (statement.cases) |case| for (case.body) |body| try self.hideDeclarations(body);
                     for (statement.cases) |case| for (case.body) |body| try self.hoist(body);
                     // A jump to a later clause skips the declarations of the
                     // earlier ones: every clause-level lexical is a hazard.
@@ -3483,6 +3551,7 @@ pub const Compiler = struct {
                         if (case.@"test") |test_node| try self.absorb(test_node);
                         for (case.body) |body| try self.scan(body);
                     }
+                    try self.leave(scope);
                 },
                 .labeled_stmt => |statement| try self.scan(statement.body),
                 .with_stmt => |statement| {
@@ -3491,11 +3560,14 @@ pub const Compiler = struct {
                 },
                 .try_stmt => |statement| {
                     try self.scan(statement.block);
+                    const scope = self.outer.items.len;
                     if (statement.catch_param) |param| {
+                        try self.hidePattern(param);
                         try self.absorbPatternEvaluation(param);
                         try self.declarePattern(param);
                     }
                     if (statement.catch_block) |block| try self.scan(block);
+                    try self.leave(scope);
                     if (statement.finally_block) |block| try self.scan(block);
                 },
                 else => try self.absorb(node),
@@ -9190,6 +9262,24 @@ test "compiler TDZ hazards follow what can run before each initialization" {
         .{ .source = "function f(){ helper(); function helper(){ read(); } function read(){ return value; } let value = 1; }", .hazardous = true },
         .{ .source = "function f(){ [1].map(() => read()); function read(){ return value; } let value = 1; }", .hazardous = true },
         .{ .source = "function f(x){ switch (x) { case 0: let v = 1; case 1: v; } }", .hazardous = true },
+        // The same name in several scopes.
+        .{ .source = "function f(){ for (let i = 0; i < 2; i++) i; for (let i = 0; i < 2; i++) i; }", .hazardous = false },
+        .{ .source = "function f(){ { let v = 1; v; } { const v = 2; v; } }", .hazardous = false },
+        .{ .source = "function f(){ { let v = 1; v; } { v; let v = 2; } }", .hazardous = true },
+        .{ .source = "function f(){ { let v = 1; } { const g = () => v; g(); let v = 2; } }", .hazardous = true },
+        .{ .source = "function f(){ let v = 1; { let v = 2; v; } v; }", .hazardous = false },
+        .{ .source = "function f(){ let v = 1; { v; let v = 2; } }", .hazardous = true },
+        .{ .source = "function f(){ let v = 1; { let v = v; } }", .hazardous = true },
+        .{ .source = "function f(){ { let v = 1; } v; let v = 2; }", .hazardous = true },
+        .{ .source = "function f(){ let v = [1]; for (const v of v) v; }", .hazardous = true },
+        .{ .source = "function f(){ for (let v = 0; v < 2; v++) { let v = 5; v; } }", .hazardous = false },
+        .{ .source = "function f(){ for (let v = 0; v < 2; v++) { v; let v = 5; } }", .hazardous = true },
+        .{ .source = "function f(){ for (let v = 0, w = v; v < 2; v++) v; for (const v of []) v; }", .hazardous = false },
+        .{ .source = "function f(){ try { let e = 1; e; } catch (e) { e; } finally { let e = 2; e; } }", .hazardous = false },
+        .{ .source = "function f(){ let e = 1; try {} catch ({ e = e }) {} }", .hazardous = true },
+        .{ .source = "function f(x){ let v = 0; switch (x) { case 0: let v = 1; } v; }", .hazardous = true },
+        .{ .source = "function f(){ function g(){ return v; } { function g(){ return 1; } } g(); let v = 1; }", .hazardous = true },
+        .{ .source = "function f(o){ let v = 1; with (o) { v; let v = 2; } }", .hazardous = true },
     };
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

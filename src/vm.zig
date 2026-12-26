@@ -27324,6 +27324,34 @@ test "vm: equality and branches decide primitives as the general operators do" {
     try std.testing.expectEqualStrings("true,true,true,false,true,true,true", result.asStr());
 }
 
+test "vm: names declared in several scopes keep their temporal dead zones" {
+    // Each entry of `out` is "early" where a binding is read before it exists.
+    const source =
+        \\const out = [], early = f => { try { return String(f()); } catch (e) { return e instanceof ReferenceError ? "early" : String(e); } };
+        \\out.push(early(() => { let s = 0; for (let i = 0; i < 3; i++) s += i; for (let i = 5; i > 0; i--) { let s = i; s++; } return s; }));
+        \\out.push(early(() => { { let v = 1; } { let r = v; let v = 2; return r; } }));
+        \\out.push(early(() => { let v = 1; for (let n = 0; n < 2; n++) { if (n) return v; let v = 2; } }));
+        \\out.push(early(() => { let v = [1]; for (const v of v) return v; }));
+        \\out.push(early(() => { let v = 1; { const read = () => v; let r = 0; try { read(); } catch { r = 7; } let v = 2; return r + read(); } }));
+        \\out.push(early(() => { let v = 1; { v = 5; let v = 2; } }));
+        \\out.push(early(() => { function g() { return v; } { function h() { return 1; } h(); } { let v = 3; } g(); let v = 1; }));
+        \\out.push(early(() => { let r = []; for (let n = 0; n < 2; n++) { let v; r.push(v); v = n; } { let v = 4; r.push(v); } return r; }));
+        \\out.push(early(() => { switch (1) { case 0: let v = 1; case 1: return v; } { let v = 2; } }));
+        \\out.push(early(() => { let e = 1; try { throw 2; } catch (e) { { const e = 3; } return e; } }));
+        \\out.push(early(() => { const fns = []; for (let i = 0; i < 2; i++) fns.push(() => i); for (let i = 8; i < 9; i++) fns.push(() => i); return fns.map(f => f()); }));
+        \\out.join()
+    ;
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        const result = try ctx.evaluate(source);
+        try std.testing.expectEqualStrings("3,early,early,early,9,early,early,,,4,early,2,0,1,8", result.asStr());
+    }
+}
+
 test "vm: small functions run on the operand stack of their caller" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
