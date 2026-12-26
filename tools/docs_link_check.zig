@@ -18,14 +18,36 @@ const MarkdownLinks = struct {
 
     fn next(self: *MarkdownLinks) ?[]const u8 {
         while (std.mem.indexOfScalarPos(u8, self.source, self.cursor, '[')) |open| {
-            const label_end = std.mem.indexOfScalarPos(u8, self.source, open + 1, ']') orelse return null;
-            self.cursor = label_end + 1;
-            if (self.cursor >= self.source.len or self.source[self.cursor] != '(') continue;
-            var start = self.cursor + 1;
+            var depth: usize = 1;
+            var has_nested = false;
+            var i: usize = open + 1;
+            while (i < self.source.len and depth > 0) : (i += 1) {
+                if (self.source[i] == '\\' and i + 1 < self.source.len) {
+                    i += 1;
+                    continue;
+                }
+                if (self.source[i] == '[') {
+                    depth += 1;
+                    has_nested = true;
+                } else if (self.source[i] == ']') {
+                    depth -= 1;
+                    if (depth == 0) break;
+                }
+            }
+            if (depth != 0) {
+                self.cursor = open + 1;
+                continue;
+            }
+            const label_end = i;
+            if (label_end + 1 >= self.source.len or self.source[label_end + 1] != '(') {
+                self.cursor = if (has_nested) open + 1 else label_end + 1;
+                continue;
+            }
+            var start = label_end + 2;
             while (start < self.source.len and std.ascii.isWhitespace(self.source[start])) start += 1;
             var end = start;
             while (end < self.source.len and self.source[end] != ')' and !std.ascii.isWhitespace(self.source[end])) end += 1;
-            self.cursor = @max(end, self.cursor + 1);
+            self.cursor = if (has_nested) open + 1 else @max(end, label_end + 2);
             if (end != start) return self.source[start..end];
         }
         return null;
@@ -43,9 +65,10 @@ const SidebarLinks = struct {
             self.cursor = start;
             while (start < self.source.len and std.ascii.isWhitespace(self.source[start])) start += 1;
             if (start >= self.source.len or (self.source[start] != '\'' and self.source[start] != '"')) continue;
+            const quote = self.source[start];
             start += 1;
             var end = start;
-            while (end < self.source.len and self.source[end] != '\'' and self.source[end] != '"') end += 1;
+            while (end < self.source.len and self.source[end] != quote) end += 1;
             self.cursor = @min(end + 1, self.source.len);
             if (end != start) return self.source[start..end];
         }

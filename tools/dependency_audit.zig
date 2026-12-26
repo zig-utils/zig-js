@@ -346,11 +346,13 @@ fn auditBuild(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void {
     }
 }
 
-fn objectPairCount(source: []const u8, section: []const u8) ?usize {
-    const key_start = std.mem.indexOf(u8, source, section) orelse return null;
-    const open = std.mem.indexOfScalarPos(u8, source, key_start + section.len, '{') orelse return null;
-    const close = std.mem.indexOfScalarPos(u8, source, open + 1, '}') orelse return null;
-    return count(source[open + 1 .. close], "\":");
+fn objectPairCount(gpa: std.mem.Allocator, source: []const u8, section_name: []const u8) !?usize {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, source, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const section = parsed.value.object.get(section_name) orelse return null;
+    if (section != .object) return null;
+    return section.object.count();
 }
 
 fn auditPackage(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void {
@@ -368,12 +370,10 @@ fn auditPackage(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void 
             for (inventory.boundaries.package_dependencies) |candidate| {
                 if (std.mem.eql(u8, candidate.manifest, item.manifest) and std.mem.eql(u8, candidate.section, section_name)) expected += 1;
             }
-            const section = try std.fmt.allocPrint(gpa, "\"{s}\"", .{section_name});
-            defer gpa.free(section);
-            const actual = objectPairCount(source, section);
-            if (expected == 0 and actual != null) return fail("{s} gained unclassified section {s}", .{ item.manifest, section });
+            const actual = try objectPairCount(gpa, source, section_name);
+            if (expected == 0 and actual != null) return fail("{s} gained unclassified section \"{s}\"", .{ item.manifest, section_name });
             if (expected != 0 and (actual == null or actual.? != expected))
-                return fail("{s} section {s} has {d} edges, expected {d}", .{ item.manifest, section, actual orelse 0, expected });
+                return fail("{s} section \"{s}\" has {d} edges, expected {d}", .{ item.manifest, section_name, actual orelse 0, expected });
         }
     }
     for (inventory.boundaries.package_dependencies, 0..) |item, item_index| {
@@ -388,10 +388,8 @@ fn auditPackage(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void 
             for (inventory.boundaries.package_dependencies) |candidate| {
                 if (std.mem.eql(u8, candidate.manifest, item.manifest) and std.mem.eql(u8, candidate.section, item.section)) expected += 1;
             }
-            const section = try std.fmt.allocPrint(gpa, "\"{s}\"", .{item.section});
-            defer gpa.free(section);
-            const actual = objectPairCount(source, section) orelse return fail("{s} omits section {s}", .{ item.manifest, section });
-            if (actual != expected) return fail("{s} section {s} has {d} edges, expected {d}", .{ item.manifest, section, actual, expected });
+            const actual = (try objectPairCount(gpa, source, item.section)) orelse return fail("{s} omits section \"{s}\"", .{ item.manifest, item.section });
+            if (actual != expected) return fail("{s} section \"{s}\" has {d} edges, expected {d}", .{ item.manifest, item.section, actual, expected });
         }
         const fragment = try std.fmt.allocPrint(gpa, "\"{s}\": \"{s}\"", .{ item.name, item.version });
         defer gpa.free(fragment);
@@ -429,7 +427,7 @@ fn auditPackage(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void 
         const source = try read(gpa, io, item.manifest);
         defer gpa.free(source);
         if (first_manifest) {
-            const actual = objectPairCount(source, "\"scripts\"") orelse return fail("{s} omits scripts", .{item.manifest});
+            const actual = (try objectPairCount(gpa, source, "scripts")) orelse return fail("{s} omits scripts", .{item.manifest});
             var expected: usize = 0;
             for (inventory.boundaries.package_scripts) |candidate| {
                 if (std.mem.eql(u8, candidate.manifest, item.manifest)) expected += 1;
@@ -780,7 +778,7 @@ fn auditCi(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void {
     for (inventory.boundaries.ci_actions) |item| {
         const fragment = try std.fmt.allocPrint(gpa, "uses: {s}", .{item.name});
         defer gpa.free(fragment);
-        const actual = countSources(sources, fragment);
+        const actual = countSourcesAtBoundary(sources, fragment);
         if (actual != item.count) return fail("workflow action '{s}' occurs {d} times, expected {d}", .{ item.name, actual, item.count });
         action_occurrences += item.count;
     }
@@ -819,6 +817,23 @@ fn auditCi(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void {
         return fail("workflow set contains an unclassified WebAssembly corpus checkout", .{});
 }
 
+fn countSourcesAtBoundary(sources: []const []const u8, needle: []const u8) usize {
+    var total: usize = 0;
+    for (sources) |source| {
+        var rest = source;
+        while (std.mem.indexOf(u8, rest, needle)) |at| {
+            const after = at + needle.len;
+            const at_boundary = after >= rest.len or switch (rest[after]) {
+                ' ', '\t', '\r', '\n', '#' => true,
+                else => false,
+            };
+            if (at_boundary) total += 1;
+            rest = rest[after..];
+        }
+    }
+    return total;
+}
+
 fn auditProductionSources(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !void {
     const imports_found = try gpa.alloc(bool, inventory.boundaries.production_imports.len);
     defer gpa.free(imports_found);
@@ -836,12 +851,22 @@ fn auditProductionSources(gpa: std.mem.Allocator, io: std.Io, inventory: Invento
                 if (std.mem.indexOf(u8, source, token) != null)
                     return fail("{s}/{s} adds dynamic/network dependency token '{s}'", .{ root, entry.path, token });
             }
-            const marker = "@import(\"";
-            var rest = source;
-            while (std.mem.indexOf(u8, rest, marker)) |at| {
-                const start = at + marker.len;
-                const end = std.mem.indexOfScalarPos(u8, rest, start, '"') orelse return fail("unterminated import in {s}/{s}", .{ root, entry.path });
-                const name = rest[start..end];
+            if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+            const zsource = try gpa.dupeSentinel(u8, source, 0);
+            defer gpa.free(zsource);
+            var tokenizer = std.zig.Tokenizer.init(zsource);
+            while (true) {
+                const tok = tokenizer.next();
+                if (tok.tag == .eof) break;
+                if (tok.tag != .builtin) continue;
+                if (!std.mem.eql(u8, zsource[tok.loc.start..tok.loc.end], "@import")) continue;
+                const lp = tokenizer.next();
+                if (lp.tag != .l_paren) continue;
+                const arg = tokenizer.next();
+                if (arg.tag != .string_literal) continue;
+                const raw = zsource[arg.loc.start..arg.loc.end];
+                if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') continue;
+                const name = raw[1 .. raw.len - 1];
                 if (std.mem.indexOfScalar(u8, name, '/') == null and !std.mem.endsWith(u8, name, ".zig")) {
                     var matched = false;
                     for (inventory.boundaries.production_imports, 0..) |item, i| {
@@ -853,7 +878,6 @@ fn auditProductionSources(gpa: std.mem.Allocator, io: std.Io, inventory: Invento
                     }
                     if (!matched) return fail("{s}/{s} imports unclassified module '{s}'", .{ root, entry.path, name });
                 }
-                rest = rest[end + 1 ..];
             }
         }
     }

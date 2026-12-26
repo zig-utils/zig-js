@@ -346,10 +346,21 @@ function actionExpression(action: Item): string {
     return `${instance}.exports[${field}](${(action.args || []).map(valueExpression).join(",")})`;
   fail(`unknown action type ${action.type}`);
 }
+function parseFloatBits(type: string, raw: any): bigint {
+  if (raw === "nan:canonical")
+    return type === "f32" ? 0x7fc00000n : 0x7ff8000000000000n;
+  if (raw === "nan:arithmetic")
+    return type === "f32" ? 0x7fc00001n : 0x7ff8000000000001n;
+  return BigInt(raw);
+}
 function rawBits(value: Item): string {
   const widths: Item = { i32: 32, f32: 32, i64: 64, f64: 64 };
-  if (widths[value.type])
-    return BigInt.asUintN(widths[value.type], BigInt(value.value)).toString();
+  if (widths[value.type]) {
+    const parsed = ["f32", "f64"].includes(value.type)
+      ? parseFloatBits(value.type, value.value)
+      : BigInt(value.value);
+    return BigInt.asUintN(widths[value.type], parsed).toString();
+  }
   if (value.type !== "v128") fail(`unknown raw value type ${value.type}`);
   const laneWidths: Item = {
       i8: 8,
@@ -369,7 +380,10 @@ function rawBits(value: Item): string {
   let bits = 0n,
     mask = (1n << BigInt(width)) - 1n;
   value.value.forEach((lane: string, index: number) => {
-    bits |= (BigInt(lane) & mask) << (BigInt(index) * BigInt(width));
+    const parsed = ["f32", "f64"].includes(value.lane_type)
+      ? parseFloatBits(value.lane_type, lane)
+      : BigInt(lane);
+    bits |= (parsed & mask) << (BigInt(index) * BigInt(width));
   });
   return bits.toString();
 }
@@ -514,7 +528,7 @@ function generateCommand(
           ) &&
           scalarValues.some((value: Item) => {
             if (!["f32", "f64"].includes(value.type)) return false;
-            const bits = BigInt(value.value),
+            const bits = parseFloatBits(value.type, value.value),
               exponent =
                 value.type === "f32" ? 0x7f800000n : 0x7ff0000000000000n,
               fraction =
@@ -602,7 +616,7 @@ function __externref(x){if(x==='null')return null;if(!__externrefs.has(x))__exte
 function __record(index,line,type,status,detail,mode){const e={index,line,type,status,mode:mode||'javascript_api'};if(detail)e.detail=detail;__report.commands.push(e)}
 function __message(e){try{return String(e)}catch(_){return '<unprintable>'}}
 function __get(i,f){const v=i.exports[f];return v instanceof WebAssembly.Global?v.value:v}
-function __sameOne(a,e){if(e.type==='i32')return(a|0)===(Number(e.value)|0);if(e.type==='i64')return a===BigInt.asIntN(64,BigInt(e.value));if(e.type==='f32')return String(e.value).startsWith('nan:')?Number.isNaN(a):__f32bits(a)===Number(e.value);if(e.type==='f64')return String(e.value).startsWith('nan:')?Number.isNaN(a):__f64bits(a)===BigInt(e.value);if(e.type==='externref'||e.type==='anyref')return Object.prototype.hasOwnProperty.call(e,'value')?a===__externref(e.value):a!=null;if(e.type==='i31ref')return typeof a==='number';if(e.type==='eqref'||e.type==='structref'||e.type==='arrayref'||e.type==='exnref')return Object.prototype.hasOwnProperty.call(e,'value')&&e.value==='null'?a===null:a!==null&&typeof a==='object';if(e.type==='funcref')return e.value==='null'?a===null:typeof a==='function';if(e.type==='refnull'||String(e.type).startsWith('null'))return a===null;return false}
+function __sameOne(a,e){if(e.type==='i32')return typeof a==='number'&&(a|0)===(Number(e.value)|0);if(e.type==='i64')return a===BigInt.asIntN(64,BigInt(e.value));if(e.type==='f32')return typeof a==='number'&&(String(e.value).startsWith('nan:')?Number.isNaN(a):__f32bits(a)===Number(e.value));if(e.type==='f64')return typeof a==='number'&&(String(e.value).startsWith('nan:')?Number.isNaN(a):__f64bits(a)===BigInt(e.value));if(e.type==='externref'||e.type==='anyref')return Object.prototype.hasOwnProperty.call(e,'value')?a===__externref(e.value):a!=null;if(e.type==='i31ref')return typeof a==='number';if(e.type==='eqref'||e.type==='structref'||e.type==='arrayref'||e.type==='exnref')return Object.prototype.hasOwnProperty.call(e,'value')&&e.value==='null'?a===null:a!==null&&typeof a==='object';if(e.type==='funcref')return e.value==='null'?a===null:typeof a==='function';if(e.type==='refnull'||String(e.type).startsWith('null'))return a===null;return false}
 function __same(a,e){if(e.length===0)return a===undefined;const v=e.length===1?[a]:a;if(!Array.isArray(v)||v.length!==e.length)return false;return e.every((x,i)=>__sameOne(v[i],x))}
 function __sameV128Bits(actual,laneType,expected){const widths={i8:8n,i16:16n,i32:32n,i64:64n,f32:32n,f64:64n},width=widths[laneType];if(!width)return false;let bits;try{bits=BigInt(actual)}catch(_){return false}const mask=(1n<<width)-1n;for(let i=0;i<expected.length;i++){const lane=(bits>>(BigInt(i)*width))&mask,value=expected[i];if(value==='nan:canonical'){const magnitude=lane&(laneType==='f32'?0x7fffffffn:0x7fffffffffffffffn),canonical=laneType==='f32'?0x7fc00000n:0x7ff8000000000000n;if(magnitude!==canonical)return false}else if(value==='nan:arithmetic'){const quiet=laneType==='f32'?0x7fc00000n:0x7ff8000000000000n;if((lane&quiet)!==quiet)return false}else if(lane!==(BigInt(value)&mask))return false}return true}
 const __spectest={print(){},print_i32(){},print_i64(){},print_f32(){},print_f64(){},print_i32_f32(){},print_f64_f64(){},global_i32:666,global_i64:666n,global_f32:666.6,global_f64:666.6,table:new WebAssembly.Table({initial:10,maximum:20,element:'anyfunc'}),memory:new WebAssembly.Memory({initial:1,maximum:2})};__registry.spectest=__spectest;
@@ -901,16 +915,18 @@ function main(): void {
       const script = `${PRELUDE}\n${document.commands.map((command: Item, index: number) => generateCommand(index, command, directory)).join("\n")}\nJSON.stringify(__report);`;
       const scriptPath = `${directory}/${stem(wast)}.js`;
       writeText(scriptPath, script);
-      const evaluated = run([engine, scriptPath], {
-        timeoutMs:
-          Number(
-            args.timeout ||
-              (["core-2-structural", "core-3", "core-main-shadow"].includes(
+      const timeoutSec =
+        args.timeout !== undefined
+          ? Number(args.timeout)
+          : ["core-2-structural", "core-3", "core-main-shadow"].includes(
                 args.profile,
               )
-                ? 600
-                : 120),
-          ) * 1000,
+            ? 600
+            : 120;
+      if (!Number.isFinite(timeoutSec) || timeoutSec <= 0)
+        fail(`invalid --timeout value: ${args.timeout}`);
+      const evaluated = run([engine, scriptPath], {
+        timeoutMs: timeoutSec * 1000,
         env:
           args.profile === "mvp"
             ? undefined
@@ -1016,6 +1032,8 @@ function main(): void {
   console.log(
     `TOTAL: ${totals.pass}/${totals.total} pass, ${totals.fail} fail, ${totals.not_applicable} n/a, ${totals.runner_error} runner; inventory=${inventoryPath}`,
   );
+  if (selected.length > 0 && totals.total === 0)
+    fail("selected corpus files produced zero executed commands");
   if (!args.allowFailures && (totals.fail || totals.runner_error))
     fail("corpus contains failures");
   } finally {

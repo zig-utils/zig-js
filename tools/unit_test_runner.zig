@@ -204,6 +204,9 @@ pub fn main(init: std.process.Init.Minimal) void {
             if (status == .ok) {
                 ok_count -= 1;
                 fail_count += 1;
+            } else if (status == .skip) {
+                skip_count -= 1;
+                fail_count += 1;
             }
             std.debug.print("{d} errors were logged by {s}\n", .{ logged_errs, test_fn.name });
         }

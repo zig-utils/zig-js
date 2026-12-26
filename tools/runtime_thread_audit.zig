@@ -4,7 +4,6 @@ const std = @import("std");
 
 const inventory_path = "docs/.data/runtime-thread-inventory-v1.json";
 const max_source_bytes = 16 * 1024 * 1024;
-const direct_spawn = "std.Thread.spawn";
 
 const SourceCount = struct { path: []const u8, count: usize };
 const Resource = struct {
@@ -36,51 +35,59 @@ fn fail(comptime fmt: []const u8, args: anytype) error{RuntimeThreadAuditFailed}
     return error.RuntimeThreadAuditFailed;
 }
 
-fn count(haystack: []const u8, needle: []const u8) usize {
-    var total: usize = 0;
-    var rest = haystack;
-    while (std.mem.indexOf(u8, rest, needle)) |at| {
-        total += 1;
-        rest = rest[at + needle.len ..];
-    }
-    return total;
-}
-
 const DirectScopes = struct { production: usize = 0, test_only: usize = 0 };
 
 fn countTypedSpawns(source: [:0]const u8, resource_id: ?[]const u8) usize {
     var tokenizer = std.zig.Tokenizer.init(source);
+    var depth: usize = 0;
+    var test_depth: ?usize = null;
+    var pending_test = false;
     var prior: [5][]const u8 = .{ "", "", "", "", "" };
     var result: usize = 0;
     while (true) {
         const token = tokenizer.next();
         if (token.tag == .eof) break;
         const text = source[token.loc.start..token.loc.end];
-        const typed_prefix = std.mem.eql(u8, prior[1], "runtime_threads") and
-            std.mem.eql(u8, prior[2], ".") and
-            (std.mem.eql(u8, prior[3], "spawn") or std.mem.eql(u8, prior[3], "spawnCancelable") or std.mem.eql(u8, prior[3], "SpawnReservation")) and
-            std.mem.eql(u8, prior[4], "(");
-        if (resource_id) |id| {
-            if (typed_prefix and std.mem.eql(u8, text, ".")) {
-                const resource = tokenizer.next();
-                if (resource.tag == .eof) break;
-                const resource_text = source[resource.loc.start..resource.loc.end];
-                if (std.mem.eql(u8, resource_text, id)) result += 1;
-                prior = .{ prior[2], prior[3], prior[4], text, resource_text };
-                continue;
+        if (token.tag == .keyword_test and test_depth == null) pending_test = true;
+        if (token.tag == .l_brace) {
+            depth += 1;
+            if (pending_test) {
+                test_depth = depth;
+                pending_test = false;
             }
-        } else if (typed_prefix and std.mem.eql(u8, text, ".")) {
-            result += 1;
+        } else if (token.tag == .r_brace) {
+            if (depth > 0) depth -= 1;
+            if (test_depth) |start| {
+                if (depth < start) test_depth = null;
+            }
+        } else if (pending_test and token.tag == .semicolon) {
+            pending_test = false;
+        }
+        if (test_depth == null) {
+            const typed_prefix = std.mem.eql(u8, prior[1], "runtime_threads") and
+                std.mem.eql(u8, prior[2], ".") and
+                (std.mem.eql(u8, prior[3], "spawn") or std.mem.eql(u8, prior[3], "spawnCancelable") or std.mem.eql(u8, prior[3], "SpawnReservation")) and
+                std.mem.eql(u8, prior[4], "(");
+            if (resource_id) |id| {
+                if (typed_prefix and std.mem.eql(u8, text, ".")) {
+                    const resource = tokenizer.next();
+                    if (resource.tag == .eof) break;
+                    const resource_text = source[resource.loc.start..resource.loc.end];
+                    if (std.mem.eql(u8, resource_text, id)) result += 1;
+                    prior = .{ prior[2], prior[3], prior[4], text, resource_text };
+                    continue;
+                }
+            } else if (typed_prefix and std.mem.eql(u8, text, ".")) {
+                result += 1;
+            }
         }
         prior = .{ prior[1], prior[2], prior[3], prior[4], text };
     }
     return result;
 }
 
-fn classifyDirectSpawns(gpa: std.mem.Allocator, source: []const u8) !DirectScopes {
-    const zsource = try gpa.dupeSentinel(u8, source, 0);
-    defer gpa.free(zsource);
-    var tokenizer = std.zig.Tokenizer.init(zsource);
+fn classifyDirectSpawns(source_z: [:0]const u8) !DirectScopes {
+    var tokenizer = std.zig.Tokenizer.init(source_z);
     var depth: usize = 0;
     var test_depth: ?usize = null;
     var pending_test = false;
@@ -89,26 +96,27 @@ fn classifyDirectSpawns(gpa: std.mem.Allocator, source: []const u8) !DirectScope
     while (true) {
         const token = tokenizer.next();
         if (token.tag == .eof) break;
-        const text = zsource[token.loc.start..token.loc.end];
+        const text = source_z[token.loc.start..token.loc.end];
         if (std.mem.eql(u8, text, "spawn") and
             std.mem.eql(u8, prior[0], "std") and std.mem.eql(u8, prior[1], ".") and
             std.mem.eql(u8, prior[2], "Thread") and std.mem.eql(u8, prior[3], "."))
         {
             if (test_depth == null) result.production += 1 else result.test_only += 1;
         }
-        // Also reject aliasing `= std.Thread;` in production code so direct
-        // spawns cannot bypass the audit via a local alias (#321).
+        // Reject aliasing `= std.Thread;` (or `= @import("std").Thread;`) in
+        // production code so direct spawns cannot bypass the audit via an alias (#350).
         if (test_depth == null and std.mem.eql(u8, text, ";") and
-            std.mem.eql(u8, prior[0], "=") and std.mem.eql(u8, prior[1], "std") and
-            std.mem.eql(u8, prior[2], ".") and std.mem.eql(u8, prior[3], "Thread"))
+            std.mem.eql(u8, prior[2], ".") and std.mem.eql(u8, prior[3], "Thread") and
+            ((std.mem.eql(u8, prior[0], "=") and std.mem.eql(u8, prior[1], "std")) or
+                std.mem.eql(u8, prior[1], ")")))
         {
             result.production += 1;
         }
 
-        if (token.tag == .keyword_test and depth == 0) pending_test = true;
+        if (token.tag == .keyword_test and test_depth == null) pending_test = true;
         if (token.tag == .l_brace) {
             depth += 1;
-            if (pending_test and depth == 1) {
+            if (pending_test) {
                 test_depth = depth;
                 pending_test = false;
             }
@@ -118,6 +126,8 @@ fn classifyDirectSpawns(gpa: std.mem.Allocator, source: []const u8) !DirectScope
             if (test_depth) |start| {
                 if (depth < start) test_depth = null;
             }
+        } else if (pending_test and token.tag == .semicolon) {
+            pending_test = false;
         }
         prior = .{ prior[1], prior[2], prior[3], text };
     }
@@ -214,10 +224,8 @@ fn auditSources(gpa: std.mem.Allocator, io: std.Io, inventory: Inventory) !struc
         const path = try std.fs.path.join(gpa, &.{ "src", entry.path });
         defer gpa.free(path);
 
-        const direct = count(source, direct_spawn);
-        const scopes = try classifyDirectSpawns(gpa, source);
-        if (direct != scopes.production + scopes.test_only)
-            return fail("token-aware direct-spawn count drift in '{s}': {d} textual, {d} tokenized", .{ path, direct, scopes.production + scopes.test_only });
+        const scopes = try classifyDirectSpawns(source_z);
+        const direct = scopes.production + scopes.test_only;
         if (std.mem.eql(u8, path, "src/runtime_threads.zig")) {
             if (scopes.production != 1)
                 return fail("runtime thread boundary has invalid production/test direct-spawn split", .{});

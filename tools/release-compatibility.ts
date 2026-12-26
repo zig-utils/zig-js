@@ -48,18 +48,23 @@ function replaceBlock(
   end: string,
   body: string,
 ): string {
+  const startIndex = source.indexOf(start),
+    endIndex = source.indexOf(end);
   requireValue(
-    source.split(start).length === 2 && source.split(end).length === 2,
-    `README must contain exactly one ${start} marker pair`,
+    source.split(start).length === 2 &&
+      source.split(end).length === 2 &&
+      startIndex >= 0 &&
+      endIndex > startIndex,
+    `README must contain exactly one ordered ${start} marker pair`,
   );
   return (
-    source.split(start)[0] +
+    source.slice(0, startIndex) +
     start +
     "\n" +
     body.trim() +
     "\n" +
     end +
-    source.split(end)[1]
+    source.slice(endIndex + end.length)
   );
 }
 function main(): void {

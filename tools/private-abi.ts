@@ -267,7 +267,7 @@ function exports(): string[] {
     "--only-matching",
     "--replace",
     "$1",
-    "^export fn ([A-Za-z_][A-Za-z0-9_]*)\\s*\\(",
+    "^(?:pub\\s+)?export\\s+fn ([A-Za-z_][A-Za-z0-9_]*)\\s*\\(",
     "src/c_api.zig",
   ]);
   requireValue(
@@ -472,6 +472,7 @@ function main(): void {
     else if (name === "--refresh-implementation-status") refreshStatus = true;
     else {
       const value = args[++index];
+      requireValue(value != null, `${name} requires a value`);
       if (name === "--consumer") consumer = value;
       else if (name === "--home-root" || name === "--bun-root") root = value;
       else if (name === "--profile") profile = value;

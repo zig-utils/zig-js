@@ -23,10 +23,18 @@ export function aggregate(logs: string[], codes: number[]): Aggregate {
     slow: [],
   };
   logs.forEach((text, index) => {
-    const summary =
-      /^(?:zig-js unit tests: shard \d+\/\d+ )?summary: (\d+) passed; (\d+) skipped; (\d+) failed; (\d+) leaked(?:; (\d+) ms)?$/m.exec(
-        text,
-      );
+    const lines = text.split("\n");
+    let summary: RegExpExecArray | null = null;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const matched =
+        /^(?:zig-js unit tests: shard \d+\/\d+ )?summary: (\d+) passed; (\d+) skipped; (\d+) failed; (\d+) leaked(?:; (\d+) ms)?$/.exec(
+          lines[i],
+        );
+      if (matched) {
+        summary = matched;
+        break;
+      }
+    }
     if (summary) {
       result.passed += Number(summary[1]);
       result.skipped += Number(summary[2]);
@@ -38,13 +46,14 @@ export function aggregate(logs: string[], codes: number[]): Aggregate {
         `shard ${index}: produced no summary (exit ${codes[index]})`,
       );
     }
-    text.split("\n").forEach((line) => {
+    lines.forEach((line) => {
       const slow = /slow: (\d+) ms (.+)$/.exec(line);
       if (slow) result.slow.push([Number(slow[1]), slow[2]]);
       else if (
         /^\d+\/\d+ \[\d+\/\d+\] .+\.\.\.FAIL\b/.test(line) ||
         line.startsWith("error:") ||
-        / leaked memory$/.test(line)
+        / leaked memory$/.test(line) ||
+        /^\d+ errors were logged by /.test(line)
       )
         result.failures.push(`shard ${index}: ${line.trim()}`);
     });
@@ -271,13 +280,14 @@ function main(): void {
   const commands: string[] = [
     "set +e",
     'pids=""',
-    'cleanup() { for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done; sleep 1; for p in $pids; do kill -KILL "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }',
+    'launch_shard() { if command -v perl >/dev/null 2>&1; then exec perl -e \'setpgrp(0,0); exec @ARGV\' -- "$@"; elif command -v setsid >/dev/null 2>&1; then exec setsid "$@"; else exec "$@"; fi; }',
+    'cleanup() { for p in $pids; do kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; done; sleep 1; for p in $pids; do kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }',
     "trap cleanup INT TERM EXIT",
   ];
   for (let index = 0; index < options.jobs; index += 1) {
     const log = `${options.logDir}/shard-${index}.log`;
     commands.push(
-      `UNIT_SHARD_INDEX=${index} UNIT_SHARD_COUNT=${options.jobs} ${quote(binary)} >${quote(log)} 2>&1 & p${index}=$!; pids="$pids $p${index}"`,
+      `UNIT_SHARD_INDEX=${index} UNIT_SHARD_COUNT=${options.jobs} launch_shard ${quote(binary)} >${quote(log)} 2>&1 & p${index}=$!; pids="$pids $p${index}"`,
     );
   }
   for (let index = 0; index < options.jobs; index += 1)

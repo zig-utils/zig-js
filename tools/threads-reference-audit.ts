@@ -63,11 +63,15 @@ function extractAllowlist(source: string, name: string): string[] {
   requireValue(start >= 0, `missing ${name}`);
   const end = source.indexOf("};", start);
   requireValue(end > start, `unterminated ${name}`);
-  const values: string[] = [],
+  const body = source
+      .slice(start, end)
+      .split("\n")
+      .map((line) => line.replace(/\/\/.*$/, ""))
+      .join("\n"),
+    values: string[] = [],
     expression = /"([^"\n]+\.js)"/g;
   let match: RegExpExecArray | null;
-  while ((match = expression.exec(source.slice(start, end))))
-    values.push(match[1]);
+  while ((match = expression.exec(body))) values.push(match[1]);
   return values;
 }
 function allowlists(): { serialized: Set<string>; parallel: Set<string> } {
@@ -321,7 +325,14 @@ function parseArgs(): Item {
       requireValue(value != null, `${arg} requires a value`);
       if (arg === "--format") args.format = value;
       else if (arg === "--output") args.output = value;
-      else args.timeoutMs = Number(value) * 1000;
+      else {
+        const seconds = Number(value);
+        requireValue(
+          Number.isFinite(seconds) && seconds > 0,
+          `--probe-timeout must be a positive number: ${value}`,
+        );
+        args.timeoutMs = seconds * 1000;
+      }
     } else if (arg.startsWith("--"))
       args[
         arg

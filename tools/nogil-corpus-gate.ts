@@ -180,7 +180,7 @@ function main(): void {
     listing.exitCode === 0,
     listing.stderr || listing.stdout || "parallel-js list exited non-zero",
   );
-  const cases = (listing.stdout + listing.stderr)
+  const cases = `${listing.stdout}\n${listing.stderr}`
       .split("\n")
       .map((name) => name.trim())
       .filter((name) => name.endsWith(".js"));
@@ -188,24 +188,40 @@ function main(): void {
   const mine = cases.filter(
     (_, index) => index % options.shards === options.shard,
   );
+  requireValue(
+    mine.length > 0,
+    `shard ${options.shard}/${options.shards} selected zero cases`,
+  );
   console.log(
     `shard ${options.shard}/${options.shards}: ${mine.length} of ${cases.length} cases, ${options.deadline}s deadline, ${options.buildMode} expectations`,
   );
   const regressions: Regression[] = [],
     known: string[] = [],
     improved: string[] = [];
-  let passed = 0;
+  let passed = 0,
+    skipped = 0;
   for (const name of mine) {
     const started = Date.now(),
       result = run([options.binary, "parallel-js", "one", name], {
         timeoutMs: options.deadline * 1000,
       }),
-      ok = !result.timedOut && result.exitCode === 0,
+      combined = `${result.stdout}\n${result.stderr}`,
+      hasPass = /^\s*PASS\s+/m.test(combined),
+      hasSkip = /^\s*SKIP\s+/m.test(combined),
+      ok = !result.timedOut && result.exitCode === 0 && hasPass && !hasSkip,
+      platformSkip =
+        !result.timedOut &&
+        result.exitCode === 0 &&
+        !hasPass &&
+        hasSkip &&
+        /native optimizer unavailable/.test(combined),
       elapsed = Math.floor((Date.now() - started) / 1000),
       expected = expectsPass(name);
     if (ok) {
       passed += 1;
       if (!expected) improved.push(name);
+    } else if (platformSkip) {
+      skipped += 1;
     } else if (expected)
       regressions.push({
         name,
@@ -216,7 +232,9 @@ function main(): void {
       });
     else known.push(name);
   }
-  console.log(`\npassed ${passed}/${mine.length}`);
+  console.log(
+    `\npassed ${passed}/${mine.length}${skipped > 0 ? ` (${skipped} skipped)` : ""}`,
+  );
   for (const name of known) {
     const entry = baseline[name] || {},
       note = (entry.modes && entry.modes[options.buildMode]) || {},

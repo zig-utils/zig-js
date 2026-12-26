@@ -12,14 +12,20 @@ const matchDeclarations = (file: string): Record<string, string> => {
   while ((match = pattern.exec(readText(file))) !== null) { if (result[match[1]]) fail(`duplicate extern declaration ${match[1]} in ${file}`); result[match[1]] = match[2].trim().replace(/\s+/g, " "); }
   return result;
 };
-const exportedNames = (file: string): string[] => { const out: string[] = [], pattern = /^export fn ([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm; let match: RegExpExecArray | null; const text = readText(file); while ((match = pattern.exec(text)) !== null) out.push(match[1]); return out; };
+const exportedNames = (file: string): string[] => { const out: string[] = [], pattern = /^(?:pub\s+)?export\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm; let match: RegExpExecArray | null; const text = readText(file); while ((match = pattern.exec(text)) !== null) out.push(match[1]); return out; };
 
 let profile = "home-public-c-7ed99c02", homeRoot = "";
 const args = process.argv.slice(2);
 for (let index = 0; index < args.length; index += 1) {
-  if (args[index] === "--profile" && args[index + 1]) profile = args[++index];
-  else if (args[index] === "--home-root" && args[index + 1]) homeRoot = args[++index];
-  else fail(`unknown argument: ${args[index]}`);
+  if (args[index] === "--profile") {
+    const value = args[++index];
+    if (!value) fail("--profile requires a value");
+    profile = value;
+  } else if (args[index] === "--home-root") {
+    const value = args[++index];
+    if (!value) fail("--home-root requires a value");
+    homeRoot = value;
+  } else fail(`unknown argument: ${args[index]}`);
 }
 if (!PROFILES[profile]) fail(`unsupported profile ${JSON.stringify(profile)}; supported=${JSON.stringify(Object.keys(PROFILES).sort())}`);
 const data = JSON.parse(readText(PROFILES[profile]));
