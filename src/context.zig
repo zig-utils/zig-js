@@ -9079,6 +9079,7 @@ pub const Context = struct {
             machine.symbols.capacity() == 0 and
             machine.current_labels.capacity == 0 and
             machine.tree_tail_args.capacity == 0 and
+            machine.tree_tail_method_name.capacity == 0 and
             machine.vm_activation_free == null;
         if (!self.gc_cooperative_enabled) {
             self.lockActiveInterpreters();

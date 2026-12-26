@@ -2076,6 +2076,7 @@ pub const Environment = struct {
         if (self.consts.fetchRemove(context, name)) |entry| self.freeBindingName(entry.key);
         if (self.fn_names.fetchRemove(context, name)) |entry| self.freeBindingName(entry.key);
         if (self.deletable.fetchRemove(context, name)) |entry| self.freeBindingName(entry.key);
+        if (removed) _ = binding_cache_epoch.fetchAdd(1, .release);
         return removed;
     }
 
@@ -4954,6 +4955,10 @@ pub const Interpreter = struct {
     /// bound). Arena-backed with retained capacity, so it is bounded by the
     /// largest argument count rather than the number of calls.
     tree_tail_args: std.ArrayListUnmanaged(Value) = .empty,
+    /// Storage behind `tree_tail_call.resolved_method_name` for dynamic member
+    /// keys so strict tail recursion over `obj[k]()` stays O(1) memory instead
+    /// of leaking into `self.arena`.
+    tree_tail_method_name: std.ArrayListUnmanaged(u8) = .empty,
     /// True while executing eval'd code: EvalDeclarationInstantiation creates
     /// new global var/function bindings as *deletable* (configurable), unlike a
     /// script's GlobalDeclarationInstantiation (D = false). Saved/restored
@@ -5356,7 +5361,7 @@ pub const Interpreter = struct {
             defer vars.deinit(tmp);
             try self.collectEvalVarNames(tmp, stmts, &vars);
             for (vars.items) |nm| {
-                if (g.getOwn(nm) == null and !self.env.varScope().hasOwnBinding(nm))
+                if (!objectHasOwn(g, nm) and !self.env.varScope().hasOwnBinding(nm))
                     return self.throwError("TypeError", "cannot declare global variable (global object is not extensible)");
             }
         }
@@ -5404,11 +5409,11 @@ pub const Interpreter = struct {
             env = env.parent orelse break;
         }
         if (var_env.parent == null) {
-            // Global variable environment: a global lexical lives in the root
-            // bindings without a matching own property on the global object.
-            const g = self.global_object orelse return;
+            // Global variable environment: a global lexical is tracked
+            // explicitly via `hasOwnLexical`, even if a pre-existing own
+            // property with the same name exists on `globalThis`.
             for (vars.items) |n|
-                if (var_env.hasOwnBinding(n) and !objectHasOwn(g, n))
+                if (var_env.hasOwnLexical(n))
                     return self.throwError("SyntaxError", "var declaration in eval conflicts with a global lexical binding");
         }
     }
@@ -5437,9 +5442,10 @@ pub const Interpreter = struct {
         defer lex_names.deinit(tmp);
         try self.collectTopLexNames(tmp, stmts, &lex_names);
         for (lex_names.items) |n| {
-            // HasLexicalDeclaration(n): in root `vars` but not an own global
-            // property (a global `var`/function lives in both).
-            if (root.hasOwnBinding(n) and !objectHasOwn(g, n))
+            // HasLexicalDeclaration(n): tracked explicitly on the global
+            // declarative record (`hasOwnLexical`), independent of own global
+            // object properties.
+            if (root.hasOwnLexical(n))
                 return self.throwError("SyntaxError", "redeclaration of global lexical binding");
             // HasRestrictedGlobalProperty(n): an own non-configurable property.
             // (A `var` introduced by non-strict direct eval is configurable, so it
@@ -5455,8 +5461,8 @@ pub const Interpreter = struct {
         try self.collectEvalVarNames(tmp, stmts, &vars);
         try self.collectEvalTopFuncDeclNames(tmp, stmts, &vars);
         for (vars.items) |n| {
-            // HasLexicalDeclaration(n): in root `vars` but not an own global property.
-            if (root.hasOwnBinding(n) and !objectHasOwn(g, n))
+            // HasLexicalDeclaration(n): tracked explicitly via `hasOwnLexical`.
+            if (root.hasOwnLexical(n))
                 return self.throwError("SyntaxError", "var declaration conflicts with global lexical binding");
         }
     }
@@ -5572,14 +5578,24 @@ pub const Interpreter = struct {
     /// uses D = true. An already-existing property keeps its attributes.
     fn globalDefineDeletable(self: *Interpreter, name: []const u8, v: Value) EvalError!void {
         const vs = self.env.varScope();
-        try vs.put(name, v);
         if (vs.parent == null) {
             if (self.global_object) |g| {
-                const existed = g.getOwn(name) != null;
-                try self.setProp(g, name, v);
-                if (!existed) try g.setAttr(self.arena, name, .{ .writable = true, .enumerable = true, .configurable = self.eval_decl_deletable });
+                // ECMA-262 CreateGlobalVarBinding(N, D): if `globalThis` already
+                // has an own property (data or accessor) named `N`, do NOT
+                // overwrite it or alter its attributes.
+                const existed = objectHasOwn(g, name);
+                if (!existed and g.isExtensible()) {
+                    try vs.put(name, v);
+                    try self.defineOwnDataProp(g, name, v, .{ .writable = true, .enumerable = true, .configurable = self.eval_decl_deletable });
+                } else if (existed) {
+                    if (!vs.hasOwnBinding(name)) {
+                        if (g.getOwn(name)) |existing| try vs.put(name, existing);
+                    }
+                }
+                return;
             }
         }
+        if (!vs.hasOwnBinding(name)) try vs.put(name, v);
     }
 
     /// The TDZ sentinel as a Value.
@@ -6050,7 +6066,7 @@ pub const Interpreter = struct {
         const unsc_root = try self.pushTempRoot(unsc);
         defer self.restoreTempRoots(unsc_root);
         const rooted_unsc = self.tempRoot(unsc_root, unsc);
-        if (rooted_unsc.isObject()) {
+        if (builtins.isRealObject(rooted_unsc)) {
             if ((try self.getProperty(rooted_unsc, name)).toBoolean()) return false;
         }
         return true;
@@ -6099,6 +6115,18 @@ pub const Interpreter = struct {
     /// becomes the pending completion, wrapping any earlier one in a
     /// SuppressedError. Returns the value to re-throw, or null on clean exit.
     pub fn disposeScope(self: *Interpreter, env: *Environment, body_err: ?Value) EvalError!?Value {
+        // Save and clear any pending abrupt control-flow signal (`return`,
+        // `break`, `continue`) so disposers execute with a clean signal state
+        // and any thrown disposal error cleanly supersedes the signal rather
+        // than leaking into an enclosing `catch` block.
+        const saved_signal = self.signal;
+        const saved_signal_label = self.signal_label;
+        const saved_ret = self.ret_value;
+        const saved_ret_root = try self.pushTempRoot(saved_ret);
+        defer self.restoreTempRoots(saved_ret_root);
+        self.signal = .none;
+        self.signal_label = null;
+
         const env_root = try self.pushTempEnvRoot(env);
         defer self.restoreTempEnvRoots(env_root);
         var has_pending = false;
@@ -6149,7 +6177,10 @@ pub const Interpreter = struct {
                 if (has_pending) {
                     const prev = self.tempRoot(pending_root, pending_val);
                     const cur_err = self.tempRoot(err_root, this_err);
-                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch self.tempRoot(err_root, this_err);
+                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch |we| blk_w: {
+                        if (we != error.Throw) return we;
+                        break :blk_w self.tempRoot(err_root, this_err);
+                    };
                     pending_val = wrapped;
                     self.setTempRoot(pending_root, wrapped);
                 } else {
@@ -6170,7 +6201,10 @@ pub const Interpreter = struct {
                 if (has_pending) {
                     const prev = self.tempRoot(pending_root, pending_val);
                     const cur_err = self.tempRoot(err_root, this_err);
-                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch self.tempRoot(err_root, this_err);
+                    const wrapped = self.makeErrorWithArgs("SuppressedError", &.{ cur_err, prev }) catch |we| blk_w: {
+                        if (we != error.Throw) return we;
+                        break :blk_w self.tempRoot(err_root, this_err);
+                    };
                     pending_val = wrapped;
                     self.setTempRoot(pending_root, wrapped);
                 } else {
@@ -6182,7 +6216,11 @@ pub const Interpreter = struct {
         }
         const cur_env = self.tempEnvRoot(env_root, env);
         cur_env.clearDisposablesLocked();
-        return if (has_pending) self.tempRoot(pending_root, pending_val) else null;
+        if (has_pending) return self.tempRoot(pending_root, pending_val);
+        self.signal = saved_signal;
+        self.signal_label = saved_signal_label;
+        self.ret_value = self.tempRoot(saved_ret_root, saved_ret);
+        return null;
     }
 
     pub fn disposeScopeAsyncStep(self: *Interpreter, env: *Environment) EvalError!?Value {
@@ -6472,6 +6510,7 @@ pub const Interpreter = struct {
         const val: Value = result catch |e| blk: {
             if (e != error.Throw) return e;
             body_err = self.exception;
+            self.exception = Value.undef();
             break :blk Value.undef();
         };
         const result_root = try self.pushTempRoot(val);
@@ -7859,6 +7898,7 @@ pub const Interpreter = struct {
                     self.env = e;
                     iter_env = e;
                     iter_env_root = try self.pushTempEnvRoot(e);
+                    if (self.tdz_marker != null) try self.tdzBindPattern(target, self.tdzVal());
                 }
                 // Binding/assigning the loop target is also an abrupt-completion
                 // close site: if PutValue or a destructuring assignment throws
@@ -7889,6 +7929,7 @@ pub const Interpreter = struct {
                     if (e == error.Throw) if (iter_env) |ie_fallback| if (self.tempEnvRoot(iter_env_root.?, ie_fallback).disposables.items.len > 0) {
                         const ie = self.tempEnvRoot(iter_env_root.?, ie_fallback);
                         const body_err = self.exception;
+                        self.exception = Value.undef();
                         const de_opt = self.disposeScope(ie, body_err) catch |de_err| blk: {
                             if (de_err != error.Throw) return de_err;
                             break :blk null;
@@ -7955,7 +7996,10 @@ pub const Interpreter = struct {
                         defer self.env = self.tempEnvRoot(outer_env_root, outer_env);
                         // for-in has no per-iteration `using` resource, so the
                         // binding env is always reusable while uncaptured.
-                        if (lexical) self.env = try self.iterBindingEnv(&ienv, saved_env, true);
+                        if (lexical) {
+                            self.env = try self.iterBindingEnv(&ienv, saved_env, true);
+                            if (self.tdz_marker != null) try self.tdzBindPattern(target, self.tdzVal());
+                        }
                         try self.bindLoopTarget(decl_kind, target, try Value.strAlloc(self.arena, value.decodeStringKey(k)), .for_in);
                         last = try self.eval(body);
                         self.setTempRoot(last_root, last);
@@ -8343,7 +8387,12 @@ pub const Interpreter = struct {
                     const le = self.tempEnvRoot(loop_env_root.?, le_fallback);
                     if (le.disposables.items.len > 0) {
                         const body_err = self.exception;
-                        if (self.disposeScope(le, body_err) catch null) |de| self.exception = de;
+                        self.exception = Value.undef();
+                        const de_opt = self.disposeScope(le, body_err) catch |de_err| blk: {
+                            if (de_err != error.Throw) return de_err;
+                            break :blk null;
+                        };
+                        if (de_opt) |de| self.exception = de;
                     }
                 };
                 return e;
@@ -8368,6 +8417,7 @@ pub const Interpreter = struct {
                 const le = self.tempEnvRoot(loop_env_root.?, le_fallback);
                 if (le.disposables.items.len > 0) {
                     const body_err = self.exception;
+                    self.exception = Value.undef();
                     if (try self.disposeScope(le, body_err)) |err| self.exception = err;
                 }
             };
@@ -10680,7 +10730,7 @@ pub const Interpreter = struct {
         defer self.restoreTempEnvRoots(outer_env_root);
         const class_env = try gc_mod.allocEnv(self.arena);
         const class_env_root = try self.pushTempEnvRoot(class_env);
-        self.initEnvironment(class_env, outer_env, false);
+        self.initEnvironment(class_env, self.tempEnvRoot(outer_env_root, outer_env), false);
         self.env = class_env;
         defer self.env = self.tempEnvRoot(outer_env_root, outer_env);
         const saved_strict = self.strict;
@@ -11047,13 +11097,26 @@ pub const Interpreter = struct {
         var class_obj = class_val.asObj();
         var proto = try self.protoObject(class_obj);
         const proto_root = try self.pushTempRoot(Value.obj(proto));
+        // `protoObject` may allocate and trigger moving GC; reload `class_val`
+        // and `class_obj` before mutating constructor metadata or links.
+        class_val = self.tempRoot(class_root, class_val);
+        class_obj = class_val.asObj();
         // A class's `prototype` is non-writable, non-enumerable, non-configurable.
         try class_obj.setAttr(self.arena, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
         // The `constructor` back-link is created BEFORE the class element methods,
         // so a same-named element — e.g. a *computed* `['constructor']() {}`, which
         // is an ordinary method, not the class constructor — overrides it.
+        proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+        class_val = self.tempRoot(class_root, class_val);
+        class_obj = class_val.asObj();
         try self.setProp(proto, "constructor", class_val);
+        proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+        class_val = self.tempRoot(class_root, class_val);
+        class_obj = class_val.asObj();
         try proto.setAttr(self.arena, "constructor", .{ .writable = true, .enumerable = false, .configurable = true });
+        proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+        class_val = self.tempRoot(class_root, class_val);
+        class_obj = class_val.asObj();
 
         // Link the prototype chains for inheritance.
         const rooted_superclass = self.tempRoot(superclass_root, superclass);
@@ -11354,6 +11417,7 @@ pub const Interpreter = struct {
                 const saved_dfc = self.call_state.in_default_ctor;
                 const saved_pe = self.call_state.in_param_expr;
                 const saved_pd = self.call_state.in_param_default;
+                const saved_fi = self.call_state.in_field_initializer;
                 const saved_home = self.call_state.home_object;
                 const saved_home_value = if (saved_home) |object| Value.obj(object) else Value.nul();
                 const saved_home_root = try self.pushTempRoot(saved_home_value);
@@ -11370,6 +11434,7 @@ pub const Interpreter = struct {
                     self.call_state.in_default_ctor = saved_dfc;
                     self.call_state.in_param_expr = saved_pe;
                     self.call_state.in_param_default = saved_pd;
+                    self.call_state.in_field_initializer = saved_fi;
                     const home_value = self.tempRoot(saved_home_root, saved_home_value);
                     self.call_state.home_object = if (home_value.isNull()) null else home_value.asObj();
                     self.env = self.tempEnvRoot(saved_env_root, saved_env);
@@ -11382,6 +11447,9 @@ pub const Interpreter = struct {
                 self.call_state.in_default_ctor = false;
                 self.call_state.in_param_expr = false;
                 self.call_state.in_param_default = false;
+                // ECMA-262 15.7.14: ClassStaticBlockBody forbids direct eval of
+                // `arguments` and `super()` just like field initializers.
+                self.call_state.in_field_initializer = true;
                 // ClassStaticBlockDefinitionEvaluation creates a non-lexical
                 // function invoked with Call, not Construct. Its own new.target
                 // is undefined, including through arrows and direct PerformEval.
@@ -11766,7 +11834,9 @@ pub const Interpreter = struct {
             }
             return true;
         }
-        const key = try key_ref.resolve(self);
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        const key = try key_scratch.allocator().dupe(u8, try key_ref.resolve(self));
         const ok = try self.deleteOwn(self.tempRoot(obj_root, obj).asObj(), key);
         // Strict mode: a failed delete (a non-configurable property) is a
         // TypeError rather than a `false` result.
@@ -11812,6 +11882,12 @@ pub const Interpreter = struct {
         return self.tree_tail_args.items;
     }
 
+    fn holdPendingTailMethodName(self: *Interpreter, key: []const u8) EvalError![]const u8 {
+        self.tree_tail_method_name.clearRetainingCapacity();
+        try self.tree_tail_method_name.appendSlice(self.gcRootAllocator(), key);
+        return self.tree_tail_method_name.items;
+    }
+
     /// Copy a consumed tail call's arguments into the trampoline's own rooted
     /// buffer. The pending storage is reused by the next tail call, which a
     /// native callee (say, a builtin still reading its arguments while it calls
@@ -11852,11 +11928,17 @@ pub const Interpreter = struct {
             var call_roots = OperandRoots{ .values = &call_slots, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &call_roots;
             defer self.gc_operand_roots = call_roots.previous;
+            // Evaluate computed key expression before RequireObjectCoercible,
+            // then defer ToPropertyKey until after confirming a non-nullish base
+            // (matching the non-optional member call path).
+            const kv: ?Value = if (m.computed) |ce| try self.eval(ce) else null;
+            if (call_slots[0].isNull() or call_slots[0].isUndefined())
+                return throwNotAnObject(self, call_slots[0], .{ .source = m.source });
             var key_scratch = self.stringScratch();
             defer key_scratch.deinit();
-            const key_is_dynamic = m.computed != null or (m.property.len > 0 and m.property[0] == 0);
-            const key = if (m.computed) |ce|
-                try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), try self.eval(ce)))
+            const key_is_dynamic = kv != null or (m.property.len > 0 and m.property[0] == 0);
+            const key = if (kv) |k|
+                try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), k))
             else
                 try value.encodeStringKey(key_scratch.allocator(), m.property);
             if (optional) {
@@ -11875,7 +11957,7 @@ pub const Interpreter = struct {
             defer arg_buf.deinit(self);
             const args = try self.evalArgsInto(&arg_buf, arg_nodes);
             const tail_method_name: ?[]const u8 = if (tail_position and key_is_dynamic)
-                try self.arena.dupe(u8, key)
+                try self.holdPendingTailMethodName(key)
             else
                 key;
             return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, tail_method_name);
@@ -11926,7 +12008,7 @@ pub const Interpreter = struct {
             defer arg_buf.deinit(self);
             const args = try self.evalArgsInto(&arg_buf, arg_nodes);
             const tail_method_name: ?[]const u8 = if (tail_position and key_is_dynamic)
-                try self.arena.dupe(u8, key)
+                try self.holdPendingTailMethodName(key)
             else
                 key;
             return self.finishEvaluatedCall(call_slots[1], args, call_slots[0], site, tail_position, false, tail_method_name);
@@ -12780,8 +12862,12 @@ pub const Interpreter = struct {
             tail.args = try takeTailArgs(&held_args, tail.args);
             self.tree_tail_call = null;
             if (tail.resolved_method_name) |name| {
-                if (!tail.callee.isObject() or !tail.callee.asObj().isCallableObject())
-                    return self.callResolvedMethod(tail.this_value, name, tail.callee, tail.args, tail.site);
+                if (!tail.callee.isObject() or !tail.callee.asObj().isCallableObject()) {
+                    var tail_name_scratch = self.stringScratch();
+                    defer tail_name_scratch.deinit();
+                    const owned_name = try tail_name_scratch.allocator().dupe(u8, name);
+                    return self.callResolvedMethod(tail.this_value, owned_name, tail.callee, tail.args, tail.site);
+                }
             }
             if (!tail.callee.isObject())
                 return self.callValueWithThisAtSite(tail.callee, tail.args, tail.this_value, tail.site);
@@ -13111,10 +13197,14 @@ pub const Interpreter = struct {
         if (!func.is_arrow and (func.uses_arguments or func.uses_direct_eval)) {
             // The body references `arguments`: build eagerly and bind it.
             const args_obj = try self.createArgumentsObject(func, args, call_env);
+            func = roots.function;
+            call_env = roots.environment.?;
             if (self.active_call_frame) |fr| {
                 if (func.obj != null and fr.func_obj == func.obj.?) fr.arguments = args_obj;
             }
             try call_env.put("arguments", args_obj);
+            func = roots.function;
+            call_env = roots.environment.?;
         }
         if (!func.is_arrow and legacyCallerArgumentsAllowed(func)) {
             if (self.active_call_frame) |fr| {
@@ -13130,9 +13220,15 @@ pub const Interpreter = struct {
         // A base class initializes its instance elements before parameter
         // default evaluation. A derived class waits until `super()` returns.
         if (func.is_class_constructor and !func.is_derived_constructor and self.this_value.isObject()) {
-            for (func.private_brand_names) |bn| try self.addPrivateMethodOrAccessorChecked(self.this_value.asObj(), func.home_object, bn);
+            const brand_count = func.private_brand_names.len;
+            for (0..brand_count) |bi| {
+                func = roots.function;
+                try self.addPrivateMethodOrAccessorChecked(self.this_value.asObj(), func.home_object, func.private_brand_names[bi]);
+            }
+            func = roots.function;
             try self.evalInstanceFieldInits(func.field_inits, func.class_env);
             func = roots.function;
+            call_env = roots.environment.?;
         }
 
         // Bind parameters in `call_env` (so a default can reference earlier
@@ -13163,12 +13259,13 @@ pub const Interpreter = struct {
         const has_param_expr = paramsContainExpression(func.params);
         if (func.body.* == .block) {
             if (has_param_expr) {
-                const body_env = try gc_mod.allocEnv(self.arena);
+                var body_env = try gc_mod.allocEnv(self.arena);
                 call_env = roots.environment.?;
                 func = roots.function;
                 self.initEnvironment(body_env, call_env, true);
                 self.env = body_env;
                 try self.hoistVarNames(func.body.block);
+                body_env = self.env;
                 call_env = roots.environment.?;
                 func = roots.function;
                 if (body_env.vars.contains(body_env.bindingHashContext(), "arguments")) {
@@ -13705,13 +13802,20 @@ pub const Interpreter = struct {
             if (!obj.native_ctor) return throwNotAConstructor(self, callee, site);
             // Signal [[Construct]] to the native via `new_target` (restored after),
             // so e.g. `new Number(x)` boxes a wrapper object while `Number(x)`
-            // returns a primitive.
-            const saved_nt = self.new_target;
+            // returns a primitive. Root saved values across the native call so
+            // moving GC updates them before `defer` restores them.
+            var saved_frame = OperandFrame(2).init(.{
+                self.new_target,
+                if (self.active_native) |an| Value.obj(an) else Value.nul(),
+            });
+            saved_frame.enter(self);
+            defer {
+                self.new_target = saved_frame.slot(0).*;
+                self.active_native = if (saved_frame.slot(1).isNull()) null else saved_frame.slot(1).asObj();
+                saved_frame.leave(self);
+            }
             self.new_target = cur_new_target;
-            defer self.new_target = saved_nt;
-            const saved_native = self.active_native;
             self.active_native = obj;
-            defer self.active_native = saved_native;
             return nf(@ptrCast(self), Value.undef(), cur_args); // native ctor (Array, Map, RegExp, ...)
         }
         if (obj.jsFunction()) |erased| {
@@ -14367,22 +14471,48 @@ pub const Interpreter = struct {
         if (ctor.getOwn("prototype")) |p| {
             if (p.isObject()) return self.preparePrototypeUse(p.asObj());
         }
-        // Lazy install is a check-then-act over shared object storage: with the
-        // GIL dropped, two threads `new`-ing (or reading `.prototype` of) the same
-        // not-yet-materialized constructor could both miss above and install
-        // *distinct* prototypes, breaking `F.prototype === F.prototype`. Take the
-        // realm lazy-init lock and RE-CHECK (double-checked locking), so exactly
-        // one thread installs and the others observe it. No-op when threads are
-        // off (gil == null), so the single-thread path is unchanged.
+        // Pre-allocate and fully initialize the candidate prototype outside
+        // `lazy_init_lock` so GC cell allocations cannot trigger STW while
+        // holding the spinlock, setters on `Function.prototype`/`Object.prototype`
+        // cannot self-deadlock `lazy_init_lock`, and unlocked double-checked
+        // readers never observe a prototype missing `.constructor`.
+        var roots = OperandFrame(2).init(.{ Value.obj(ctor), Value.undef() });
+        roots.enter(self);
+        defer roots.leave(self);
+        const proto_val = try self.newObject();
+        roots.slot(1).* = proto_val;
+        try roots.slot(1).asObj().setOwnWithAttr(
+            self.arena,
+            self.root_shape,
+            "constructor",
+            roots.slot(0).*,
+            .{ .writable = true, .enumerable = false, .configurable = true },
+        );
+        const live_ctor = roots.slot(0).asObj();
+        const live_proto = roots.slot(1).asObj();
         if (self.gil) |g| {
             g.lockLazyInit();
             defer g.unlockLazyInit();
-            if (ctor.getOwn("prototype")) |p| {
+            if (live_ctor.getOwn("prototype")) |p| {
                 if (p.isObject()) return self.preparePrototypeUse(p.asObj());
             }
-            return try self.installProtoObject(ctor);
+            try live_ctor.setOwnWithAttr(
+                self.arena,
+                self.root_shape,
+                "prototype",
+                Value.obj(live_proto),
+                .{ .writable = true, .enumerable = false, .configurable = false },
+            );
+            return live_proto;
         }
-        return try self.installProtoObject(ctor);
+        try live_ctor.setOwnWithAttr(
+            self.arena,
+            self.root_shape,
+            "prototype",
+            Value.obj(live_proto),
+            .{ .writable = true, .enumerable = false, .configurable = false },
+        );
+        return live_proto;
     }
 
     fn preparePrototypeUse(self: *Interpreter, proto: *value.Object) *value.Object {
@@ -14391,46 +14521,49 @@ pub const Interpreter = struct {
         return proto;
     }
 
-    fn installProtoObject(self: *Interpreter, ctor: *value.Object) EvalError!*value.Object {
-        const proto = (try self.newObject()).asObj();
-        try self.setProp(ctor, "prototype", Value.obj(proto));
-        // `F.prototype.constructor === F` (writable, non-enumerable,
-        // configurable), so an instance's `.constructor` resolves through the
-        // prototype chain to F — not the `Object` fallback. Matches the lazy
-        // materialization in `getProperty`.
-        try self.setProp(proto, "constructor", Value.obj(ctor));
-        try proto.setAttr(self.arena, "constructor", .{ .writable = true, .enumerable = false, .configurable = true });
-        return proto;
-    }
-
     /// Lazily materialize a generator function's `.prototype` (no `constructor`
     /// back-link; its [[Prototype]] is %(Async)GeneratorPrototype%). Same
     /// check-then-act race as `protoObject`, so it shares the double-checked
-    /// realm lazy-init lock.
+    /// realm lazy-init lock and pre-allocates outside the spinlock.
     pub fn genProtoObject(self: *Interpreter, o: *value.Object, is_async: bool) EvalError!*value.Object {
         if (o.getOwn("prototype")) |p| {
             if (p.isObject()) return p.asObj();
         }
+        const tag = if (is_async) "\x00AsyncGenProto" else "\x00GenProto";
+        var roots = OperandFrame(2).init(.{ Value.obj(o), Value.undef() });
+        roots.enter(self);
+        defer roots.leave(self);
+        const proto = try gc_mod.allocObj(self.arena);
+        proto.* = .{};
+        roots.slot(1).* = Value.obj(proto);
+        const gen_proto = (try self.functionRealmIntrinsicObject(roots.slot(0).asObj(), tag)) orelse
+            if (Interpreter.envIntrinsicObject(self.env, tag)) |gp| gp else null;
+        const live_proto = roots.slot(1).asObj();
+        live_proto.setProtoAtomic(gen_proto);
+        const live_o = roots.slot(0).asObj();
         if (self.gil) |g| {
             g.lockLazyInit();
             defer g.unlockLazyInit();
-            if (o.getOwn("prototype")) |p| {
+            if (live_o.getOwn("prototype")) |p| {
                 if (p.isObject()) return p.asObj();
             }
-            return try self.installGenProto(o, is_async);
+            try live_o.setOwnWithAttr(
+                self.arena,
+                self.root_shape,
+                "prototype",
+                Value.obj(live_proto),
+                .{ .writable = true, .enumerable = false, .configurable = false },
+            );
+            return live_proto;
         }
-        return try self.installGenProto(o, is_async);
-    }
-
-    fn installGenProto(self: *Interpreter, o: *value.Object, is_async: bool) EvalError!*value.Object {
-        const tag = if (is_async) "\x00AsyncGenProto" else "\x00GenProto";
-        const proto = try gc_mod.allocObj(self.arena);
-        const gen_proto = (try self.functionRealmIntrinsicObject(o, tag)) orelse
-            if (Interpreter.envIntrinsicObject(self.env, tag)) |gp| gp else null;
-        proto.* = .{ .proto = gen_proto };
-        try o.setOwn(self.arena, self.root_shape, "prototype", Value.obj(proto));
-        try o.setAttr(self.arena, "prototype", .{ .writable = true, .enumerable = false, .configurable = false });
-        return proto;
+        try live_o.setOwnWithAttr(
+            self.arena,
+            self.root_shape,
+            "prototype",
+            Value.obj(live_proto),
+            .{ .writable = true, .enumerable = false, .configurable = false },
+        );
+        return live_proto;
     }
 
     pub fn pollAbortSignalTimeouts(self: *Interpreter) EvalError!void {
@@ -15928,7 +16061,7 @@ pub const Interpreter = struct {
                         // Only an Object or null sets [[Prototype]]; any other
                         // value (incl. a Symbol/BigInt, which are object-tagged) is
                         // discarded without creating an own `__proto__` property.
-                        if (builtins.isRealObject(cur_pv)) object.setProtoAtomic(cur_pv.asObj());
+                        if (builtins.isRealObject(cur_pv)) object.setProtoAtomic(self.preparePrototypeUse(cur_pv.asObj()));
                         if (cur_pv.isNull()) object.setProtoAtomic(null);
                         continue;
                     }
@@ -16090,6 +16223,8 @@ pub const Interpreter = struct {
             self.current_labels = .empty;
             self.tree_tail_args.deinit(allocator);
             self.tree_tail_args = .empty;
+            self.tree_tail_method_name.deinit(allocator);
+            self.tree_tail_method_name = .empty;
             if (self.vm_activation_free) |private_pool| {
                 vm.deinitPrivateActivationPool(private_pool);
                 self.vm_activation_free = null;
@@ -19858,13 +19993,6 @@ pub const Interpreter = struct {
         var t = target;
         if (t.proxyHandler() != null or t.proxy_revoked) return self.proxyOwnKeysInto(t, result);
         const scratch = self.scratch_allocator orelse result;
-        const appendReflectable = struct {
-            fn f(arena: std.mem.Allocator, list: *std.ArrayListUnmanaged([]const u8), k: []const u8) !void {
-                if (value.isPrivateKey(k)) return;
-                if (value.isHiddenInternalKey(k)) return;
-                try list.append(arena, k);
-            }
-        }.f;
         if (moduleNsOf(t)) |ns| {
             try triggerDeferModule(self, ns); // `import defer`: [[OwnPropertyKeys]] evaluates first
             // Sorted string export names first, then the @@toStringTag symbol key.
@@ -19907,13 +20035,23 @@ pub const Interpreter = struct {
             }
         }
         if (t.typedArray()) |ta| {
-            // Integer-Indexed Exotic [[OwnPropertyKeys]]: the in-bounds element
-            // indices (ascending) first, then any ordinary own string/symbol keys.
+            // Integer-Indexed Exotic [[OwnPropertyKeys]] (ECMA-262 10.4.5.6):
+            // valid integer indices ascending, then string keys in insertion
+            // order, then symbol keys in insertion order.
             var list: std.ArrayListUnmanaged([]const u8) = .empty;
+            var symbols: std.ArrayListUnmanaged([]const u8) = .empty;
             var i: usize = 0;
             const cur = ta.currentLength() orelse 0;
             while (i < cur) : (i += 1) try list.append(result, try std.fmt.allocPrint(result, "{d}", .{i}));
-            for (try t.ownKeysWithScratch(result, scratch)) |k| try appendReflectable(result, &list, k);
+            for (try t.ownKeysWithScratch(result, scratch)) |k| {
+                if (value.isPrivateKey(k) or value.isHiddenInternalKey(k)) continue;
+                if (value.isRealSymbolKey(k)) {
+                    try symbols.append(result, k);
+                } else {
+                    try list.append(result, k);
+                }
+            }
+            try list.appendSlice(result, symbols.items);
             return list.items;
         }
         if (t.is_array) {
@@ -19953,7 +20091,12 @@ pub const Interpreter = struct {
         // below — the spec creates it at that position, but the lazy install
         // appends it at the tail.
         const fn_has_proto = t.jsFunction() != null and Interpreter.jsFunctionHasOwnPrototypeSlot(t);
-        if (fn_has_proto) try self.materializeFunctionPrototype(t);
+        if (fn_has_proto) {
+            const t_root = try self.pushTempRoot(Value.obj(t));
+            defer self.restoreTempRoots(t_root);
+            try self.materializeFunctionPrototype(t);
+            t = self.tempRoot(t_root, Value.obj(t)).asObj();
+        }
         var indices: std.ArrayListUnmanaged([]const u8) = .empty;
         for (try t.denseElementIndices(result)) |dense_i| {
             try indices.append(result, try std.fmt.allocPrint(result, "{d}", .{dense_i}));
@@ -20319,10 +20462,11 @@ pub const Interpreter = struct {
         self: *Interpreter,
         recv: Value,
         key: []const u8,
-        receiver: Value,
+        receiver_in: Value,
         found: ?*bool,
         inherited_observation: ?*?InheritedPropertyObservation,
     ) EvalError!Value {
+        var receiver = receiver_in;
         // Guard the actual lookup target, including Reflect.get, super, and
         // Proxy forwarding, not just the source-language member receiver.
         if (recv.isObject()) try self.checkRestricted(recv.asObj());
@@ -20333,7 +20477,7 @@ pub const Interpreter = struct {
         if (value.isPrivateKey(key)) return self.privateGet(recv, key);
         switch (recv.kind()) {
             .object => {
-                const o = recv.asObj();
+                var o = recv.asObj();
                 if (o.is_symbol or o.is_bigint) return self.getPrimitiveMember(recv, key, found);
                 if (o.proxyHandler() != null or o.proxy_revoked) return self.proxyGet(o, key, receiver);
                 if (moduleNsOf(o)) |ns| {
@@ -20375,11 +20519,6 @@ pub const Interpreter = struct {
                         }
                         if (!f.is_arrow) {
                             const proto = try self.protoObject(o);
-                            // `Ctor.prototype` is { writable, !enumerable, !configurable };
-                            // its `constructor` back-link is { writable, !enumerable, configurable }.
-                            try o.setAttr(self.arena, "prototype", .{ .writable = true, .enumerable = false, .configurable = false });
-                            try self.setProp(proto, "constructor", recv);
-                            try proto.setAttr(self.arena, "constructor", .{ .writable = true, .enumerable = false, .configurable = true });
                             return Value.obj(proto);
                         }
                     }
@@ -20438,7 +20577,8 @@ pub const Interpreter = struct {
                 var cur: ?*value.Object = o;
                 var prototype_depth: usize = 0;
                 var name_bits: u64 = 0;
-                while (cur) |c| {
+                while (cur) |c_in| {
+                    var c = c_in;
                     if (c != o) try self.checkRestricted(c);
                     if (c.proxyHandler() != null or c.proxy_revoked)
                         return self.proxyGet(c, key, receiver);
@@ -20508,9 +20648,16 @@ pub const Interpreter = struct {
                         return own.value;
                     }
                     if (c.hostClassHooks()) |hooks| if (hooks.get) |get| {
+                        var hook_roots = OperandFrame(3).init(.{ Value.obj(c), Value.obj(o), receiver });
+                        hook_roots.enter(self);
+                        defer hook_roots.leave(self);
                         self.recordExecutionTier(.host_callbacks);
                         switch (try get(@ptrCast(self), c, key)) {
-                            .unhandled => {},
+                            .unhandled => {
+                                c = hook_roots.slot(0).asObj();
+                                o = hook_roots.slot(1).asObj();
+                                receiver = hook_roots.slot(2).*;
+                            },
                             .value => |v| return v,
                         }
                     };
@@ -20660,6 +20807,12 @@ pub const Interpreter = struct {
                 break :key try self.keyOfIn(tmp, primitive);
             } else try value.encodeStringKey(tmp, prop.key);
             if (rest != null) try consumed.append(tmp, key);
+            // Assignment call-expression target (`({ a: f() } = o)`): evaluate
+            // the call at reference time and throw ReferenceError before GetV.
+            if (!declare and prop.target.* == .call) {
+                _ = try self.eval(prop.target);
+                return self.throwNotAReference(.assignment);
+            }
             // KeyedDestructuringAssignmentEvaluation: when the target is a plain
             // member reference (assignment form), its reference (base, then the key
             // EXPRESSION) is evaluated BEFORE GetV(value, key) — and ToPropertyKey of
@@ -20696,6 +20849,10 @@ pub const Interpreter = struct {
             }
         }
         if (rest) |rest_target| {
+            if (!declare and rest_target.* == .call) {
+                _ = try self.eval(rest_target);
+                return self.throwNotAReference(.assignment);
+            }
             // RestDestructuringAssignmentEvaluation creates the target Reference
             // before CopyDataProperties. Keep its base, raw computed key, and
             // super base stable while source getters run; ToPropertyKey and the
@@ -20738,11 +20895,12 @@ pub const Interpreter = struct {
         defer self.restoreTempRoots(source_root);
         const rest_obj = try self.newObject();
         const rest_root = try self.pushTempRoot(rest_obj);
-        if (val.isObject()) {
+        const live_val = self.tempRoot(source_root, val);
+        if (builtins.isRealObject(live_val)) {
             // Object rest copies only enumerable own properties, in
             // [[OwnPropertyKeys]] order. That includes dense array indexes and
             // symbol keys, not just named shape slots.
-            const vo = val.asObj();
+            const vo = live_val.asObj();
             var key_snapshot = try self.objectOwnKeysList(vo);
             defer key_snapshot.deinit();
             const keys = key_snapshot.items;
@@ -20759,7 +20917,7 @@ pub const Interpreter = struct {
                 const property_value = try self.getProperty(self.tempRoot(source_root, val), k);
                 try self.setProp(self.tempRoot(rest_root, rest_obj).asObj(), k, property_value);
             }
-        } else if (val.isString()) {
+        } else if (live_val.isString()) {
             // ToObject(string): a String exotic object whose own *enumerable*
             // properties are its UTF-16 index chars (`{...r} = "foo"` ⇒
             // r = {0:"f",1:"o",2:"o"}; `length` is non-enumerable). Other
@@ -20811,6 +20969,13 @@ pub const Interpreter = struct {
         // IteratorStep/IteratorValue itself marks the iterator done (no close).
         errdefer if (!done) self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter_obj));
         for (elems) |elem| {
+            // Assignment call-expression target (`[f()] = iter`): evaluate the
+            // call at reference time (before IteratorStep) and throw
+            // ReferenceError, letting `errdefer` close the open iterator.
+            if (!declare and elem.target != null and elem.target.?.* == .call) {
+                _ = try self.eval(elem.target.?);
+                return self.throwNotAReference(.assignment);
+            }
             // Assignment destructuring evaluates a member target's Reference
             // (its object, then the computed key EXPRESSION) BEFORE IteratorStep, so
             // a throw there closes the still-open iterator without ever calling
@@ -20864,6 +21029,10 @@ pub const Interpreter = struct {
             }
         }
         if (rest) |rest_target| {
+            if (!declare and rest_target.* == .call) {
+                _ = try self.eval(rest_target);
+                return self.throwNotAReference(.assignment);
+            }
             // Like an element, a member rest target's Reference is evaluated BEFORE
             // the iterator is drained (a throw here closes it, having stepped only
             // for the preceding elements).
@@ -20931,11 +21100,6 @@ pub const Interpreter = struct {
     pub fn iteratorClose(self: *Interpreter, iter: Value) EvalError!void {
         const iter_root = try self.pushTempRoot(iter);
         defer self.restoreTempRoots(iter_root);
-        if (iter.isObject() and iter.asObj().generator() != null) {
-            const r = try self.callMethod(self.tempRoot(iter_root, iter), "return", &.{});
-            if (!builtins.isRealObject(r)) return self.throwError("TypeError", "iterator 'return' did not return an object");
-            return;
-        }
         // GetMethod(iterator, "return"): absent (undefined/null) → no close; a
         // present-but-non-callable `return` is a TypeError. A normal-completion
         // close also requires `return()` to return an object.
@@ -21298,7 +21462,10 @@ pub const Interpreter = struct {
     /// Internal [[Set]] returning the spec boolean result. Assignment callers
     /// translate a false result into a strict-mode TypeError; Reflect.set returns
     /// the boolean directly.
-    pub fn setMemberResult(self: *Interpreter, recv: Value, key: []const u8, v: Value, receiver: Value) EvalError!bool {
+    pub fn setMemberResult(self: *Interpreter, recv_in: Value, key: []const u8, v_in: Value, receiver_in: Value) EvalError!bool {
+        var recv = recv_in;
+        var v = v_in;
+        var receiver = receiver_in;
         if (recv.isObject()) try self.checkRestricted(recv.asObj());
         // PrivateSet is not OrdinarySet: it resolves the PrivateElement (writing a
         // field, invoking a setter, or a TypeError for a method / getter-only
@@ -21314,7 +21481,7 @@ pub const Interpreter = struct {
                 return self.throwError("TypeError", notAnObjectMessage(recv));
             return self.setPrimitiveMemberResult(recv, key, v);
         }
-        const o = recv.asObj();
+        var o = recv.asObj();
         if (o.proxyHandler() != null or o.proxy_revoked) return self.proxySet(o, key, v, receiver);
         // A module namespace's [[Set]] always fails: strict throws, sloppy is a
         // silent no-op.
@@ -21329,12 +21496,19 @@ pub const Interpreter = struct {
                     // detached index — and BEFORE the validity check, because the
                     // coercion can resize the buffer and change which index is
                     // valid; the store happens only if the index is valid after.
+                    var ta_roots = OperandFrame(1).init(.{recv});
+                    ta_roots.enter(self);
+                    defer ta_roots.leave(self);
                     if (ta.kind.isBigInt()) {
                         const bv = try self.toBigIntValueImpl(v, false);
-                        if (isValidIntegerIndex(ta, n)) value.taWriteBig(ta, @intFromFloat(n), @as(i128, value.bigIntLow64(bv.asObj())));
+                        const live_ta = ta_roots.slot(0).asObj().typedArray().?;
+                        if (live_ta.buffer.arrayBuffer()) |ab| if (ab.immutable) return false;
+                        if (isValidIntegerIndex(live_ta, n)) value.taWriteBig(live_ta, @intFromFloat(n), @as(i128, value.bigIntLow64(bv.asObj())));
                     } else {
                         const num = try self.toNumberV(v);
-                        if (isValidIntegerIndex(ta, n)) value.taWrite(ta, @intFromFloat(n), num);
+                        const live_ta = ta_roots.slot(0).asObj().typedArray().?;
+                        if (live_ta.buffer.arrayBuffer()) |ab| if (ab.immutable) return false;
+                        if (isValidIntegerIndex(live_ta, n)) value.taWrite(live_ta, @intFromFloat(n), num);
                     }
                     return true;
                 }
@@ -21349,11 +21523,21 @@ pub const Interpreter = struct {
                 try self.checkRestricted(rcv);
                 if (rcv.typedArray()) |rta| {
                     if (!isValidIntegerIndex(rta, n)) return false;
+                    var rta_roots = OperandFrame(1).init(.{receiver});
+                    rta_roots.enter(self);
+                    defer rta_roots.leave(self);
                     if (rta.kind.isBigInt()) {
                         const bv = try self.toBigIntValueImpl(v, false);
-                        value.taWriteBig(rta, @intFromFloat(n), @as(i128, value.bigIntLow64(bv.asObj())));
+                        const live_rta = rta_roots.slot(0).asObj().typedArray().?;
+                        if (live_rta.buffer.arrayBuffer()) |ab| if (ab.immutable) return false;
+                        if (!isValidIntegerIndex(live_rta, n)) return false;
+                        value.taWriteBig(live_rta, @intFromFloat(n), @as(i128, value.bigIntLow64(bv.asObj())));
                     } else {
-                        value.taWrite(rta, @intFromFloat(n), try self.toNumberV(v));
+                        const num = try self.toNumberV(v);
+                        const live_rta = rta_roots.slot(0).asObj().typedArray().?;
+                        if (live_rta.buffer.arrayBuffer()) |ab| if (ab.immutable) return false;
+                        if (!isValidIntegerIndex(live_rta, n)) return false;
+                        value.taWrite(live_rta, @intFromFloat(n), num);
                     }
                     return true;
                 }
@@ -21376,11 +21560,7 @@ pub const Interpreter = struct {
                 if (arrayIndex(key)) |i| if (i < utf16LenOfValue(p)) return false;
             }
         }
-        if (o.is_arguments) {
-            if (std.mem.eql(u8, key, "length")) {
-                try self.setProp(o, key, v);
-                return true;
-            }
+        if (o.is_arguments and receiver.isObject() and receiver.asObj() == o) {
             if (arrayElementIndex(key)) |i| {
                 // A mapped index writes through to its parameter binding (the
                 // element is kept in sync so the descriptor's value stays current).
@@ -21403,7 +21583,11 @@ pub const Interpreter = struct {
         }
         if (o.is_array and !o.is_arguments) {
             if (std.mem.eql(u8, key, "length") and receiver.isObject() and receiver.asObj() == o) {
+                var len_roots = OperandFrame(1).init(.{recv});
+                len_roots.enter(self);
+                defer len_roots.leave(self);
                 const u = try self.arrayLengthFromValue(v);
+                o = len_roots.slot(0).asObj();
                 // ArraySetLength: a non-writable `length` rejects the assignment
                 // (the RangeError above still precedes this) — sloppy silently,
                 // strict throws.
@@ -21445,11 +21629,19 @@ pub const Interpreter = struct {
             o.getOwn("prototype") == null and o.getAccessor("prototype") == null and
             Interpreter.jsFunctionHasOwnPrototypeSlot(o))
         {
-            _ = try self.getProperty(Value.obj(o), "prototype");
+            var proto_roots = OperandFrame(3).init(.{ recv, v, receiver });
+            proto_roots.enter(self);
+            defer proto_roots.leave(self);
+            try self.materializeFunctionPrototype(o);
+            recv = proto_roots.slot(0).*;
+            o = recv.asObj();
+            v = proto_roots.slot(1).*;
+            receiver = proto_roots.slot(2).*;
         }
         // A setter anywhere on the prototype chain intercepts the assignment.
         var cur: ?*value.Object = o;
-        while (cur) |c| {
+        while (cur) |c_in| {
+            var c = c_in;
             if (c != o) try self.checkRestricted(c);
             if (c.proxyHandler() != null or c.proxy_revoked)
                 return self.proxySet(c, key, v, receiver);
@@ -21509,9 +21701,18 @@ pub const Interpreter = struct {
                 }
             }
             if (c.hostClassHooks()) |hooks| if (hooks.set) |set| {
+                var hook_roots = OperandFrame(4).init(.{ Value.obj(c), Value.obj(o), v, receiver });
+                hook_roots.enter(self);
+                defer hook_roots.leave(self);
                 self.recordExecutionTier(.host_callbacks);
                 switch (try set(@ptrCast(self), c, key, v)) {
-                    .unhandled => {},
+                    .unhandled => {
+                        c = hook_roots.slot(0).asObj();
+                        o = hook_roots.slot(1).asObj();
+                        recv = hook_roots.slot(1).*;
+                        v = hook_roots.slot(2).*;
+                        receiver = hook_roots.slot(3).*;
+                    },
                     .declined => return true,
                     .accepted => |accepted| return accepted,
                 }
@@ -21647,7 +21848,8 @@ pub const Interpreter = struct {
     /// `delete obj[key]`: remove an own property, returning whether the object
     /// no longer has it. Non-configurable own properties can't be deleted
     /// (returns false); a missing property "deletes" successfully (true).
-    pub fn deleteOwn(self: *Interpreter, o: *value.Object, key: []const u8) EvalError!bool {
+    pub fn deleteOwn(self: *Interpreter, o_in: *value.Object, key: []const u8) EvalError!bool {
+        var o = o_in;
         try self.checkRestricted(o);
         if (o.proxyHandler() != null or o.proxy_revoked) return self.proxyDelete(o, key);
         // A module namespace's own properties (exports + @@toStringTag) are
@@ -21669,9 +21871,12 @@ pub const Interpreter = struct {
             }
         }
         if (o.hostClassHooks()) |hooks| if (hooks.delete) |delete| {
+            var hook_roots = OperandFrame(1).init(.{Value.obj(o)});
+            hook_roots.enter(self);
+            defer hook_roots.leave(self);
             self.recordExecutionTier(.host_callbacks);
             switch (try delete(@ptrCast(self), o, key)) {
-                .unhandled => {},
+                .unhandled => o = hook_roots.slot(0).asObj(),
                 .accepted => |accepted| return accepted,
             }
         };
@@ -21721,8 +21926,13 @@ pub const Interpreter = struct {
                 return true;
             }
         }
-        if (std.mem.eql(u8, key, "prototype") and o.jsFunction() != null and o.getOwn("prototype") == null and o.getAccessor("prototype") == null)
-            _ = try self.getProperty(Value.obj(o), key);
+        if (isLazyFunctionPrototypeSlot(o, key)) {
+            var proto_roots = OperandFrame(1).init(.{Value.obj(o)});
+            proto_roots.enter(self);
+            defer proto_roots.leave(self);
+            try self.materializeFunctionPrototype(o);
+            o = proto_roots.slot(0).asObj();
+        }
         // A function's lazy own `prototype` may have materialized after the
         // initial ordinary-property probe above.
         if (!ordinary_delete_invalidated and o.getOwn(key) != null and o.getAttr(key).configurable)
@@ -22143,10 +22353,20 @@ pub const Interpreter = struct {
     /// elements and the same content type (BigInt vs Number) as the exemplar.
     fn typedArraySpeciesCreate(self: *Interpreter, exemplar: *value.Object, len: usize, immutable_same_buffer_ok: ?*value.Object) EvalError!*value.Object {
         const kind = exemplar.typedArray().?.kind;
-        const default_ctor = self.env.get(kind.ctorName()) orelse return newTypedArray(self, kind, len);
-        const ctor = try self.speciesConstructor(Value.obj(exemplar), default_ctor, Interpreter.bad_species_typed_array);
+        const default_ctor = if (envIntrinsicObject(rootEnv(self.env), kind.ctorName())) |ic|
+            Value.obj(ic)
+        else
+            self.env.get(kind.ctorName()) orelse return newTypedArray(self, kind, len);
+        var roots = OperandFrame(3).init(.{
+            Value.obj(exemplar),
+            default_ctor,
+            if (immutable_same_buffer_ok) |buf| Value.obj(buf) else Value.nul(),
+        });
+        roots.enter(self);
+        defer roots.leave(self);
+        const ctor = try self.speciesConstructor(roots.slot(0).*, roots.slot(1).*, Interpreter.bad_species_typed_array);
         // Fast path: the intrinsic constructor for this view kind.
-        if (ctor.isObject() and default_ctor.isObject() and ctor.asObj() == default_ctor.asObj())
+        if (ctor.isObject() and roots.slot(1).*.isObject() and ctor.asObj() == roots.slot(1).*.asObj())
             return newTypedArray(self, kind, len);
         const res = try self.construct(ctor, &.{Value.num(@floatFromInt(len))});
         if (!res.isObject() or res.asObj().typedArray() == null)
@@ -22159,7 +22379,8 @@ pub const Interpreter = struct {
         // has one spec-visible overlap case where the species result aliases the
         // source buffer; its byte-copy loop is allowed to perform those internal
         // writes even when the shared buffer is immutable.
-        if (rta.buffer.arrayBuffer().?.immutable and (immutable_same_buffer_ok == null or rta.buffer != immutable_same_buffer_ok.?))
+        const live_same_buf: ?*value.Object = if (roots.slot(2).*.isObject()) roots.slot(2).*.asObj() else null;
+        if (rta.buffer.arrayBuffer().?.immutable and (live_same_buf == null or rta.buffer != live_same_buf.?))
             return self.throwError("TypeError", "TypedArray species result is backed by an immutable buffer");
         // ValidateTypedArray + the single-Number length guard use the LIVE length:
         // a result whose (resizable) buffer is detached/out-of-bounds, or now
@@ -22176,14 +22397,20 @@ pub const Interpreter = struct {
     /// content type or non-TypedArray result also throws.
     fn typedArraySubarrayCreate(self: *Interpreter, exemplar: *value.Object, buffer: *value.Object, byte_offset: usize, len: ?usize) EvalError!Value {
         const kind = exemplar.typedArray().?.kind;
-        const default_ctor = self.env.get(kind.ctorName()) orelse return self.throwError("TypeError", "missing TypedArray constructor");
-        const ctor = try self.speciesConstructor(Value.obj(exemplar), default_ctor, Interpreter.bad_species_typed_array);
+        const default_ctor = if (envIntrinsicObject(rootEnv(self.env), kind.ctorName())) |ic|
+            Value.obj(ic)
+        else
+            self.env.get(kind.ctorName()) orelse return self.throwError("TypeError", "missing TypedArray constructor");
+        var roots = OperandFrame(3).init(.{ Value.obj(exemplar), Value.obj(buffer), default_ctor });
+        roots.enter(self);
+        defer roots.leave(self);
+        const ctor = try self.speciesConstructor(roots.slot(0).*, roots.slot(2).*, Interpreter.bad_species_typed_array);
         const res = if (len) |length| try self.construct(ctor, &.{
-            Value.obj(buffer),
+            roots.slot(1).*,
             Value.num(@floatFromInt(byte_offset)),
             Value.num(@floatFromInt(length)),
         }) else try self.construct(ctor, &.{
-            Value.obj(buffer),
+            roots.slot(1).*,
             Value.num(@floatFromInt(byte_offset)),
         });
         if (!res.isObject() or res.asObj().typedArray() == null)
@@ -22319,11 +22546,18 @@ pub const Interpreter = struct {
         // GetPrototypeFromConstructor(newTarget, %TAPrototype%): newTarget.prototype
         // (a getter runs and may throw), or — when that is not an Object — the
         // *newTarget's realm's* typed-array prototype for this kind.
+        var roots = OperandFrame(1).init(.{Value.obj(o)});
+        roots.enter(self);
+        defer roots.leave(self);
         if (self.new_target.isObject()) {
-            o.setProtoAtomic(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), kind.ctorName()));
+            const proto = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), kind.ctorName());
+            roots.slot(0).asObj().setProtoAtomic(proto);
+        } else if (self.realmIntrinsicProto(kind.ctorName())) |proto| {
+            roots.slot(0).asObj().setProtoAtomic(proto);
         } else if (self.env.get(kind.ctorName())) |c| {
             if (c.isObject()) {
-                o.setProtoAtomic(try self.protoObject(c.asObj()));
+                const proto = try self.protoObject(c.asObj());
+                roots.slot(0).asObj().setProtoAtomic(proto);
             }
         }
     }
@@ -22392,28 +22626,58 @@ pub const Interpreter = struct {
             return base_roots.slot(3).*;
         }
         if (base_roots.slot(0).*.isObject() and base_roots.slot(0).*.asObj().typedArray() != null) {
-            // new TA(typedArray): copy elements (converting numeric types). A
-            // BigInt and a non-BigInt element type can't be mixed.
-            const src0 = base_roots.slot(0).*.asObj().typedArray().?;
-            if (src0.kind.isBigInt() != kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when constructing a TypedArray");
-            const length = src0.currentLength() orelse return self.throwError("TypeError", "Cannot construct from an out-of-bounds TypedArray");
+            // AllocateTypedArray (GetPrototypeFromConstructor) runs before
+            // InitializeTypedArrayFromTypedArray per ECMA-262 23.2.5.1.1, so a
+            // newTarget.prototype getter can detach/shrink `src` and must be
+            // observed before validating `src` or allocating the new buffer.
             try self.initTypedArrayProto(base_roots.slot(3).*.asObj(), kind);
-            base_roots.slot(4).* = Value.obj(try self.makeArrayBuffer(length * size));
+            const src0 = base_roots.slot(0).*.asObj().typedArray().?;
+            const length = src0.currentLength() orelse return self.throwError("TypeError", "Cannot construct from an out-of-bounds TypedArray");
+            if (src0.kind.isBigInt() != kind.isBigInt()) return self.throwError("TypeError", "Cannot mix BigInt and other types when constructing a TypedArray");
+            if (length > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
+            const src_is_shared = src0.buffer.arrayBuffer().?.is_shared;
+            if (!src_is_shared) {
+                const default_ab = if (envIntrinsicObject(rootEnv(self.env), "ArrayBuffer")) |ic| Value.obj(ic) else (self.env.get("ArrayBuffer") orelse Value.undef());
+                if (!default_ab.isUndefined()) {
+                    var ab_roots = OperandFrame(1).init(.{default_ab});
+                    ab_roots.enter(self);
+                    defer ab_roots.leave(self);
+                    const buf_ctor = try self.speciesConstructor(Value.obj(src0.buffer), ab_roots.slot(0).*, Interpreter.bad_species_generic);
+                    if (buf_ctor.isObject() and ab_roots.slot(0).*.isObject() and buf_ctor.asObj() == ab_roots.slot(0).*.asObj()) {
+                        base_roots.slot(4).* = Value.obj(try self.makeArrayBuffer(length * size));
+                    } else {
+                        const created = try self.construct(buf_ctor, &.{Value.num(@floatFromInt(length * size))});
+                        if (!created.isObject() or created.asObj().arrayBuffer() == null or created.asObj().arrayBuffer().?.is_shared)
+                            return self.throwError("TypeError", "ArrayBuffer species did not return an ArrayBuffer");
+                        if (created.asObj().arrayBuffer().?.isDetached() or created.asObj().arrayBuffer().?.bytes().len < length * size)
+                            return self.throwError("TypeError", "ArrayBuffer species result is too short or detached");
+                        base_roots.slot(4).* = created;
+                    }
+                } else {
+                    base_roots.slot(4).* = Value.obj(try self.makeArrayBuffer(length * size));
+                }
+            } else {
+                base_roots.slot(4).* = Value.obj(try self.makeArrayBuffer(length * size));
+            }
+            const src_after = base_roots.slot(0).*.asObj().typedArray().?;
+            const live_src_len = src_after.currentLength() orelse return self.throwError("TypeError", "Cannot construct from an out-of-bounds TypedArray");
             const live_o = base_roots.slot(3).*.asObj();
             const live_buf = base_roots.slot(4).*.asObj();
             ta.* = .{ .buffer = live_buf, .byte_offset = 0, .length = length, .kind = kind };
             try live_o.setTypedArray(self.arena, ta);
             gc_mod.barrierCellFrom(live_o, live_buf);
             ta_installed = true;
-            const src = base_roots.slot(0).*.asObj().typedArray().?;
-            const dst_ta = base_roots.slot(3).*.asObj().typedArray().?;
+            const copy_len = @min(length, live_src_len);
             var i: usize = 0;
-            while (i < length) : (i += 1) {
-                if (kind.isBigInt()) value.taWriteBig(dst_ta, i, value.taReadBig(src, i)) else value.taWrite(dst_ta, i, value.taRead(src, i).asNum());
+            while (i < copy_len) : (i += 1) {
+                if (kind.isBigInt()) value.taWriteBig(ta, i, value.taReadBig(src_after, i)) else value.taWrite(ta, i, value.taRead(src_after, i).asNum());
             }
             return base_roots.slot(3).*;
         }
         if (base_roots.slot(0).*.isObject() and !base_roots.slot(0).*.asObj().is_symbol and !base_roots.slot(0).*.asObj().is_bigint) {
+            // AllocateTypedArray (GetPrototypeFromConstructor) precedes
+            // GetMethod(firstArgument, @@iterator) per ECMA-262 23.2.5.1 step 5.a.
+            try self.initTypedArrayProto(base_roots.slot(3).*.asObj(), kind);
             // new TA(arrayLike | iterable): collect the values, then coerce + copy
             // (ToBigInt for a BigInt view, ToNumber otherwise). The iterable path
             // is taken only when GetMethod(@@iterator) yields a callable — a null
@@ -22430,7 +22694,6 @@ pub const Interpreter = struct {
                 break :blk try self.arrayLikeToListLenInto(&list_buf, base_roots.slot(0).*, len);
             };
             if (list.len > typedArrayLengthLimit(size)) return self.throwError("RangeError", "Length out of range of buffer");
-            try self.initTypedArrayProto(base_roots.slot(3).*.asObj(), kind);
             base_roots.slot(4).* = Value.obj(try self.makeArrayBuffer(list.len * size));
             const dst_obj = base_roots.slot(3).*.asObj();
             const dst_buf = base_roots.slot(4).*.asObj();
@@ -22578,21 +22841,26 @@ pub const Interpreter = struct {
     /// it. The resulting iterator must be an Object; its `next` is captured in
     /// the returned GetIteratorDirect record.
     pub fn getIteratorFlattenableRecord(self: *Interpreter, obj: Value) EvalError!IteratorRecord {
-        if (!obj.isObject() or obj.asObj().is_bigint or obj.asObj().is_symbol)
+        if (!builtins.isRealObject(obj))
             return self.throwError("TypeError", "value is not an iterable object");
-        var iterator: Value = obj;
+        var roots = OperandFrame(2).init(.{ obj, obj });
+        roots.enter(self);
+        defer roots.leave(self);
         if (self.symbolIteratorKey()) |ik| {
-            const method = try self.getProperty(obj, ik);
+            const method = try self.getProperty(roots.slot(0).*, ik);
             if (!method.isUndefined() and !method.isNull()) {
                 if (!method.isObject() or !method.asObj().isCallableObject())
                     return self.throwError("TypeError", "Symbol.iterator is not callable");
-                iterator = try self.callValueWithThis(method, &.{}, obj);
+                roots.slot(1).* = try self.callValueWithThis(method, &.{}, roots.slot(0).*);
+            } else {
+                roots.slot(1).* = roots.slot(0).*;
             }
         }
-        if (!iterator.isObject()) return self.throwError("TypeError", "iterator is not an object");
+        if (!builtins.isRealObject(roots.slot(1).*)) return self.throwError("TypeError", "iterator is not an object");
+        const next_method = try self.getProperty(roots.slot(1).*, "next");
         return .{
-            .iterator = iterator,
-            .next_method = try self.getProperty(iterator, "next"),
+            .iterator = roots.slot(1).*,
+            .next_method = next_method,
         };
     }
 
@@ -26509,6 +26777,8 @@ pub const Interpreter = struct {
                 if (!self.debug_exception_origin_notified) try self.notifyDebuggerException(false);
                 const exc = self.exception;
                 self.exception = Value.undef();
+                self.signal = .none;
+                self.signal_label = null;
                 self.debug_exception_origin_notified = false;
                 self.env = self.tempEnvRoot(try_env_root, try_env);
                 // CatchClauseEvaluation includes parameter BindingInitialization.
@@ -28072,7 +28342,8 @@ fn asyncFromSyncFulfillFn(ctx: *anyopaque, this: Value, args: []const Value) val
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const data: *AsyncFromSyncData = @ptrCast(@alignCast(self.active_native.?.private_data.?));
     const value_v = if (args.len > 0) args[0] else Value.undef();
-    try promise.resolve(self, data.promise, try self.iterResultObj(value_v, data.done));
+    const res = try self.iterResultObj(value_v, data.done);
+    try promise.resolve(self, data.promise, res);
     return Value.undef();
 }
 
@@ -28080,15 +28351,17 @@ fn asyncFromSyncRejectFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const data: *AsyncFromSyncData = @ptrCast(@alignCast(self.active_native.?.private_data.?));
-    const reason = if (args.len > 0) args[0] else Value.undef();
+    var roots = OperandFrame(1).init(.{if (args.len > 0) args[0] else Value.undef()});
+    roots.enter(self);
+    defer roots.leave(self);
     if (data.close_on_rejection and !data.done) self.iteratorCloseKeepingThrow(data.sync_iter);
-    try promise.reject(self, data.promise, reason);
+    try promise.reject(self, data.promise, roots.slot(0).*);
     return Value.undef();
 }
 
 fn asyncFromSyncNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const sync_iter = try asyncFromSyncUnderlying(self, this);
+    const sync_iter = asyncFromSyncUnderlying(self, this) catch |err| return promiseRejectAbrupt(self, err);
     const iter_root = try self.pushTempRoot(sync_iter);
     defer self.restoreTempRoots(iter_root);
     const next = this.asObj().getOwn("__next") orelse return promiseRejectValue(self, try self.makeError("TypeError", "Async-from-Sync iterator missing next method"));
@@ -28099,7 +28372,7 @@ fn asyncFromSyncNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.
 
 fn asyncFromSyncReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const sync_iter = try asyncFromSyncUnderlying(self, this);
+    const sync_iter = asyncFromSyncUnderlying(self, this) catch |err| return promiseRejectAbrupt(self, err);
     const iter_root = try self.pushTempRoot(sync_iter);
     defer self.restoreTempRoots(iter_root);
     const sent = if (args.len > 0) args[0] else Value.undef();
@@ -28113,23 +28386,28 @@ fn asyncFromSyncReturnFn(ctx: *anyopaque, this: Value, args: []const Value) valu
         return asyncFromSyncWrapValue(self, self.tempRoot(iter_root, sync_iter), self.tempRoot(sent_root, sent), true, false);
     }
     if (!ret.isCallable()) return promiseRejectValue(self, try self.makeError("TypeError", "iterator return is not callable"));
-    const call_args = if (args.len > 0) args[0..1] else args[0..0];
+    const live_sent = self.tempRoot(sent_root, sent);
+    const call_args: []const Value = if (args.len > 0) &.{live_sent} else &.{};
     const result = self.callValueWithThis(ret, call_args, self.tempRoot(iter_root, sync_iter)) catch |err| return promiseRejectAbrupt(self, err);
     return asyncFromSyncContinuation(self, self.tempRoot(iter_root, sync_iter), result, false);
 }
 
 fn asyncFromSyncThrowFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const sync_iter = try asyncFromSyncUnderlying(self, this);
+    const sync_iter = asyncFromSyncUnderlying(self, this) catch |err| return promiseRejectAbrupt(self, err);
     const iter_root = try self.pushTempRoot(sync_iter);
     defer self.restoreTempRoots(iter_root);
+    const sent = if (args.len > 0) args[0] else Value.undef();
+    const sent_root = try self.pushTempRoot(sent);
+    defer self.restoreTempRoots(sent_root);
     const throw_m = self.getProperty(self.tempRoot(iter_root, sync_iter), "throw") catch |err| return promiseRejectAbrupt(self, err);
     if (throw_m.isUndefined() or throw_m.isNull()) {
         self.iteratorClose(self.tempRoot(iter_root, sync_iter)) catch |err| return promiseRejectAbrupt(self, err);
         return promiseRejectValue(self, try self.makeError("TypeError", "iterator throw is not callable"));
     }
     if (!throw_m.isCallable()) return promiseRejectValue(self, try self.makeError("TypeError", "iterator throw is not callable"));
-    const call_args = if (args.len > 0) args[0..1] else args[0..0];
+    const live_sent = self.tempRoot(sent_root, sent);
+    const call_args: []const Value = if (args.len > 0) &.{live_sent} else &.{};
     const result = self.callValueWithThis(throw_m, call_args, self.tempRoot(iter_root, sync_iter)) catch |err| return promiseRejectAbrupt(self, err);
     return asyncFromSyncContinuation(self, self.tempRoot(iter_root, sync_iter), result, true);
 }
@@ -28146,33 +28424,48 @@ fn promiseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Promise constructor cannot be invoked without 'new'");
     const executor = if (args.len > 0) args[0] else Value.undef();
     if (!executor.isCallable()) return self.throwError("TypeError", "Promise constructor takes a function argument");
+    var roots = OperandFrame(4).init(.{ executor, Value.undef(), Value.undef(), Value.undef() });
+    roots.enter(self);
+    defer roots.leave(self);
     const pobj = try promise.newPromise(self);
-    if (self.new_target.isObject()) pobj.setProtoAtomic(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "Promise"));
-    const pp = pobj.promiseData().?;
+    roots.slot(1).* = Value.obj(pobj);
+    if (self.new_target.isObject()) {
+        const proto = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "Promise");
+        roots.slot(1).asObj().setProtoAtomic(proto);
+    }
+    const pp = roots.slot(1).asObj().promiseData().?;
     const resolving = try promise.nativeResolveReject(self, @ptrCast(@alignCast(pp)));
-    if (self.callValueWithThis(executor, &.{ resolving.resolve, resolving.reject }, Value.undef())) |_| {} else |err| {
+    roots.slot(2).* = resolving.resolve;
+    roots.slot(3).* = resolving.reject;
+    if (self.callValueWithThis(roots.slot(0).*, &.{ roots.slot(2).*, roots.slot(3).* }, Value.undef())) |_| {} else |err| {
         if (err == error.Throw) {
             const reason = self.exception;
             self.exception = Value.undef();
-            _ = try self.callValue(resolving.reject, &.{reason});
+            _ = try self.callValue(roots.slot(3).*, &.{reason});
         } else return err;
     }
-    return Value.obj(pobj);
+    return roots.slot(1).*;
 }
 
 /// `Promise.prototype.then` — the result promise is built from
 /// `SpeciesConstructor(this, %Promise%)`, so a subclass's `.then` yields a
 /// subclass instance. The fast path (intrinsic species) skips the capability.
 fn promiseThenImpl(self: *Interpreter, this: Value, on_f: Value, on_r: Value) value.HostError!Value {
-    const p = promise.promiseOf(this) orelse return self.throwError("TypeError", "|this| is not a Promise");
+    if (promise.promiseOf(this) == null) return self.throwError("TypeError", "|this| is not a Promise");
     const default_ctor = self.env.get("\x00Promise") orelse self.env.get("Promise") orelse Value.undef();
-    const c = try self.speciesConstructor(this, default_ctor, Interpreter.bad_species_this);
+    var roots = OperandFrame(7).init(.{ this, on_f, on_r, default_ctor, Value.undef(), Value.undef(), Value.undef() });
+    roots.enter(self);
+    defer roots.leave(self);
+    const c = try self.speciesConstructor(roots.slot(0).*, roots.slot(3).*, Interpreter.bad_species_this);
     // Intrinsic Promise → cheap native capability; a subclass/custom → its own.
-    if (c.isObject() and default_ctor.isObject() and c.asObj() == default_ctor.asObj())
-        return promise.then(self, p, on_f, on_r);
+    if (c.isObject() and roots.slot(3).*.isObject() and c.asObj() == roots.slot(3).*.asObj())
+        return promise.then(self, promise.promiseOf(roots.slot(0).*).?, roots.slot(1).*, roots.slot(2).*);
     const cap = try newPromiseCapability(self, c);
-    try promise.performThen(self, p, on_f, on_r, cap.resolve, cap.reject);
-    return cap.promise;
+    roots.slot(4).* = cap.promise;
+    roots.slot(5).* = cap.resolve;
+    roots.slot(6).* = cap.reject;
+    try promise.performThen(self, promise.promiseOf(roots.slot(0).*).?, roots.slot(1).*, roots.slot(2).*, roots.slot(5).*, roots.slot(6).*);
+    return roots.slot(4).*;
 }
 
 /// A getter (or method) that simply returns its receiver — `get [@@species]() {
@@ -29135,6 +29428,9 @@ fn promiseTryFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
 
 fn newPromiseCapability(self: *Interpreter, c: Value) EvalError!Capability {
     if (!isConstructorValue(c)) return self.throwError("TypeError", "NewPromiseCapability called on a non-constructor");
+    var ctor_roots = OperandFrame(1).init(.{c});
+    ctor_roots.enter(self);
+    defer ctor_roots.leave(self);
     promise_profile.recordCapabilityExecutor();
     const managed = gc_mod.allocationsAreManaged();
     const payload_alloc = if (managed) gc_mod.temporaryAllocator(self.arena) else self.arena;
@@ -29152,7 +29448,7 @@ fn newPromiseCapability(self: *Interpreter, c: Value) EvalError!Capability {
     const exec_root = try self.pushTempRoot(Value.obj(executor));
     defer self.restoreTempRoots(exec_root);
     try installNativeProps(self.arena, self.root_shape, self.tempRoot(exec_root, Value.obj(executor)).asObj(), "", 2);
-    const p = try self.construct(c, &.{self.tempRoot(exec_root, Value.obj(executor))});
+    const p = try self.construct(ctor_roots.slot(0).*, &.{self.tempRoot(exec_root, Value.obj(executor))});
     if (!capture.resolve.isCallable() or !capture.reject.isCallable())
         return self.throwError("TypeError", "Promise capability resolve/reject is not callable");
     return .{ .promise = p, .resolve = capture.resolve, .reject = capture.reject };
@@ -31778,21 +32074,6 @@ fn dataViewSetFn(comptime t: DVType) value.NativeFn {
             const little = if (args.len > 2) roots.slot(2).*.toBoolean() else false;
             const dv = roots.slot(0).*.asObj().dataView().?;
             const ab = dv.buffer.arrayBuffer().?;
-            const locked = ab.needsElementLock();
-            if (locked) ab.lockBuffer();
-            defer if (locked) ab.unlockBuffer();
-            const bytes = ab.bytes();
-            const view_len = blk: {
-                if (ab.isDetached()) return throwDataViewTypeError(self, "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-                if (dv.byte_offset > bytes.len) return throwDataViewTypeError(self, "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-                if (dv.track_length) break :blk bytes.len - dv.byte_offset;
-                if (dv.byte_length > bytes.len - dv.byte_offset) return throwDataViewTypeError(self, "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-                break :blk dv.byte_length;
-            };
-            const view_len_u64: u64 = @intCast(view_len);
-            if (get_index > view_len_u64 or @as(u64, t.bytes) > view_len_u64 - get_index)
-                return self.throwError("RangeError", "Out of bounds access");
-            const off = dv.byte_offset + @as(usize, @intCast(get_index));
             const endian: std.builtin.Endian = if (little) .little else .big;
             const UInt = switch (t.bytes) {
                 1 => u8,
@@ -31814,8 +32095,33 @@ fn dataViewSetFn(comptime t: DVType) value.NativeFn {
             } else {
                 raw = numToRaw(UInt, num);
             }
-            ab.writeUnordered(bytes, off, t.bytes, endian, raw);
-            return Value.undef();
+            const WriteOutcome = enum { ok, detached_or_oob, range_error };
+            // Release ab.lockBuffer() BEFORE constructing/throwing any JS Error
+            // so allocation-triggered STW GC cannot deadlock on the buffer lock.
+            const outcome: WriteOutcome = blk: {
+                const locked = ab.needsElementLock();
+                if (locked) ab.lockBuffer();
+                defer if (locked) ab.unlockBuffer();
+                const bytes = ab.bytes();
+                if (ab.isDetached() or dv.byte_offset > bytes.len) break :blk .detached_or_oob;
+                const view_len = if (dv.track_length)
+                    bytes.len - dv.byte_offset
+                else if (dv.byte_length > bytes.len - dv.byte_offset)
+                    break :blk .detached_or_oob
+                else
+                    dv.byte_length;
+                const view_len_u64: u64 = @intCast(view_len);
+                if (get_index > view_len_u64 or @as(u64, t.bytes) > view_len_u64 - get_index)
+                    break :blk .range_error;
+                const off = dv.byte_offset + @as(usize, @intCast(get_index));
+                ab.writeUnordered(bytes, off, t.bytes, endian, raw);
+                break :blk .ok;
+            };
+            return switch (outcome) {
+                .ok => Value.undef(),
+                .detached_or_oob => throwDataViewTypeError(self, "Underlying ArrayBuffer has been detached from the view or out-of-bounds"),
+                .range_error => throwDataViewRangeError(self, "Out of bounds access"),
+            };
         }
     }.call;
 }
@@ -35371,39 +35677,48 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             if (dst_abuf.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
             if (s.kind == live_ta.kind and slen > 0) {
                 const src_abuf = s.buffer.arrayBuffer().?;
-                const lock_dst = dst_abuf.needsElementLock();
-                const lock_src = src_abuf != dst_abuf and src_abuf.needsElementLock();
-                if (lock_dst and lock_src) {
-                    if (@intFromPtr(dst_abuf) < @intFromPtr(src_abuf)) {
+                const CopyOutcome = enum { ok, detached_dst, detached_src };
+                const outcome: CopyOutcome = blk: {
+                    const lock_dst = dst_abuf.needsElementLock();
+                    const lock_src = src_abuf != dst_abuf and src_abuf.needsElementLock();
+                    if (lock_dst and lock_src) {
+                        if (@intFromPtr(dst_abuf) < @intFromPtr(src_abuf)) {
+                            dst_abuf.lockBuffer();
+                            src_abuf.lockBuffer();
+                        } else {
+                            src_abuf.lockBuffer();
+                            dst_abuf.lockBuffer();
+                        }
+                    } else if (lock_dst) {
                         dst_abuf.lockBuffer();
+                    } else if (lock_src) {
                         src_abuf.lockBuffer();
-                    } else {
-                        src_abuf.lockBuffer();
-                        dst_abuf.lockBuffer();
                     }
-                } else if (lock_dst) {
-                    dst_abuf.lockBuffer();
-                } else if (lock_src) {
-                    src_abuf.lockBuffer();
-                }
-                defer {
-                    if (lock_src) src_abuf.unlockBuffer();
-                    if (lock_dst) dst_abuf.unlockBuffer();
-                }
-                const live_dst = live_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-                const live_src = s.currentLength() orelse return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds");
-                const copy_elems = @min(slen, @min(live_src, if (offset <= live_dst) live_dst - offset else 0));
-                if (copy_elems > 0) {
-                    const esz = live_ta.kind.byteSize();
-                    value.copyArrayBufferBytes(
-                        dst_abuf,
-                        dst_abuf.bytes(),
-                        live_ta.byte_offset + offset * esz,
-                        src_abuf,
-                        src_abuf.bytes(),
-                        s.byte_offset,
-                        copy_elems * esz,
-                    );
+                    defer {
+                        if (lock_src) src_abuf.unlockBuffer();
+                        if (lock_dst) dst_abuf.unlockBuffer();
+                    }
+                    const live_dst = live_ta.currentLength() orelse break :blk .detached_dst;
+                    const live_src = s.currentLength() orelse break :blk .detached_src;
+                    const copy_elems = @min(slen, @min(live_src, if (offset <= live_dst) live_dst - offset else 0));
+                    if (copy_elems > 0) {
+                        const esz = live_ta.kind.byteSize();
+                        value.copyArrayBufferBytes(
+                            dst_abuf,
+                            dst_abuf.bytes(),
+                            live_ta.byte_offset + offset * esz,
+                            src_abuf,
+                            src_abuf.bytes(),
+                            s.byte_offset,
+                            copy_elems * esz,
+                        );
+                    }
+                    break :blk .ok;
+                };
+                switch (outcome) {
+                    .ok => {},
+                    .detached_dst => return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds"),
+                    .detached_src => return self.throwError("TypeError", "source TypedArray buffer is detached or out of bounds"),
                 }
             } else if (slen > 0) {
                 // Snapshot the source first so an overlapping same-buffer copy is safe.
@@ -35431,7 +35746,20 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
             while (k < slen) : (k += 1) {
                 const kstr = std.fmt.bufPrint(&kbuf, "{d}", .{k}) catch unreachable;
                 const v = try self.getProperty(set_roots.slot(2).*, kstr);
-                try self.taStore(set_roots.slot(0).*.asObj().typedArray().?, offset + k, v);
+                const cur_ta = set_roots.slot(0).*.asObj().typedArray().?;
+                if (cur_ta.kind.isBigInt()) {
+                    const bv = try self.toBigIntValueImpl(v, false);
+                    const post_ta = set_roots.slot(0).*.asObj().typedArray().?;
+                    const live_len = post_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+                    if (post_ta.buffer.arrayBuffer().?.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
+                    if (offset + k < live_len) value.taWriteBig(post_ta, offset + k, @as(i128, value.bigIntLow64(bv.asObj())));
+                } else {
+                    const num = try self.toNumberV(v);
+                    const post_ta = set_roots.slot(0).*.asObj().typedArray().?;
+                    const live_len = post_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+                    if (post_ta.buffer.arrayBuffer().?.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
+                    if (offset + k < live_len) value.taWrite(post_ta, offset + k, num);
+                }
             }
         }
         return Value.undef();
@@ -36245,20 +36573,23 @@ fn arrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     roots.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const len = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "length");
     // The optional `maxByteLength` option makes the buffer resizable.
-    var max: ?usize = null;
+    var max_raw: ?u64 = null;
     if (args.len > 1 and builtins.isRealObject(roots.slot(0).*)) {
         const mv = try self.getProperty(roots.slot(0).*, "maxByteLength");
         if (!mv.isUndefined()) {
-            const m = try toIndexArg(self, mv, "maxByteLength");
-            if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
-            max = @intCast(m);
+            max_raw = try toIndexArg(self, mv, "maxByteLength");
         }
     }
     // AllocateArrayBuffer reads the prototype (GetPrototypeFromConstructor) BEFORE
-    // CreateByteDataBlock — so a throwing `newTarget.prototype` getter wins over
-    // the length RangeError.
+    // validating byteLength / maxByteLength bounds — so a throwing
+    // `newTarget.prototype` getter wins over RangeError.
     const proto = try self.protoFromCtor("ArrayBuffer");
     roots.slot(1).* = if (proto) |pr| Value.obj(pr) else Value.undef();
+    var max: ?usize = null;
+    if (max_raw) |m| {
+        if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
+        max = @intCast(m);
+    }
     if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
     const o = try self.makeArrayBuffer(@intCast(len));
     o.arrayBuffer().?.max_byte_length = max;
@@ -36294,7 +36625,6 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
     if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "transferToImmutable cannot be called on a SharedArrayBuffer");
-    if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
     var roots: OperandFrame(2) = .{};
     roots.enter(self);
     defer roots.leave(self);
@@ -36305,6 +36635,7 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
         roots.slot(0).*.asObj().arrayBuffer().?.bytes().len;
     const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
     if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+    if (ab0.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
     if (ab0.immutable) return self.throwError("TypeError", "ArrayBuffer is already immutable");
     if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
     const new_len: usize = @intCast(new_len_u64);
@@ -36455,7 +36786,6 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().arrayBuffer() == null) return self.throwError("TypeError", "Receiver must be ArrayBuffer");
             if (this.asObj().arrayBuffer().?.is_shared) return self.throwError("TypeError", "ArrayBuffer.prototype.transfer called on a SharedArrayBuffer");
-            if (this.asObj().arrayBuffer().?.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
             var roots: OperandFrame(2) = .{};
             roots.enter(self);
             defer roots.leave(self);
@@ -36466,6 +36796,7 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
                 roots.slot(0).*.asObj().arrayBuffer().?.bytes().len;
             const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
             if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
+            if (ab0.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
             if (ab0.immutable) return self.throwError("TypeError", "an immutable ArrayBuffer cannot be transferred");
             if (!fixed) {
                 if (ab0.max_byte_length) |max_len| {
@@ -45004,24 +45335,30 @@ fn sharedArrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Va
     defer roots.leave(self);
     roots.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const len = try toIndexArg(self, if (args.len > 0) args[0] else Value.undef(), "length");
-    var max: ?usize = null;
+    var max_raw: ?u64 = null;
     if (args.len > 1 and builtins.isRealObject(roots.slot(0).*)) {
         const mv = try self.getProperty(roots.slot(0).*, "maxByteLength");
         if (!mv.isUndefined()) {
-            const m = try toIndexArg(self, mv, "maxByteLength");
-            if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
-            max = @intCast(m);
+            max_raw = try toIndexArg(self, mv, "maxByteLength");
         }
     }
     // AllocateSharedArrayBuffer creates the object (including
-    // GetPrototypeFromConstructor) before CreateByteDataBlock, so a throwing
-    // newTarget.prototype getter wins over allocation/length RangeError.
+    // GetPrototypeFromConstructor) before validating byteLength/maxByteLength,
+    // so a throwing newTarget.prototype getter wins over RangeError.
     const proto = try self.protoFromCtor("SharedArrayBuffer");
     roots.slot(1).* = if (proto) |pr| Value.obj(pr) else Value.undef();
+    var max: ?usize = null;
+    if (max_raw) |m| {
+        if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
+        max = @intCast(m);
+    }
     if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid SharedArrayBuffer length");
     const storage = shared_buffer.SharedBufferStorage.create(@intCast(len), max) catch
         return self.throwError("RangeError", "SharedArrayBuffer allocation failed");
+    var storage_owned = true;
+    errdefer if (storage_owned) storage.release();
     const o = try makeSharedArrayBufferWrapper(self, storage);
+    storage_owned = false;
     if (proto != null) o.setProtoAtomic(roots.slot(1).*.asObj());
     return Value.obj(o);
 }
@@ -45096,7 +45433,7 @@ fn queueMicrotaskFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     try promise.enqueueCallback(self, cb);
     return Value.undef();
 }
-fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool {
+fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) EvalError!bool {
     var detached_native: ?*value.NativeArrayBufferHandle = null;
     var detached_external: ?*value.ExternalBufferOwner = null;
     var freed_local: []u8 = &.{};
@@ -45104,6 +45441,19 @@ fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool 
     if (ab.isDetached()) {
         ab.unlockBuffer();
         return false;
+    }
+    if (ab.native_handle.load(.acquire) == null and ab.external_owner == null and
+        ab.gc_owned and ab.local_data.len > 0 and self.realm_lock != null)
+    {
+        if (self.gc_side_storage) |gpa| {
+            gc_runtime.enterAllocationRecoveryBlocked();
+            const cap_res = ab.retired_local_data.ensureUnusedCapacity(gpa, 1);
+            gc_runtime.leaveAllocationRecoveryBlocked();
+            cap_res catch |err| {
+                ab.unlockBuffer();
+                return err;
+            };
+        }
     }
     ab.setDetached(true);
     detached_native = ab.native_handle.swap(null, .acq_rel);
@@ -45115,10 +45465,8 @@ fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool 
             const old = ab.local_data;
             if (self.realm_lock != null) {
                 ab.swapLocalData(&.{});
-                if (self.gc_side_storage) |gpa| {
-                    gc_runtime.enterAllocationRecoveryBlocked();
-                    ab.retired_local_data.append(gpa, old) catch {};
-                    gc_runtime.leaveAllocationRecoveryBlocked();
+                if (self.gc_side_storage) |_| {
+                    ab.retired_local_data.appendAssumeCapacity(old);
                 }
             } else {
                 ab.local_data = &.{};
@@ -45201,7 +45549,7 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const cloned_slot = try self.pushTempRoot(cloned);
     for (transfer.items) |entry| {
         const ab = self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?;
-        if (!detachArrayBufferLocked(self, ab))
+        if (!try detachArrayBufferLocked(self, ab))
             return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
     }
     return self.tempRoot(cloned_slot, cloned);
