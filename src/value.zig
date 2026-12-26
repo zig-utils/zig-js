@@ -3067,6 +3067,9 @@ pub const ObjectPrivateDataTag = enum(u8) {
     /// allocated from the Context backing allocator and finalized in
     /// `interp.finalizeNativePrivateData` (#1147).
     owned_native_payload,
+    /// Unsettled `ReadableStreamByteSink` attached to a `consumeToSink` state
+    /// object; finalized via `sink.abort` if collected before settlement (#301).
+    readable_stream_sink,
 };
 
 /// Type-erased bridge installed only on genuine engine-created AbortSignals.

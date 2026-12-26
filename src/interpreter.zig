@@ -29200,6 +29200,13 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
 
 pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void {
     const pd = o.private_data orelse return;
+    if (o.private_data_tag == .readable_stream_sink) {
+        const sink: *ReadableStreamByteSink = @ptrCast(@alignCast(pd));
+        o.private_data = null;
+        o.private_data_tag = .none;
+        sink.abort(sink.context);
+        return;
+    }
     if (o.private_data_tag == .owned_code_arena) {
         const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
         o.private_data = null;
@@ -30179,25 +30186,33 @@ fn makeTimerHandle(self: *Interpreter, id: u64) value.HostError!Value {
     const handle = try self.newObject();
     const mark = try self.pushTempRoot(handle);
     defer self.restoreTempRoots(mark);
-    const o = handle.asObj();
-    try o.setOwn(self.arena, self.root_shape, timer_id_slot, Value.num(@floatFromInt(id)));
-    try setNative(self.arena, self.root_shape, o, "ref", 0, timerHandleRefFn);
-    try setNative(self.arena, self.root_shape, o, "unref", 0, timerHandleUnrefFn);
-    try setNative(self.arena, self.root_shape, o, "hasRef", 0, timerHandleHasRefFn);
-    try setNative(self.arena, self.root_shape, o, "refresh", 0, timerHandleRefreshFn);
-    try setNative(self.arena, self.root_shape, o, "close", 0, timerHandleCloseFn);
+    // Reload the rooted handle across every allocation to prevent moving-GC UAF (#295).
+    try self.tempRoot(mark, handle).asObj().setOwn(self.arena, self.root_shape, timer_id_slot, Value.num(@floatFromInt(id)));
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "ref", 0, timerHandleRefFn);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "unref", 0, timerHandleUnrefFn);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "hasRef", 0, timerHandleHasRefFn);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "refresh", 0, timerHandleRefreshFn);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "close", 0, timerHandleCloseFn);
     if (self.wellKnownSymbolKey("toPrimitive")) |key|
-        try setNative(self.arena, self.root_shape, o, key, 1, timerHandleToPrimitiveFn);
-    return handle;
+        try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), key, 1, timerHandleToPrimitiveFn);
+    return self.tempRoot(mark, handle);
 }
 
 fn scheduleTimer(self: *Interpreter, args: []const Value, repeat: bool) value.HostError!Value {
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isCallable()) return self.throwError("TypeError", "timer callback must be a function");
     const schedule = self.timer_schedule orelse return self.throwError("Error", "host timer scheduler is unavailable");
-    const delay = try timerDelayMs(self, if (args.len > 1) args[1] else null);
-    const callback_args = if (args.len > 2) args[2..] else &.{};
-    const id = try schedule(self.timer_ctx, self, cb, callback_args, delay, repeat);
+    // Root callback and trailing args across `timerDelayMs` (`valueOf()`) (#295).
+    const args_mark = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_mark);
+    const delay_arg: ?Value = if (args.len > 1) self.tempRoot(args_mark + 1, args[1]) else null;
+    const delay = try timerDelayMs(self, delay_arg);
+    const live_cb = self.tempRoot(args_mark, cb);
+    const callback_args: []const Value = if (args.len > 2)
+        (if (self.gc != null) self.gc_temp_roots.items[args_mark + 2 .. args_mark + args.len] else args[2..])
+    else
+        &.{};
+    const id = try schedule(self.timer_ctx, self, live_cb, callback_args, delay, repeat);
     errdefer if (self.timer_cancel) |cancel| cancel(self.timer_ctx, self, id);
     return makeTimerHandle(self, id);
 }
@@ -45887,8 +45902,8 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     var operation_arena = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
     defer operation_arena.deinit();
     const operation_allocator = operation_arena.allocator();
-    // Collect + validate the transfer list via the WebIDL sequence (iterable)
-    // protocol before serializing (#254).
+    // Collect the transfer sequence via WebIDL iterable protocol, only invoking
+    // IteratorClose on post-step throws (never when next()/done/value throws) (#288).
     var transfer: std.ArrayListUnmanaged(struct { slot: usize, fallback: Value }) = .empty;
     const options = if (args.len > 1) self.tempRoot(argument_roots + 1, args[1]) else Value.undef();
     if (!options.isUndefined() and !options.isNull()) {
@@ -45896,12 +45911,12 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
         const tv = try self.getProperty(options, "transfer");
         if (!tv.isUndefined() and !tv.isNull()) {
             const iter_record = try self.getIteratorRecord(tv);
-            const iter_mark = self.gc_temp_roots.items.len;
             const iter_slot = try self.pushTempRoot(iter_record.iterator);
             const next_slot = try self.pushTempRoot(iter_record.next_method);
-            var iter_done = false;
-            errdefer if (!iter_done) self.iteratorCloseKeepingThrow(self.tempRoot(iter_slot, iter_record.iterator));
+            var close_on_err = false;
+            errdefer if (close_on_err) self.iteratorCloseKeepingThrow(self.tempRoot(iter_slot, iter_record.iterator));
             while (true) {
+                close_on_err = false;
                 const step = try self.callValueWithThis(
                     self.tempRoot(next_slot, iter_record.next_method),
                     &.{},
@@ -45909,44 +45924,114 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
                 );
                 if (!step.isObject()) return self.throwError("TypeError", "structuredClone transfer iterator result is not an object");
                 const step_slot = try self.pushTempRoot(step);
-                if ((try self.getProperty(self.tempRoot(step_slot, step), "done")).toBoolean()) {
-                    iter_done = true;
-                    break;
-                }
+                if ((try self.getProperty(self.tempRoot(step_slot, step), "done")).toBoolean()) break;
                 const entry = try self.getProperty(self.tempRoot(step_slot, step), "value");
                 self.restoreTempRoots(step_slot);
+                close_on_err = true;
                 const entry_slot = try self.pushTempRoot(entry);
-                const live_entry = self.tempRoot(entry_slot, entry);
-                if (!live_entry.isObject() or live_entry.asObj().arrayBuffer() == null)
-                    return self.throwDOMException("DataCloneError", "only ArrayBuffers are transferable");
-                const ab = live_entry.asObj().arrayBuffer().?;
-                if (ab.is_shared) return self.throwDOMException("DataCloneError", "a SharedArrayBuffer is not transferable");
-                if (ab.isDetached()) return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
-                if (ab.immutable) return self.throwDOMException("DataCloneError", "cannot transfer an immutable ArrayBuffer");
-                if (ab.is_wasm_memory) return self.throwDOMException("DataCloneError", "cannot transfer a WebAssembly.Memory buffer");
-                for (transfer.items) |seen| if (self.tempRoot(seen.slot, seen.fallback).asObj() == live_entry.asObj())
-                    return self.throwDOMException("DataCloneError", "duplicate transferable");
-                try transfer.append(operation_allocator, .{ .slot = entry_slot, .fallback = live_entry });
+                try transfer.append(operation_allocator, .{ .slot = entry_slot, .fallback = entry });
             }
-            _ = iter_mark;
+            close_on_err = false;
         }
     }
+    // HTML StructuredSerializeWithTransfer: serialize value BEFORE validating
+    // transferables so serialization errors and getter side effects run first (#288).
     const bytes = try structured_clone.serialize(self, operation_allocator, if (args.len > 0) self.tempRoot(argument_roots, args[0]) else Value.undef());
     defer structured_clone.releaseSerialized(bytes);
-    // Re-validate transferred buffers after serialize in case a user getter
-    // detached a buffer mid-serialization (#254).
-    for (transfer.items) |entry| {
-        const ab = self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?;
+    for (transfer.items, 0..) |entry, idx| {
+        const live_entry = self.tempRoot(entry.slot, entry.fallback);
+        if (!live_entry.isObject() or live_entry.asObj().arrayBuffer() == null)
+            return self.throwDOMException("DataCloneError", "only ArrayBuffers are transferable");
+        const ab = live_entry.asObj().arrayBuffer().?;
+        if (ab.is_shared) return self.throwDOMException("DataCloneError", "a SharedArrayBuffer is not transferable");
         if (ab.isDetached()) return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
+        if (ab.immutable) return self.throwDOMException("DataCloneError", "cannot transfer an immutable ArrayBuffer");
+        if (ab.is_wasm_memory) return self.throwDOMException("DataCloneError", "cannot transfer a WebAssembly.Memory buffer");
+        for (transfer.items[0..idx]) |seen| if (self.tempRoot(seen.slot, seen.fallback).asObj() == live_entry.asObj())
+            return self.throwDOMException("DataCloneError", "duplicate transferable");
     }
     // Deserialize BEFORE detaching so OOM/error during deserialize leaves
     // source buffers intact (#254).
     const cloned = try structured_clone.deserialize(self, bytes);
     const cloned_slot = try self.pushTempRoot(cloned);
-    for (transfer.items) |entry| {
-        const ab = self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?;
-        if (!try detachArrayBufferLocked(self, ab))
-            return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
+    if (transfer.items.len > 0) {
+        // Pre-validate detached state & retirement capacity under buffer locks
+        // in canonical address order so a concurrent detach or OOM cannot
+        // partially detach earlier transferables (#288).
+        const ab_ptrs = try operation_allocator.alloc(*value.ArrayBufferData, transfer.items.len);
+        for (transfer.items, 0..) |entry, idx| {
+            ab_ptrs[idx] = self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?;
+        }
+        std.mem.sort(*value.ArrayBufferData, ab_ptrs, {}, struct {
+            fn lt(_: void, a: *value.ArrayBufferData, b: *value.ArrayBufferData) bool {
+                return @intFromPtr(a) < @intFromPtr(b);
+            }
+        }.lt);
+        var locked_count: usize = 0;
+        var detach_err: ?enum { detached, oom } = null;
+        for (ab_ptrs) |ab| {
+            ab.lockBuffer();
+            locked_count += 1;
+            if (ab.isDetached()) {
+                detach_err = .detached;
+                break;
+            }
+            if (ab.native_handle.load(.acquire) == null and ab.external_owner == null and
+                ab.gc_owned and ab.local_data.len > 0 and self.realm_lock != null)
+            {
+                if (self.gc_side_storage) |side| {
+                    ab.retired_local_data.ensureUnusedCapacity(side, 1) catch {
+                        detach_err = .oom;
+                        break;
+                    };
+                }
+            }
+        }
+        if (detach_err) |err_kind| {
+            var k = locked_count;
+            while (k > 0) {
+                k -= 1;
+                ab_ptrs[k].unlockBuffer();
+            }
+            return switch (err_kind) {
+                .detached => self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer"),
+                .oom => error.OutOfMemory,
+            };
+        }
+        const detached_natives = try operation_allocator.alloc(?*value.NativeBufferHandle, ab_ptrs.len);
+        const detached_externals = try operation_allocator.alloc(?*value.ExternalBufferOwner, ab_ptrs.len);
+        const freed_locals = try operation_allocator.alloc([]u8, ab_ptrs.len);
+        for (ab_ptrs, 0..) |ab, i| {
+            ab.setDetached(true);
+            detached_natives[i] = ab.native_handle.swap(null, .acq_rel);
+            detached_externals[i] = null;
+            freed_locals[i] = &.{};
+            if (detached_natives[i] == null) {
+                if (ab.external_owner) |ext| {
+                    ab.external_owner = null;
+                    detached_externals[i] = ext;
+                } else if (ab.gc_owned and ab.local_data.len > 0) {
+                    const old = ab.local_data;
+                    if (self.realm_lock != null) {
+                        ab.swapLocalData(&.{});
+                        if (self.gc_side_storage) |_| ab.retired_local_data.appendAssumeCapacity(old);
+                    } else {
+                        ab.local_data = &.{};
+                        freed_locals[i] = old;
+                    }
+                }
+            }
+        }
+        var k = ab_ptrs.len;
+        while (k > 0) {
+            k -= 1;
+            ab_ptrs[k].unlockBuffer();
+        }
+        for (0..ab_ptrs.len) |i| {
+            if (detached_natives[i]) |handle| handle.releaseWrapper();
+            if (detached_externals[i]) |ext| _ = ext.release();
+            if (freed_locals[i].len > 0) self.freeArrayBufferBytes(freed_locals[i], true);
+        }
     }
     return self.tempRoot(cloned_slot, cloned);
 }
@@ -45985,10 +46070,9 @@ pub fn makeSharedArrayBufferWrapper(self: *Interpreter, storage: *shared_buffer.
     };
     try roots.slot(0).*.asObj().setArrayBuffer(self.arena, ab);
     errdefer roots.slot(0).*.asObj().clearArrayBuffer();
-    if (self.env.get("SharedArrayBuffer")) |c| if (c.isObject()) {
-        const p = try self.protoObject(c.asObj());
+    if (self.realmIntrinsicProto("SharedArrayBuffer")) |p| {
         roots.slot(0).*.asObj().setProtoAtomic(p);
-    };
+    }
     tracked = false;
     return roots.slot(0).*.asObj();
 }
@@ -46334,18 +46418,14 @@ fn atomicsIsLockFreeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
 }
 fn atomicsWaitInterrupted(raw: *anyopaque) bool {
     const self: *const Interpreter = @ptrCast(@alignCast(raw));
-    if (self.stop_flag) |flag| if (flag.load(.acquire)) return true;
-    if (self.termination_request_flag) |flag| if (flag.load(.acquire)) return true;
-    return false;
+    return self.isTerminationRequested();
 }
 
 fn atomicsWaitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len > 0 and jsthread.isPropertyMode(self, args[0])) {
-        const t_ms = if (args.len > 3) try self.toNumberV(args[3]) else std.math.nan(f64);
-        const t_ns: ?u64 = if (std.math.isNan(t_ms) or t_ms == std.math.inf(f64)) null else if (t_ms <= 0) 0 else if (t_ms >= 1e12) null else @intFromFloat(t_ms * std.time.ns_per_ms);
-        return jsthread.propWait(self, args, t_ns);
+        return jsthread.propWaitFromArgs(self, args);
     }
     if (args.len > 0 and args[0].isObject() and args[0].asObj().typedArray() != null and self.gil != null and jsthread.currentThreadId(self) != 0)
         return self.throwError("TypeError", "Atomics.wait cannot be called from the current thread.");
@@ -46366,17 +46446,25 @@ fn atomicsWaitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     const ab = vd.ta.buffer.arrayBuffer().?;
     const storage = ab.shared orelse return self.throwError("TypeError", "Atomics.wait requires a shared buffer");
     const offset = vd.ta.byte_offset + vd.i * vd.ta.kind.byteSize();
-    // A GIL'd thread must not park holding the VM lock — its notifier needs
-    // it to run. Publish a conservative scan range first so a mid-script
-    // collection on another thread can root this parked stack (defers run LIFO:
-    // reacquire the GIL, then mark unparked).
+    // Always park with GC (`stack_scan.beginPark` + `gc_parked = true`)
+    // whenever `self.gil != null` (both GIL and no-GIL modes) so a peer GC or
+    // mutator-stop never deadlocks waiting for an `Atomics.wait` blocker (#259).
     const interrupt = agent.WaitInterrupt{ .ctx = self, .is_interrupted = atomicsWaitInterrupted };
     const outcome = wait: {
-        const park_with_gil = self.use_thread_gil and self.gil != null;
-        if (park_with_gil) stack_scan.beginPark();
-        defer if (park_with_gil) stack_scan.endPark();
-        if (park_with_gil) self.gil.?.release();
-        defer if (park_with_gil) self.gil.?.acquire();
+        const park_gc = self.gil != null;
+        const release_gil = self.use_thread_gil and self.gil != null;
+        if (park_gc) {
+            self.serviceMutatorStopSafepoint();
+            self.serviceGcSafepoint();
+            stack_scan.beginPark();
+            self.gc_parked.store(true, .release);
+        }
+        defer if (park_gc) {
+            self.leaveGcPark();
+            stack_scan.endPark();
+        };
+        if (release_gil) self.gil.?.release();
+        defer if (release_gil) self.gil.?.acquire();
         break :wait if (vd.ta.kind == .i64)
             agent.waitInterruptible(storage, offset, i64, @bitCast(expected_raw), timeout_ns, interrupt)
         else
@@ -46434,9 +46522,7 @@ fn atomicsWaitAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len > 0 and jsthread.isPropertyMode(self, args[0])) {
-        const t_ms = if (args.len > 3) try self.toNumberV(args[3]) else std.math.nan(f64);
-        const t_ns: ?u64 = if (std.math.isNan(t_ms) or t_ms == std.math.inf(f64)) null else if (t_ms <= 0) 0 else if (t_ms >= 1e12) null else @intFromFloat(t_ms * std.time.ns_per_ms);
-        return jsthread.propWaitAsync(self, args, t_ns);
+        return jsthread.propWaitAsyncFromArgs(self, args);
     }
     const vd = try atomicsValidate(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef(), false, true, true);
     const expected_raw = try atomicsCoerceRaw(self, vd.ta, if (args.len > 2) args[2] else Value.undef());
@@ -61224,27 +61310,41 @@ fn etCallbackOf(rec: Value) Value {
     if (rec.isObject()) if (rec.asObj().getOwn("\x00Lc")) |c| return c;
     return Value.undef();
 }
+fn isEventTargetObject(self: *const Interpreter, input: Value) bool {
+    if (!input.isObject()) return false;
+    const o = input.asObj();
+    if (o.behavior.is_abort_signal) return true;
+    if (o.getOwn("\x00etBrand") != null) return true;
+    if (self.global_object) |g| if (o == g) return true;
+    return false;
+}
+
 fn eventTargetConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'EventTarget': Please use the 'new' operator");
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
+    frame.slot(0).* = Value.obj(obj);
     // Honour a subclass new.target's prototype (AbortSignal etc.).
     var proto_set = false;
     if (self.new_target.isObject()) if (self.new_target.asObj().getOwn("prototype")) |pp| if (pp.isObject()) {
-        obj.setProtoAtomic(pp.asObj());
+        frame.slot(0).*.asObj().setProtoAtomic(pp.asObj());
         proto_set = true;
     };
     if (!proto_set) if (self.env.get("EventTarget")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
+        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) frame.slot(0).*.asObj().setProtoAtomic(pp.asObj());
     };
-    return Value.obj(obj);
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00etBrand", Value.boolVal(true));
+    return frame.slot(0).*;
 }
 fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
+    if (!isEventTargetObject(self, this)) return self.throwError("TypeError", "Illegal invocation");
     var frame: OperandFrame(8) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -61340,7 +61440,7 @@ fn etRemoveRecord(self: *Interpreter, target: *value.Object, rec: *value.Object)
 }
 fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
+    if (!isEventTargetObject(self, this)) return self.throwError("TypeError", "Illegal invocation");
     var frame: OperandFrame(5) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -61385,7 +61485,7 @@ fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
 }
 fn etDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
+    if (!isEventTargetObject(self, this)) return self.throwError("TypeError", "Illegal invocation");
     const evv = if (args.len > 0) args[0] else Value.undef();
     if (!evIsEvent(evv)) return self.throwError("TypeError", "parameter 1 is not of type 'Event'.");
     const root_mark = self.gc_temp_roots.items.len;
@@ -61433,7 +61533,15 @@ fn etDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
         if (!cb.asObj().isCallableObject()) {
             const cb_root = try self.pushTempRoot(cb);
             defer self.restoreTempRoots(cb_root);
-            const he = try self.getProperty(self.tempRoot(cb_root, cb), "handleEvent");
+            // WHATWG DOM: a throwing `handleEvent` getter must be reported
+            // without aborting remaining listeners (#302).
+            const he = self.getProperty(self.tempRoot(cb_root, cb), "handleEvent") catch |err| {
+                if (err == error.Throw) {
+                    self.exception = Value.undef();
+                    continue;
+                }
+                return err;
+            };
             if (!he.isObject() or !he.asObj().isCallableObject()) continue;
             callee = he;
             this_arg = self.tempRoot(cb_root, cb);
@@ -61556,50 +61664,147 @@ fn abortSignalHasJsObservation(self: *Interpreter, sig: *value.Object) EvalError
     return false;
 }
 
-fn refreshAbortSignalJsObservation(self: *Interpreter, sig: *value.Object) EvalError!void {
-    const native = abortSignalNativeState(sig) orelse return;
-    const update = native.set_js_observed orelse return;
-    if (!update(native, try abortSignalHasJsObservation(self, sig))) return error.OutOfMemory;
-}
-
-pub fn makeAbortSignal(self: *Interpreter) EvalError!*value.Object {
-    const sig = try gc_mod.allocObj(self.arena);
-    sig.* = .{};
-    sig.behavior.is_abort_signal = true;
-    if (self.env.get("AbortSignal")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) sig.setProtoAtomic(pp.asObj());
-    };
-    const rs = self.root_shape;
-    try sig.setOwn(self.arena, rs, "\x00ASsig", Value.boolVal(true));
-    try sig.setOwn(self.arena, rs, "\x00ASaborted", Value.boolVal(false));
-    try sig.setOwn(self.arena, rs, "\x00ASreason", Value.undef());
-    return sig;
-}
-fn dispatchNamedEvent(self: *Interpreter, target: *value.Object, name: []const u8) EvalError!void {
-    const ev = try gc_mod.allocObj(self.arena);
-    ev.* = .{};
-    if (self.env.get("Event")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) ev.setProtoAtomic(pp.asObj());
-    };
-    const rs = self.root_shape;
-    try ev.setOwn(self.arena, rs, "\x00Et", try Value.strAlloc(self.arena, name));
-    try ev.setOwn(self.arena, rs, "\x00Eb", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Ec", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Eo", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
-    try ev.setOwn(self.arena, rs, "\x00Etg", Value.nul());
-    try ev.setOwn(self.arena, rs, "\x00Ect", Value.nul());
-    try ev.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
-    _ = try etDispatchFn(self, Value.obj(target), &.{Value.obj(ev)});
-}
-const OrderedAbortSignal = struct { root: usize, fallback: Value };
-
-fn appendWeakAbortDependent(self: *Interpreter, source: *value.Object, dependent: *value.Object) EvalError!void {
+fn abortSignalSetStrongDep(self: *Interpreter, source: *value.Object, dependent: *value.Object, strong: bool) EvalError!void {
     var frame: OperandFrame(4) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = Value.obj(source);
     frame.slot(1).* = Value.obj(dependent);
+    const existing_v = frame.slot(0).*.asObj().getOwn("\x00ASstrongDeps");
+    if (strong) {
+        if (evBool(frame.slot(0).*.asObj(), "\x00ASaborted")) return;
+        const arr: *value.Object = blk: {
+            if (existing_v) |sv| if (sv.isObject()) break :blk sv.asObj();
+            frame.slot(2).* = try self.newArray();
+            try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00ASstrongDeps", frame.slot(2).*);
+            break :blk frame.slot(2).*.asObj();
+        };
+        frame.slot(2).* = Value.obj(arr);
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        const snap = try frame.slot(2).*.asObj().internalElementsSnapshot(tmp);
+        defer tmp.free(snap);
+        for (snap) |item| if (item.isObject() and item.asObj() == frame.slot(1).*.asObj()) return;
+        try frame.slot(2).*.asObj().appendElement(self.arena, frame.slot(1).*);
+    } else {
+        const sv = existing_v orelse return;
+        if (!sv.isObject()) return;
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        const snap = try sv.asObj().internalElementsSnapshot(tmp);
+        defer tmp.free(snap);
+        const snap_mark = try self.pushTempRootSlice(snap);
+        defer self.restoreTempRoots(snap_mark);
+        frame.slot(2).* = try self.newArray();
+        for (snap, 0..) |item_init, idx| {
+            const item = self.tempRoot(snap_mark + idx, item_init);
+            if (item.isObject() and item.asObj() == frame.slot(1).*.asObj()) continue;
+            try frame.slot(2).*.asObj().appendElement(self.arena, item);
+        }
+        try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00ASstrongDeps", frame.slot(2).*);
+    }
+}
+
+fn refreshAbortSignalJsObservation(self: *Interpreter, sig: *value.Object) EvalError!void {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(sig);
+    const observed = !evBool(frame.slot(0).*.asObj(), "\x00ASaborted") and (try abortSignalHasJsObservation(self, frame.slot(0).*.asObj()));
+    if (abortSignalNativeState(frame.slot(0).*.asObj())) |native| {
+        if (native.set_js_observed) |update| {
+            if (!update(native, observed)) return error.OutOfMemory;
+        }
+    }
+    // WHATWG DOM: keep a strong reference from each live non-aborted source
+    // while this dependent signal has active `abort` listeners, demoting back
+    // to weak when listeners are removed or the signal aborts (#298).
+    if (frame.slot(0).*.asObj().getOwn("\x00ASsources")) |src_v| if (src_v.isObject()) {
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        const srcs = try src_v.asObj().internalElementsSnapshot(tmp);
+        defer tmp.free(srcs);
+        const srcs_mark = try self.pushTempRootSlice(srcs);
+        defer self.restoreTempRoots(srcs_mark);
+        for (srcs, 0..) |item_init, idx| {
+            const item = self.tempRoot(srcs_mark + idx, item_init);
+            if (!item.isObject()) continue;
+            const weak_obj = item.asObj();
+            const src_obj: ?*value.Object = if (weak_obj.behavior.is_weak_ref) blk: {
+                const t = weak_obj.weakRefTarget() orelse break :blk null;
+                gc_mod.barrierMarkOnly(@ptrCast(t));
+                break :blk t;
+            } else weak_obj;
+            if (src_obj) |live_src| {
+                frame.slot(1).* = Value.obj(live_src);
+                try abortSignalSetStrongDep(self, frame.slot(1).*.asObj(), frame.slot(0).*.asObj(), observed);
+            }
+        }
+    };
+}
+
+pub fn makeAbortSignal(self: *Interpreter) EvalError!*value.Object {
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    const sig = try gc_mod.allocObj(self.arena);
+    sig.* = .{};
+    sig.behavior.is_abort_signal = true;
+    frame.slot(0).* = Value.obj(sig);
+    if (self.env.get("AbortSignal")) |c| if (c.isObject()) {
+        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) frame.slot(0).*.asObj().setProtoAtomic(pp.asObj());
+    };
+    const rs = self.root_shape;
+    try frame.slot(0).*.asObj().setOwn(self.arena, rs, "\x00ASsig", Value.boolVal(true));
+    try frame.slot(0).*.asObj().setOwn(self.arena, rs, "\x00ASaborted", Value.boolVal(false));
+    try frame.slot(0).*.asObj().setOwn(self.arena, rs, "\x00ASreason", Value.undef());
+    return frame.slot(0).*.asObj();
+}
+fn dispatchNamedEvent(self: *Interpreter, target: *value.Object, name: []const u8) EvalError!void {
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(target);
+    const ev = try gc_mod.allocObj(self.arena);
+    ev.* = .{};
+    frame.slot(1).* = Value.obj(ev);
+    if (self.env.get("Event")) |c| if (c.isObject()) {
+        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) frame.slot(1).*.asObj().setProtoAtomic(pp.asObj());
+    };
+    const rs = self.root_shape;
+    frame.slot(2).* = try Value.strAlloc(self.arena, name);
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Et", frame.slot(2).*);
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Eb", Value.boolVal(false));
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Ec", Value.boolVal(false));
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Eo", Value.boolVal(false));
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Etg", Value.nul());
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Ect", Value.nul());
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Ets", Value.num(0));
+    _ = try etDispatchFn(self, frame.slot(0).*, &.{frame.slot(1).*});
+}
+const OrderedAbortSignal = struct { root: usize, fallback: Value };
+
+fn appendWeakAbortDependent(self: *Interpreter, source: *value.Object, dependent: *value.Object) EvalError!void {
+    var frame: OperandFrame(5) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(source);
+    frame.slot(1).* = Value.obj(dependent);
+    // Record a weak back-pointer to `source` on `dependent` so adding an
+    // `abort` listener on `dependent` can strongly retain it from live sources (#298).
+    const src_weak = try gc_mod.allocObj(self.arena);
+    src_weak.* = .{ .behavior = .{ .is_weak_ref = true } };
+    frame.slot(4).* = Value.obj(src_weak);
+    try frame.slot(4).*.asObj().setWeakRefTarget(self.arena, frame.slot(0).*.asObj());
+    if (self.gc_weak_work) |flag| flag.store(true, .release);
+    const dep_sources: *value.Object = blk: {
+        if (frame.slot(1).*.asObj().getOwn("\x00ASsources")) |stored| if (stored.isObject()) break :blk stored.asObj();
+        const created = (try self.newArray()).asObj();
+        frame.slot(3).* = Value.obj(created);
+        try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00ASsources", frame.slot(3).*);
+        break :blk frame.slot(3).*.asObj();
+    };
+    frame.slot(3).* = Value.obj(dep_sources);
+    try frame.slot(3).*.asObj().appendElement(self.arena, frame.slot(4).*);
+
     const weak = try gc_mod.allocObj(self.arena);
     weak.* = .{ .behavior = .{ .is_weak_ref = true } };
     frame.slot(2).* = Value.obj(weak);
@@ -61648,6 +61853,11 @@ fn markAbortSignal(self: *Interpreter, sig: *value.Object, reason_root: usize, r
     try ordered.append(tmp, .{ .root = sig_root, .fallback = Value.obj(sig) });
     try sig.setOwn(self.arena, self.root_shape, "\x00ASreason", self.tempRoot(reason_root, reason_fallback));
     try self.tempRoot(sig_root, Value.obj(sig)).asObj().setOwn(self.arena, self.root_shape, "\x00ASaborted", Value.boolVal(true));
+    try self.tempRoot(sig_root, Value.obj(sig)).asObj().setOwn(self.arena, self.root_shape, "\x00ASstrongDeps", Value.undef());
+    if (self.tempRoot(sig_root, Value.obj(sig)).asObj().getOwn("\x00ASsources") != null) {
+        try refreshAbortSignalJsObservation(self, self.tempRoot(sig_root, Value.obj(sig)).asObj());
+        try self.tempRoot(sig_root, Value.obj(sig)).asObj().setOwn(self.arena, self.root_shape, "\x00ASsources", Value.undef());
+    }
     if (self.tempRoot(sig_root, Value.obj(sig)).asObj().getOwn("\x00ASdeps")) |dv| if (dv.isObject()) {
         const deps = try dv.asObj().internalElementsSnapshot(tmp);
         defer tmp.free(deps);
@@ -61779,22 +61989,34 @@ fn abortOnabortDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) val
 fn abortOnabortSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!abortIsSignal(this)) return self.throwError("TypeError", "Illegal invocation");
-    const o = this.asObj();
-    const v = if (args.len > 0) args[0] else Value.undef();
-    try o.setOwn(self.arena, self.root_shape, "\x00onabort", v);
-    // Register the internal forwarding listener once, at first assignment, so it
-    // occupies the correct position relative to addEventListener listeners.
-    if (!evBool(o, "\x00ASob")) {
-        try o.setOwn(self.arena, self.root_shape, "\x00ASob", Value.boolVal(true));
-        const lst = try gc_mod.allocObj(self.arena);
-        lst.* = .{ .native = abortOnabortDispatchFn };
-        // The forwarding listener reads the handler off the signal via `this`.
-        _ = try etAddListenerFn(self, this, &.{ Value.str("abort"), Value.obj(lst) });
-        // Rewire the record's callback `this` binding: the internal listener must
-        // run with the signal as `this`; etDispatch already passes the target as
-        // `this` for function listeners, so no extra wiring is needed.
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    const raw_v = if (args.len > 0) args[0] else Value.undef();
+    // WHATWG HTML EventHandler IDL: non-callable assignments coerce to `null`
+    // and deactivate the forwarding listener (#297, #299).
+    const is_callable = raw_v.isObject() and raw_v.asObj().isCallableObject();
+    frame.slot(1).* = if (is_callable) raw_v else Value.nul();
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00onabort", frame.slot(1).*);
+    if (is_callable) {
+        if (!evBool(frame.slot(0).*.asObj(), "\x00ASob")) {
+            const lst = try gc_mod.allocObj(self.arena);
+            lst.* = .{ .native = abortOnabortDispatchFn };
+            frame.slot(2).* = Value.obj(lst);
+            try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00ASob", Value.boolVal(true));
+            try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00ASobFn", frame.slot(2).*);
+            _ = try etAddListenerFn(self, frame.slot(0).*, &.{ Value.str("abort"), frame.slot(2).* });
+        }
+    } else if (evBool(frame.slot(0).*.asObj(), "\x00ASob")) {
+        if (frame.slot(0).*.asObj().getOwn("\x00ASobFn")) |fn_v| {
+            frame.slot(2).* = fn_v;
+            _ = try etRemoveListenerFn(self, frame.slot(0).*, &.{ Value.str("abort"), frame.slot(2).* });
+        }
+        try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00ASob", Value.boolVal(false));
+        try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00ASobFn", Value.undef());
     }
-    try refreshAbortSignalJsObservation(self, o);
+    try refreshAbortSignalJsObservation(self, frame.slot(0).*.asObj());
     return Value.undef();
 }
 fn abortSignalConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -61806,9 +62028,13 @@ fn abortSignalConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
 fn abortSignalStaticAbortFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const sig = try makeAbortSignal(self);
-    try signalAbort(self, sig, if (args.len > 0) args[0] else Value.undef());
-    return Value.obj(sig);
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = Value.obj(try makeAbortSignal(self));
+    try signalAbort(self, frame.slot(1).*.asObj(), frame.slot(0).*);
+    return frame.slot(1).*;
 }
 
 fn abortSignalStaticTimeoutFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -61825,9 +62051,12 @@ fn abortSignalStaticTimeoutFn(ctx: *anyopaque, this: Value, args: []const Value)
         return self.throwError("TypeError", "AbortSignal.timeout delay is outside the safe integer range");
     const schedule = self.abort_timeout_schedule orelse
         return self.throwError("NotSupportedError", "AbortSignal.timeout requires a host event loop");
-    const sig = try makeAbortSignal(self);
-    try schedule(self.abort_timeout_ctx, self, sig, @intFromFloat(integer));
-    return Value.obj(sig);
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(try makeAbortSignal(self));
+    try schedule(self.abort_timeout_ctx, self, frame.slot(0).*.asObj(), @intFromFloat(integer));
+    return frame.slot(0).*;
 }
 
 fn abortSignalStaticAnyFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -61840,8 +62069,12 @@ fn abortSignalStaticAnyFn(ctx: *anyopaque, this: Value, args: []const Value) val
     var src_buf: Interpreter.RootedArgBuffer = .{};
     defer src_buf.deinit(self);
     const sources = try collectIterableInto(self, &src_buf, if (args.len > 0) args[0] else Value.undef());
+    // WHATWG DOM: validate ALL entries in the `signals` sequence before
+    // short-circuiting on the first already-aborted signal (#299).
     for (sources) |src| {
         if (!abortIsSignal(src)) return self.throwError("TypeError", "AbortSignal.any expects AbortSignal instances");
+    }
+    for (sources) |src| {
         if (evBool(src.asObj(), "\x00ASaborted")) {
             try signalAbort(self, res_slot[0].asObj(), src.asObj().getOwn("\x00ASreason") orelse Value.undef());
             return res_slot[0];
@@ -61859,25 +62092,29 @@ fn abortControllerConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'AbortController': Please use the 'new' operator");
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
+    frame.slot(0).* = Value.obj(obj);
     if (self.env.get("AbortController")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
+        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) frame.slot(0).*.asObj().setProtoAtomic(pp.asObj());
     };
-    const sig = try makeAbortSignal(self);
-    try obj.setOwn(self.arena, self.root_shape, "\x00ACsig", Value.obj(sig));
-    return Value.obj(obj);
+    frame.slot(1).* = Value.obj(try makeAbortSignal(self));
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00ACsig", frame.slot(1).*);
+    return frame.slot(0).*;
 }
 fn abortControllerSignalGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    return this.asObj().getOwn("\x00ACsig") orelse Value.undef();
+    return this.asObj().getOwn("\x00ACsig") orelse return self.throwError("TypeError", "Illegal invocation");
 }
 fn abortControllerAbortFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    const sigv = this.asObj().getOwn("\x00ACsig") orelse return Value.undef();
+    const sigv = this.asObj().getOwn("\x00ACsig") orelse return self.throwError("TypeError", "Illegal invocation");
     if (sigv.isObject()) try signalAbort(self, sigv.asObj(), if (args.len > 0) args[0] else Value.undef());
     return Value.undef();
 }
@@ -62689,22 +62926,33 @@ fn headersStringValue(self: *Interpreter, bytes: []const u8) EvalError!Value {
 }
 
 /// Consume one native record reference and create its genuine JS wrapper.
-pub fn fetchHeadersCreateWithRecord(self: *Interpreter, record: *fetch_headers.Record) EvalError!Value {
+fn fetchHeadersCreateWithRecordProto(self: *Interpreter, record: *fetch_headers.Record, proto_override: ?*value.Object) EvalError!Value {
     var consumed = false;
     defer if (!consumed) record.release();
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    if (proto_override) |p| frame.slot(1).* = Value.obj(p);
     const object = try gc_mod.allocObj(self.arena);
     object.* = .{};
-    if (self.env.get("Headers")) |constructor| if (constructor.isObject()) {
-        if (constructor.asObj().getOwn("prototype")) |prototype| if (prototype.isObject()) object.setProtoAtomic(prototype.asObj());
-    };
+    frame.slot(0).* = Value.obj(object);
+    if (frame.slot(1).*.isObject()) {
+        frame.slot(0).*.asObj().setProtoAtomic(frame.slot(1).*.asObj());
+    } else if (self.realmIntrinsicProto("Headers")) |prototype| {
+        frame.slot(0).*.asObj().setProtoAtomic(prototype);
+    }
     if (self.fetch_headers_attach) |attach| {
-        try attach(self.fetch_headers_attach_ctx, object, record);
+        try attach(self.fetch_headers_attach_ctx, frame.slot(0).*.asObj(), record);
     } else {
-        object.private_data = @ptrCast(record);
-        object.private_data_tag = .fetch_headers;
+        frame.slot(0).*.asObj().private_data = @ptrCast(record);
+        frame.slot(0).*.asObj().private_data_tag = .fetch_headers;
     }
     consumed = true;
-    return Value.obj(object);
+    return frame.slot(0).*;
+}
+
+pub fn fetchHeadersCreateWithRecord(self: *Interpreter, record: *fetch_headers.Record) EvalError!Value {
+    return fetchHeadersCreateWithRecordProto(self, record, null);
 }
 
 pub fn fetchHeadersCreateEmpty(self: *Interpreter) EvalError!Value {
@@ -62733,6 +62981,7 @@ fn fetchHeadersAppendBytesPrivileged(self: *Interpreter, this: Value, name: []co
 }
 
 fn headersAppendRaw(self: *Interpreter, this: Value, name_v: Value, value_v: Value) EvalError!void {
+    _ = try headersRecord(self, this);
     var frame: OperandFrame(2) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -62747,20 +62996,24 @@ fn headersAppendRaw(self: *Interpreter, this: Value, name_v: Value, value_v: Val
 }
 fn headersAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    try headersAppendRaw(self, this, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef());
+    _ = try headersRecord(self, this);
+    if (args.len < 2) return self.throwError("TypeError", "Headers.prototype.append requires 2 arguments");
+    try headersAppendRaw(self, this, args[0], args[1]);
     return Value.undef();
 }
 fn headersSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try headersRecord(self, this);
+    if (args.len < 2) return self.throwError("TypeError", "Headers.prototype.set requires 2 arguments");
     var frame: OperandFrame(2) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = this;
-    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    frame.slot(1).* = args[1];
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const name = try headersByteStringIn(self, tmp, if (args.len > 0) args[0] else Value.undef(), true);
+    const name = try headersByteStringIn(self, tmp, args[0], true);
     const header_value = try headersByteStringIn(self, tmp, frame.slot(1).*, false);
     const record = try headersRecord(self, frame.slot(0).*);
     record.setGuarded(name, header_value) catch |err| return headersThrow(self, err);
@@ -62768,6 +63021,8 @@ fn headersSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
 }
 fn headersGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try headersRecord(self, this);
+    if (args.len < 1) return self.throwError("TypeError", "Headers.prototype.get requires 1 argument");
     var frame: OperandFrame(1) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -62775,32 +63030,36 @@ fn headersGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const name = try headersByteStringIn(self, tmp, if (args.len > 0) args[0] else Value.undef(), false);
+    const name = try headersByteStringIn(self, tmp, args[0], false);
     const record = try headersRecord(self, frame.slot(0).*);
     const result = record.getCopy(tmp, name) catch |err| return headersThrow(self, err);
     return if (result) |bytes| try headersStringValue(self, bytes) else Value.nul();
 }
 fn headersHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try headersRecord(self, this);
+    if (args.len < 1) return self.throwError("TypeError", "Headers.prototype.has requires 1 argument");
     var frame: OperandFrame(1) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = this;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const name = try headersByteStringIn(self, scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), false);
+    const name = try headersByteStringIn(self, scratch.allocator(), args[0], false);
     const record = try headersRecord(self, frame.slot(0).*);
     return Value.boolVal(record.has(name) catch |err| return headersThrow(self, err));
 }
 fn headersDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try headersRecord(self, this);
+    if (args.len < 1) return self.throwError("TypeError", "Headers.prototype.delete requires 1 argument");
     var frame: OperandFrame(1) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = this;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const name = try headersByteStringIn(self, scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), false);
+    const name = try headersByteStringIn(self, scratch.allocator(), args[0], false);
     const record = try headersRecord(self, frame.slot(0).*);
     record.removeGuarded(name) catch |err| return headersThrow(self, err);
     return Value.undef();
@@ -62811,12 +63070,15 @@ fn headersGetSetCookieFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const tmp = gc_mod.temporaryAllocator(self.arena);
     const snapshot = (try headersRecord(self, this)).snapshot(tmp, .lower) catch |err| return headersThrow(self, err);
     defer snapshot.deinit(tmp);
-    var frame: OperandFrame(1) = .{};
+    var frame: OperandFrame(2) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = try self.newArray();
     for (snapshot.rows) |row| {
-        if (std.mem.eql(u8, row.name, "set-cookie")) try frame.slot(0).*.asObj().appendElement(self.arena, try headersStringValue(self, row.value));
+        if (std.mem.eql(u8, row.name, "set-cookie")) {
+            frame.slot(1).* = try headersStringValue(self, row.value);
+            try frame.slot(0).*.asObj().appendElement(self.arena, frame.slot(1).*);
+        }
     }
     return frame.slot(0).*;
 }
@@ -62824,14 +63086,16 @@ fn headersSortedEntries(self: *Interpreter, this: Value) EvalError!*value.Object
     const tmp = gc_mod.temporaryAllocator(self.arena);
     const snapshot = (try headersRecord(self, this)).snapshot(tmp, .lower) catch |err| return headersThrow(self, err);
     defer snapshot.deinit(tmp);
-    var frame: OperandFrame(2) = .{};
+    var frame: OperandFrame(3) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = try self.newArray();
     for (snapshot.rows) |row| {
         frame.slot(1).* = try self.newArray();
-        try frame.slot(1).*.asObj().appendElement(self.arena, try headersStringValue(self, row.name));
-        try frame.slot(1).*.asObj().appendElement(self.arena, try headersStringValue(self, row.value));
+        frame.slot(2).* = try headersStringValue(self, row.name);
+        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+        frame.slot(2).* = try headersStringValue(self, row.value);
+        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
         try frame.slot(0).*.asObj().appendElement(self.arena, frame.slot(1).*);
     }
     return frame.slot(0).*.asObj();
@@ -62903,11 +63167,14 @@ fn headersIterFn(comptime which: enum { entries, keys, values }) value.NativeFn 
     }.call;
 }
 pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!void {
-    var frame: OperandFrame(2) = .{};
+    var frame: OperandFrame(4) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = this;
     frame.slot(1).* = init;
+    // Reject `null`, primitives, Symbols, and BigInts (#293).
+    if (!builtins.isRealObject(frame.slot(1).*))
+        return self.throwError("TypeError", "Invalid Headers initializer");
     if (fetchHeadersRecord(frame.slot(1).*)) |source| {
         // Another Headers: copy its (already validated) entries.
         const tmp = gc_mod.temporaryAllocator(self.arena);
@@ -62918,20 +63185,38 @@ pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!
         }
         return;
     }
-    var is_sequence = frame.slot(1).*.isObject() and frame.slot(1).*.asObj().is_array;
-    if (frame.slot(1).*.isObject() and !is_sequence) {
-        if (self.env.get("Symbol")) |symbol| if (symbol.isObject()) {
-            if (symbol.asObj().getOwn("iterator")) |iterator_symbol| if (iterator_symbol.isObject() and iterator_symbol.asObj().is_symbol) {
-                const iterator = try self.getProperty(frame.slot(1).*, iterator_symbol.asObj().symbolKey());
-                is_sequence = iterator.isObject() and iterator.asObj().isCallableObject();
-            };
-        };
+    // Look up [Symbol.iterator] AT MOST ONCE per WebIDL union resolution (#293).
+    var has_iter = false;
+    if (self.wellKnownSymbolKey("iterator")) |iter_key| {
+        const iter_method = try self.getProperty(frame.slot(1).*, iter_key);
+        if (!iter_method.isUndefined() and !iter_method.isNull()) {
+            if (!iter_method.isCallable())
+                return self.throwError("TypeError", "Headers initializer [Symbol.iterator] is not callable");
+            frame.slot(2).* = iter_method;
+            has_iter = true;
+        }
     }
-    if (is_sequence) {
-        // Sequence of [name, value] sequences.
+    if (has_iter) {
+        // Iterate using the already-fetched iterator method directly.
+        const iterator = try self.callValueWithThis(frame.slot(2).*, &.{}, frame.slot(1).*);
+        if (!iterator.isObject()) return self.throwError("TypeError", "Headers initializer iterator is not an object");
+        frame.slot(2).* = iterator;
+        frame.slot(3).* = try self.getProperty(frame.slot(2).*, "next");
         var entry_buf: Interpreter.RootedArgBuffer = .{};
         defer entry_buf.deinit(self);
-        const entries = try collectIterableInto(self, &entry_buf, frame.slot(1).*);
+        while (true) {
+            const step = try self.callValueWithThis(frame.slot(3).*, &.{}, frame.slot(2).*);
+            if (!step.isObject()) return self.throwError("TypeError", "Iterator result is not an object");
+            const step_slot = try self.pushTempRoot(step);
+            if ((try self.getProperty(self.tempRoot(step_slot, step), "done")).toBoolean()) {
+                self.restoreTempRoots(step_slot);
+                break;
+            }
+            const val = try self.getProperty(self.tempRoot(step_slot, step), "value");
+            self.restoreTempRoots(step_slot);
+            try entry_buf.append(self, val);
+        }
+        const entries = entry_buf.items();
         for (0..entries.len) |i| {
             var pair_buf: Interpreter.RootedArgBuffer = .{};
             defer pair_buf.deinit(self);
@@ -62941,24 +63226,20 @@ pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!
         }
         return;
     }
-    if (frame.slot(1).*.isObject()) {
-        // Record<string, string>: own enumerable string keys in order, skipping
-        // symbol/hidden/private/non-enumerable keys (#271).
-        var key_snapshot = try self.objectOwnKeysList(frame.slot(1).*.asObj());
-        defer key_snapshot.deinit();
-        for (key_snapshot.items) |k| {
-            if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
-            const live_init = frame.slot(1).*;
-            if (!objectHasOwn(live_init.asObj(), k) or !live_init.asObj().getAttr(k).enumerable) continue;
-            const val = try self.getProperty(live_init, k);
-            const val_root = try self.pushTempRoot(val);
-            defer self.restoreTempRoots(val_root);
-            const key_str = try Value.strAlloc(self.arena, value.decodeStringKey(k));
-            try headersAppendRaw(self, frame.slot(0).*, key_str, self.tempRoot(val_root, val));
-        }
-        return;
+    // Record<string, string>: own enumerable string keys in order, skipping
+    // symbol/hidden/private/non-enumerable keys (#271).
+    var key_snapshot = try self.objectOwnKeysList(frame.slot(1).*.asObj());
+    defer key_snapshot.deinit();
+    for (key_snapshot.items) |k| {
+        if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
+        const live_init = frame.slot(1).*;
+        if (!objectHasOwn(live_init.asObj(), k) or !live_init.asObj().getAttr(k).enumerable) continue;
+        const val = try self.getProperty(live_init, k);
+        const val_root = try self.pushTempRoot(val);
+        defer self.restoreTempRoots(val_root);
+        const key_str = try Value.strAlloc(self.arena, value.decodeStringKey(k));
+        try headersAppendRaw(self, frame.slot(0).*, key_str, self.tempRoot(val_root, val));
     }
-    return self.throwError("TypeError", "Invalid Headers initializer");
 }
 fn headersConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
@@ -62968,8 +63249,10 @@ fn headersConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
-    frame.slot(1).* = try fetchHeadersCreateEmpty(self);
-    if (args.len > 0 and !frame.slot(0).*.isUndefined() and !frame.slot(0).*.isNull())
+    const proto = try self.protoFromCtor("Headers");
+    const record = fetch_headers.Record.create() catch return error.OutOfMemory;
+    frame.slot(1).* = try fetchHeadersCreateWithRecordProto(self, record, proto);
+    if (args.len > 0 and !frame.slot(0).*.isUndefined())
         try fetchHeadersFill(self, frame.slot(1).*, frame.slot(0).*);
     return frame.slot(1).*;
 }
@@ -63910,24 +64193,38 @@ fn rsReaderClosedPromise(reader: *value.Object) ?Value {
 
 fn rsFinishClosed(self: *Interpreter, stream: *value.Object) EvalError!void {
     if (rsState(stream) != .readable) return;
-    try rsSetState(self, stream, .closed);
-    while (try rsTakeHidden(self, stream, "\x00rsRequests", "\x00rsRequestsHead")) |request| {
-        try rsResolveStoredPromise(self, request, try self.iterResultObj(Value.undef(), true));
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(stream);
+    try rsSetState(self, frame.slot(0).*.asObj(), .closed);
+    while (try rsTakeHidden(self, frame.slot(0).*.asObj(), "\x00rsRequests", "\x00rsRequestsHead")) |request| {
+        frame.slot(1).* = request;
+        frame.slot(2).* = try self.iterResultObj(Value.undef(), true);
+        try rsResolveStoredPromise(self, frame.slot(1).*, frame.slot(2).*);
     }
-    if (rsReader(stream)) |reader| if (rsReaderClosedPromise(reader)) |closed| {
-        try rsResolveStoredPromise(self, closed, Value.undef());
+    if (rsReader(frame.slot(0).*.asObj())) |reader| if (rsReaderClosedPromise(reader)) |closed| {
+        frame.slot(1).* = closed;
+        try rsResolveStoredPromise(self, frame.slot(1).*, Value.undef());
     };
 }
 
 fn rsError(self: *Interpreter, stream: *value.Object, reason: Value) EvalError!void {
     if (rsState(stream) != .readable) return;
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsError", reason);
-    try rsSetState(self, stream, .errored);
-    while (try rsTakeHidden(self, stream, "\x00rsRequests", "\x00rsRequestsHead")) |request| {
-        try rsRejectStoredPromise(self, request, reason);
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(stream);
+    frame.slot(1).* = reason;
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsError", frame.slot(1).*);
+    try rsSetState(self, frame.slot(0).*.asObj(), .errored);
+    while (try rsTakeHidden(self, frame.slot(0).*.asObj(), "\x00rsRequests", "\x00rsRequestsHead")) |request| {
+        frame.slot(2).* = request;
+        try rsRejectStoredPromise(self, frame.slot(2).*, frame.slot(1).*);
     }
-    if (rsReader(stream)) |reader| if (rsReaderClosedPromise(reader)) |closed| {
-        try rsRejectStoredPromise(self, closed, reason);
+    if (rsReader(frame.slot(0).*.asObj())) |reader| if (rsReaderClosedPromise(reader)) |closed| {
+        frame.slot(2).* = closed;
+        try rsRejectStoredPromise(self, frame.slot(2).*, frame.slot(1).*);
     };
 }
 
@@ -64095,22 +64392,31 @@ fn rsReaderStream(self: *Interpreter, input: Value) EvalError!*value.Object {
 
 fn rsReaderRead(self: *Interpreter, reader: *value.Object) EvalError!Value {
     const stream = try rsReaderStream(self, Value.obj(reader));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsDisturbed", Value.boolVal(true));
-    if (try rsTakeHidden(self, stream, "\x00rsQueue", "\x00rsQueueHead")) |chunk| {
-        if (rsHiddenBool(stream, "\x00rsCloseRequested") and rsPendingCount(stream, "\x00rsQueue", "\x00rsQueueHead") == 0) {
-            try rsFinishClosed(self, stream);
-        } else try rsCallPullIfNeeded(self, stream);
-        return rsPromiseValue(self, .fulfilled, try self.iterResultObj(chunk, false));
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(stream);
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsDisturbed", Value.boolVal(true));
+    if (try rsTakeHidden(self, frame.slot(0).*.asObj(), "\x00rsQueue", "\x00rsQueueHead")) |chunk| {
+        frame.slot(1).* = chunk;
+        if (rsHiddenBool(frame.slot(0).*.asObj(), "\x00rsCloseRequested") and rsPendingCount(frame.slot(0).*.asObj(), "\x00rsQueue", "\x00rsQueueHead") == 0) {
+            try rsFinishClosed(self, frame.slot(0).*.asObj());
+        } else try rsCallPullIfNeeded(self, frame.slot(0).*.asObj());
+        frame.slot(2).* = try self.iterResultObj(frame.slot(1).*, false);
+        return rsPromiseValue(self, .fulfilled, frame.slot(2).*);
     }
-    return switch (rsState(stream)) {
-        .closed => rsPromiseValue(self, .fulfilled, try self.iterResultObj(Value.undef(), true)),
-        .errored => Value.obj(try promise.newRejectedPromise(self, stream.getOwn("\x00rsError") orelse Value.undef())),
+    return switch (rsState(frame.slot(0).*.asObj())) {
+        .closed => blk: {
+            frame.slot(1).* = try self.iterResultObj(Value.undef(), true);
+            break :blk rsPromiseValue(self, .fulfilled, frame.slot(1).*);
+        },
+        .errored => Value.obj(try promise.newRejectedPromise(self, frame.slot(0).*.asObj().getOwn("\x00rsError") orelse Value.undef())),
         .readable => blk: {
-            const request = try promise.newPromise(self);
-            const requests = rsHiddenObject(stream, "\x00rsRequests") orelse return error.OutOfMemory;
-            try requests.appendInternalElement(self.arena, Value.obj(request));
-            try rsCallPullIfNeeded(self, stream);
-            break :blk Value.obj(request);
+            frame.slot(1).* = Value.obj(try promise.newPromise(self));
+            const requests = rsHiddenObject(frame.slot(0).*.asObj(), "\x00rsRequests") orelse return error.OutOfMemory;
+            try requests.appendInternalElement(self.arena, frame.slot(1).*);
+            try rsCallPullIfNeeded(self, frame.slot(0).*.asObj());
+            break :blk frame.slot(1).*;
         },
     };
 }
@@ -64128,19 +64434,31 @@ fn rsReaderReadFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     return rsReaderRead(self, this.asObj());
 }
 
+fn rsReturnUndefinedFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = ctx;
+    _ = this;
+    _ = args;
+    return Value.undef();
+}
+
 fn rsCancelInternal(self: *Interpreter, stream: *value.Object, reason: Value) EvalError!Value {
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsDisturbed", Value.boolVal(true));
-    if (rsState(stream) == .closed) return rsPromiseValue(self, .fulfilled, Value.undef());
-    if (rsState(stream) == .errored)
-        return Value.obj(try promise.newRejectedPromise(self, stream.getOwn("\x00rsError") orelse Value.undef()));
-    const empty_queue = (try self.newArray()).asObj();
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsQueue", Value.obj(empty_queue));
-    try rsSetHiddenIndex(self, stream, "\x00rsQueueHead", 0);
-    try rsFinishClosed(self, stream);
-    const cancel = stream.getOwn("\x00rsCancel") orelse Value.undef();
+    var frame: OperandFrame(5) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(stream);
+    frame.slot(1).* = reason;
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsDisturbed", Value.boolVal(true));
+    if (rsState(frame.slot(0).*.asObj()) == .closed) return rsPromiseValue(self, .fulfilled, Value.undef());
+    if (rsState(frame.slot(0).*.asObj()) == .errored)
+        return Value.obj(try promise.newRejectedPromise(self, frame.slot(0).*.asObj().getOwn("\x00rsError") orelse Value.undef()));
+    frame.slot(2).* = try self.newArray();
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueue", frame.slot(2).*);
+    try rsSetHiddenIndex(self, frame.slot(0).*.asObj(), "\x00rsQueueHead", 0);
+    try rsFinishClosed(self, frame.slot(0).*.asObj());
+    const cancel = frame.slot(0).*.asObj().getOwn("\x00rsCancel") orelse Value.undef();
     if (!cancel.isCallable()) return rsPromiseValue(self, .fulfilled, Value.undef());
-    const source = stream.getOwn("\x00rsSource") orelse Value.undef();
-    const result = self.callValueWithThis(cancel, &.{reason}, source) catch |err| {
+    const source = frame.slot(0).*.asObj().getOwn("\x00rsSource") orelse Value.undef();
+    const result = self.callValueWithThis(cancel, &.{frame.slot(1).*}, source) catch |err| {
         if (err == error.Throw) {
             const thrown = self.exception;
             self.exception = Value.undef();
@@ -64148,7 +64466,19 @@ fn rsCancelInternal(self: *Interpreter, stream: *value.Object, reason: Value) Ev
         }
         return err;
     };
-    return promiseResolveValue(self, result);
+    // WHATWG Streams: `ReadableStreamCancel` always fulfills with `undefined`
+    // (propagating rejections from `source.cancel()`, never its return value) (#301).
+    frame.slot(2).* = try promiseResolveValue(self, result);
+    frame.slot(3).* = try rsNativeHandler(self, rsReturnUndefinedFn, "ReadableStream cancel return undefined");
+    frame.slot(4).* = Value.obj(try promise.newPromise(self));
+    try promise.performThen(
+        self,
+        promise.promiseOf(frame.slot(2).*).?,
+        frame.slot(3).*,
+        Value.undef(),
+        promise.promiseOf(frame.slot(4).*).?,
+    );
+    return frame.slot(4).*;
 }
 
 fn rsReaderCancelFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -64167,13 +64497,32 @@ fn rsReaderCancelFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
 fn rsReaderReleaseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const stream = try rsReaderStream(self, this);
-    if (rsPendingCount(stream, "\x00rsRequests", "\x00rsRequestsHead") != 0)
+    if (!this.isObject() or this.asObj().getOwn("\x00rrClosed") == null)
+        return self.throwError("TypeError", "ReadableStreamDefaultReader method called on an incompatible receiver");
+    // WHATWG Streams: `releaseLock()` is idempotent when already released (#301).
+    const stream_value = this.asObj().getOwn("\x00rrStream") orelse Value.undef();
+    if (!rsIsStream(stream_value)) return Value.undef();
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    frame.slot(1).* = stream_value;
+    if (rsPendingCount(frame.slot(1).*.asObj(), "\x00rsRequests", "\x00rsRequestsHead") != 0)
         return self.throwError("TypeError", "Cannot release a reader with pending read requests");
-    const released = try self.makeError("TypeError", "ReadableStreamDefaultReader was released");
-    if (rsReaderClosedPromise(this.asObj())) |closed| try rsRejectStoredPromise(self, closed, released);
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsReader", Value.undef());
-    try this.asObj().setOwn(self.arena, self.root_shape, "\x00rrStream", Value.undef());
+    frame.slot(2).* = try self.makeError("TypeError", "ReadableStreamDefaultReader was released");
+    if (rsReaderClosedPromise(frame.slot(0).*.asObj())) |closed| {
+        const closed_p = promise.promiseOf(closed).?;
+        if (closed_p.state == .pending) {
+            try rsRejectStoredPromise(self, closed, frame.slot(2).*);
+        } else {
+            // WHATWG Streams: if `closed` was already settled, replace it with
+            // a fresh rejected promise (#301).
+            frame.slot(3).* = Value.obj(try promise.newRejectedPromise(self, frame.slot(2).*));
+            try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rrClosed", frame.slot(3).*);
+        }
+    }
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsReader", Value.undef());
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rrStream", Value.undef());
     return Value.undef();
 }
 
@@ -64187,20 +64536,25 @@ fn rsReaderClosedGet(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
 
 fn rsCreateReader(self: *Interpreter, stream: *value.Object) EvalError!*value.Object {
     if (rsReader(stream) != null) return self.throwError("TypeError", "ReadableStream is locked");
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(stream);
     const reader = try gc_mod.allocObj(self.arena);
     reader.* = .{};
+    frame.slot(1).* = Value.obj(reader);
     if (self.env.get("ReadableStreamDefaultReader")) |ctor| if (ctor.isObject()) {
-        if (ctor.asObj().getOwn("prototype")) |proto| if (proto.isObject()) reader.setProtoAtomic(proto.asObj());
+        if (ctor.asObj().getOwn("prototype")) |proto| if (proto.isObject()) frame.slot(1).*.asObj().setProtoAtomic(proto.asObj());
     };
-    const closed = switch (rsState(stream)) {
+    frame.slot(2).* = switch (rsState(frame.slot(0).*.asObj())) {
         .readable => Value.obj(try promise.newPromise(self)),
         .closed => try rsPromiseValue(self, .fulfilled, Value.undef()),
-        .errored => Value.obj(try promise.newRejectedPromise(self, stream.getOwn("\x00rsError") orelse Value.undef())),
+        .errored => Value.obj(try promise.newRejectedPromise(self, frame.slot(0).*.asObj().getOwn("\x00rsError") orelse Value.undef())),
     };
-    try reader.setOwn(self.arena, self.root_shape, "\x00rrStream", Value.obj(stream));
-    try reader.setOwn(self.arena, self.root_shape, "\x00rrClosed", closed);
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsReader", Value.obj(reader));
-    return reader;
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00rrStream", frame.slot(0).*);
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00rrClosed", frame.slot(2).*);
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsReader", frame.slot(1).*);
+    return frame.slot(1).*.asObj();
 }
 
 fn rsGetReaderFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -64242,50 +64596,64 @@ fn rsAllocateDefaultStream(
     cancel: Value,
     high_water: f64,
 ) EvalError!RSAllocation {
+    var frame: OperandFrame(7) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    // 0: source, 1: pull, 2: cancel, 3: stream, 4: controller, 5: queue, 6: requests
+    frame.slot(0).* = source;
+    frame.slot(1).* = pull;
+    frame.slot(2).* = cancel;
     const stream = try gc_mod.allocObj(self.arena);
     stream.* = .{};
+    frame.slot(3).* = Value.obj(stream);
     if (self.env.get("ReadableStream")) |ctor| if (ctor.isObject()) {
-        if (ctor.asObj().getOwn("prototype")) |proto| if (proto.isObject()) stream.setProtoAtomic(proto.asObj());
+        if (ctor.asObj().getOwn("prototype")) |proto| if (proto.isObject()) frame.slot(3).*.asObj().setProtoAtomic(proto.asObj());
     };
     const controller = try gc_mod.allocObj(self.arena);
     controller.* = .{};
+    frame.slot(4).* = Value.obj(controller);
     if (self.env.get("ReadableStreamDefaultController")) |ctor| if (ctor.isObject()) {
-        if (ctor.asObj().getOwn("prototype")) |proto| if (proto.isObject()) controller.setProtoAtomic(proto.asObj());
+        if (ctor.asObj().getOwn("prototype")) |proto| if (proto.isObject()) frame.slot(4).*.asObj().setProtoAtomic(proto.asObj());
     };
-    const queue = (try self.newArray()).asObj();
-    const requests = (try self.newArray()).asObj();
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsState", Value.str("readable"));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsQueue", Value.obj(queue));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsQueueHead", Value.num(0));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsRequests", Value.obj(requests));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsRequestsHead", Value.num(0));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsReader", Value.undef());
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsDisturbed", Value.boolVal(false));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsCloseRequested", Value.boolVal(false));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsStarted", Value.boolVal(false));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsPulling", Value.boolVal(false));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsPullAgain", Value.boolVal(false));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsHighWaterMark", Value.num(high_water));
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsSource", source);
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsPull", pull);
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsCancel", cancel);
-    try stream.setOwn(self.arena, self.root_shape, "\x00rsController", Value.obj(controller));
-    try controller.setOwn(self.arena, self.root_shape, "\x00rcStream", Value.obj(stream));
-    return .{ .stream = stream, .controller = controller };
+    frame.slot(5).* = try self.newArray();
+    frame.slot(6).* = try self.newArray();
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsState", Value.str("readable"));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueue", frame.slot(5).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueHead", Value.num(0));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsRequests", frame.slot(6).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsRequestsHead", Value.num(0));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsReader", Value.undef());
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsDisturbed", Value.boolVal(false));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsCloseRequested", Value.boolVal(false));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsStarted", Value.boolVal(false));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsPulling", Value.boolVal(false));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsPullAgain", Value.boolVal(false));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsHighWaterMark", Value.num(high_water));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsSource", frame.slot(0).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsPull", frame.slot(1).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsCancel", frame.slot(2).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsController", frame.slot(4).*);
+    try frame.slot(4).*.asObj().setOwn(self.arena, self.root_shape, "\x00rcStream", frame.slot(3).*);
+    return .{ .stream = frame.slot(3).*.asObj(), .controller = frame.slot(4).*.asObj() };
 }
 
 fn rsClosedStreamFromChunk(self: *Interpreter, chunk: ?Value) EvalError!*value.Object {
-    const source = try self.newObject();
-    const allocation = try rsAllocateDefaultStream(self, source, Value.undef(), Value.undef(), 1);
-    try allocation.stream.setOwn(self.arena, self.root_shape, "\x00rsStarted", Value.boolVal(true));
-    if (chunk) |value_| {
-        const queue = rsHiddenObject(allocation.stream, "\x00rsQueue") orelse return error.OutOfMemory;
-        try queue.appendInternalElement(self.arena, value_);
-        try allocation.stream.setOwn(self.arena, self.root_shape, "\x00rsCloseRequested", Value.boolVal(true));
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    if (chunk) |c| frame.slot(0).* = c;
+    frame.slot(1).* = try self.newObject();
+    const allocation = try rsAllocateDefaultStream(self, frame.slot(1).*, Value.undef(), Value.undef(), 1);
+    frame.slot(2).* = Value.obj(allocation.stream);
+    try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsStarted", Value.boolVal(true));
+    if (chunk != null) {
+        const queue = rsHiddenObject(frame.slot(2).*.asObj(), "\x00rsQueue") orelse return error.OutOfMemory;
+        try queue.appendInternalElement(self.arena, frame.slot(0).*);
+        try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsCloseRequested", Value.boolVal(true));
     } else {
-        try rsFinishClosed(self, allocation.stream);
+        try rsFinishClosed(self, frame.slot(2).*.asObj());
     }
-    return allocation.stream;
+    return frame.slot(2).*.asObj();
 }
 
 fn rsTeeState(self: *Interpreter) EvalError!*value.Object {
@@ -64302,20 +64670,30 @@ fn rsTeeBranch(state: *value.Object, index: usize) ?*value.Object {
 }
 
 fn rsTeeFinishPull(self: *Interpreter, state: *value.Object, rejected: ?Value) EvalError!void {
-    const pull = state.getOwn("\x00rstPullPromise") orelse Value.undef();
-    if (rejected) |reason|
-        try rsRejectStoredPromise(self, pull, reason)
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(state);
+    if (rejected) |r| frame.slot(1).* = r;
+    const pull = frame.slot(0).*.asObj().getOwn("\x00rstPullPromise") orelse Value.undef();
+    if (rejected != null)
+        try rsRejectStoredPromise(self, pull, frame.slot(1).*)
     else
         try rsResolveStoredPromise(self, pull, Value.undef());
-    try state.setOwn(self.arena, self.root_shape, "\x00rstReading", Value.boolVal(false));
-    try state.setOwn(self.arena, self.root_shape, "\x00rstPullPromise", Value.undef());
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rstReading", Value.boolVal(false));
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rstPullPromise", Value.undef());
 }
 
 fn rsTeeSettleCancel(self: *Interpreter, state: *value.Object, rejected: ?Value) EvalError!void {
     if (!rsHiddenBool(state, "\x00rstCanceled1") and !rsHiddenBool(state, "\x00rstCanceled2")) return;
-    const cancel = state.getOwn("\x00rstCancelPromise") orelse Value.undef();
-    if (rejected) |reason|
-        try rsRejectStoredPromise(self, cancel, reason)
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(state);
+    if (rejected) |r| frame.slot(1).* = r;
+    const cancel = frame.slot(0).*.asObj().getOwn("\x00rstCancelPromise") orelse Value.undef();
+    if (rejected != null)
+        try rsRejectStoredPromise(self, cancel, frame.slot(1).*)
     else
         try rsResolveStoredPromise(self, cancel, Value.undef());
 }
@@ -64355,15 +64733,23 @@ fn rsTeeReadFulfilledFn(ctx: *anyopaque, this: Value, args: []const Value) value
         return Value.undef();
     }
     frame.slot(2).* = try self.getProperty(frame.slot(1).*, "value");
+    // Reset `\x00rstReading` even if branch enqueueing throws so `tee()` never
+    // wedges permanently on a branch error (#301).
+    var pull_err: ?Value = null;
     inline for (0..2) |index| {
         if (!rsHiddenBool(frame.slot(0).*.asObj(), if (index == 0) "\x00rstCanceled1" else "\x00rstCanceled2")) {
             if (rsTeeBranch(frame.slot(0).*.asObj(), index)) |branch| {
                 const controller = branch.getOwn("\x00rsController") orelse Value.undef();
-                _ = try rsControllerEnqueueFn(@ptrCast(self), controller, &.{frame.slot(2).*});
+                _ = rsControllerEnqueueFn(@ptrCast(self), controller, &.{frame.slot(2).*}) catch |err| {
+                    if (err == error.Throw) {
+                        if (pull_err == null) pull_err = self.exception;
+                        self.exception = Value.undef();
+                    } else return err;
+                };
             }
         }
     }
-    try rsTeeFinishPull(self, frame.slot(0).*.asObj(), null);
+    try rsTeeFinishPull(self, frame.slot(0).*.asObj(), pull_err);
     return Value.undef();
 }
 
@@ -64371,11 +64757,14 @@ fn rsTeeReadRejectedFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len < 2 or !args[1].isObject()) return Value.undef();
-    const state = args[1].asObj();
-    const reason = if (args.len > 0) args[0] else Value.undef();
-    inline for (0..2) |index| if (rsTeeBranch(state, index)) |branch| try rsError(self, branch, reason);
-    try rsTeeFinishPull(self, state, reason);
-    try rsTeeSettleCancel(self, state, reason);
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = args[1];
+    frame.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    inline for (0..2) |index| if (rsTeeBranch(frame.slot(0).*.asObj(), index)) |branch| try rsError(self, branch, frame.slot(1).*);
+    try rsTeeFinishPull(self, frame.slot(0).*.asObj(), frame.slot(1).*);
+    try rsTeeSettleCancel(self, frame.slot(0).*.asObj(), frame.slot(1).*);
     return Value.undef();
 }
 
@@ -64383,18 +64772,21 @@ fn rsTeePullFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     _ = this;
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const state = try rsTeeState(self);
-    if (rsHiddenBool(state, "\x00rstReading")) return state.getOwn("\x00rstPullPromise") orelse Value.undef();
-    const reader_value = state.getOwn("\x00rstReader") orelse Value.undef();
-    if (!reader_value.isObject()) return self.throwError("TypeError", "ReadableStream tee reader is unavailable");
-    const pull = try promise.newPromise(self);
-    try state.setOwn(self.arena, self.root_shape, "\x00rstReading", Value.boolVal(true));
-    try state.setOwn(self.arena, self.root_shape, "\x00rstPullPromise", Value.obj(pull));
-    const read = try rsReaderRead(self, reader_value.asObj());
-    const on_fulfilled = try rsNativeHandler(self, rsTeeReadFulfilledFn, "ReadableStream tee read fulfilled");
-    const on_rejected = try rsNativeHandler(self, rsTeeReadRejectedFn, "ReadableStream tee read rejected");
-    try promise.performThenDetached(self, promise.promiseOf(read).?, on_fulfilled, on_rejected, Value.obj(state));
-    return Value.obj(pull);
+    var frame: OperandFrame(6) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(try rsTeeState(self));
+    if (rsHiddenBool(frame.slot(0).*.asObj(), "\x00rstReading")) return frame.slot(0).*.asObj().getOwn("\x00rstPullPromise") orelse Value.undef();
+    frame.slot(1).* = frame.slot(0).*.asObj().getOwn("\x00rstReader") orelse Value.undef();
+    if (!frame.slot(1).*.isObject()) return self.throwError("TypeError", "ReadableStream tee reader is unavailable");
+    frame.slot(2).* = Value.obj(try promise.newPromise(self));
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rstReading", Value.boolVal(true));
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rstPullPromise", frame.slot(2).*);
+    frame.slot(3).* = try rsReaderRead(self, frame.slot(1).*.asObj());
+    frame.slot(4).* = try rsNativeHandler(self, rsTeeReadFulfilledFn, "ReadableStream tee read fulfilled");
+    frame.slot(5).* = try rsNativeHandler(self, rsTeeReadRejectedFn, "ReadableStream tee read rejected");
+    try promise.performThenDetached(self, promise.promiseOf(frame.slot(3).*).?, frame.slot(4).*, frame.slot(5).*, frame.slot(0).*);
+    return frame.slot(2).*;
 }
 
 fn rsTeeCancelSettledFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -64414,22 +64806,28 @@ fn rsTeeCancelRejectedFn(ctx: *anyopaque, this: Value, args: []const Value) valu
 }
 
 fn rsTeeCancelBranch(self: *Interpreter, state: *value.Object, index: usize, reason: Value) EvalError!Value {
+    var frame: OperandFrame(7) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(state);
+    frame.slot(1).* = reason;
     const canceled_key: []const u8 = if (index == 0) "\x00rstCanceled1" else "\x00rstCanceled2";
     const reason_key: []const u8 = if (index == 0) "\x00rstReason1" else "\x00rstReason2";
-    try state.setOwn(self.arena, self.root_shape, canceled_key, Value.boolVal(true));
-    try state.setOwn(self.arena, self.root_shape, reason_key, reason);
-    const cancel_promise = state.getOwn("\x00rstCancelPromise") orelse Value.undef();
-    if (!rsHiddenBool(state, "\x00rstCanceled1") or !rsHiddenBool(state, "\x00rstCanceled2")) return cancel_promise;
-    const reader = state.getOwn("\x00rstReader") orelse Value.undef();
-    if (!reader.isObject()) return cancel_promise;
-    const reasons = try self.newArray();
-    try reasons.asObj().appendElement(self.arena, state.getOwn("\x00rstReason1") orelse Value.undef());
-    try reasons.asObj().appendElement(self.arena, state.getOwn("\x00rstReason2") orelse Value.undef());
-    const underlying = try rsCancelInternal(self, try rsReaderStream(self, reader), reasons);
-    const on_fulfilled = try rsNativeHandler(self, rsTeeCancelSettledFn, "ReadableStream tee cancel fulfilled");
-    const on_rejected = try rsNativeHandler(self, rsTeeCancelRejectedFn, "ReadableStream tee cancel rejected");
-    try promise.performThenDetached(self, promise.promiseOf(underlying).?, on_fulfilled, on_rejected, Value.obj(state));
-    return cancel_promise;
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, canceled_key, Value.boolVal(true));
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, reason_key, frame.slot(1).*);
+    frame.slot(2).* = frame.slot(0).*.asObj().getOwn("\x00rstCancelPromise") orelse Value.undef();
+    if (!rsHiddenBool(frame.slot(0).*.asObj(), "\x00rstCanceled1") or !rsHiddenBool(frame.slot(0).*.asObj(), "\x00rstCanceled2")) return frame.slot(2).*;
+    const reader = frame.slot(0).*.asObj().getOwn("\x00rstReader") orelse Value.undef();
+    if (!reader.isObject()) return frame.slot(2).*;
+    frame.slot(3).* = try self.newArray();
+    try frame.slot(3).*.asObj().appendElement(self.arena, frame.slot(0).*.asObj().getOwn("\x00rstReason1") orelse Value.undef());
+    try frame.slot(3).*.asObj().appendElement(self.arena, frame.slot(0).*.asObj().getOwn("\x00rstReason2") orelse Value.undef());
+    const live_reader = frame.slot(0).*.asObj().getOwn("\x00rstReader") orelse Value.undef();
+    frame.slot(4).* = try rsCancelInternal(self, try rsReaderStream(self, live_reader), frame.slot(3).*);
+    frame.slot(5).* = try rsNativeHandler(self, rsTeeCancelSettledFn, "ReadableStream tee cancel fulfilled");
+    frame.slot(6).* = try rsNativeHandler(self, rsTeeCancelRejectedFn, "ReadableStream tee cancel rejected");
+    try promise.performThenDetached(self, promise.promiseOf(frame.slot(4).*).?, frame.slot(5).*, frame.slot(6).*, frame.slot(0).*);
+    return frame.slot(2).*;
 }
 
 fn rsTeeCancel1Fn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -64533,7 +64931,9 @@ fn rsConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
             return self.throwError("TypeError", "ReadableStream underlying source algorithm is not callable");
     }
     var high_water: f64 = 1;
-    if (args.len > 1 and frame.slot(1).*.isObject()) {
+    if (args.len > 1 and !frame.slot(1).*.isUndefined() and !frame.slot(1).*.isNull()) {
+        if (!builtins.isRealObject(frame.slot(1).*))
+            return self.throwError("TypeError", "ReadableStream queuingStrategy must be an object");
         const hwm = try self.getProperty(frame.slot(1).*, "highWaterMark");
         if (!hwm.isUndefined()) high_water = try self.toNumberV(hwm);
     }
@@ -64544,15 +64944,12 @@ fn rsConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     frame.slot(5).* = Value.obj(allocation.stream);
     frame.slot(6).* = Value.obj(allocation.controller);
 
-    const started = if (frame.slot(2).*.isCallable()) self.callValueWithThis(frame.slot(2).*, &.{frame.slot(6).*}, frame.slot(0).*) catch |err| {
-        if (err == error.Throw) {
-            const reason = self.exception;
-            self.exception = Value.undef();
-            try rsError(self, frame.slot(5).*.asObj(), reason);
-            return frame.slot(5).*;
-        }
-        return err;
-    } else Value.undef();
+    // WHATWG Streams: synchronous throw from `start(controller)` propagates
+    // out of `new ReadableStream(...)` (#301).
+    const started = if (frame.slot(2).*.isCallable())
+        try self.callValueWithThis(frame.slot(2).*, &.{frame.slot(6).*}, frame.slot(0).*)
+    else
+        Value.undef();
     frame.slot(7).* = try promiseResolveValue(self, started);
     frame.slot(8).* = try rsNativeHandler(self, rsStartFulfilledFn, "ReadableStream start fulfilled");
     frame.slot(9).* = try rsNativeHandler(self, rsStartRejectedFn, "ReadableStream start rejected");
@@ -64663,27 +65060,47 @@ fn rscOutputPromise(state: *value.Object) ?*promise.Promise {
 }
 
 fn rscRelease(self: *Interpreter, state: *value.Object) EvalError!void {
-    const reader_value = rscStateValue(state, "\x00rscReader");
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(state);
+    const reader_value = rscStateValue(frame.slot(0).*.asObj(), "\x00rscReader");
     if (!reader_value.isObject()) return;
-    const reader = reader_value.asObj();
-    const stream_value = reader.getOwn("\x00rrStream") orelse Value.undef();
+    frame.slot(1).* = reader_value;
+    const stream_value = frame.slot(1).*.asObj().getOwn("\x00rrStream") orelse Value.undef();
     if (rsIsStream(stream_value)) try stream_value.asObj().setOwn(self.arena, self.root_shape, "\x00rsReader", Value.undef());
-    try reader.setOwn(self.arena, self.root_shape, "\x00rrStream", Value.undef());
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00rrStream", Value.undef());
 }
 
 fn rscReject(self: *Interpreter, state: *value.Object, reason: Value) EvalError!void {
     if (rsHiddenBool(state, "\x00rscSettled")) return;
-    try state.setOwn(self.arena, self.root_shape, "\x00rscSettled", Value.boolVal(true));
-    if (rscByteSink(state)) |sink| sink.abort(sink.context);
-    try rscRelease(self, state);
-    if (rscOutputPromise(state)) |output| try promise.reject(self, output, reason);
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(state);
+    frame.slot(1).* = reason;
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rscSettled", Value.boolVal(true));
+    if (rscByteSink(frame.slot(0).*.asObj())) |sink| {
+        frame.slot(0).*.asObj().private_data = null;
+        frame.slot(0).*.asObj().private_data_tag = .none;
+        sink.abort(sink.context);
+    }
+    try rscRelease(self, frame.slot(0).*.asObj());
+    if (rscOutputPromise(frame.slot(0).*.asObj())) |output| try promise.reject(self, output, frame.slot(1).*);
 }
 
 fn rscResolve(self: *Interpreter, state: *value.Object, result: Value) EvalError!void {
     if (rsHiddenBool(state, "\x00rscSettled")) return;
-    try state.setOwn(self.arena, self.root_shape, "\x00rscSettled", Value.boolVal(true));
-    try rscRelease(self, state);
-    if (rscOutputPromise(state)) |output| try promise.resolve(self, output, result);
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(state);
+    frame.slot(1).* = result;
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rscSettled", Value.boolVal(true));
+    frame.slot(0).*.asObj().private_data = null;
+    frame.slot(0).*.asObj().private_data_tag = .none;
+    try rscRelease(self, frame.slot(0).*.asObj());
+    if (rscOutputPromise(frame.slot(0).*.asObj())) |output| try promise.resolve(self, output, frame.slot(1).*);
 }
 
 fn rscBufferSourceDetached(input: Value) bool {
@@ -64794,7 +65211,13 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
     const boundary = try rscMultipartBoundary(self, content_type);
     const marker = try std.fmt.allocPrint(tmp, "--{s}", .{boundary});
     const body_marker = try std.fmt.allocPrint(tmp, "\r\n--{s}", .{boundary});
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    // 0: fd obj, 1: fd list, 2: file, 3: filename string
     const allocation = try fdAllocate(self);
+    frame.slot(0).* = Value.obj(allocation.obj);
+    frame.slot(1).* = Value.obj(allocation.list);
     var cursor: usize = 0;
     var saw_boundary = false;
     var saw_terminal = false;
@@ -64822,17 +65245,18 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
         if (rscDispositionParameter(disposition, "filename")) |filename| {
             const raw_type = rscHeaderValue(headers, "content-type") orelse "application/octet-stream";
             const normalized_type = try blobNormalizeTypeIn(tmp, raw_type);
-            const file = try blobMake(self, "File", body, normalized_type);
-            try file.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, filename)));
-            try file.setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(0));
-            try fdPushValue(self, allocation.list, try utf8DecodeReplacingIn(tmp, name), Value.obj(file));
+            frame.slot(2).* = Value.obj(try blobMake(self, "File", body, normalized_type));
+            frame.slot(3).* = try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, filename));
+            try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00filename", frame.slot(3).*);
+            try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(0));
+            try fdPushValue(self, frame.slot(1).*.asObj(), try utf8DecodeReplacingIn(tmp, name), frame.slot(2).*);
         } else {
-            try fdPushString(self, allocation.list, try utf8DecodeReplacingIn(tmp, name), try utf8DecodeReplacingIn(tmp, body));
+            try fdPushString(self, frame.slot(1).*.asObj(), try utf8DecodeReplacingIn(tmp, name), try utf8DecodeReplacingIn(tmp, body));
         }
         cursor = body_end + 2;
     }
     if (!saw_boundary or !saw_terminal) return self.throwError("TypeError", "Malformed multipart/form-data boundary");
-    return Value.obj(allocation.obj);
+    return frame.slot(0).*;
 }
 
 fn rscContentTypeIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
@@ -64844,56 +65268,73 @@ fn rscContentTypeIn(self: *Interpreter, allocator: std.mem.Allocator, input: Val
 }
 
 fn rscFinalize(self: *Interpreter, state: *value.Object) EvalError!Value {
-    if (rscByteSink(state)) |sink| return sink.finish(sink.context, self);
-    const chunks = rsHiddenObject(state, "\x00rscChunks") orelse return error.OutOfMemory;
-    const kind_value = rscStateValue(state, "\x00rscKind");
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(state);
+    if (rscByteSink(frame.slot(0).*.asObj())) |sink| {
+        // Transfer sink ownership to `finish`; clear tag so finalizer never
+        // double-aborts after `finish` completes (#301).
+        frame.slot(0).*.asObj().private_data = null;
+        frame.slot(0).*.asObj().private_data_tag = .none;
+        return sink.finish(sink.context, self);
+    }
+    const chunks = rsHiddenObject(frame.slot(0).*.asObj(), "\x00rscChunks") orelse return error.OutOfMemory;
+    frame.slot(1).* = Value.obj(chunks);
+    const kind_value = rscStateValue(frame.slot(0).*.asObj(), "\x00rscKind");
     const kind_name = if (kind_value.isString()) kind_value.asStr() else "bytes";
     if (std.mem.eql(u8, kind_name, "array_buffer")) {
-        const buffer = try self.makeArrayBuffer(try rscMeasureBytes(self, chunks));
-        try rscWriteBytes(self, chunks, buffer.arrayBuffer().?.bytes());
-        return Value.obj(buffer);
+        frame.slot(2).* = Value.obj(try self.makeArrayBuffer(try rscMeasureBytes(self, frame.slot(1).*.asObj())));
+        try rscWriteBytes(self, frame.slot(1).*.asObj(), frame.slot(2).*.asObj().arrayBuffer().?.bytes());
+        return frame.slot(2).*;
     }
     if (std.mem.eql(u8, kind_name, "bytes")) {
-        const array = try newTypedArray(self, .u8, try rscMeasureBytes(self, chunks));
-        try rscWriteBytes(self, chunks, array.typedArray().?.buffer.arrayBuffer().?.bytes());
-        return Value.obj(array);
+        frame.slot(2).* = Value.obj(try newTypedArray(self, .u8, try rscMeasureBytes(self, frame.slot(1).*.asObj())));
+        try rscWriteBytes(self, frame.slot(1).*.asObj(), frame.slot(2).*.asObj().typedArray().?.buffer.arrayBuffer().?.bytes());
+        return frame.slot(2).*;
     }
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
     if (std.mem.eql(u8, kind_name, "blob")) {
-        const buffer = try self.makeArrayBuffer(try rscMeasureBytes(self, chunks));
-        try rscWriteBytes(self, chunks, buffer.arrayBuffer().?.bytes());
-        const content_type = try rscContentTypeIn(self, tmp, rscStateValue(state, "\x00rscContentType"));
-        return Value.obj(try blobMakeWithBuffer(self, "Blob", buffer, try blobNormalizeTypeIn(tmp, content_type)));
+        frame.slot(2).* = Value.obj(try self.makeArrayBuffer(try rscMeasureBytes(self, frame.slot(1).*.asObj())));
+        try rscWriteBytes(self, frame.slot(1).*.asObj(), frame.slot(2).*.asObj().arrayBuffer().?.bytes());
+        const content_type = try rscContentTypeIn(self, tmp, rscStateValue(frame.slot(0).*.asObj(), "\x00rscContentType"));
+        return Value.obj(try blobMakeWithBuffer(self, "Blob", frame.slot(2).*.asObj(), try blobNormalizeTypeIn(tmp, content_type)));
     }
-    const bytes = try rscCollectBytesIn(self, tmp, chunks);
+    const bytes = try rscCollectBytesIn(self, tmp, frame.slot(1).*.asObj());
     if (std.mem.eql(u8, kind_name, "form_data")) {
-        const content_type = try rscContentTypeIn(self, tmp, rscStateValue(state, "\x00rscContentType"));
+        const content_type = try rscContentTypeIn(self, tmp, rscStateValue(frame.slot(0).*.asObj(), "\x00rscContentType"));
         if (content_type.len == 0 or rscAsciiIndexOfIgnoreCase(content_type, "application/x-www-form-urlencoded") != null)
             return formDataCreateFromURLQuery(self, bytes);
         return rscParseMultipart(self, bytes, content_type);
     }
     const text_bytes = if (bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF) bytes[3..] else bytes;
-    const decoded = try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, text_bytes));
-    if (std.mem.eql(u8, kind_name, "text")) return decoded;
+    frame.slot(2).* = try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, text_bytes));
+    if (std.mem.eql(u8, kind_name, "text")) return frame.slot(2).*;
     const json = self.env.get("JSON") orelse return self.throwError("Error", "JSON is unavailable");
-    const parse = try self.getProperty(json, "parse");
-    return self.callValueWithThis(parse, &.{decoded}, json);
+    frame.slot(3).* = json;
+    const parse = try self.getProperty(frame.slot(3).*, "parse");
+    return self.callValueWithThis(parse, &.{frame.slot(2).*}, frame.slot(3).*);
 }
 
 fn rscStep(self: *Interpreter, state: *value.Object) EvalError!void {
     if (rsHiddenBool(state, "\x00rscSettled")) return;
-    const reader_value = rscStateValue(state, "\x00rscReader");
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(state);
+    const reader_value = rscStateValue(frame.slot(0).*.asObj(), "\x00rscReader");
     if (!reader_value.isObject()) return self.throwError("TypeError", "ReadableStream reader is unavailable");
-    const read_result = try rsReaderRead(self, reader_value.asObj());
-    const read_promise = promise.promiseOf(read_result) orelse return self.throwError("TypeError", "ReadableStream reader returned a non-Promise");
+    frame.slot(1).* = try rsReaderRead(self, reader_value.asObj());
+    const read_promise = promise.promiseOf(frame.slot(1).*) orelse return self.throwError("TypeError", "ReadableStream reader returned a non-Promise");
+    const live_state = frame.slot(0).*.asObj();
     try promise.performThenDetached(
         self,
         read_promise,
-        rscStateValue(state, "\x00rscFulfilled"),
-        rscStateValue(state, "\x00rscRejected"),
-        Value.obj(state),
+        rscStateValue(live_state, "\x00rscFulfilled"),
+        rscStateValue(live_state, "\x00rscRejected"),
+        frame.slot(0).*,
     );
 }
 
@@ -64996,7 +65437,10 @@ fn readableStreamConsumeInner(
     frame.slot(3).* = Value.obj(try promise.newPromise(self));
     const state = try gc_mod.allocObj(self.arena);
     state.* = .{ .proto = null, .proto_explicit_null = true };
-    state.private_data = if (sink) |configured| @ptrCast(configured) else null;
+    if (sink) |configured| {
+        state.private_data = @ptrCast(configured);
+        state.private_data_tag = .readable_stream_sink;
+    }
     frame.slot(4).* = Value.obj(state);
     frame.slot(5).* = try self.newArray();
     frame.slot(6).* = try rsNativeHandler(self, rscReadFulfilledFn, "ReadableStream consume fulfilled");

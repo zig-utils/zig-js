@@ -4566,16 +4566,40 @@ fn propertyKeyRootValue(self: *Interpreter, input: Value) value.HostError!Value 
     return self.toPropertyKeyValue(input);
 }
 
+fn coercePropWaitTimeout(self: *Interpreter, raw_timeout: Value) value.HostError!?u64 {
+    if (raw_timeout.isUndefined()) return null;
+    const t_ms = try self.toNumberV(raw_timeout);
+    if (std.math.isNan(t_ms) or t_ms == std.math.inf(f64)) return null;
+    if (t_ms <= 0) return 0;
+    if (t_ms >= 1e12) return null;
+    return @intFromFloat(t_ms * std.time.ns_per_ms);
+}
+
+/// Property-mode `Atomics.waitAsync(obj, key, expected, timeout)` entry point
+/// from JS: roots all arguments first and coerces `timeout` AFTER `ToPropertyKey(key)` (#278).
+pub fn propWaitAsyncFromArgs(self: *Interpreter, args: []const Value) value.HostError!Value {
+    return propWaitAsyncImpl(self, args, null, true);
+}
+
 /// `Atomics.waitAsync(obj, key, expected, timeout)` — the property path.
 /// Settlement: a notify resolves "ok" on the notifying thread; expiry
 /// resolves "timed-out" from the awaiters' poll points.
 pub fn propWaitAsync(self: *Interpreter, args: []const Value, timeout_ns: ?u64) value.HostError!Value {
-    const roots = try self.pushTempRootSlice(&.{ args[0], argAt(args, 2), Value.undef(), Value.undef(), Value.undef() });
+    return propWaitAsyncImpl(self, args, timeout_ns, false);
+}
+
+fn propWaitAsyncImpl(self: *Interpreter, args: []const Value, explicit_timeout_ns: ?u64, coerce_timeout: bool) value.HostError!Value {
+    const raw_timeout = if (coerce_timeout and args.len > 3) args[3] else Value.undef();
+    const roots = try self.pushTempRootSlice(&.{ args[0], argAt(args, 2), Value.undef(), Value.undef(), Value.undef(), raw_timeout });
     defer self.restoreTempRoots(roots);
     const g = self.gil.?;
     const prop_alloc = g.prop_alloc;
     const key_value = try propertyKeyRootValue(self, argAt(args, 1));
     self.setTempRoot(roots + 4, key_value);
+    const timeout_ns: ?u64 = if (coerce_timeout)
+        try coercePropWaitTimeout(self, self.tempRoot(roots + 5, raw_timeout))
+    else
+        explicit_timeout_ns;
     const key_tmp = try self.keyOf(self.tempRoot(roots + 4, key_value));
     const cur_res = blk: {
         const target = self.tempRoot(roots, args[0]).asObj();
@@ -5277,14 +5301,29 @@ fn waitPropTicketTimeout(self: *Interpreter, g: *gil_mod.Gil, ticket: *PropTicke
     }
 }
 
+/// Property-mode `Atomics.wait(obj, key, expected, timeout)` entry point from
+/// JS: roots all arguments first and coerces `timeout` AFTER `ToPropertyKey(key)` (#278).
+pub fn propWaitFromArgs(self: *Interpreter, args: []const Value) value.HostError!Value {
+    return propWaitImpl(self, args, null, true);
+}
+
 pub fn propWait(self: *Interpreter, args: []const Value, timeout_ns: ?u64) value.HostError!Value {
+    return propWaitImpl(self, args, timeout_ns, false);
+}
+
+fn propWaitImpl(self: *Interpreter, args: []const Value, explicit_timeout_ns: ?u64, coerce_timeout: bool) value.HostError!Value {
     const raw_expected = argAt(args, 2);
-    const roots = try self.pushTempRootSlice(&.{ args[0], raw_expected, Value.undef() });
+    const raw_timeout = if (coerce_timeout and args.len > 3) args[3] else Value.undef();
+    const roots = try self.pushTempRootSlice(&.{ args[0], raw_expected, Value.undef(), raw_timeout });
     defer self.restoreTempRoots(roots);
     const g = self.gil.?;
     const prop_alloc = g.prop_alloc;
     const key_value = try propertyKeyRootValue(self, argAt(args, 1));
     self.setTempRoot(roots + 2, key_value);
+    const timeout_ns: ?u64 = if (coerce_timeout)
+        try coercePropWaitTimeout(self, self.tempRoot(roots + 3, raw_timeout))
+    else
+        explicit_timeout_ns;
     const key_tmp = try self.keyOf(self.tempRoot(roots + 2, key_value));
     const o = self.tempRoot(roots, args[0]).asObj();
     const expected = self.tempRoot(roots + 1, raw_expected);
