@@ -930,7 +930,6 @@ fn compileModuleObject(
     };
     errdefer decode.destroyModule(store.gpa, module);
     validate_mod.validateWithAllocator(module, &diag, scratch.allocator()) catch {
-        if (std.mem.eql(u8, diag.message(), "out of memory")) return error.OutOfMemory;
         return throwCompileError(self, descriptor.compile_error_proto, &diag);
     };
     const object = try gc.allocObj(self.arena);
@@ -2460,12 +2459,10 @@ fn exceptionGetArg(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const self = activeInterpreter(ctx);
     const exception = try exceptionFromThis(self, this, "WebAssembly.Exception.prototype.getArg requires an Exception");
     if (args.len < 2) return self.throwError("TypeError", "WebAssembly.Exception.prototype.getArg requires a Tag and index");
-    // WebIDL converts all arguments (tag, then index) before performing the
-    // method's tag-identity check (#228).
     const tag = try tagFromValue(self, args[0], try storeFor(self), "WebAssembly.Exception.prototype.getArg requires a Tag");
-    const index = try exceptionIndex(self, args[1]);
     if (exception.tag != @as(*anyopaque, @ptrCast(tag)))
         return self.throwError("TypeError", "WebAssembly.Exception Tag does not match");
+    const index = try exceptionIndex(self, args[1]);
     if (index >= exception.payload.len)
         return self.throwError("RangeError", "WebAssembly.Exception argument index is out of bounds");
     const previous = active_wasm_interp;

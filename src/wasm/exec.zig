@@ -1375,7 +1375,10 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
                 return null;
             }
         }
-        mem.limits.min = @max(mem.limits.min, actual_old_pages + delta);
+        // Do not mutate `mem.limits.min` on shared memory: another thread may
+        // concurrently read `mem.limits` during `instantiateStore`, while the
+        // authoritative current page count is published atomically in
+        // `SharedBufferStorage` (`mem.pages()`).
         return actual_old_pages;
     }
     if (prepared != null or mem.on_grow != null) {
@@ -1837,9 +1840,13 @@ pub fn instantiateStore(gpa: Allocator, mod: *const types.Module, imports: Impor
                     ti += 1;
                 },
                 .mem => |mt| {
+                    const actual_mem_limits: types.Limits = .{
+                        .min = @max(imports.mems[mi].limits.min, imports.mems[mi].pages()),
+                        .max = imports.mems[mi].limits.max,
+                    };
                     if (imports.mems[mi].address != mt.address or
                         imports.mems[mi].isShared() != mt.shared or
-                        !limitsCompatible(imports.mems[mi].limits, mt.limits))
+                        !limitsCompatible(actual_mem_limits, mt.limits))
                     {
                         diag.set(types.Diagnostic.no_offset, "incompatible import type", .{});
                         return error.Link;
