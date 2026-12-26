@@ -2978,6 +2978,7 @@ pub const ThisCell = struct {
     state: std.atomic.Value(u8),
     refs: std.atomic.Value(u32) = .init(1),
     gc_owned: bool = false,
+    gc_relocate_epoch: u64 = 0,
 
     pub fn init(initial_value: Value, initialized: bool) ThisCell {
         return .{
@@ -3063,6 +3064,7 @@ pub const ImportMetaSlot = struct {
     /// observable (and one allocated) import.meta object.
     obj: std.atomic.Value(?*value.Object) = .init(null),
     init_lock: std.atomic.Mutex = .unlocked,
+    gc_relocate_epoch: u64 = 0,
 
     pub fn init(object: ?*value.Object) ImportMetaSlot {
         return .{ .obj = .init(object) };
@@ -3563,6 +3565,7 @@ pub const Function = struct {
     home_object: ?*value.Object = null,
     /// For a derived class constructor: the superclass object, called by `super(...)`.
     super_ctor: ?*value.Object = null,
+    gc_relocate_epoch: u64 = 0,
     /// The derived constructor whose lexical environment an arrow shares. This
     /// keeps GetSuperConstructor live: `super()` reads that constructor object's
     /// current [[Prototype]] at call time instead of a frozen superclass pointer.
@@ -4509,6 +4512,9 @@ pub const Interpreter = struct {
     /// checkpoints, outside collection.
     finalization_cleanup_jobs: ?*std.ArrayListUnmanaged(*value.Object) = null,
     finalization_cleanup_head: ?*usize = null,
+    reserve_finalization_slot_fn: ?*const fn (*anyopaque) error{OutOfMemory}!void = null,
+    add_kept_object_fn: ?*const fn (*anyopaque, Value) error{OutOfMemory}!void = null,
+    clear_kept_objects_fn: ?*const fn (*anyopaque) void = null,
     /// Cooperative termination (a worker's `terminate()`): when set and true,
     /// evaluation throws at the next step checkpoint in either engine (the
     /// tree-walker's `eval` and the VM's dispatch loop both poll it every
@@ -18588,6 +18594,24 @@ pub const Interpreter = struct {
         if (self.gc_weak_work) |flag| flag.store(true, .release);
     }
 
+    pub fn reserveFinalizationCleanupSlot(self: *Interpreter) error{OutOfMemory}!void {
+        if (self.reserve_finalization_slot_fn) |f| {
+            if (self.gc_realm_context) |ctx| try f(ctx);
+        }
+    }
+
+    pub fn addToKeptObjects(self: *Interpreter, target: Value) error{OutOfMemory}!void {
+        if (self.add_kept_object_fn) |f| {
+            if (self.gc_realm_context) |ctx| try f(ctx, target);
+        }
+    }
+
+    pub fn clearKeptObjects(self: *Interpreter) void {
+        if (self.clear_kept_objects_fn) |f| {
+            if (self.gc_realm_context) |ctx| f(ctx);
+        }
+    }
+
     pub fn makeWeakMap(self: *Interpreter, init_v: Value) EvalError!Value {
         return self.makeMapWithIntrinsic(init_v, "WeakMap");
     }
@@ -29225,6 +29249,9 @@ pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void 
 
 pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
     const pd = o.private_data orelse return;
+    // `relocateObjectRareStrong` already relocated `cold.native_realm` and
+    // mirrored it onto `o.private_data` when they aliased (#137).
+    if (o.nativeRealm()) |nr| if (nr == pd) return;
     if (o.private_data_tag == .owned_code_arena) {
         const owned: *Interpreter.OwnedCodeArena = @ptrCast(@alignCast(pd));
         gc_relocation.rewriteOptionalSlot(v, value.Object, &owned.parent);
@@ -34587,12 +34614,22 @@ fn weakRefConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const target = if (args.len > 0) args[0] else Value.undef();
     if (!canBeHeldWeakly(target)) return self.throwError("TypeError", "First argument to WeakRef should be an object or a non-registered symbol");
     self.noteWeakWork();
-    const o = (try self.newObject()).asObj();
-    try o.setWeakRefTarget(self.arena, target.asObj());
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = target;
+    frame.slot(1).* = try self.newObject();
+    const o = frame.slot(1).*.asObj();
+    try o.setWeakRefTarget(self.arena, frame.slot(0).*.asObj());
     o.behavior.is_weak_ref = true;
     gc_mod.barrierWeak(o);
-    if (try self.protoFromCtor("WeakRef")) |pr| o.setProtoAtomic(pr);
-    return Value.obj(o);
+    try self.addToKeptObjects(frame.slot(0).*);
+    if (try self.protoFromCtor("WeakRef")) |pr| {
+        const live_o = frame.slot(1).*.asObj();
+        gc_mod.barrierCellFrom(live_o, pr);
+        live_o.setProtoAtomic(pr);
+    }
+    return frame.slot(1).*;
 }
 
 fn weakRefDerefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -34603,7 +34640,12 @@ fn weakRefDerefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     // Shade the weakly held target on deref when a concurrent/incremental mark
     // is active so the marker cannot sweep it after handing a strong ref to JS.
     gc_mod.barrierMarkOnly(target);
-    return Value.obj(target);
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(target);
+    try self.addToKeptObjects(frame.slot(0).*);
+    return frame.slot(0).*;
 }
 
 fn finalizationRegistryConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -34613,6 +34655,7 @@ fn finalizationRegistryConstructorFn(ctx: *anyopaque, this: Value, args: []const
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isCallable()) return self.throwError("TypeError", "First argument to FinalizationRegistry should be a function");
     self.noteWeakWork();
+    try self.reserveFinalizationCleanupSlot();
     var roots: OperandFrame(2) = .{};
     roots.enter(self);
     defer roots.leave(self);

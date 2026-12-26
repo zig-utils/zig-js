@@ -169,6 +169,11 @@ inline fn markManaged(v: anytype, cell: anytype) void {
     @compileError("markManaged requires explicit ownership metadata for " ++ @typeName(Cell));
 }
 
+inline fn traceEnvIfUnmanaged(v: anytype, env: *Environment) void {
+    markManaged(v, env);
+    if (!env.gc_managed) traceEnv(env, v);
+}
+
 inline fn hasObjectBacking(flags: value.ObjectBackingFlags) bool {
     return flags.storage_state or
         flags.cold or
@@ -472,10 +477,11 @@ pub fn relocateObjectRareStrong(o: *Object, v: anytype) void {
     if (cold.native_realm.load(.acquire)) |realm| {
         const environment: *Environment = @ptrCast(@alignCast(realm));
         if (environment.gc_managed) {
-            // Older built-ins also carry their defining environment as callback
-            // data. Rewrite only that exact alias, never an opaque host payload.
-            if (o.private_data == realm) gc_relocation.rewriteOptionalSlot(v, anyopaque, &o.private_data);
             gc_relocation.rewriteAtomicPointerSlot(v, &cold.native_realm);
+            // Older built-ins also carry their defining environment as callback
+            // data. Mirror the single rewritten pointer so `o.private_data` is
+            // never relocated a second time in `interp.relocateNativePrivateData` (#137).
+            if (o.private_data == realm) o.private_data = cold.native_realm.load(.acquire);
         }
     }
     gc_relocation.rewriteOptionalSlot(v, anyopaque, &cold.arg_map_env);
@@ -1183,6 +1189,10 @@ pub fn relocateObjectWeakState(o: *Object, v: anytype) void {
 }
 
 pub fn relocateObjectNativePrivateData(o: *Object, v: anytype) void {
+    if (o.private_data_tag == .abort_signal) {
+        ContextMod.Context.relocateAbortSignalNativeState(o);
+        return;
+    }
     promise.relocateNativePrivateData(o, v);
     interp.relocateNativePrivateData(o, v);
     jsthread.relocateNativePrivateData(o, v);
@@ -1339,27 +1349,59 @@ pub fn traceEnv(e: *Environment, v: anytype) void {
     if (concurrent) e.unlockBindingsForTrace();
 }
 
-/// Monotonic epoch stamped on `Environment`, `bytecode.Chunk`, and `vm.Frame`
-/// during a world-stopped relocation pass so shared/non-managed containers are
-/// relocated at most once per cycle (#134, #137).
-var relocate_pass_epoch: u64 = 0;
-var relocate_pass_active_epoch: u64 = 0;
+/// Thread-local active relocation pass epoch populated by `Binding.relocateRoots`
+/// and `Binding.relocateCell` from the per-`Binding` monotonic counter so
+/// concurrent `Context`s never race and dedup stays active across both roots
+/// and cell relocation (#131).
+threadlocal var current_relocate_epoch: u64 = 0;
+
+inline fn relocateImportMetaSlot(slot: *interp.ImportMetaSlot, v: anytype) void {
+    const epoch = current_relocate_epoch;
+    if (epoch != 0) {
+        if (slot.gc_relocate_epoch == epoch) return;
+        slot.gc_relocate_epoch = epoch;
+    }
+    gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
+}
+
+inline fn relocateThisCell(cell: *interp.ThisCell, v: anytype) void {
+    const epoch = current_relocate_epoch;
+    if (epoch != 0) {
+        if (cell.gc_relocate_epoch == epoch) return;
+        cell.gc_relocate_epoch = epoch;
+    }
+    gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
+}
 
 /// Relocation is committed only while every mutator is stopped, so the
 /// arena/backing-owned hash tables and disposable list are stable and must not
 /// take `binding_lock` while their payload slots are rewritten.
 pub fn relocateEnv(e: *Environment, v: anytype) void {
-    const epoch = relocate_pass_active_epoch;
+    const epoch = current_relocate_epoch;
     if (epoch != 0) {
         if (e.gc_relocate_epoch == epoch) return;
         e.gc_relocate_epoch = epoch;
     }
     if (e.activation) |*activation| {
-        if (activation.frame.owner) |owner| relocateCapturedFrame(owner, v);
-        gc_relocation.rewriteOptionalSlot(v, Object, &activation.frame.mapped_arguments);
-        for (activation.bindings) |binding| {
-            if (binding.slot < activation.frame.slots.len)
-                gc_relocation.rewriteValueSlot(v, &activation.frame.slots[binding.slot]);
+        if (activation.frame.owner) |owner| {
+            relocateCapturedFrame(owner, v);
+            gc_relocation.rewriteOptionalSlot(v, Object, &activation.frame.mapped_arguments);
+            const owner_frame: *vm.Frame = @ptrCast(@alignCast(owner));
+            // `relocateCapturedFrame` already rewrote `owner_frame.slots` for
+            // all captured slots; only rewrite `activation.frame.slots` when it
+            // does not alias `owner_frame.slots` (#134).
+            if (activation.frame.slots.ptr != owner_frame.slots.ptr) {
+                for (activation.bindings) |binding| {
+                    if (binding.slot < activation.frame.slots.len)
+                        gc_relocation.rewriteValueSlot(v, &activation.frame.slots[binding.slot]);
+                }
+            }
+        } else {
+            gc_relocation.rewriteOptionalSlot(v, Object, &activation.frame.mapped_arguments);
+            for (activation.bindings) |binding| {
+                if (binding.slot < activation.frame.slots.len)
+                    gc_relocation.rewriteValueSlot(v, &activation.frame.slots[binding.slot]);
+            }
         }
     }
     gc_relocation.rewriteOptionalSlot(v, Environment, &e.direct_eval_forward_target);
@@ -2035,7 +2077,7 @@ pub fn traceChunk(chunk: *const bytecode.Chunk, v: anytype) void {
 }
 
 pub fn relocateChunk(chunk: *bytecode.Chunk, v: anytype) void {
-    const epoch = relocate_pass_active_epoch;
+    const epoch = current_relocate_epoch;
     if (epoch != 0) {
         if (chunk.gc_relocate_epoch == epoch) return;
         chunk.gc_relocate_epoch = epoch;
@@ -2189,24 +2231,48 @@ pub fn barrierChunkConstantsFrom(owner: *Object, chunk: *const bytecode.Chunk) v
 
 /// Relocation runs after every realm mutator has parked, so the same captured
 /// frame chain is stable and must be rewritten without taking mutator locks.
-fn relocateCapturedFrame(raw: ?*anyopaque, v: anytype) void {
-    const epoch = relocate_pass_active_epoch;
-    var frame: ?*vm.Frame = if (raw) |pointer| @ptrCast(@alignCast(pointer)) else null;
+/// Uses two per-frame epochs (`gc_relocate_epoch` for shared/captured fields
+/// and `gc_relocate_uncaptured_epoch` for owner-only uncaptured slots) so
+/// captured-view and owning-Exec visits in any order rewrite every slot once (#135).
+fn relocateFrameChain(head: ?*vm.Frame, owner_exec: ?*const vm.Exec, v: anytype) void {
+    const epoch = current_relocate_epoch;
+    var frame = head;
     while (frame) |current| : (frame = current.parent) {
-        if (epoch != 0) {
-            if (current.gc_relocate_epoch == epoch) break;
-            current.gc_relocate_epoch = epoch;
+        const owns_frame = if (owner_exec) |exec| exec.ownsFrame(current) else false;
+        const need_common = epoch == 0 or current.gc_relocate_epoch != epoch;
+        const need_uncaptured = owns_frame and (epoch == 0 or current.gc_relocate_uncaptured_epoch != epoch);
+        if (!need_common and !need_uncaptured) {
+            // Parents may still have unvisited uncaptured slots when `owner_exec != null`.
+            if (owner_exec == null) break;
+            continue;
         }
-        gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
-        gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_environment);
-        gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_parameter_environment);
-        if (current.closure_environment) |env| if (!env.gc_managed) relocateEnv(env, v);
-        if (current.direct_eval_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
-        if (current.direct_eval_parameter_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
-        relocateFrameMappedParameters(current, v);
-        var slots = current.liveSlots(false);
-        while (slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
+        if (need_common) {
+            if (epoch != 0) current.gc_relocate_epoch = epoch;
+            gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
+            gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_environment);
+            gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_parameter_environment);
+            if (current.closure_environment) |env| if (!env.gc_managed) relocateEnv(env, v);
+            if (current.direct_eval_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
+            if (current.direct_eval_parameter_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
+            relocateFrameMappedParameters(current, v);
+            var captured_slots = current.liveSlots(false);
+            while (captured_slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
+        }
+        if (need_uncaptured) {
+            if (epoch != 0) current.gc_relocate_uncaptured_epoch = epoch;
+            if (current.capture_layout) |layout| {
+                for (layout.uncaptured_slots) |slot_index| {
+                    if (slot_index < current.slots.len)
+                        gc_relocation.rewriteValueSlot(v, &current.slots[slot_index]);
+                }
+            }
+        }
     }
+}
+
+fn relocateCapturedFrame(raw: ?*anyopaque, v: anytype) void {
+    const frame: ?*vm.Frame = if (raw) |pointer| @ptrCast(@alignCast(pointer)) else null;
+    relocateFrameChain(frame, null, v);
 }
 
 /// The arguments object owns every unsevered cell edge. A live frame marks all
@@ -2266,6 +2332,11 @@ pub fn traceFunction(f: *interp.Function, v: anytype) void {
 /// The Function cell moves; its import-meta slot, shared this cell, and
 /// with-stack storage are arena-owned containers with managed payloads.
 pub fn relocateFunction(f: *interp.Function, v: anytype) void {
+    const epoch = current_relocate_epoch;
+    if (epoch != 0) {
+        if (f.gc_relocate_epoch == epoch) return;
+        f.gc_relocate_epoch = epoch;
+    }
     gc_relocation.rewriteRequiredSlot(v, Environment, &f.closure);
     gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &f.fallback_closure);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.realm_global);
@@ -2275,12 +2346,11 @@ pub fn relocateFunction(f: *interp.Function, v: anytype) void {
     gc_relocation.rewriteOptionalSlot(v, Environment, &f.class_env);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.code_owner);
     gc_relocation.rewriteOptionalSlot(v, Object, &f.obj);
-    if (f.import_meta_slot) |slot|
-        gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
+    if (f.import_meta_slot) |slot| relocateImportMetaSlot(slot, v);
     gc_relocation.rewriteValueSlot(v, &f.arrow_this);
     gc_relocation.rewriteValueSlot(v, &f.arrow_new_target);
     gc_relocation.rewriteValueSlot(v, &f.name_owner);
-    if (f.this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
+    if (f.this_cell) |cell| relocateThisCell(cell, v);
     for (f.with_stack) |*object|
         gc_relocation.rewriteRequiredSlot(v, Object, object);
     relocateCapturedFrame(f.frame, v);
@@ -2775,25 +2845,27 @@ fn traceOuterMicrotaskRoots(first: ?*interp.MicrotaskRootFrame, v: anytype) void
 
 pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
     traceChunk(g.chunk, v);
-    v.mark(g.env);
+    traceEnvIfUnmanaged(v, g.env);
     for (g.exec.stack.items) |s| markValue(v, s);
     markValue(v, g.exec.acc);
     for (g.exec.scratch) |s| markValue(v, s);
+    if (g.exec.parameter_rest_arguments) |arguments|
+        for (arguments) |argument| markValue(v, argument);
     for (g.exec.binding_references) |reference| switch (reference) {
-        .environment => |environment| markManaged(v, environment),
+        .environment => |environment| traceEnvIfUnmanaged(v, environment),
         .with_object, .global_object => |object| v.mark(object),
         .empty, .static, .unresolvable => {},
     };
     for (g.exec.handlers.items) |handler| {
-        if (handler.environment) |environment| markManaged(v, environment);
+        if (handler.environment) |environment| traceEnvIfUnmanaged(v, environment);
         v.mark(handler.code_owner);
     }
     var frame = g.exec.frame;
     while (frame) |current| : (frame = current.parent) {
         markManaged(v, current);
-        if (current.closure_environment) |environment| markManaged(v, environment);
-        if (current.direct_eval_environment.load(.acquire)) |environment| markManaged(v, environment);
-        if (current.direct_eval_parameter_environment.load(.acquire)) |environment| markManaged(v, environment);
+        if (current.closure_environment) |environment| traceEnvIfUnmanaged(v, environment);
+        if (current.direct_eval_environment.load(.acquire)) |environment| traceEnvIfUnmanaged(v, environment);
+        if (current.direct_eval_parameter_environment.load(.acquire)) |environment| traceEnvIfUnmanaged(v, environment);
         traceFrameMappedParameters(current, v);
         var slots = current.liveSlots(g.exec.ownsFrame(current));
         while (slots.next()) |slot| markValue(v, slot.*);
@@ -2816,37 +2888,40 @@ pub fn traceGenerator(g: *vm.Generator, v: anytype) void {
 /// Relocation remains world-stopped even though concurrent marking can trace a
 /// safely suspended activation under its resume/request locks.
 pub fn relocateGenerator(g: *vm.Generator, v: anytype) void {
+    const epoch = current_relocate_epoch;
+    if (epoch != 0) {
+        if (g.gc_relocate_epoch == epoch) return;
+        g.gc_relocate_epoch = epoch;
+    }
     relocateChunk(g.chunk, v);
     gc_relocation.rewriteRequiredSlot(v, Environment, &g.env);
+    if (!g.env.gc_managed) relocateEnv(g.env, v);
     for (g.exec.stack.items) |*slot| gc_relocation.rewriteValueSlot(v, slot);
     gc_relocation.rewriteValueSlot(v, &g.exec.acc);
     for (g.exec.scratch) |*slot| gc_relocation.rewriteValueSlot(v, slot);
+    if (g.exec.parameter_rest_arguments) |arguments|
+        for (arguments) |*argument| gc_relocation.rewriteValueSlot(v, argument);
     for (g.exec.binding_references) |*reference| switch (reference.*) {
-        .environment => |*environment| gc_relocation.rewriteRequiredSlot(v, Environment, environment),
+        .environment => |*environment| {
+            gc_relocation.rewriteRequiredSlot(v, Environment, environment);
+            if (!environment.*.gc_managed) relocateEnv(environment.*, v);
+        },
         .with_object, .global_object => |*object| gc_relocation.rewriteRequiredSlot(v, Object, object),
         .empty, .static, .unresolvable => {},
     };
     for (g.exec.handlers.items) |*handler| {
         gc_relocation.rewriteOptionalSlot(v, interp.Environment, &handler.environment);
+        if (handler.environment) |env| if (!env.gc_managed) relocateEnv(env, v);
         gc_relocation.rewriteOptionalSlot(v, Object, &handler.code_owner);
     }
-    var frame = g.exec.frame;
-    while (frame) |current| : (frame = current.parent) {
-        gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
-        gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_environment);
-        gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_parameter_environment);
-        relocateFrameMappedParameters(current, v);
-        var slots = current.liveSlots(g.exec.ownsFrame(current));
-        while (slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
-    }
+    relocateFrameChain(g.exec.frame, &g.exec, v);
     gc_relocation.rewriteValueSlot(v, &g.this_value);
     gc_relocation.rewriteValueSlot(v, &g.new_target);
-    if (g.this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
+    if (g.this_cell) |cell| relocateThisCell(cell, v);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.home_object);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.super_ctor);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.code_owner);
-    if (g.import_meta_slot) |slot|
-        gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
+    if (g.import_meta_slot) |slot| relocateImportMetaSlot(slot, v);
     gc_relocation.rewriteOptionalSlot(v, Object, &g.result);
     gc_relocation.rewriteOptionalSlot(v, promise.Promise, &g.async_parent_promise);
     for (@constCast(g.pendingRequests())) |*request| {
@@ -3163,7 +3238,7 @@ pub fn relocateModuleGraph(cache: *ContextMod.Context.ModuleCache, v: anytype) v
         gc_relocation.rewriteRequiredSlot(v, Environment, &module.env);
         gc_relocation.rewriteOptionalSlot(v, Object, &module.ns);
         gc_relocation.rewriteOptionalSlot(v, Object, &module.deferred_ns);
-        gc_relocation.rewriteAtomicOptionalSlot(v, Object, &module.import_meta_slot.obj);
+        relocateImportMetaSlot(&module.import_meta_slot, v);
         gc_relocation.rewriteOptionalValueSlot(v, &module.eval_error);
         gc_relocation.rewriteOptionalSlot(v, promise.Promise, &module.completion_promise);
         for (module.dynamic_waiters.items) |*waiter| {
@@ -3279,18 +3354,18 @@ fn traceExecRoots(exec: *vm.Exec, v: anytype) void {
     if (exec.parameter_rest_arguments) |arguments|
         for (arguments) |argument| markValueInternal(v, "interpreter VM pending rest arguments", argument);
     for (exec.binding_references) |reference| switch (reference) {
-        .environment => |environment| markManaged(v, environment),
+        .environment => |environment| traceEnvIfUnmanaged(v, environment),
         .with_object, .global_object => |object| v.mark(object),
         .empty, .static, .unresolvable => {},
     };
     for (exec.handlers.items) |handler| {
-        if (handler.environment) |environment| markManaged(v, environment);
+        if (handler.environment) |environment| traceEnvIfUnmanaged(v, environment);
         v.mark(handler.code_owner);
     }
     v.mark(exec.saved_call_state.home_object);
     v.mark(exec.saved_call_state.super_ctor);
     v.mark(exec.saved_call_state.current_code_owner);
-    if (exec.saved_call_state.pending_field_env) |fe| markManaged(v, fe);
+    if (exec.saved_call_state.pending_field_env) |fe| traceEnvIfUnmanaged(v, fe);
     markValue(v, exec.saved_this);
     markValue(v, exec.saved_nt);
     v.mark(exec.saved_global);
@@ -3311,9 +3386,9 @@ fn traceExecRoots(exec: *vm.Exec, v: anytype) void {
     var fr: ?*vm.Frame = exec.frame;
     while (fr) |f| : (fr = f.parent) {
         markManaged(v, f);
-        if (f.closure_environment) |environment| markManaged(v, environment);
-        if (f.direct_eval_environment.load(.acquire)) |environment| markManaged(v, environment);
-        if (f.direct_eval_parameter_environment.load(.acquire)) |environment| markManaged(v, environment);
+        if (f.closure_environment) |environment| traceEnvIfUnmanaged(v, environment);
+        if (f.direct_eval_environment.load(.acquire)) |environment| traceEnvIfUnmanaged(v, environment);
+        if (f.direct_eval_parameter_environment.load(.acquire)) |environment| traceEnvIfUnmanaged(v, environment);
         traceFrameMappedParameters(f, v);
         const held = f.lockSlots(lock_slots);
         var slots = f.liveSlots(exec.ownsFrame(f));
@@ -3386,20 +3461,9 @@ fn relocateExecRoots(exec: *vm.Exec, v: anytype) void {
     if (exec.saved_env) |env| if (!env.gc_managed) relocateEnv(env, v);
     gc_relocation.rewriteOptionalSlot(v, Environment, &exec.debug_environment);
     if (exec.debug_environment) |env| if (!env.gc_managed) relocateEnv(env, v);
-    if (exec.saved_call_state.import_meta_slot) |slot| gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
-    if (exec.saved_this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
-    var frame = exec.frame;
-    while (frame) |current| : (frame = current.parent) {
-        gc_relocation.rewriteOptionalSlot(v, Environment, &current.closure_environment);
-        gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_environment);
-        gc_relocation.rewriteAtomicOptionalSlot(v, Environment, &current.direct_eval_parameter_environment);
-        if (current.closure_environment) |env| if (!env.gc_managed) relocateEnv(env, v);
-        if (current.direct_eval_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
-        if (current.direct_eval_parameter_environment.load(.acquire)) |env| if (!env.gc_managed) relocateEnv(env, v);
-        relocateFrameMappedParameters(current, v);
-        var slots = current.liveSlots(exec.ownsFrame(current));
-        while (slots.next()) |slot| gc_relocation.rewriteValueSlot(v, slot);
-    }
+    if (exec.saved_call_state.import_meta_slot) |slot| relocateImportMetaSlot(slot, v);
+    if (exec.saved_this_cell) |cell| relocateThisCell(cell, v);
+    relocateFrameChain(exec.frame, exec, v);
 }
 
 fn relocateActiveNativeRoots(machine: *interp.Interpreter, v: anytype) void {
@@ -3465,7 +3529,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         v.mark(call.caller_import_meta);
         v.mark(call.caller_function);
         v.mark(call.caller_code_owner);
-        if (call.caller_pending_field_env) |fe| markManaged(v, fe);
+        if (call.caller_pending_field_env) |fe| traceEnvIfUnmanaged(v, fe);
         if (call.caller_this_cell) |cell| markValue(v, cell.value());
     }
     var operand_roots = machine.gc_operand_roots;
@@ -3490,7 +3554,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     vm.traceActivationPool(machine.vm_activation_free, v);
     for (machine.gc_execs.items) |exec| traceExecRoots(exec, v);
     for (machine.gc_binding_reference_roots.items) |reference| switch (reference) {
-        .environment => |environment| markManaged(v, environment),
+        .environment => |environment| traceEnvIfUnmanaged(v, environment),
         .with_object, .global_object => |object| v.mark(object),
         .empty, .static, .unresolvable => {},
     };
@@ -3583,7 +3647,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         v.mark(fr.func_obj);
         if (fr.arguments) |args| markValue(v, args);
         if (fr.lazy_func) |function| v.mark(functionCell(function));
-        if (fr.lazy_env) |env| markManaged(v, env);
+        if (fr.lazy_env) |env| traceEnvIfUnmanaged(v, env);
         if (fr.lazy_vm_frame) |frame| traceCapturedFrame(frame, v);
         // Tree-walker frames read their snapshot from `gc_temp_roots`; VM
         // frames own a stable activation-local copy that must be traced here.
@@ -3606,7 +3670,7 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     }
     if (machine.call_state.home_object) |o| v.mark(o);
     if (machine.call_state.super_ctor) |o| v.mark(o);
-    if (machine.call_state.pending_field_env) |fe| markManaged(v, fe);
+    if (machine.call_state.pending_field_env) |fe| traceEnvIfUnmanaged(v, fe);
     for (machine.with_stack.items) |o| v.mark(o);
 }
 
@@ -3614,11 +3678,14 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
 /// only after all interpreters have published and parked, so queue/frame/root
 /// containers are stable and no mutator lock is taken here.
 pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
+    relocateInterpreterRootsWithContext(machine, v, null);
+}
+
+fn relocateInterpreterRootsWithContext(machine: *interp.Interpreter, v: anytype, owner_ctx: ?*ContextMod.Context) void {
     gc_relocation.rewriteRequiredSlot(v, Environment, &machine.env);
     relocateEnv(machine.env, v);
-    // The active Generator payload is address-pinned, so it is not part of the
-    // collector's moved-cell relocation dispatch. Its children are still
-    // movable and must be rewritten from this exact stable interpreter root.
+    // The active Generator payload is address-pinned; `relocateGenerator` is
+    // epoch-deduplicated so both root and cell relocation rewrite it once (#133).
     var active_generator = machine.gc_active_generators;
     while (active_generator) |root| : (active_generator = root.previous)
         relocateGenerator(@ptrCast(@alignCast(root.generator)), v);
@@ -3641,7 +3708,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_code_owner);
         gc_relocation.rewriteOptionalSlot(v, Environment, &call.caller_pending_field_env);
         if (call.caller_pending_field_env) |env| if (!env.gc_managed) relocateEnv(env, v);
-        if (call.caller_this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
+        if (call.caller_this_cell) |cell| relocateThisCell(cell, v);
     }
     var operand_roots = machine.gc_operand_roots;
     while (operand_roots) |operands| : (operand_roots = operands.previous)
@@ -3656,16 +3723,23 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         gc_relocation.rewriteValueSlot(v, &tail.this_value);
     }
     for (machine.gc_binding_reference_roots.items) |*reference| switch (reference.*) {
-        .environment => |*environment| gc_relocation.rewriteRequiredSlot(v, Environment, environment),
+        .environment => |*environment| {
+            gc_relocation.rewriteRequiredSlot(v, Environment, environment);
+            if (!environment.*.gc_managed) relocateEnv(environment.*, v);
+        },
         .with_object, .global_object => |*object| gc_relocation.rewriteRequiredSlot(v, Object, object),
         .empty, .static, .unresolvable => {},
     };
     relocateActiveNativeRoots(machine, v);
     for (machine.gc_wasm_roots.items) |roots| relocateWasmExecutionRoots(roots, v);
+    // Skip queues aliasing the owning Context's queues (already relocated by
+    // `relocateContextRoots`) to prevent double relocation (#132).
     if (machine.microtasks) |queue|
-        for (@constCast(queue.pendingItems())) |*task| relocateMicrotask(task, v);
+        if (owner_ctx == null or queue != &owner_ctx.?.microtasks)
+            for (@constCast(queue.pendingItems())) |*task| relocateMicrotask(task, v);
     if (machine.next_ticks) |queue|
-        for (@constCast(queue.pendingItems())) |*task| relocateMicrotask(task, v);
+        if (owner_ctx == null or queue != &owner_ctx.?.next_ticks)
+            for (@constCast(queue.pendingItems())) |*task| relocateMicrotask(task, v);
     if (machine.current_microtask) |*task| relocateMicrotask(task, v);
     for (@constCast(machine.current_microtask_batch)) |*task| relocateMicrotask(task, v);
     var outer_microtasks = machine.outer_microtask_roots;
@@ -3686,7 +3760,8 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     while (hold_job_roots) |roots| : (hold_job_roots = roots.parent)
         for (roots.jobs) |job| jsthread.relocateHoldJobRoot(job, v);
     if (machine.async_waiters) |waiters|
-        for (waiters.items) |*waiter| gc_relocation.rewriteValueSlot(v, &waiter.promise);
+        if (owner_ctx == null or waiters != &owner_ctx.?.async_waiters)
+            for (waiters.items) |*waiter| gc_relocation.rewriteValueSlot(v, &waiter.promise);
     if (machine.async_waiter_completion) |*completion|
         gc_relocation.rewriteValueSlot(v, &completion.promise);
     var stf_reloc = machine.stack_trace_call_frame;
@@ -3722,9 +3797,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     var symbol_it = machine.symbols.valueIterator();
     while (symbol_it.next()) |symbol|
         gc_relocation.rewriteRequiredSlot(v, Object, symbol);
-    if (machine.call_state.import_meta_slot) |slot| {
-        gc_relocation.rewriteAtomicOptionalSlot(v, Object, &slot.obj);
-    }
+    if (machine.call_state.import_meta_slot) |slot| relocateImportMetaSlot(slot, v);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.import_meta_obj);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.call_state.current_code_owner);
     gc_relocation.rewriteValueSlot(v, &machine.ret_value);
@@ -3733,7 +3806,7 @@ pub fn relocateInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     gc_relocation.rewriteValueSlot(v, &machine.embedder_async_context);
     gc_relocation.rewriteValueSlot(v, &machine.out_of_memory_exception);
     gc_relocation.rewriteValueSlot(v, &machine.new_target);
-    if (machine.this_cell) |cell| gc_relocation.rewriteAtomicValueSlot(v, &cell.value_bits);
+    if (machine.this_cell) |cell| relocateThisCell(cell, v);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.active_native);
     gc_relocation.rewriteOptionalSlot(v, Object, &machine.active_function);
     var call_frame = machine.active_call_frame;
@@ -4471,6 +4544,19 @@ pub fn publishActiveGeneratorRoots(machine: *interp.Interpreter, generation: u64
     }
 }
 
+/// Shade every edge held by a generator right before releasing its concurrent
+/// execution ownership (`gc_publication_owner_active = false`), so a concurrent
+/// or parallel marker that skipped the running generator never sweeps white
+/// objects pushed onto its stack before suspension (#158).
+pub fn barrierGeneratorOnSuspend(generator: *vm.Generator) void {
+    const h = active_heap orelse return;
+    if (!h.marking.load(.acquire)) return;
+    var pv = RootPublishVisitor{};
+    generator.lockTraceRequests();
+    traceGenerator(generator, &pv);
+    generator.unlockTraceRequests();
+}
+
 pub fn publishInterpreterRoots(machine: *interp.Interpreter, generation: u64) void {
     var pv = RootPublishVisitor{};
     // A running peer must publish an activation's transitive children itself.
@@ -4534,6 +4620,7 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     }
     for (ctx.finalization_cleanup_jobs.items[ctx.finalization_cleanup_head..]) |*registry|
         gc_relocation.rewriteRequiredSlot(v, Object, registry);
+    for (ctx.kept_objects.items) |*kept| gc_relocation.rewriteValueSlot(v, kept);
     for (ctx.c_api_class_prototypes.items) |prototype|
         gc_relocation.rewriteRequiredSlot(v, Object, &prototype.object);
     for (ctx.c_api_handles.items) |handle| {
@@ -4546,7 +4633,9 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         gc_relocation.rewriteValueSlot(v, &handle.value);
     for (ctx.private_strong_roots.items) |root| {
         gc_relocation.rewriteValueSlot(v, &root.value);
-        if (root.boxed_slot) |alias| gc_relocation.rewriteValueSlot(v, alias);
+        // Mirror `root.value` rather than resolving `alias` independently so
+        // an alias shared with `c_api_handles` is never double-relocated (#141).
+        if (root.boxed_slot) |alias| alias.* = root.value;
     }
     for (ctx.abort_signal_timeout_owners.items) |owner| {
         if (!owner.rooted and owner.weak_object.load(.acquire) == null) {
@@ -4558,14 +4647,8 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
         }
         gc_relocation.rewriteRequiredSlot(v, Object, &owner.object);
         owner.weak_object.store(@ptrCast(owner.object), .release);
-        if (!owner.rooted) gc_relocation.rewriteValueSlot(v, &owner.root.value);
-        if (owner.timeout) |timeout| {
-            if (timeout.signal) |sig_raw| {
-                var sig_obj: *Object = @ptrCast(@alignCast(sig_raw));
-                gc_relocation.rewriteRequiredSlot(v, Object, &sig_obj);
-                timeout.signal = @ptrCast(sig_obj);
-            }
-        }
+        if (!owner.rooted) owner.root.value = Value.obj(owner.object);
+        if (owner.timeout) |timeout| timeout.signal = @ptrCast(owner.object);
     }
     for (ctx.private_weak_roots.items) |root|
         gc_relocation.rewriteAtomicPointerSlot(v, &root.target);
@@ -4574,7 +4657,7 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     for (ctx.js_threads.items) |record|
         jsthread.relocateThreadRecordRoots(record, v);
     for (ctx.active_interpreters.items) |machine|
-        relocateInterpreterRoots(machine, v);
+        relocateInterpreterRootsWithContext(machine, v, ctx);
     if (ctx.gil) |g| {
         for (g.prop_waiters.items) |raw|
             jsthread.relocatePropTicketRoot(raw, v);
@@ -4673,6 +4756,8 @@ fn verifyObjectWasmRelocation(o: *Object, v: anytype) void {
 /// functions above; root/finalize read `self.context`.
 pub const Binding = struct {
     context: *ContextMod.Context,
+    relocate_pass_epoch: u64 = 0,
+    relocate_pass_active_epoch: u64 = 0,
 
     pub const Kind = CellKind;
 
@@ -4825,10 +4910,14 @@ pub const Binding = struct {
     }
 
     pub fn relocateRoots(self: *Binding, v: anytype) void {
-        relocate_pass_epoch +%= 1;
-        if (relocate_pass_epoch == 0) relocate_pass_epoch = 1;
-        relocate_pass_active_epoch = relocate_pass_epoch;
-        defer relocate_pass_active_epoch = 0;
+        // Keep the per-Binding epoch active across both `relocateRoots` and the
+        // subsequent `relocateCell` calls in this relocation pass (#131).
+        self.relocate_pass_epoch +%= 1;
+        if (self.relocate_pass_epoch == 0) self.relocate_pass_epoch = 1;
+        self.relocate_pass_active_epoch = self.relocate_pass_epoch;
+        const prev_epoch = current_relocate_epoch;
+        current_relocate_epoch = self.relocate_pass_active_epoch;
+        defer current_relocate_epoch = prev_epoch;
 
         const state = self.context.gc_state orelse {
             relocateContextRoots(self.context, v);
@@ -4845,7 +4934,10 @@ pub const Binding = struct {
         }
     }
 
-    pub fn relocateCell(_: *Binding, cell: *anyopaque, kind: Kind, v: anytype) void {
+    pub fn relocateCell(self: *Binding, cell: *anyopaque, kind: Kind, v: anytype) void {
+        const prev_epoch = current_relocate_epoch;
+        current_relocate_epoch = self.relocate_pass_active_epoch;
+        defer current_relocate_epoch = prev_epoch;
         switch (kind) {
             .object => relocateObject(@ptrCast(@alignCast(cell)), v),
             .string => relocateString(@ptrCast(@alignCast(cell)), v),
@@ -4980,6 +5072,7 @@ pub const Binding = struct {
             for (timer.args) |arg| markValue(v, arg);
         }
         for (ctx.finalization_cleanup_jobs.items[ctx.finalization_cleanup_head..]) |registry| v.mark(registry);
+        for (ctx.kept_objects.items) |kept| markValue(v, kept);
         for (ctx.c_api_class_prototypes.items) |prototype| v.mark(prototype.object);
         for (ctx.c_api_handles.items) |h| {
             // each ref is a `*Boxed` ({ value: Value }), so the pointer aliases `*Value`.
@@ -4988,7 +5081,10 @@ pub const Binding = struct {
             if (h.encoded_value) |alias| markValue(v, alias.*);
         }
         for (ctx.protected_values.items) |handle| markValue(v, handle.value);
-        for (ctx.private_strong_roots.items) |root| markValue(v, root.value);
+        for (ctx.private_strong_roots.items) |root| {
+            markValue(v, root.value);
+            if (root.boxed_slot) |alias| markValue(v, alias.*);
+        }
         for (ctx.private_weak_roots.items) |root| v.markWeakAtomic(&root.target);
         // Trace `ctx.exception` unconditionally under `realmLock()` so host-
         // retained exceptions are never swept during parallel GC (#135).
@@ -5155,16 +5251,27 @@ pub const Binding = struct {
         // Only objects carry weak entries; a minor cycle visits every carded
         // Function here, so skip the realm lookup for every other kind.
         if (kind != .object) return;
-        const ctx = self.realmForCell(cell) orelse return;
-        switch (kind) {
-            .object => {
-                const o: *Object = @ptrCast(@alignCast(cell));
-                // The heap running this collection is the Context's own (afterWeak
-                // only fires mid-collect), and marks are still valid (pre-sweep).
-                const heap = ctx.gc orelse return;
-                if (pruneDeadWeakEntries(o, heap)) ctx.queueFinalizationRegistryCleanup(o);
-            },
-            else => {},
+        const o: *Object = @ptrCast(@alignCast(cell));
+        const heap = self.context.gc orelse return;
+        if (!pruneDeadWeakEntries(o, heap)) return;
+        // Never enqueue cleanup jobs onto a retiring sibling realm whose
+        // cleanup queue is no longer traced, relocated, or drained (#148).
+        const state = self.context.gc_state orelse {
+            self.context.queueFinalizationRegistryCleanup(o);
+            return;
+        };
+        if (!state.realms.requiresCellRouting()) {
+            self.context.queueFinalizationRegistryCleanup(o);
+            return;
+        }
+        const backing = self.context.gc_cell_backing orelse return;
+        const realm_id = backing.realmIdForCellAddress(@intFromPtr(cell));
+        if (state.realms.liveRealmForId(realm_id)) |live_ctx| {
+            live_ctx.queueFinalizationRegistryCleanup(o);
+        } else {
+            // Drain ready records on retiring realms so `held` values are
+            // released cleanly without dangling in an unvisited queue.
+            while (o.finRecordTakeReady() != null) {}
         }
     }
 

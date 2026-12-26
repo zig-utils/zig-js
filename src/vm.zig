@@ -143,6 +143,7 @@ pub const Frame = struct {
     /// still reaches a cell that stays young, for the closures that skip it.
     gc_minor_trace_epoch: u64 = 0,
     gc_relocate_epoch: u64 = 0,
+    gc_relocate_uncaptured_epoch: u64 = 0,
     /// Set once a collector has traced a Function whose captured chain
     /// includes this frame. Old Function cells are not rescanned by minor
     /// collections, so only a flagged frame can be reachable from one; its
@@ -669,6 +670,7 @@ pub const Generator = struct {
     /// the collector never reads a native tail merely because it is running.
     gc_publication_owner_active: std.atomic.Value(bool) = .init(false),
     gc_published_gen: std.atomic.Value(u64) = .init(0),
+    gc_relocate_epoch: u64 = 0,
     /// Execution/trace ownership. Ordinary generators use native_resume_active
     /// to preserve the re-entrant TypeError; async functions use this atomic as a
     /// release/acquire handoff between promise jobs drained by different
@@ -11987,6 +11989,8 @@ fn releaseActiveAsyncResume(vm: *Interpreter, generator: *Generator, root: *inte
     std.debug.assert(!root.trace_owned.load(.acquire));
     generator.gc_published_gen.store(0, .release);
     vm.serviceGcSafepoint();
+    // Shade live stack/frame edges before dropping concurrent ownership (#158).
+    gc_mod.barrierGeneratorOnSuspend(generator);
     root.publication_owned.store(false, .release);
     generator.gc_publication_owner_active.store(false, .release);
     generator.releaseAsyncResume();
@@ -12024,7 +12028,10 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     defer {
         // No JavaScript/safepoint runs between releasing the address borrow and
         // unlocking. Clear under the mutex so a later owner cannot lose its pin.
+        g.gc_published_gen.store(0, .release);
         vm.serviceGcSafepoint();
+        // Shade live stack/frame edges before dropping concurrent ownership (#158).
+        gc_mod.barrierGeneratorOnSuspend(g);
         active_generator_root.publication_owned.store(false, .release);
         g.gc_publication_owner_active.store(false, .release);
         g.native_resume_active.store(false, .release);

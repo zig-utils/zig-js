@@ -527,6 +527,9 @@ pub const BudgetAllocator = struct {
     /// mutator's conservative stack still pins recently-dead storm garbage, the
     /// reserve is freed and the request retries inside the unchanged hard cap.
     recovery_reserve: []u8 = &.{},
+    /// Immutable configured reserve lengths so `stats()` and `rearmReservesIfHeadroom`
+    /// never read non-atomic slice headers concurrently with slice swaps (#160).
+    recovery_reserve_len: usize = 0,
     /// 0 = unavailable, 1 = held, 2 = being released, 3 = released. Multiple
     /// no-GIL mutators can miss the cap together; exactly one frees the reserve
     /// and peers wait only for that infallible allocator release to publish.
@@ -537,6 +540,7 @@ pub const BudgetAllocator = struct {
     /// a JS `catch` handler so the handler has bounded headroom to inspect the
     /// error and drop live references.
     catch_unwind_reserve: []u8 = &.{},
+    catch_unwind_reserve_len: usize = 0,
     catch_unwind_reserve_state: std.atomic.Value(u8) = .init(0),
     recover_ctx: ?*anyopaque = null,
     recover_fn: ?RecoveryFn = null,
@@ -610,6 +614,7 @@ pub const BudgetAllocator = struct {
         if (amount == 0) return;
         std.debug.assert(self.recovery_reserve_state.load(.monotonic) == 0);
         self.recovery_reserve = try self.allocator().alloc(u8, amount);
+        self.recovery_reserve_len = amount;
         self.recovery_reserve_state.store(1, .release);
     }
 
@@ -644,6 +649,7 @@ pub const BudgetAllocator = struct {
         if (amount == 0) return;
         std.debug.assert(self.catch_unwind_reserve_state.load(.monotonic) == 0);
         self.catch_unwind_reserve = try self.allocator().alloc(u8, amount);
+        self.catch_unwind_reserve_len = amount;
         self.catch_unwind_reserve_state.store(1, .release);
     }
 
@@ -678,8 +684,8 @@ pub const BudgetAllocator = struct {
     /// boundaries once sufficient headroom has returned, preserving exact
     /// budget accounting (`used_bytes` + `peak_bytes <= limit_bytes`) (#163).
     fn rearmReservesIfHeadroom(self: *BudgetAllocator) void {
-        if (self.recovery_reserve.len > 0 and self.recovery_reserve_state.load(.acquire) == 3) {
-            const need = self.recovery_reserve.len;
+        if (self.recovery_reserve_len > 0 and self.recovery_reserve_state.load(.acquire) == 3) {
+            const need = self.recovery_reserve_len;
             const remaining = self.limit -| self.used.load(.acquire);
             if (remaining >= need *| 2 and
                 self.recovery_reserve_state.cmpxchgStrong(3, 2, .acq_rel, .acquire) == null)
@@ -698,8 +704,8 @@ pub const BudgetAllocator = struct {
                 }
             }
         }
-        if (self.catch_unwind_reserve.len > 0 and self.catch_unwind_reserve_state.load(.acquire) == 3) {
-            const need = self.catch_unwind_reserve.len;
+        if (self.catch_unwind_reserve_len > 0 and self.catch_unwind_reserve_state.load(.acquire) == 3) {
+            const need = self.catch_unwind_reserve_len;
             const remaining = self.limit -| self.used.load(.acquire);
             if (remaining >= need *| 2 and
                 self.catch_unwind_reserve_state.cmpxchgStrong(3, 2, .acq_rel, .acquire) == null)
@@ -728,6 +734,7 @@ pub const BudgetAllocator = struct {
             self.release(self.recovery_reserve.len);
         }
         self.recovery_reserve = &.{};
+        self.recovery_reserve_len = 0;
         self.recovery_reserve_state.store(0, .release);
 
         const unwind_state = self.catch_unwind_reserve_state.load(.acquire);
@@ -737,6 +744,7 @@ pub const BudgetAllocator = struct {
             self.release(self.catch_unwind_reserve.len);
         }
         self.catch_unwind_reserve = &.{};
+        self.catch_unwind_reserve_len = 0;
         self.catch_unwind_reserve_state.store(0, .release);
     }
 
@@ -806,10 +814,10 @@ pub const BudgetAllocator = struct {
         const used = @constCast(self).used.load(.acquire);
         const reserve_state = self.recovery_reserve_state.load(.acquire);
         const unwind_state = self.catch_unwind_reserve_state.load(.acquire);
-        const reserve_total = self.recovery_reserve.len + self.catch_unwind_reserve.len;
+        const reserve_total = self.recovery_reserve_len + self.catch_unwind_reserve_len;
         const reserve_released =
-            (if (reserve_state == 3) self.recovery_reserve.len else 0) +
-            (if (unwind_state == 3) self.catch_unwind_reserve.len else 0);
+            (if (reserve_state == 3) self.recovery_reserve_len else 0) +
+            (if (unwind_state == 3) self.catch_unwind_reserve_len else 0);
         return .{
             .limit_bytes = self.limit,
             .used_bytes = used,
@@ -3299,6 +3307,9 @@ pub const GcCellBacking = struct {
         self.bucket_next_offsets[idx].shrinkRetainingCapacity(first_trimmed);
         self.bucket_chunks[idx].shrinkRetainingCapacity(first_trimmed);
         self.refreshBucketHintsAfterTrimLocked(idx);
+        // Invalidate per-thread stable-identity range caches before any freed
+        // slab address can be dereferenced via a cached range hit (#159).
+        self.advanceStableIdentityEpoch();
         return trimmed;
     }
 
@@ -4812,6 +4823,14 @@ pub const Context = struct {
     finalization_cleanup_jobs: std.ArrayListUnmanaged(*value.Object) = .empty,
     /// Shared by nested/peer drains under realm_lock; consumed prefixes are not roots.
     finalization_cleanup_head: usize = 0,
+    /// Count of FinalizationRegistry instances whose cleanup queue capacity has
+    /// been pre-reserved so `queueFinalizationRegistryCleanup` cannot lose ready
+    /// callbacks on OOM (#147).
+    finalization_reserved_slots: usize = 0,
+    /// ECMA-262 9.9.1 `[[KeptObjects]]`: WeakRef targets observed via `new WeakRef`
+    /// or `WeakRef.prototype.deref()` stay alive for the remainder of the current
+    /// Job turn and are cleared at Job boundaries (#146).
+    kept_objects: std.ArrayListUnmanaged(value.Value) = .empty,
     /// Monotonic proof bit for zig-gc's optional weak-processing gate. Runtime
     /// constructors publish true before any WeakMap/WeakSet/WeakRef/
     /// FinalizationRegistry state can become observable. It never returns to
@@ -6489,6 +6508,9 @@ pub const Context = struct {
             .timer_abandon = abandonTimers,
             .finalization_cleanup_jobs = &self.finalization_cleanup_jobs,
             .finalization_cleanup_head = &self.finalization_cleanup_head,
+            .reserve_finalization_slot_fn = reserveFinalizationCleanupSlotHost,
+            .add_kept_object_fn = addKeptObjectHost,
+            .clear_kept_objects_fn = clearKeptObjectsHost,
             .stop_flag = self.stop_flag orelse &self.teardown_stop,
             .watchdog_check_flag = self.watchdog_check_flag,
             .watchdog_deadline_ns = self.watchdog_deadline_ns,
@@ -7219,6 +7241,7 @@ pub const Context = struct {
         self.active_interpreters.deinit(self.gpa);
         self.cancelAllTimers();
         self.finalization_cleanup_jobs.deinit(self.gpa);
+        self.kept_objects.deinit(self.gpa);
         self.c_api_handles.deinit(self.gpa);
         self.c_api_handle_index.deinit(self.gpa);
         self.deinitProtectedValues();
@@ -7347,6 +7370,7 @@ pub const Context = struct {
         self.active_interpreters.deinit(self.gpa);
         self.cancelAllTimers();
         self.finalization_cleanup_jobs.deinit(self.gpa);
+        self.kept_objects.deinit(self.gpa);
         self.c_api_handles.deinit(self.gpa);
         self.c_api_handle_index.deinit(self.gpa);
         self.deinitProtectedValues();
@@ -7454,11 +7478,13 @@ pub const Context = struct {
         self.handled_rejections.clear();
         self.finalization_cleanup_jobs.clearRetainingCapacity();
         self.finalization_cleanup_head = 0;
-        for (self.protected_values.items) |handle| self.gpa.destroy(handle);
-        self.protected_values.clearRetainingCapacity();
+        self.kept_objects.clearRetainingCapacity();
+        // Reset AbortSignalOwner.rooted before clearing `private_strong_roots`
+        // so owners stay consistent if `releaseRetired` fails and retries (#161).
+        self.lockAbortSignalTimeouts();
+        for (self.abort_signal_timeout_owners.items) |sig_owner| sig_owner.rooted = false;
+        self.unlockAbortSignalTimeouts();
         self.private_strong_roots.clearRetainingCapacity();
-        self.c_api_handles.clearRetainingCapacity();
-        self.c_api_handle_index.clearRetainingCapacity();
         state.realms.retireQuiescent(self) catch |err| switch (err) {
             error.RealmNotRegistered => {
                 if (state.realms.realmForId(self.gc_realm_id) != self) return err;
@@ -7469,7 +7495,13 @@ pub const Context = struct {
         owner.collectGarbage();
         self.runDeferredPostSweepCallbacks();
         gc_mod.restoreActiveContext(saved);
+        // Keep `protected_values` and `c_api_handles` intact until `releaseRetired`
+        // succeeds so retrying after `error.RealmCellsRemain` never UAFs (#161).
         try state.realms.releaseRetired(self);
+        for (self.protected_values.items) |handle| self.gpa.destroy(handle);
+        self.protected_values.clearRetainingCapacity();
+        self.c_api_handles.clearRetainingCapacity();
+        self.c_api_handle_index.clearRetainingCapacity();
 
         self.gc = null;
         self.gc_binding = null;
@@ -7824,6 +7856,8 @@ pub const Context = struct {
         self.realmLock();
         defer self.realmUnlock();
         if (should_root) {
+            // Never resurrect a signal whose weak handle was already cleared (#150).
+            if (owner.weak_object.load(.acquire) == null) return false;
             gc_mod.barrierValue(owner.root.value);
             self.private_strong_roots.append(self.gpa, &owner.root) catch return false;
             owner.rooted = true;
@@ -7836,6 +7870,9 @@ pub const Context = struct {
             }
         }
         owner.rooted = false;
+        // Ensure weak passes run while this unrooted signal still has an active
+        // timeout so `weak_object` clears cleanly if the signal dies (#150).
+        if (owner.timeout != null) self.gc_weak_work.store(true, .release);
         return true;
     }
 
@@ -7924,6 +7961,19 @@ pub const Context = struct {
         object.private_data_tag = .fetch_headers;
     }
 
+    pub fn relocateAbortSignalNativeState(object: *value.Object) void {
+        if (object.private_data_tag != .abort_signal) return;
+        const raw = object.private_data orelse return;
+        const native: *value.AbortSignalNativeState = @ptrCast(@alignCast(raw));
+        const owner = abortSignalOwnerFromNative(native);
+        // `object` is already the post-relocation cell address, so syncing every
+        // back-reference idempotently covers both timeout and non-timeout owners (#140).
+        owner.object = object;
+        owner.weak_object.store(@ptrCast(object), .release);
+        owner.root.value = value.Value.obj(object);
+        if (owner.timeout) |timeout| timeout.signal = @ptrCast(object);
+    }
+
     pub fn ensureAbortSignalNativeState(
         self: *Context,
         object: *value.Object,
@@ -7934,7 +7984,9 @@ pub const Context = struct {
             const existing = abortSignalOwnerFromNative(native);
             self.lockAbortSignalTimeouts();
             existing.object = object;
+            existing.weak_object.store(@ptrCast(object), .release);
             existing.root.value = value.Value.obj(object);
+            if (existing.rooted) gc_mod.barrierValue(existing.root.value);
             self.unlockAbortSignalTimeouts();
             return native;
         }
@@ -8048,6 +8100,9 @@ pub const Context = struct {
                     if (!stale) {
                         signal_obj = owner.object;
                         if (machine.gc != null) {
+                            // Shade weakly-observed signal before promoting to a
+                            // strong temp root under `abort_signal_timeout_lock` (#144).
+                            gc_mod.barrierValue(value.Value.obj(owner.object));
                             root_mark = machine.gc_temp_roots.items.len;
                             machine.gc_temp_roots.appendAssumeCapacity(value.Value.obj(owner.object));
                         }
@@ -9114,27 +9169,29 @@ pub const Context = struct {
         defer machine.deinit();
         if (!self.gc_cooperative_enabled) {
             self.lockActiveInterpreters();
-            defer self.unlockActiveInterpreters();
             var i: usize = self.active_interpreters.items.len;
             while (i > 0) {
                 i -= 1;
                 if (self.active_interpreters.items[i] == machine) {
                     _ = self.active_interpreters.swapRemove(i);
-                    return;
+                    break;
                 }
             }
+            const now_empty = self.active_interpreters.items.len == 0;
+            self.unlockActiveInterpreters();
+            if (now_empty) self.clearKeptObjects();
             return;
         }
         // An abrupt worker exit can bypass the normal collector-return path
         // after publishing ownership (notably a quota OOM during recovery).
         // Only the owning interpreter may close that stale generation; peers
         // must still join a live collector before unregistering.
-        if (self.gc_par_request.load(.acquire) != 0 and
-            self.gc_par_collector.load(.acquire) == machine)
-        {
-            self.gc_par_request.store(0, .release);
-            self.gc_par_collector.store(null, .release);
-            _ = self.gc_cooperative_exit_cleanups.fetchAdd(1, .monotonic);
+        if (self.gc_par_collector.load(.acquire) == machine) {
+            const req = self.gc_par_request.load(.acquire);
+            if (req != 0) _ = self.gc_par_request.cmpxchgStrong(req, 0, .acq_rel, .acquire);
+            if (self.gc_par_collector.cmpxchgStrong(machine, null, .acq_rel, .acquire) == null) {
+                _ = self.gc_cooperative_exit_cleanups.fetchAdd(1, .monotonic);
+            }
         }
         while (true) {
             if (self.gc_cooperative_enabled and self.gc_par_request.load(.acquire) != 0 and
@@ -9154,7 +9211,9 @@ pub const Context = struct {
                 i -= 1;
                 if (self.active_interpreters.items[i] == machine) {
                     _ = self.active_interpreters.swapRemove(i);
+                    const now_empty = self.active_interpreters.items.len == 0;
                     self.unlockActiveInterpreters();
+                    if (now_empty) self.clearKeptObjects();
                     return;
                 }
             }
@@ -9295,7 +9354,13 @@ pub const Context = struct {
     }
 
     fn tryEnterJitGcConductor(self: *Context) bool {
-        return self.jitGcConductor().lock.tryLock();
+        const conductor = self.jitGcConductor();
+        if (!conductor.lock.tryLock()) return false;
+        // Record `holder_thread` on every successful acquisition (including
+        // `tryEnterJitGcConductor` and `enterJitGcConductorFromInterpreter`) so
+        // reentrant finalizers never self-deadlock (#154).
+        conductor.holder_thread.store(currentThreadId(), .release);
+        return true;
     }
 
     fn enterJitGcConductor(self: *Context) void {
@@ -9649,6 +9714,10 @@ pub const Context = struct {
     fn collectYoungAfterRootValidation(self: *Context, h: *GcHeap) GcHeap.CompactionResult {
         if (h.marking.load(.acquire) or h.concurrent.load(.acquire))
             return .{ .status = .unsupported };
+        if (self.gc_state) |state| {
+            if (state.realms.owner != self or !state.realms.liveSiblingsAreQuiescent())
+                return .{ .status = .unsupported };
+        }
         if (self.gc_relocation_active.cmpxchgStrong(false, true, .acq_rel, .acquire) != null)
             return .{ .status = .unsupported };
         defer self.gc_relocation_active.store(false, .release);
@@ -10143,12 +10212,17 @@ pub const Context = struct {
                 _ = self.gc_cooperative_peer_parks.fetchAdd(1, .monotonic);
             }
             while (self.gc_par_request.load(.acquire) == request) : (spins += 1) {
-                if ((spins & 0xff) == 0 and !self.cooperativeCollectorIsActive()) {
-                    if (self.gc_par_request.cmpxchgStrong(request, 0, .acq_rel, .acquire) == null) {
-                        self.gc_par_collector.store(null, .release);
-                        _ = self.gc_cooperative_exit_cleanups.fetchAdd(1, .monotonic);
+                if ((spins & 0xff) == 0) {
+                    const stale_collector = self.gc_par_collector.load(.acquire);
+                    if (stale_collector == null or !self.cooperativeCollectorIsActiveFor(stale_collector.?)) {
+                        if (self.gc_par_request.cmpxchgStrong(request, 0, .acq_rel, .acquire) == null) {
+                            if (stale_collector) |sc| {
+                                _ = self.gc_par_collector.cmpxchgStrong(sc, null, .acq_rel, .acquire);
+                            }
+                            _ = self.gc_cooperative_exit_cleanups.fetchAdd(1, .monotonic);
+                        }
+                        break;
                     }
-                    break;
                 }
                 if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
@@ -10161,8 +10235,7 @@ pub const Context = struct {
         stack_scan.endPark();
     }
 
-    fn cooperativeCollectorIsActive(self: *Context) bool {
-        const collector = self.gc_par_collector.load(.acquire) orelse return false;
+    fn cooperativeCollectorIsActiveFor(self: *Context, collector: *interp.Interpreter) bool {
         self.lockActiveInterpreters();
         defer self.unlockActiveInterpreters();
         for (self.active_interpreters.items) |machine| {
@@ -10290,6 +10363,11 @@ pub const Context = struct {
             return;
         }
         defer self.leaveJitGcConductor();
+        // Shared-heap cooperative STW only quiesces this realm's interpreters;
+        // refuse collection/compaction while sibling realms have live mutators (#156).
+        if (self.gc_state) |state| {
+            if (state.realms.owner != self or !state.realms.liveSiblingsAreQuiescent()) return;
+        }
         if (self.jitGcConductor().exclusive_phase.cmpxchgStrong(
             exclusive_phase_idle,
             exclusive_phase_gc,
@@ -10440,7 +10518,6 @@ pub const Context = struct {
             self.serviceParallelGc(h, machine);
             return;
         }
-        if (self.gil != null) return;
         // Parallel-mutator mode (parallel_gc): mid-script collection is not yet
         // safe with multiple mutators running without the GIL — it needs the
         // world-stop/safepoint protocol generalized to parallel threads (a later
@@ -10448,6 +10525,15 @@ pub const Context = struct {
         // mode is explicit/quiescent only (`collectGarbage`); skip the safepoint
         // collector so parallel execution never races a marker.
         if (h.parallel) return;
+        // In GIL mode, only collect mid-script when every peer thread is
+        // parked-and-published so their stacks are frozen (#157).
+        if (self.gil) |g| {
+            if (!g.allOthersParked()) return;
+        }
+        // Acquire the JIT/GC conductor so reentrant post-sweep finalizers
+        // cannot start a nested mid-script collection (#157).
+        if (!self.tryEnterJitGcConductor()) return;
+        defer self.leaveJitGcConductor();
         if (builtin.is_test and precise_roots) _ = self.gc_precise_safepoints.fetchAdd(1, .monotonic);
         // The default cell nursery is useful only if allocation-heavy scripts
         // can reclaim it before returning to a host boundary. A single mutator
@@ -10472,14 +10558,6 @@ pub const Context = struct {
                 self.startConcurrentGcMarker(h);
             }
             return;
-        }
-        // Only advance marking while every peer is parked-and-published: the
-        // start/finish root scans then see complete roots (own + parked peers'
-        // native stacks), and the collector holds the GIL so those stacks are
-        // frozen. Heap stores by peers between steps are caught by the global
-        // insertion write barrier; mid-cycle allocations are born grey.
-        if (self.gil) |g| {
-            if (!g.allOthersParked()) return;
         }
         self.gc_scan_native_stack = !precise_roots;
         defer self.gc_scan_native_stack = false;
@@ -10853,6 +10931,36 @@ pub const Context = struct {
         }
         self.reserveFinalizationCleanupJobsLocked(1) catch return;
         self.finalization_cleanup_jobs.appendAssumeCapacity(registry);
+    }
+
+    fn reserveFinalizationCleanupSlotHost(raw_ctx: *anyopaque) error{OutOfMemory}!void {
+        const self: *Context = @ptrCast(@alignCast(raw_ctx));
+        self.realmLock();
+        defer self.realmUnlock();
+        const next_slots = self.finalization_reserved_slots +| 1;
+        if (self.finalization_cleanup_jobs.capacity < next_slots) {
+            try self.finalization_cleanup_jobs.ensureTotalCapacity(self.gpa, next_slots);
+        }
+        self.finalization_reserved_slots = next_slots;
+    }
+
+    fn addKeptObjectHost(raw_ctx: *anyopaque, target: value.Value) error{OutOfMemory}!void {
+        const self: *Context = @ptrCast(@alignCast(raw_ctx));
+        self.realmLock();
+        defer self.realmUnlock();
+        try self.kept_objects.append(self.gpa, target);
+        gc_mod.barrierValue(target);
+    }
+
+    fn clearKeptObjectsHost(raw_ctx: *anyopaque) void {
+        const self: *Context = @ptrCast(@alignCast(raw_ctx));
+        self.clearKeptObjects();
+    }
+
+    pub fn clearKeptObjects(self: *Context) void {
+        self.realmLock();
+        defer self.realmUnlock();
+        self.kept_objects.clearRetainingCapacity();
     }
 
     pub fn noteWeakWork(self: *Context) void {
