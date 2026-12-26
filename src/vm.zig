@@ -33256,25 +33256,25 @@ test "vm jit: number loops: random programs end like bytecode with exits, servic
         const ended = try host.run(source, .{ .native = false, .step_budget = budget });
         try host.expectSame(source, ended, .{ .step_budget = budget });
         try host.expectSame(source, ended, .{ .step_budget = budget, .every_header = true });
-        // With the arrays moving under the loop. Behind the garbage they have
-        // somewhere to go.
+        // With the arrays moving under the main loop, into the room that the
+        // garbage before it leaves.
         {
             const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = true });
             defer ctx.destroy();
             ctx.jit_number_loops = true;
             NumberLoopTest.at_every_header = true;
-            NumberLoopTest.collect_every = 211;
+            NumberLoopTest.collect_every = 61;
             NumberLoopTest.services.store(0, .monotonic);
             defer {
                 NumberLoopTest.at_every_header = false;
                 NumberLoopTest.collect_every = 0;
             }
             ctx.jit_profitability_gate = true;
-            const start_of_function = "(function () {\n";
+            const main_loop = std.mem.indexOf(u8, source, "for (let k0").?;
             const text = try std.mem.concat(arena.allocator(), u8, &.{
-                start_of_function,
+                source[0..main_loop],
                 "let junk = []; for (let i = 0; i < 400; i++) junk.push({ i }); junk = null;\n",
-                source[start_of_function.len..],
+                source[main_loop..],
             });
             const result = try ctx.evaluate(text);
             std.testing.expectEqualStrings(expected.text, result.asStr()) catch |err| {
@@ -33288,7 +33288,7 @@ test "vm jit: number loops: random programs end like bytecode with exits, servic
     // The generator must not drift to programs that stay bytecode.
     const hits = NumberLoopTest.hits.load(.monotonic) - before;
     const objects = NumberLoopTest.moved.load(.monotonic) - moved;
-    if (hits < 500 or objects < 40) {
+    if (hits < 20_000 or objects < 100) {
         std.debug.print("only {d} native entries, {d} objects moved\n", .{ hits, objects });
         return error.TestUnexpectedResult;
     }
