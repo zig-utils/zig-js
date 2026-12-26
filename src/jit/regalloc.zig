@@ -999,7 +999,10 @@ pub fn allocateWithOptions(
         const end = iv_end[node.id];
         var crosses_call = false;
         for (raw_safepoints.items) |sp| {
-            if (sp.kind == .call_or_effect and start < sp.pos and sp.pos < end) {
+            // An operand of the operation itself must also be where the collector
+            // looks, unless registers are such a place.
+            const ends_here = !options.managed_in_registers and entry.needs_gc_root and sp.pos == end;
+            if (sp.kind == .call_or_effect and start < sp.pos and (sp.pos < end or ends_here)) {
                 crosses_call = true;
                 break;
             }

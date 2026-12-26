@@ -406,7 +406,9 @@ test "regalloc check: accepts what the allocator makes, with and without managed
             try allocation.verify(&plans.plan, &plans.rep, std.testing.allocator);
             try plans.checkAllocation(&allocation);
             if (!options.managed_in_registers)
-                for (allocation.safepoints) |map| try std.testing.expectEqual(@as(u32, 0), map.managed_gpr_mask);
+                // Leaving with a frame state does not collect.
+                for (allocation.safepoints) |map| if (map.kind == .call_or_effect)
+                    try std.testing.expectEqual(@as(u32, 0), map.managed_gpr_mask);
         };
     }
 }
