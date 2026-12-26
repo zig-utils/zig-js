@@ -27343,6 +27343,27 @@ test "vm: names declared in several scopes keep their temporal dead zones" {
         \\out.push(early(() => { switch (1) { case 0: let v = 1; case 1: return v; } { let v = 2; } }));
         \\out.push(early(() => { let e = 1; try { throw 2; } catch (e) { { const e = 3; } return e; } }));
         \\out.push(early(() => { const fns = []; for (let i = 0; i < 2; i++) fns.push(() => i); for (let i = 8; i < 9; i++) fns.push(() => i); return fns.map(f => f()); }));
+        \\// Closures and functions that run before the declaration, or keep that of an earlier round.
+        \\out.push(early(() => { { let v = 1; } { const r = g(); let v = 2; function g() { return v; } return r; } }));
+        \\out.push(early(() => { { let v = 1; } { const r = [1].map(() => v); let v = 2; return r; } }));
+        \\out.push(early(() => { { let v = 1; } { const o = { get x() { return v; } }; const r = o.x; let v = 2; return r; } }));
+        \\out.push(early(() => { let f; { let v = 1; } for (let n = 0; n < 2; n++) { if (f) return f(); f = () => v; let v = n + 5; } }));
+        \\out.push(early(() => { { let v = 1; } { const t = typeof v; let v; return t; } }));
+        \\// Switch cases.
+        \\out.push(early(() => { { let v = 1; } switch (0) { case 0: v; let v = 2; } }));
+        \\out.push(early(() => { { let v = 1; } switch (1) { case 0: let v = 2; break; case 1: { const f = () => v; return f(); } } }));
+        \\out.push(early(() => { { let v = 1; } switch (1) { case v: let v = 2; } }));
+        \\out.push(early(() => { let v = 1; switch (v) { case 1: let v = 2; return v; } }));
+        \\// Loop heads.
+        \\out.push(early(() => { let v = 1; for (let v = v; ; ) return v; }));
+        \\out.push(early(() => { { let v = 1; } for (let f = () => v, v = f(); ; ) return v; }));
+        \\out.push(early(() => { let v = { a: 1 }; for (let v in v) return v; }));
+        \\out.push(early(() => { let v = 1; for (const [w = v, v] of [[]]) return w; }));
+        \\out.push(early(() => { let v = 1; for (let v = 5; v < 6; v++) { const r = v; { let v = 9; } return r + v; } }));
+        \\// Eval in the scope.
+        \\out.push(early(() => { { let v = 1; } { const r = eval("v"); let v = 2; return r; } }));
+        \\out.push(early(() => { { let v = 1; } { const f = () => eval("v"); let r; try { f(); } catch { r = 7; } let v = 2; return r + f(); } }));
+        \\out.push(early(() => { { let v = 1; } { eval("v = 3"); let v = 2; } }));
         \\out.join()
     ;
     for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
@@ -27352,7 +27373,7 @@ test "vm: names declared in several scopes keep their temporal dead zones" {
         });
         defer ctx.destroy();
         const result = try ctx.evaluate(source);
-        try std.testing.expectEqualStrings("3,early,early,early,9,early,early,,,4,early,2,0,1,8", result.asStr());
+        try std.testing.expectEqualStrings("3,early,early,early,9,early,early,,,4,early,2,0,1,8,early,early,early,5,early,early,early,early,2,early,early,early,early,10,early,9,early", result.asStr());
     }
 }
 
