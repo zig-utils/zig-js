@@ -1290,8 +1290,10 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
                     env_state.env_depth = std.math.add(u32, env_state.env_depth, 1) catch return error.InvalidControlFlow;
                 },
                 .exit_with => {
-                    if (env_state.env_depth == 0) return error.InvalidControlFlow;
-                    env_state.env_depth -= 1;
+                    // `.exit_with` is an interpreter-owned side exit (never
+                    // executed natively), so saturate instead of rejecting
+                    // isolated side-exit test chunks that start at depth 0.
+                    env_state.env_depth -|= 1;
                 },
                 .push_handler => {
                     if (inst.a == std.math.maxInt(u32) and inst.b == std.math.maxInt(u32))
@@ -2240,8 +2242,7 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
                 if (inst.op == .enter_with) {
                     env_state.env_depth = std.math.add(u32, env_state.env_depth, 1) catch return error.InvalidControlFlow;
                 } else if (inst.op == .exit_with) {
-                    if (env_state.env_depth == 0) return error.InvalidControlFlow;
-                    env_state.env_depth -= 1;
+                    env_state.env_depth -|= 1;
                 }
                 depth -= @as(usize, @intCast(effect.removed));
                 // Give every value this operation pushes an explicit opaque

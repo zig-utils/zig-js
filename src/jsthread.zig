@@ -5509,30 +5509,32 @@ fn isBuiltinPrototype(self: *Interpreter, o: *value.Object) bool {
         "ThreadLocal",  "Headers",    "EventTarget",   "AbortSignal",    "AbortController",
         "ReadableStream",
     };
-    const obj_proto: ?*value.Object = if (self.env.get("Object")) |v|
-        (if (v.isObject()) (if (v.asObj().getOwn("prototype")) |p| (if (p.isObject()) p.asObj() else null) else null) else null)
-    else
-        null;
-    const fn_proto: ?*value.Object = if (self.env.get("Function")) |v|
-        (if (v.isObject()) (if (v.asObj().getOwn("prototype")) |p| (if (p.isObject()) p.asObj() else null) else null) else null)
-    else
-        null;
     for (builtin_ctors) |name| {
         const ctor_v = self.env.get(name) orelse continue;
         if (!ctor_v.isObject()) continue;
         const ctor_o = ctor_v.asObj();
         if (ctor_o == o) return true;
-        if (ctor_o.protoAtomic()) |super_ctor| {
-            if (super_ctor != fn_proto and super_ctor != obj_proto and super_ctor == o) return true;
-        }
         if (ctor_o.getOwn("prototype")) |proto_v| {
-            if (proto_v.isObject()) {
-                const proto_o = proto_v.asObj();
-                if (proto_o == o) return true;
-                // Cover intrinsic super-prototypes like %TypedArray%.prototype
-                // (`Object.getPrototypeOf(Int8Array.prototype)`).
-                if (proto_o.protoAtomic()) |super_proto| {
-                    if (super_proto != obj_proto and super_proto == o) return true;
+            if (proto_v.isObject() and proto_v.asObj() == o) return true;
+        }
+    }
+    // Also exclude %TypedArray% and %TypedArray%.prototype without walking
+    // arbitrary builtin prototype chains (which user code may re-parent via
+    // Object.setPrototypeOf(Number.prototype, plainObj)).
+    if (self.env.get("Int8Array")) |ta_v| {
+        if (ta_v.isObject()) {
+            const ta_ctor_o = ta_v.asObj();
+            if (ta_ctor_o.protoAtomic()) |super_ctor| {
+                if (super_ctor == o) return true;
+                if (super_ctor.getOwn("prototype")) |ta_proto_v| {
+                    if (ta_proto_v.isObject() and ta_proto_v.asObj() == o) return true;
+                }
+            }
+            if (ta_ctor_o.getOwn("prototype")) |i8_proto_v| {
+                if (i8_proto_v.isObject()) {
+                    if (i8_proto_v.asObj().protoAtomic()) |ta_proto_o| {
+                        if (ta_proto_o == o) return true;
+                    }
                 }
             }
         }

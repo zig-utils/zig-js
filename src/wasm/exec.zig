@@ -9256,7 +9256,9 @@ test "wasm.exec typed function references preserve cross-instance canonical type
             &diag,
         ),
     );
-    try std.testing.expectEqualStrings("function reference type mismatch", diag.message());
+    // Boundary signature validation rejects mismatched concrete `(ref null 0)`
+    // arguments before entering the function body.
+    try std.testing.expectEqualStrings("function signature mismatch", diag.message());
 }
 
 test "wasm.exec exception tag imports preserve identity and reject mismatched types" {

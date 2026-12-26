@@ -1423,7 +1423,7 @@ fn getProperty(context: JSContextRef, object: EncodedValue, name: [*:0]const u8)
     if (result == null or exception != null) {
         std.debug.print("Home private value shims: property read failed (name={s}, object_bits=0x{x}, has_result={}, has_exc={})\n", .{
             std.mem.span(name),
-            object.bits,
+            @as(u64, @bitCast(@intFromEnum(object))),
             result != null,
             exception != null,
         });
