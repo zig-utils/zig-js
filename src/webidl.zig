@@ -389,7 +389,8 @@ pub fn accessorFunction(a: std.mem.Allocator, shape: *Shape, comptime name: []co
 
 /// The iterators and `forEach` of an interface that is a list of pairs
 /// (JSDOMIterator.h). `Source.pair(self, iterator, target, index, out)` puts
-/// the key and the value at `index` in `out`, or returns false behind the end.
+/// the key and the value at `index.*` in `out`, or returns false behind the end.
+/// It moves the index when what the iterator has passed is no longer there.
 pub fn PairIterator(comptime interface: []const u8, comptime Source: type) type {
     return struct {
         /// What is iterated over; undefined once it's done.
@@ -411,9 +412,9 @@ pub fn PairIterator(comptime interface: []const u8, comptime Source: type) type 
         fn advance(self: *Interpreter, iterator: *value.Object, out: *[2]Value) EvalError!bool {
             const target = iterator.getOwn(target_slot).?;
             if (target.isUndefined()) return false;
-            const index = iterator.getOwn(index_slot).?.asNum();
-            if (try Source.pair(self, iterator, target.asObj(), @intFromFloat(index), out)) {
-                try iterator.setOwn(self.arena, self.root_shape, index_slot, Value.num(index + 1));
+            var index: usize = @intFromFloat(iterator.getOwn(index_slot).?.asNum());
+            if (try Source.pair(self, iterator, target.asObj(), &index, out)) {
+                try iterator.setOwn(self.arena, self.root_shape, index_slot, Value.num(@floatFromInt(index + 1)));
                 return true;
             }
             try iterator.setOwn(self.arena, self.root_shape, target_slot, Value.undef());
