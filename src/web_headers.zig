@@ -57,7 +57,7 @@ fn convertText(self: *Interpreter, tmp: std.mem.Allocator, v: Value) EvalError!T
 
 pub fn headersStringValue(self: *Interpreter, bytes: []const u8) EvalError!Value {
     if (bytes.len == 0) return Value.str("");
-    if (bytes.len == 1 and bytes[0] < 0x80) return Value.strCell(ascii_characters[bytes[0]]);
+    if (bytes.len == 1 and bytes[0] < 0x80) return Value.strCell(strcell.latin1UnitCell(bytes[0]));
     for (bytes) |byte| if (byte >= 0x80) {
         var scratch = self.stringScratch();
         defer scratch.deinit();
@@ -291,12 +291,6 @@ const known_names: [256]?*const strcell.StringCell = blk: {
         names[index] = strcell.staticCell(&final);
     };
     break :blk names;
-};
-const ascii_characters: [128]*const strcell.StringCell = blk: {
-    @setEvalBranchQuota(1_000_000);
-    var characters: [128]*const strcell.StringCell = undefined;
-    for (&characters, 0..) |*character, byte| character.* = strcell.staticCell(&[_]u8{byte});
-    break :blk characters;
 };
 
 fn lowerNameValue(self: *Interpreter, name: []const u8) EvalError!Value {
