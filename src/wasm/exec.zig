@@ -2332,6 +2332,7 @@ pub fn callFuncInst(f: *const FuncInst, args: []const u64, results: []u64, diag:
 
 fn slotMatchesType(mod: ?*const types.Module, slot: ValueSlot, val_type: types.ValType) bool {
     if (val_type.refType()) |reference| {
+        if (slot == .numeric or slot == .vector) return false;
         if (slotIsNull(slot)) {
             if (!reference.nullable) return false;
             return switch (reference.heap) {

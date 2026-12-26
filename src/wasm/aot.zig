@@ -504,10 +504,12 @@ pub fn compileModule(
                 };
             }
         } else {
-            // Respect explicit target `opts.cpu_features` by skipping functions
-            // whose required x86-64 ISA extensions exceed `opts.cpu_features`.
+            // When an explicit non-zero target `opts.cpu_features` mask is
+            // provided, skip functions requiring x86-64 extensions outside it.
+            // A zero mask leaves compilation unconstrained and records required
+            // features in the artifact for load-time host CPUID verification.
             const fn_req_x86 = funcRequiredX86Features(&mod.code[def_idx]);
-            if ((fn_req_x86 & ~opts.cpu_features) != 0) continue;
+            if (opts.cpu_features != 0 and (fn_req_x86 & ~opts.cpu_features) != 0) continue;
 
             if (opts.enable_optimize) {
                 const x64_opt: ?optimize_x86_64.CompiledCode = optimize_x86_64.compileCode(

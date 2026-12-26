@@ -495,6 +495,18 @@ const Reader = struct {
     fn readConstExpr(self: *Reader, a: Allocator) DecodeError!types.ConstExpr {
         if (self.features.gc or self.features.typed_function_references or self.features.memory64) {
             const decoded = try decodeInstrs(self, a);
+            if (!self.features.gc and decoded.instrs.len == 2 and decoded.instrs[1].op == .end) {
+                switch (decoded.instrs[0].op) {
+                    .i32_const => return .{ .i32 = decoded.instrs[0].imm.i32 },
+                    .i64_const => return .{ .i64 = decoded.instrs[0].imm.i64 },
+                    .f32_const => return .{ .f32 = decoded.instrs[0].imm.f32 },
+                    .f64_const => return .{ .f64 = decoded.instrs[0].imm.f64 },
+                    .global_get => return .{ .global = decoded.instrs[0].imm.idx },
+                    .ref_null => return .{ .ref_null = decoded.instrs[0].imm.type },
+                    .ref_func => return .{ .ref_func = decoded.instrs[0].imm.idx },
+                    else => {},
+                }
+            }
             return .{ .extended = .{ .instrs = decoded.instrs, .offsets = decoded.offsets } };
         }
         const op_off = self.offset();
