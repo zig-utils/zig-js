@@ -5939,6 +5939,7 @@ fn stableIdentityThunk(raw: *anyopaque, cell: ?*anyopaque, epoch: u64) ?u64 {
         return @backingInt(header.stable_id);
     }
 
+    if (!isPublishedCell(heap, pointer)) return null;
     const metadata = heap.cellMetadata(pointer) orelse return null;
     if (epoch != std.math.maxInt(u64)) if (backing.stableIdentityRange(@ptrFromInt(header_address))) |range| {
         stable_identity_range_heap = raw;
@@ -6270,12 +6271,32 @@ pub fn leavePrivateEnvironmentWrite() void {
 /// invariant; see `gc_runtime.barrierFrom`.
 fn barrierThunk(raw_heap: *anyopaque, owner: ?*anyopaque, cell: ?*anyopaque) void {
     const heap: *Heap = @ptrCast(@alignCast(raw_heap));
-    heap.writeBarrierFrom(owner, cell);
+    if (!heap.nursery_enabled and !heap.marking.load(.acquire)) return;
+    const child = cell orelse return;
+    if (!isPublishedCell(heap, child)) {
+        // In Debug the heap reports a cell that is gone. Any other address
+        // belongs to an arena, and there is nothing to do for it.
+        if (heap.ctx.classifyConservativeInterior(@intFromPtr(child)) != .outside) heap.writeBarrierFrom(owner, cell);
+        return;
+    }
+    if (owner) |parent| if (isPublishedCell(heap, parent)) return heap.writeBarrierFromManaged(parent, child);
+    heap.writeBarrier(child);
 }
 
 fn weakBarrierThunk(raw_heap: *anyopaque, owner: ?*anyopaque) void {
     const heap: *Heap = @ptrCast(@alignCast(raw_heap));
-    heap.writeBarrierWeak(owner);
+    if (!heap.nursery_enabled) return;
+    const parent = owner orelse return heap.writeBarrierWeak(null);
+    heap.writeBarrierWeak(if (isPublishedCell(heap, parent)) parent else null);
+}
+
+/// Whether `pointer` is a live cell of `heap`. The heap itself walks over all
+/// of its cells before it says no, although every cell is in the backing.
+fn isPublishedCell(heap: *Heap, pointer: *anyopaque) bool {
+    const header_stride = comptime std.mem.alignForward(usize, @sizeOf(Heap.Header), 16);
+    const address = std.math.sub(usize, @intFromPtr(pointer), header_stride) catch return false;
+    if (address == 0) return false;
+    return heap.ctx.ownsCellAllocation(@ptrFromInt(address));
 }
 
 fn managedBarrierThunk(raw_heap: *anyopaque, owner: *anyopaque, cell: *anyopaque) void {
