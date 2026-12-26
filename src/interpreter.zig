@@ -36911,17 +36911,17 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     // where concurrent seqlock `bytes()` readers can observe the old slice;
     // single-threaded/GIL realms free immediately so GC byte accounting stays exact.
     const retire_old = self.realm_lock != null and live_ab.gc_owned and self.gc_side_storage != null;
-    if (retire_old) {
-        live_ab.lockBuffer();
-        const cap_ok = live_ab.retired_local_data.ensureUnusedCapacity(self.gc_side_storage.?, 1);
-        live_ab.unlockBuffer();
-        try cap_ok;
-    }
     live_ab.lockBuffer();
     if (live_ab.isDetached()) {
         live_ab.unlockBuffer();
         return self.throwError("TypeError", "Receiver is detached");
     }
+    // Reserve the entry under the same lock that fills it: another thread
+    // that resizes this buffer would take a place reserved before.
+    if (retire_old) live_ab.retired_local_data.ensureUnusedCapacity(self.gc_side_storage.?, 1) catch |err| {
+        live_ab.unlockBuffer();
+        return err;
+    };
     const old_data = live_ab.local_data;
     const copy_len = @min(nl, old_data.len);
     @memcpy(fresh[0..copy_len], old_data[0..copy_len]);
