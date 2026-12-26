@@ -572,6 +572,9 @@ fn encodePayload(gpa: std.mem.Allocator, source: []const u8, parsed: Parsed, pre
 }
 
 fn encodeParts(encoder: *Encoder, parsed: Parsed, prefix: usize) EncodeError!void {
+    // A payload takes about a fifth more bytes than its text. Growing to that
+    // step by step would hold two copies of a large one at every step.
+    try encoder.out.ensureTotalCapacityPrecise(encoder.gpa, prefix +| encoder.source.len +| encoder.source.len / 4 +| 64);
     try encoder.out.appendNTimes(encoder.gpa, 0, prefix);
     // A location whose node the parser dropped names nothing that can run.
     try encoder.locations.ensureTotalCapacity(encoder.gpa, std.math.cast(u32, parsed.statement_locations.len) orelse return error.TooDeep);

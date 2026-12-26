@@ -11508,8 +11508,6 @@ pub const Context = struct {
                 try self.recordEvaluationDiagnostic(null, lex_diagnostic orelse parser_mod.sourceLocationAt(owned_source, 0), err);
                 return err;
             };
-            // The tokens are dead once the tree is checked; drop them before
-            // the script runs rather than holding them for its execution.
             defer parser.deinit();
             parser.useRealmHashKeys(self.root_shape);
             const program = parser.parseProgram() catch |err| {
@@ -11531,6 +11529,9 @@ pub const Context = struct {
                 .statement_locations = parser.statement_locations.items,
                 .strict = parser.strict,
             };
+            // The tokens are dead now that the tree is checked. Drop them before
+            // the encoder allocates and the script runs.
+            parser.deinit();
             // Stored before execution, which may bake values into the tree.
             if (cache_dir) |dir| script_cache.store(self.gpa, agent.engineIo(), dir, owned_source, &source_digest, fresh);
             break :parse fresh;
