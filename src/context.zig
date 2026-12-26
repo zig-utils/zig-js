@@ -10541,6 +10541,7 @@ pub const Context = struct {
             self.serviceParallelGc(h, machine);
             return;
         }
+        if (self.gil != null) return;
         // Parallel-mutator mode (parallel_gc): mid-script collection is not yet
         // safe with multiple mutators running without the GIL — it needs the
         // world-stop/safepoint protocol generalized to parallel threads (a later
@@ -10548,11 +10549,6 @@ pub const Context = struct {
         // mode is explicit/quiescent only (`collectGarbage`); skip the safepoint
         // collector so parallel execution never races a marker.
         if (h.parallel) return;
-        // In GIL mode, only collect mid-script when every peer thread is
-        // parked-and-published so their stacks are frozen (#157).
-        if (self.gil) |g| {
-            if (!g.allOthersParked()) return;
-        }
         // Acquire the JIT/GC conductor so reentrant post-sweep finalizers
         // cannot start a nested mid-script collection (#157).
         if (!self.tryEnterJitGcConductor()) return;

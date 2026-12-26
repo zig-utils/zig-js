@@ -1744,7 +1744,10 @@ const FuncValidator = struct {
                     .nullable = op == .ref_test_null or op == .ref_cast_null,
                     .heap = immediate.heap,
                 };
-                try validateValType(self.mod, types.ValType.fromRef(target_ref), self.diag);
+                validateValType(self.mod, types.ValType.fromRef(target_ref), self.diag) catch |err| {
+                    self.diag.offset = self.offsets[self.pc];
+                    return err;
+                };
                 try self.popExpect(types.ValType.fromRef(.{
                     .nullable = true,
                     .heap = topHeapType(self.mod, target_ref.heap),
@@ -1769,8 +1772,14 @@ const FuncValidator = struct {
                     .nullable = immediate.target_nullable,
                     .heap = immediate.target_heap,
                 };
-                try validateValType(self.mod, types.ValType.fromRef(source_ref), self.diag);
-                try validateValType(self.mod, types.ValType.fromRef(target_ref), self.diag);
+                validateValType(self.mod, types.ValType.fromRef(source_ref), self.diag) catch |err| {
+                    self.diag.offset = self.offsets[self.pc];
+                    return err;
+                };
+                validateValType(self.mod, types.ValType.fromRef(target_ref), self.diag) catch |err| {
+                    self.diag.offset = self.offsets[self.pc];
+                    return err;
+                };
                 if (!refTypeMatches(self.mod, target_ref, source_ref)) return self.fail("type mismatch");
 
                 const branch_frame = try self.target(immediate.label_index);
@@ -2171,7 +2180,10 @@ const FuncValidator = struct {
                 .typed_select => {
                     if (instr.imm == .typed_select_invalid_arity)
                         return self.fail("invalid result arity");
-                    try validateValType(self.mod, instr.imm.type, self.diag);
+                    validateValType(self.mod, instr.imm.type, self.diag) catch |err| {
+                        self.diag.offset = self.offsets[self.pc];
+                        return err;
+                    };
                     try self.popExpect(.i32);
                     try self.popExpect(instr.imm.type);
                     try self.popExpect(instr.imm.type);
