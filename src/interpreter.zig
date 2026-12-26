@@ -4416,6 +4416,10 @@ pub const Interpreter = struct {
     /// interpreters default this off so optimizer-specific tests exercise that
     /// tier; the production-policy test opts in explicitly.
     prefer_managed_baseline: bool = !builtin.is_test,
+    /// Compile loops over numbers with `jit/number_loops.zig`, which keeps values
+    /// in registers, before trying the general optimizer. Off, every loop takes
+    /// the general one, so that the two can be compared on the same program.
+    number_loops: bool = !builtin.is_test,
     /// Optional statement-boundary debugger hook. When installed by a Context,
     /// execution is deliberately kept on the tree walker so every tier observes
     /// the same source locations and pause semantics.

@@ -4727,6 +4727,8 @@ pub const Context = struct {
     profile_execution_tiers: bool = false,
     /// See `Interpreter.optimizer_profitability_gate`.
     jit_profitability_gate: bool = !builtin.is_test,
+    /// See `Interpreter.number_loops`.
+    jit_number_loops: bool = !builtin.is_test,
     execution_tier_inventory: interp.ExecutionTierInventory = .{},
     debug_exception_hook: ?interp.DebugExceptionHook = null,
     debug_statement_locations: interp.DebugStatementLocationIndex = .{},
@@ -6528,6 +6530,7 @@ pub const Context = struct {
             .jit_invalidation_ctx = if (self.parallel_js and self.enable_jit) self else null,
             .jit_invalidation_fn = if (self.parallel_js and self.enable_jit) clearJitCodeFromInterpreter else null,
             .optimizer_profitability_gate = self.jit_profitability_gate,
+            .number_loops = self.jit_number_loops,
             .debug_statement_ctx = self.debug_statement_ctx,
             .debug_statement_hook = self.debug_statement_hook,
             .host_statement_ctx = self.host_statement_ctx,

@@ -89,6 +89,8 @@ test {
     _ = @import("jit/optimizer_fuzz.zig");
     _ = @import("jit/optimizer_x86_64.zig");
     _ = @import("jit/packed_array_kernels.zig");
+    _ = @import("jit/number_loops.zig");
+    _ = @import("jit/number_loops_fuzz.zig");
     _ = @import("jit/regalloc.zig");
     _ = @import("jit/regalloc_check.zig");
     _ = @import("jit/representation.zig");
@@ -959,6 +961,14 @@ pub const NativeFrame = extern struct {
     operation_entry_steps: u64 = 0,
     /// WithBaseObject returned alongside one exact GetValue operation.
     operation_base_bits: u64 = 0,
+    /// Called at the header of a number loop that cannot run another iteration
+    /// before the realm must be serviced, with the steps an iteration may take.
+    /// Zero lets the loop go on with a new `steps_until_checkpoint`; anything
+    /// else makes it leave to bytecode at the header.
+    loop_service: ?*const fn (*NativeFrame, steps: u32) callconv(.c) u32 = null,
+    number_loops: ?*const NumberLoopMetadata = null,
+    /// Row of `number_loops` that is entered.
+    loop_entry: u64 = 0,
     /// Owning execution for retained References and declaration eligibility.
     bytecode_execution: ?*anyopaque = null,
     /// Relocatable pointers for cross-target/AOT-safe codegen (avoids baking
@@ -1570,6 +1580,71 @@ pub const OsrMetadata = struct {
     }
 };
 
+/// A value that enters a number loop, checked and converted by the runtime
+/// before the code is entered.
+pub const NumberLoopImport = struct {
+    /// Locals, then the operand stack.
+    slot: u16,
+    /// Scratch word the code reads. A view takes two: address and length.
+    destination: u8,
+    kind: Kind,
+    /// `value.TAKind` of a view, and whether the loop stores into it.
+    element: u8 = 0,
+    writes: bool = false,
+
+    pub const Kind = enum(u8) { float64, int32, boolean, primitive, view };
+};
+
+/// One loop header at which bytecode may continue in native code.
+pub const NumberLoopEntry = struct {
+    entry_ip: u32,
+    first_import: u32 = 0,
+    import_count: u16 = 0,
+    local_count: u16 = 0,
+    stack_count: u16 = 0,
+    handler_count: u16 = 0,
+    /// False for a loop that could not be compiled with the values the frame
+    /// held then. Arriving at it often enough asks for another compilation.
+    compiled: bool = true,
+};
+
+pub const NumberLoopMetadata = struct {
+    allocator: std.mem.Allocator,
+    entries: []const NumberLoopEntry,
+    imports: []const NumberLoopImport,
+    /// Arrivals at a header that could not go on in native code.
+    misses: std.atomic.Value(u32) = .init(0),
+
+    pub fn create(
+        allocator: std.mem.Allocator,
+        entries: []const NumberLoopEntry,
+        imports: []const NumberLoopImport,
+    ) std.mem.Allocator.Error!*NumberLoopMetadata {
+        const metadata = try allocator.create(NumberLoopMetadata);
+        errdefer allocator.destroy(metadata);
+        const owned_entries = try allocator.dupe(NumberLoopEntry, entries);
+        errdefer allocator.free(owned_entries);
+        metadata.* = .{
+            .allocator = allocator,
+            .entries = owned_entries,
+            .imports = try allocator.dupe(NumberLoopImport, imports),
+        };
+        return metadata;
+    }
+
+    pub fn destroy(self: *NumberLoopMetadata) void {
+        const allocator = self.allocator;
+        allocator.free(self.entries);
+        allocator.free(self.imports);
+        allocator.destroy(self);
+    }
+
+    pub fn find(self: *const NumberLoopMetadata, entry_ip: usize) ?usize {
+        for (self.entries, 0..) |entry, index| if (entry.entry_ip == entry_ip) return index;
+        return null;
+    }
+};
+
 pub const CompiledCode = struct {
     memory: CodeMemory,
     entry: NativeEntry,
@@ -1596,6 +1671,9 @@ pub const CompiledCode = struct {
     deopt: ?*DeoptMetadata = null,
     stack_maps: ?*StackMapMetadata = null,
     osr: ?*OsrMetadata = null,
+    /// Present only in code made by `number_loops.zig`, which is entered at the
+    /// headers listed there and nowhere else.
+    number_loops: ?*NumberLoopMetadata = null,
     native_operations: ?*NativeOperationMetadata = null,
     /// Number of emitted runtime operations that had no inline direct fast path
     /// and unconditionally call into `nativeOperationDispatch`.
@@ -1637,6 +1715,7 @@ pub const CompiledCode = struct {
         if (self.deopt) |metadata| metadata.destroy();
         if (self.stack_maps) |metadata| metadata.destroy();
         if (self.osr) |metadata| metadata.destroy();
+        if (self.number_loops) |metadata| metadata.destroy();
         if (self.native_operations) |metadata| metadata.destroy();
         if (self.native_pc_map) |metadata| metadata.destroy();
         self.* = undefined;

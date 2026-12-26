@@ -141,6 +141,13 @@ pub const ValueKind = enum {
     load_managed_constant,
     binding_base,
     branch_predicate,
+    /// Made only by `number_loops.zig`, for loops whose values have machine
+    /// types: a change of representation, and accesses to elements of a typed
+    /// array whose address and length were checked at the loop's entry. None of
+    /// them can call, allocate or throw.
+    convert,
+    load_element,
+    store_element,
     /// A value produced by exact bytecode but deliberately not embedded in the
     /// graph — regex literals and managed constants.
     ///

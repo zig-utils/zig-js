@@ -965,6 +965,9 @@ pub const Chunk = struct {
     light_reads_this: bool = false,
     /// Whether a native tier may be the better place for this body, once asked.
     light_compilable: ?bool = null,
+    /// Whether some loop of this body may be one for `jit/number_loops.zig`,
+    /// once asked. Isolated realms only.
+    has_number_loop: ?bool = null,
     /// Frame slot initialized with this ordinary function's arguments exotic
     /// object. Strict functions use it directly; sloppy simple-parameter
     /// functions additionally route the exact mapped parameter slots below.

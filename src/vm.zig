@@ -28,6 +28,7 @@ const jit = @import("jit.zig");
 const jit_compiler = @import("jit/compiler.zig");
 const optimizer = @import("jit/optimizer.zig");
 const optimizer_compiler = @import("jit/optimizer_compiler.zig");
+const number_loops = @import("jit/number_loops.zig");
 const runtime_threads = @import("runtime_threads.zig");
 
 const Value = value.Value;
@@ -8339,12 +8340,15 @@ fn loadOrCompileOptimizer(
     // prologue is modeled, so the chunk keeps running as bytecode.
     if (chunk.destructuring_parameter_indices.len != 0) return null;
     var artifact = chunk.optimizer_tier.loadArtifact(jit.CompiledCode);
+    // A number loop is compiled for the values that are in the frame when it is
+    // hot, which a function that has just been entered does not have yet.
+    if (artifact == null and wantsNumberLoops(vm, chunk)) return null;
     if (artifact == null) if (owner.claimOptimizerCompilation(
         &chunk.optimizer_tier,
         &chunk.optimizer_profile,
         optimizer_tier_entry_threshold,
     )) |claim_value| {
-        compileAndPublishOptimizerClaim(vm, owner, chunk, claim_value, origin);
+        compileAndPublishOptimizerClaim(vm, owner, chunk, claim_value, origin, null);
         artifact = chunk.optimizer_tier.loadArtifact(jit.CompiledCode);
     };
     return artifact;
@@ -8356,6 +8360,7 @@ fn loadOrCompileOptimizerForOsr(
     chunk: *Chunk,
     prefer_managed_baseline: bool,
     origin: jit.NativeCodeOrigin,
+    observation: number_loops.Observation,
 ) ?*const jit.CompiledCode {
     if (prefer_managed_baseline)
         if (chunk.tier.loadCode()) |baseline| if (baseline.manages_steps) return null;
@@ -8366,7 +8371,7 @@ fn loadOrCompileOptimizerForOsr(
         &chunk.optimizer_profile,
         optimizer_osr_backedge_threshold,
     )) |claim_value| {
-        compileAndPublishOptimizerClaim(vm, owner, chunk, claim_value, origin);
+        compileAndPublishOptimizerClaim(vm, owner, chunk, claim_value, origin, observation);
         artifact = chunk.optimizer_tier.loadArtifact(jit.CompiledCode);
     };
     return artifact;
@@ -8378,12 +8383,14 @@ fn compileAndPublishOptimizerClaim(
     chunk: *Chunk,
     claim_value: jit.Owner.OptimizerCompilation,
     origin: jit.NativeCodeOrigin,
+    observation: ?number_loops.Observation,
 ) void {
     var claim = claim_value;
+    const loops = if (wantsNumberLoops(vm, chunk)) observation else null;
     // Most of a reject's cost is the compile itself (a plan, then up to
     // six lowering strategies). Refuse chunks that cannot pass the
     // runtime-operation bound before paying it.
-    if (vm.optimizer_profitability_gate and !optimizerChunkWorthCompiling(chunk)) {
+    if (loops == null and vm.optimizer_profitability_gate and !optimizerChunkWorthCompiling(chunk)) {
         _ = chunk.optimizer_tier.publishRejected(claim.claim);
         claim.release();
         return;
@@ -8394,10 +8401,10 @@ fn compileAndPublishOptimizerClaim(
     defer scratch.deinit();
     const scratch_allocator = scratch.allocator();
     const tier_up_started_ns = tierTimingStarted(vm);
-    var compiled = (if (owner.nativeObservabilityEnabled())
-        optimizer_compiler.compileObservedWithAllocator(chunk, scratch_allocator)
+    var compiled = (if (loops) |seen|
+        compileNumberLoops(vm, owner, chunk, seen, scratch_allocator)
     else
-        optimizer_compiler.compileWithAllocator(chunk, scratch_allocator)) catch |err| {
+        compileGeneralOptimizer(owner, chunk, scratch_allocator)) catch |err| {
         recordOptimizerTierUp(vm, tier_up_started_ns, false);
         if (err == error.OutOfMemory) {
             chunk.optimizer_tier.invalidate();
@@ -8407,7 +8414,7 @@ fn compileAndPublishOptimizerClaim(
         claim.release();
         return;
     };
-    if (vm.optimizer_profitability_gate and !optimizerArtifactProfitable(chunk, &compiled)) {
+    if (loops == null and vm.optimizer_profitability_gate and !optimizerArtifactProfitable(chunk, &compiled)) {
         recordOptimizerTierUp(vm, tier_up_started_ns, false);
         compiled.deinit();
         _ = chunk.optimizer_tier.publishRejected(claim.claim);
@@ -8435,6 +8442,198 @@ fn compileAndPublishOptimizerClaim(
     };
     recordOptimizerTierUp(vm, tier_up_started_ns, true);
     claim.release();
+}
+
+fn compileGeneralOptimizer(owner: *const jit.Owner, chunk: *const Chunk, allocator: std.mem.Allocator) !jit.CompiledCode {
+    return if (owner.nativeObservabilityEnabled())
+        optimizer_compiler.compileObservedWithAllocator(chunk, allocator)
+    else
+        optimizer_compiler.compileWithAllocator(chunk, allocator);
+}
+
+/// Whether loops of the chunk are to be tried with `number_loops`. Its code reads
+/// array memory without the locks that threads without a GIL need, so such a realm
+/// keeps the general optimizer.
+fn wantsNumberLoops(vm: *const Interpreter, chunk: *Chunk) bool {
+    if (!jit.optimizer_supported or !vm.number_loops) return false;
+    if (bc.ic_seqlock_enabled.load(.monotonic) or vm.mutator_stop_request != null) return false;
+    return chunk.has_number_loop orelse {
+        const found = number_loops.hasCandidate(chunk);
+        chunk.has_number_loop = found;
+        return found;
+    };
+}
+
+/// The number loops of a chunk, else what the general optimizer makes of it, else
+/// an artifact that waits until a number loop is reached with values it can use:
+/// a rejected chunk would never be asked again.
+fn compileNumberLoops(
+    vm: *const Interpreter,
+    owner: *const jit.Owner,
+    chunk: *const Chunk,
+    seen: number_loops.Observation,
+    allocator: std.mem.Allocator,
+) !jit.CompiledCode {
+    const observed = owner.nativeObservabilityEnabled();
+    if (number_loops.compile(chunk, seen, observed, false, allocator)) |code| return code else |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {},
+    }
+    if (!vm.optimizer_profitability_gate or optimizerChunkWorthCompiling(chunk)) {
+        if (compileGeneralOptimizer(owner, chunk, allocator)) |code| {
+            if (!vm.optimizer_profitability_gate or optimizerArtifactProfitable(chunk, &code)) return code;
+            var unprofitable = code;
+            unprofitable.deinit();
+        } else |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {},
+        }
+    }
+    return number_loops.compile(chunk, seen, observed, true, allocator);
+}
+
+/// Compiling a chunk's number loops again may help when they are reached with
+/// other values than before, but a loop whose values keep changing should stop
+/// costing compilations.
+const number_loop_misses_to_recompile: u32 = 64;
+const number_loop_compilations: u64 = 4;
+
+fn missNumberLoop(native: *const jit.CompiledCode, loops: *const jit.NumberLoopMetadata) NativeRunOutcome {
+    const misses = @constCast(&loops.misses).fetchAdd(1, .monotonic) + 1;
+    if (misses == number_loop_misses_to_recompile) if (native.optimizer_tier) |tier| {
+        if (tier.compileCount() < number_loop_compilations) tier.invalidate();
+    };
+    return .miss;
+}
+
+/// Something only bytecode services: it stops, throws or calls a hook at the exact
+/// step. The hooks are read here too, since other code may attach one meanwhile.
+fn numberLoopMustLeave(vm: *const Interpreter) bool {
+    if (statementHooksRequireBytecode(vm) or vm.profile_statement_hook != null or vm.mutator_stop_request != null) return true;
+    if (bc.ic_seqlock_enabled.load(.monotonic)) return true;
+    if (vm.jit_owner) |owner| {
+        if (!nativeExecutionPermitted(vm, owner)) return true;
+    } else return true;
+    for ([_]?*std.atomic.Value(bool){ vm.shell_timeout_check_flag, vm.watchdog_check_flag, vm.termination_request_flag }) |flag|
+        if (flag) |requested| if (requested.load(.acquire)) return true;
+    if (vm.stop_flag) |requested| if (requested.load(.monotonic)) return true;
+    return false;
+}
+
+/// Tests only: call the service at every loop header, and leave there after so many
+/// calls (0 never); shorten the arrays a loop sees, so that accesses leave as well.
+const NumberLoopTest = struct {
+    var hits: std.atomic.Value(u64) = .init(0);
+    var services: std.atomic.Value(u64) = .init(0);
+    var at_every_header: bool = false;
+    var leave_after: u64 = 0;
+    var collect: ?*const fn (*Interpreter) void = null;
+    var visible_elements: ?u64 = null;
+
+    fn shorten(entry: jit.NumberLoopEntry, loops: *const jit.NumberLoopMetadata, scratch: *[jit.numeric_scratch_capacity]u64) void {
+        const limit = visible_elements orelse return;
+        for (loops.imports[entry.first_import..][0..entry.import_count]) |import|
+            if (import.kind == .view) {
+                scratch[import.destination + 1] = @min(scratch[import.destination + 1], limit);
+            };
+    }
+};
+
+/// The service point of a number loop, called when the steps up to the next header
+/// could pass the step at which bytecode would service the realm. It does so early,
+/// at the header, where the frame slots hold everything the collector must see.
+fn nativeNumberLoopService(frame: *jit.NativeFrame, needed: u32) callconv(.c) u32 {
+    const vm: *Interpreter = @ptrCast(@alignCast(frame.runtime_context orelse return 1));
+    const exec: *Exec = @ptrCast(@alignCast(frame.bytecode_execution orelse return 1));
+    const loops = frame.number_loops orelse return 1;
+    const entry = loops.entries[@intCast(frame.loop_entry)];
+    const steps = (frame.steps orelse return 1).*;
+    // The step after the budget throws, and only bytecode knows which one it is.
+    const budget = if (steps <= vm.step_budget) vm.step_budget - steps +| 1 else 0;
+    if (budget <= needed or numberLoopMustLeave(vm)) return 1;
+    if (builtin.is_test) {
+        const calls = NumberLoopTest.services.fetchAdd(1, .monotonic) + 1;
+        if (NumberLoopTest.leave_after != 0 and calls % NumberLoopTest.leave_after == 0) return 1;
+        if (NumberLoopTest.collect) |collect| collect(vm);
+    }
+
+    if (vm.use_thread_gil) if (vm.gil) |g| g.yieldIfContended();
+    if (vm.gc_safepoint_fn != null) {
+        // The code holds numbers and addresses inside typed arrays, which are
+        // derived again below, and no managed pointer.
+        const checkpoint = vm.declarePreciseCheckpoint();
+        defer checkpoint.end();
+        vm.handoffRuntimeSlotIfContended();
+        vm.serviceGcSafepoint();
+    } else vm.handoffRuntimeSlotIfContended();
+
+    // Another thread may have run.
+    if (numberLoopMustLeave(vm)) return 1;
+    if (frame.invalidation_generation) |generation|
+        if (generation.load(.acquire) != frame.expected_invalidation_generation) return 1;
+    const scratch: *[jit.numeric_scratch_capacity]u64 = (frame.scratch orelse return 1)[0..jit.numeric_scratch_capacity];
+    const slots: []const Value = if (exec.frame) |current| current.slots else &.{};
+    if (slots.len != entry.local_count or exec.stack.items.len != entry.stack_count) return 1;
+    if (!number_loops.refreshViews(loops, entry, slots, exec.stack.items, scratch)) return 1;
+    if (builtin.is_test) NumberLoopTest.shorten(entry, loops, scratch);
+    // The next service point of bytecode is the one this call stands for.
+    const until_service = 2048 - (steps & 1023);
+    frame.steps_until_checkpoint = if (builtin.is_test and NumberLoopTest.at_every_header) @as(u64, needed) + 1 else @min(until_service, budget);
+    return 0;
+}
+
+fn tryRunNumberLoop(
+    vm: *Interpreter,
+    native: *const jit.CompiledCode,
+    loops: *const jit.NumberLoopMetadata,
+    slots: []Value,
+    exec: *Exec,
+) EvalError!NativeRunOutcome {
+    // Safety checks fill undefined memory, a kilobyte here in every entry.
+    @setRuntimeSafety(false);
+    const row = loops.find(exec.ip) orelse return .miss;
+    const entry = loops.entries[row];
+    if (bc.ic_seqlock_enabled.load(.monotonic) or vm.mutator_stop_request != null) return .miss;
+    if (!entry.compiled) return missNumberLoop(native, loops);
+    if (exec.acc.rawBits() != Value.undef().rawBits() or slots.len != entry.local_count or
+        exec.stack.items.len != entry.stack_count or exec.handlers.items.len != entry.handler_count or
+        vm.steps > vm.step_budget) return .miss;
+    // The service point finds the slots through the frame the collector traces.
+    if (slots.len != 0 and (exec.frame == null or exec.frame.?.slots.ptr != slots.ptr)) return .miss;
+    if (native.invalidation_generation) |generation|
+        if (generation.load(.acquire) != native.expected_invalidation_generation) return .miss;
+    var scratch: [jit.numeric_scratch_capacity]u64 = undefined;
+    if (!number_loops.prepare(loops, entry, slots, exec.stack.items, &scratch)) return missNumberLoop(native, loops);
+    if (builtin.is_test) NumberLoopTest.shorten(entry, loops, &scratch);
+
+    const until_service = @min(1024 - (vm.steps & 1023), vm.step_budget - vm.steps +| 1);
+    var frame = jit.NativeFrame{
+        .slots = if (slots.len == 0) null else @ptrCast(slots.ptr),
+        .scratch = &scratch,
+        .steps = &vm.steps,
+        .runtime_context = vm,
+        .bytecode_frame = exec.frame,
+        .bytecode_execution = exec,
+        .remainder = nativeRemainder,
+        .steps_until_checkpoint = if (builtin.is_test and NumberLoopTest.at_every_header) 0 else until_service,
+        .invalidation_generation = native.invalidation_generation,
+        .expected_invalidation_generation = native.expected_invalidation_generation,
+        .loop_service = nativeNumberLoopService,
+        .number_loops = loops,
+        .loop_entry = row,
+    };
+    vm.recordExecutionTier(.optimizer_osr_entries);
+    vm.recordExecutionTier(.optimizer_entries);
+    if (builtin.is_test) _ = NumberLoopTest.hits.fetchAdd(1, .monotonic);
+    // Published native roots of callers stay as they are: this code adds none.
+    const status = native.run(&frame);
+    if (status != .side_exit) return if (status == .invalidated) .miss else error.OutOfMemory;
+    const recovery_started_ns = tierTimingStarted(vm);
+    const deopt = native.deopt orelse return error.OutOfMemory;
+    if (!try reconstructNativeSideExitWithVm(deopt, &frame, slots, &scratch, exec, execListAllocator(vm, exec), vm))
+        return error.OutOfMemory;
+    recordDeoptimization(vm, recovery_started_ns);
+    return .deoptimized;
 }
 
 fn tryExecuteNative(vm: *Interpreter, native: *const jit.CompiledCode, chunk: *const Chunk, frame: ?*Frame, exec: *Exec) EvalError!NativeRunOutcome {
@@ -8490,7 +8689,7 @@ fn tryRunLoopOsr(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, g
     if (!nativeExecutionPermitted(vm, owner)) return .miss;
     const native = chunk.optimizer_tier.loadArtifact(jit.CompiledCode) orelse return .miss;
     if (!nativeExecutionPermitted(vm, owner)) return .miss;
-    if (native.osr == null) return .miss;
+    if (native.osr == null and native.number_loops == null) return .miss;
     if (native.frame_slots > 0) {
         const live_frame = frame orelse return .miss;
         if (live_frame.slots.len != native.frame_slots or (!native.canonical_locals and live_frame.escaped.load(.monotonic))) return .miss;
@@ -8499,7 +8698,10 @@ fn tryRunLoopOsr(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, g
     const slots: []Value = if (frame) |live_frame| live_frame.slots else empty_slots[0..];
     if (builtin.is_test) _ = optimizer_native_attempts.fetchAdd(1, .monotonic);
     const start_steps = vm.steps;
-    const outcome = try tryRunOsrNative(vm, native, chunk, slots, exec);
+    const outcome = if (native.number_loops) |loops|
+        try tryRunNumberLoop(vm, native, loops, slots, exec)
+    else
+        try tryRunOsrNative(vm, native, chunk, slots, exec);
     // OSR loops always resume in bytecode via `side_exit` (both on normal
     // loop exit and at 1024-step checkpoints). Entering and rebuilding the
     // interpreter's state costs as much as interpreting a few dozen
@@ -8534,7 +8736,10 @@ fn tryRunLoopOsrAtBackedge(
     const state = chunk.optimizer_tier.state.load(.monotonic);
     if (state != .ready) {
         if ((state == .cold or state == .profiling) and
-            optimizer_delta.backedges >= optimizer_osr_backedge_threshold and
+            (optimizer_delta.backedges >= optimizer_osr_backedge_threshold or
+                // Short loops of a function that is called often add up.
+                (wantsNumberLoops(vm, chunk) and
+                    chunk.optimizer_profile.backedges.load(.monotonic) + optimizer_delta.backedges >= optimizer_osr_backedge_threshold)) and
             gen == null and !statementHooksRequireBytecode(vm))
         {
             chunk.optimizer_profile.merge(optimizer_delta.*);
@@ -8547,6 +8752,11 @@ fn tryRunLoopOsrAtBackedge(
                         chunk,
                         vm.prefer_managed_baseline,
                         nativeCodeOrigin(vm, owner, chunk),
+                        .{
+                            .entry_ip = target,
+                            .slots = if (frame) |live_frame| live_frame.slots else &.{},
+                            .stack = exec.stack.items,
+                        },
                     );
                 }
             }
@@ -8596,7 +8806,7 @@ fn tryRunNative(vm: *Interpreter, exec: *Exec, chunk: *Chunk, frame: ?*Frame, ge
         }
         // An OSR-only artifact intentionally enters from a bytecode backedge.
         // Do not let the baseline tier consume the whole activation first.
-        if (!artifact.entry_enabled and artifact.osr != null) return null;
+        if (!artifact.entry_enabled and (artifact.osr != null or artifact.number_loops != null)) return null;
     }
 
     var code = chunk.tier.loadCode();
@@ -32857,4 +33067,319 @@ test "vm: set_prop IC syncs globalThis with rootEnv and spread/class stay rooted
         );
         try std.testing.expect(result.isBoolean() and result.asBool());
     }
+}
+
+/// Runs programs with number loops as bytecode and as native code.
+const NumberLoopHost = struct {
+    const End = struct { text: []const u8, steps: u64, threw: bool };
+
+    const Mode = struct {
+        native: bool = true,
+        every_header: bool = false,
+        leave_after: u64 = 0,
+        visible_elements: ?u64 = null,
+        start_steps: u64 = 0,
+        step_budget: ?u64 = null,
+    };
+
+    arena: std.mem.Allocator,
+    owner: *jit.Owner,
+    machine: *Interpreter,
+
+    fn init(arena: std.mem.Allocator, owner: *jit.Owner) !NumberLoopHost {
+        const env = try arena.create(Environment);
+        env.* = .{ .arena = arena, .fn_scope = true };
+        const root_shape = try Shape.createRoot(arena);
+        try interp.installGlobals(env, root_shape);
+        const machine = try arena.create(Interpreter);
+        machine.* = try initTestInterpreter(.{ .arena = arena, .env = env, .root_shape = root_shape });
+        machine.number_loops = true;
+        return .{ .arena = arena, .owner = owner, .machine = machine };
+    }
+
+    /// Everything is compiled anew, so that each run becomes hot on its own.
+    fn run(self: NumberLoopHost, source: []const u8, mode: Mode) !End {
+        const machine = self.machine;
+        machine.jit_owner = if (mode.native) self.owner else null;
+        machine.steps = mode.start_steps;
+        machine.step_limit = 0;
+        const budget = machine.step_budget;
+        defer machine.step_budget = budget;
+        if (mode.step_budget) |limit| machine.step_budget = limit;
+        NumberLoopTest.at_every_header = mode.every_header;
+        NumberLoopTest.leave_after = mode.leave_after;
+        NumberLoopTest.visible_elements = mode.visible_elements;
+        defer {
+            NumberLoopTest.at_every_header = false;
+            NumberLoopTest.leave_after = 0;
+            NumberLoopTest.visible_elements = null;
+        }
+        var parser = try Parser.init(self.arena, source);
+        const chunk = try Compiler.compileProgram(self.arena, try parser.parseProgram());
+        var threw = false;
+        const result = @import("vm.zig").run(machine, chunk, null) catch |err| thrown: {
+            try std.testing.expectEqual(error.Throw, err);
+            threw = true;
+            break :thrown try machine.getProperty(machine.exception, "message");
+        };
+        return .{ .text = try result.toString(self.arena), .steps = machine.steps - mode.start_steps, .threw = threw };
+    }
+
+    fn expectSame(self: NumberLoopHost, source: []const u8, expected: End, mode: Mode) !void {
+        const end = try self.run(source, mode);
+        std.testing.expectEqualStrings(expected.text, end.text) catch |err| {
+            std.debug.print("mode {any}\n{s}\n", .{ mode, source });
+            return err;
+        };
+        std.testing.expectEqual(expected.steps, end.steps) catch |err| {
+            std.debug.print("mode {any}\n{s}\n", .{ mode, source });
+            return err;
+        };
+    }
+
+    /// The program as bytecode, then natively in the ways that leave and enter
+    /// loops at different places. Returns the result.
+    fn compare(self: NumberLoopHost, source: []const u8) !End {
+        const expected = try self.run(source, .{ .native = false });
+        const before = NumberLoopTest.hits.load(.monotonic);
+        for ([_]Mode{
+            .{},
+            .{ .start_steps = 517 },
+            .{ .start_steps = 1022 },
+            .{ .every_header = true },
+            .{ .every_header = true, .leave_after = 1 },
+            .{ .every_header = true, .leave_after = 2 },
+            .{ .every_header = true, .leave_after = 7 },
+            .{ .visible_elements = 0 },
+            .{ .visible_elements = 5, .every_header = true, .leave_after = 3 },
+        }) |mode| try self.expectSame(source, expected, mode);
+        try std.testing.expect(NumberLoopTest.hits.load(.monotonic) > before);
+        return expected;
+    }
+};
+
+test "vm jit: number loops: random programs end like bytecode with exits and services at every header" {
+    if (!jit.optimizer_supported) return error.SkipZigTest;
+    var owner = jit.Owner.init(std.testing.allocator);
+    defer owner.deinit();
+    const before = NumberLoopTest.hits.load(.monotonic);
+    for (0..40) |seed| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const host = try NumberLoopHost.init(arena.allocator(), &owner);
+        const source = try @import("jit/number_loops_fuzz.zig").generate(arena.allocator(), seed);
+        const expected = try host.run(source, .{ .native = false });
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        const start = seed * 211 % 1024;
+        for ([_]NumberLoopHost.Mode{
+            .{ .start_steps = start },
+            .{ .every_header = true },
+            .{ .every_header = true, .leave_after = 1 },
+            .{ .every_header = true, .leave_after = 3 },
+            .{ .visible_elements = seed % 4, .start_steps = start },
+            .{ .visible_elements = 9, .every_header = true, .leave_after = 5 },
+        }) |mode| try host.expectSame(source, expected, mode);
+        // The budget ends in the middle: the same step must throw.
+        const budget = expected.steps * (seed + 1) / 41;
+        const ended = try host.run(source, .{ .native = false, .step_budget = budget });
+        try host.expectSame(source, ended, .{ .step_budget = budget });
+        try host.expectSame(source, ended, .{ .step_budget = budget, .every_header = true });
+        // The chunks die with the arena.
+        owner.clear();
+    }
+    // The generator must not drift to programs that stay bytecode.
+    try std.testing.expect(NumberLoopTest.hits.load(.monotonic) > before + 40 * 20);
+}
+
+test "vm jit: number loops: numbers that machine arithmetic gets wrong" {
+    if (!jit.optimizer_supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var owner = jit.Owner.init(std.testing.allocator);
+    defer owner.deinit();
+    const host = try NumberLoopHost.init(arena.allocator(), &owner);
+    const cases = [_]struct { []const u8, []const u8 }{
+        // An integer sum that leaves 32 bits, and one that is kept in them.
+        .{ "(function () { let s = 0; for (let i = 0; i < 400; i++) s += 0x7fffffff; return s; })()", "858993458800" },
+        .{ "(function () { let s = 0; for (let i = 0; i < 400; i++) s = (s + 0x7fffffff) | 0; return s; })()", "-400" },
+        // The product is rounded before it is truncated.
+        .{ "(function () { let s = 1; for (let i = 0; i < 400; i++) s = (s * 1103515245 + 12345) | 0; return s; })()", null_text },
+        .{ "(function () { let s = 1; for (let i = 0; i < 400; i++) s = (s * 7 - 3) | 0; return s; })()", null_text },
+        // The sign of zero, and remainders of negative and fractional numbers.
+        .{ "(function () { let r = 0; for (let i = -200; i < 200; i++) r += 1 / (i % 4) === -Infinity ? 1 : 0; return r; })()", "50" },
+        .{ "(function () { let z = 0; for (let i = 0; i < 300; i++) z = -z; return 1 / z; })()", "Infinity" },
+        .{ "(function () { let z = 0; for (let i = 0; i < 301; i++) z = -z; return 1 / z; })()", "-Infinity" },
+        .{ "(function () { let r = 0; for (let i = 0; i < 300; i++) r += (i + 0.5) % 2.25 + i % 0.75; return r; })()", null_text },
+        // NaN is unordered and is false, and -NaN is still an ordinary Number.
+        .{ "(function () { let n = 0, c = 0; for (let i = 0; i < 300; i++) { n = -(n + NaN); if (n < 1) c++; if (n >= 1) c++; if (n == n) c++; if (n) c++; if (n !== n) c += 10; } return c + ':' + n; })()", "3000:NaN" },
+        // Shift counts use five bits, and >>> gives numbers past 2^31.
+        .{ "(function () { let s = 0; for (let i = 0; i < 300; i++) s += (-1 >>> (i & 31)) + (1 << i) + (-5 >> i); return s; })()", null_text },
+        .{ "(function () { let c = 0; for (let i = 0; i < 300; i++) if ((-i >>> 0) > 2147483647) c++; return c; })()", "299" },
+        // Booleans are 0 and 1 in arithmetic.
+        .{ "(function () { let c = 0, b = false; for (let i = 0; i < 300; i++) { b = i % 3 === 0; c += b; if (b == 1) c += 10; } return c + ':' + b; })()", "1100:false" },
+    };
+    for (cases) |case| {
+        const end = try host.compare(case[0]);
+        try std.testing.expect(!end.threw);
+        if (case[1].len != 0) try std.testing.expectEqualStrings(case[1], end.text);
+    }
+}
+
+const null_text = "";
+
+test "vm jit: number loops: elements of typed arrays convert, and other accesses go on in bytecode" {
+    if (!jit.optimizer_supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var owner = jit.Owner.init(std.testing.allocator);
+    defer owner.deinit();
+    const host = try NumberLoopHost.init(arena.allocator(), &owner);
+    for ([_][]const u8{ "Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64", "Uint8Clamped" }) |class| {
+        const source = try std.fmt.allocPrint(arena.allocator(),
+            \\(function () {{
+            \\  const values = new Float64Array([0, -0, 1.9, -1.9, 127, 128, 255, 256, 65535, 2147483648, -2147483649, 1e300, NaN, Infinity, -Infinity, 0.1]);
+            \\  const a = new {s}Array(16), log = new Float64Array(64);
+            \\  let s = 0;
+            \\  for (let i = 0; i < 320; i++) {{
+            \\    a[(i + 5) & 15] = values[i & 15] - (i >> 4);
+            \\    s += a[i & 15];
+            \\    if (s !== s) s = 0;
+            \\    log[i & 63] = a[(i * 7) & 15];
+            \\  }}
+            \\  return s + ':' + a.join() + ':' + log.join();
+            \\}})()
+        , .{class});
+        if (std.mem.eql(u8, class, "Uint8Clamped")) {
+            // Clamping is not native; the loop stays bytecode and is still right.
+            const expected = try host.run(source, .{ .native = false });
+            try host.expectSame(source, expected, .{});
+        } else _ = try host.compare(source);
+    }
+    // Past the end, negative, fractional, and negative zero as an index.
+    _ = try host.compare(
+        \\(function () {
+        \\  const a = new Int32Array([5, 6, 7]); let undefineds = 0, sum = 0, zero = 0;
+        \\  for (let i = -100; i < 200; i++) {
+        \\    const v = a[i / 2];
+        \\    if (v === undefined) undefineds++; else sum += v;
+        \\    zero += a[-0];
+        \\    a[i] = i;
+        \\  }
+        \\  return undefineds + ':' + sum + ':' + zero + ':' + a.join() + ':' + Object.keys(a).join();
+        \\})()
+    );
+}
+
+test "vm jit: number loops: values that change between runs of a loop" {
+    if (!jit.optimizer_supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var owner = jit.Owner.init(std.testing.allocator);
+    defer owner.deinit();
+    const host = try NumberLoopHost.init(arena.allocator(), &owner);
+    // Compiled with an integer and a Uint8Array, then called with a string, a
+    // fraction, other arrays, a detached and a shrunken buffer, and an object
+    // whose valueOf runs code.
+    const end = try host.compare(
+        \\(function () {
+        \\  function sum(a, start, n) { let s = start; for (let i = 0; i < n; i++) s = s + a[i & 3]; return s; }
+        \\  const out = [], bytes = new Uint8Array([1, 2, 3, 4]);
+        \\  for (let k = 0; k < 6; k++) out.push(sum(bytes, 0, 100));
+        \\  out.push(sum(bytes, "x", 5), sum(bytes, 0.5, 100), sum(new Float32Array([0.5, 1, 1, 1]), 0, 100), sum([1, 2, 3, 4], 0, 100));
+        \\  const buffer = new ArrayBuffer(4, { maxByteLength: 8 }), view = new Uint8Array(buffer, 0, 4);
+        \\  view.fill(9);
+        \\  out.push(sum(view, 0, 100)); buffer.resize(2); out.push(sum(view, 0, 70));
+        \\  const moved = new Uint8Array([7, 7, 7, 7]); out.push(sum(moved, 0, 100));
+        \\  moved.buffer.transfer(); out.push(sum(moved, 0, 70));
+        \\  let calls = 0; const counter = { valueOf() { calls++; return 100; } };
+        \\  out.push(sum(bytes, 0, counter), calls);
+        \\  for (let k = 0; k < 6; k++) out.push(sum(new Float32Array([0.5, 1, 1, 1]), 0, 200));
+        \\  return out.join();
+        \\})()
+    );
+    try std.testing.expect(std.mem.endsWith(u8, end.text, "250,101,175,175,175,175,175,175"));
+}
+
+test "vm jit: number loops: a loop that keeps leaving or that code can observe stays with bytecode" {
+    if (!jit.optimizer_supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var owner = jit.Owner.init(std.testing.allocator);
+    defer owner.deinit();
+    const host = try NumberLoopHost.init(arena.allocator(), &owner);
+    const loop = "(function () { let s = 0; for (let i = 0; i < 5000; i++) s = (s + i * 3) | 0; return s; })()";
+
+    // Without the option, and in a realm whose threads run without a GIL.
+    const expected = try host.run(loop, .{ .native = false });
+    var before = NumberLoopTest.hits.load(.monotonic);
+    host.machine.number_loops = false;
+    try host.expectSame(loop, expected, .{});
+    host.machine.number_loops = true;
+    try std.testing.expectEqual(before, NumberLoopTest.hits.load(.monotonic));
+    bc.ic_seqlock_enabled.store(true, .monotonic);
+    {
+        defer bc.ic_seqlock_enabled.store(false, .monotonic);
+        try host.expectSame(loop, expected, .{});
+    }
+    try std.testing.expectEqual(before, NumberLoopTest.hits.load(.monotonic));
+
+    // A closure can read the counter.
+    const captured = "(function () { let s = 0; const read = () => s; for (let i = 0; i < 500; i++) s = (s + i) | 0; return read(); })()";
+    try host.expectSame(captured, try host.run(captured, .{ .native = false }), .{});
+    try std.testing.expectEqual(before, NumberLoopTest.hits.load(.monotonic));
+
+    // It enters once and passes the service points without leaving.
+    const services = NumberLoopTest.services.load(.monotonic);
+    before = NumberLoopTest.hits.load(.monotonic);
+    try host.expectSame(loop, expected, .{});
+    try std.testing.expect(NumberLoopTest.hits.load(.monotonic) - before <= 2);
+    try std.testing.expect(NumberLoopTest.services.load(.monotonic) - services > expected.steps / 2048 / 2);
+
+    // A request to stop is seen, as an exception that no catch in it hides.
+    var stop = std.atomic.Value(bool).init(true);
+    host.machine.stop_flag = &stop;
+    defer host.machine.stop_flag = null;
+    const stopped = try host.run(loop, .{ .native = false });
+    try host.expectSame(loop, stopped, .{});
+    try std.testing.expect(stopped.threw);
+}
+
+test "vm jit: number loops: moving collections at every header" {
+    if (!jit.optimizer_supported) return error.SkipZigTest;
+    const Context = @import("context.zig").Context;
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = true });
+    defer ctx.destroy();
+    ctx.jit_number_loops = true;
+    NumberLoopTest.at_every_header = true;
+    NumberLoopTest.collect = struct {
+        fn request(vm: *Interpreter) void {
+            if (vm.gc_moving_requested) |requested| requested.store(true, .release);
+        }
+    }.request;
+    defer {
+        NumberLoopTest.at_every_header = false;
+        NumberLoopTest.collect = null;
+    }
+    const before = NumberLoopTest.services.load(.monotonic);
+    // Objects of the frame that the loop does not read must be found where the
+    // collector left them, and those it reads must be addressed again.
+    const result = try ctx.evaluate(
+        \\(function () {
+        \\  const held = { name: "held" + 1, list: [1, 2, 3] }, a = new Uint8Array(64), b = new Int32Array(64);
+        \\  let s = 0;
+        \\  for (let i = 0; i < 300; i++) { b[i & 63] = a[(i * 5) & 63] + i; a[i & 63] = s; s = (s + b[(i * 7) & 63]) | 0; }
+        \\  return held.name + held.list.join() + ":" + s + ":" + a.join() + ":" + b.join();
+        \\})()
+    );
+    try std.testing.expect(NumberLoopTest.services.load(.monotonic) > before + 200);
+    ctx.jit_number_loops = false;
+    const expected = try ctx.evaluate(
+        \\(function () {
+        \\  const held = { name: "held" + 1, list: [1, 2, 3] }, a = new Uint8Array(64), b = new Int32Array(64);
+        \\  let s = 0; const read = () => s;
+        \\  for (let i = 0; i < 300; i++) { b[i & 63] = a[(i * 5) & 63] + i; a[i & 63] = s; s = (s + b[(i * 7) & 63]) | 0; }
+        \\  return held.name + held.list.join() + ":" + read() + ":" + a.join() + ":" + b.join();
+        \\})()
+    );
+    try std.testing.expectEqualStrings(expected.asStr(), result.asStr());
 }
