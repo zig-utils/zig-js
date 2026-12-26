@@ -3405,9 +3405,9 @@ fn gcReferenceMatchesModule(target_mod: ?*const types.Module, slot: WasmSlot, ta
     if (slotIsNull(slot)) return target.nullable;
     return switch (slot) {
         .funcref => |raw| blk: {
-            const function: *const FuncInst = @ptrCast(@alignCast(raw.?));
             if (target.heap.concreteIndex()) |target_idx| {
                 const mod = target_mod orelse break :blk false;
+                const function: *const FuncInst = @ptrCast(@alignCast(raw.?));
                 break :blk switch (function.*) {
                     .defined => |defined| {
                         const actual_idx = defined.inst.module.funcs[defined.idx];
