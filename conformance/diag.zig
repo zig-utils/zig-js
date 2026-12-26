@@ -330,6 +330,10 @@ fn fileMode(gpa: std.mem.Allocator, io: std.Io, root: []const u8, fpath: []const
 
 fn reportErr(ctx: *js.Context, err: anyerror, m: anytype) void {
     if (m.negative) {
+        if (err == error.OutOfMemory) {
+            std.debug.print("OUTCOME: FAIL (neg, err=OutOfMemory)\n", .{});
+            return;
+        }
         const ok = if (m.neg_parse) err != error.Throw else err == error.Throw;
         std.debug.print("OUTCOME: {s} (neg, err={s})\n", .{ if (ok) "PASS" else "FAIL", @errorName(err) });
         return;
@@ -453,10 +457,15 @@ fn parseOne(gpa: std.mem.Allocator, out: std.Io.File, io: std.Io, buf: []u8, src
         return;
     };
     _ = parser.parseProgram() catch |e| {
-        const tok = parser.tokens[parser.pos];
-        const n = @min(tok.text.len, 24);
-        const line = std.fmt.bufPrint(buf, "{s}\t{s}\t{s}\t{s}\n", .{ @errorName(e), @tagName(tok.kind), tok.text[0..n], path }) catch return;
-        out.writeStreamingAll(io, line) catch {};
+        if (parser.pos < parser.tokens.len) {
+            const tok = parser.tokens[parser.pos];
+            const n = @min(tok.text.len, 24);
+            const line = std.fmt.bufPrint(buf, "{s}\t{s}\t{s}\t{s}\n", .{ @errorName(e), @tagName(tok.kind), tok.text[0..n], path }) catch return;
+            out.writeStreamingAll(io, line) catch {};
+        } else {
+            const line = std.fmt.bufPrint(buf, "{s}\t<eof>\t\t{s}\n", .{ @errorName(e), path }) catch return;
+            out.writeStreamingAll(io, line) catch {};
+        }
     };
 }
 

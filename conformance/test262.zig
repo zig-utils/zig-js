@@ -272,7 +272,7 @@ fn parseMeta(gpa: std.mem.Allocator, src: []const u8) Meta {
     }
     if (findFrontmatterKey(front, "negative:", false)) |ni| {
         meta.negative = true;
-        const region = front[ni..];
+        const region = negativeRegion(front, ni);
         if (findFrontmatterKey(region, "phase: parse", true) != null or
             findFrontmatterKey(region, "phase:parse", true) != null)
             meta.negative_parse = true;
@@ -287,6 +287,21 @@ fn parseMeta(gpa: std.mem.Allocator, src: []const u8) Meta {
         }
     }
     return meta;
+}
+
+fn negativeRegion(front: []const u8, ni: usize) []const u8 {
+    const line_end = std.mem.indexOfScalarPos(u8, front, ni, '\n') orelse front.len;
+    var end = line_end;
+    var pos = if (line_end < front.len) line_end + 1 else front.len;
+    while (pos < front.len) {
+        const next = std.mem.indexOfScalarPos(u8, front, pos, '\n') orelse front.len;
+        const line = front[pos..next];
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len > 0 and line[0] != ' ' and line[0] != '\t') break;
+        end = next;
+        pos = if (next < front.len) next + 1 else front.len;
+    }
+    return front[ni..end];
 }
 
 fn flagsRegion(front: []const u8, fi: usize) []const u8 {
@@ -341,6 +356,12 @@ fn negativeMatched(meta: Meta, ctx: *js.Context, err: anyerror) bool {
     if (meta.negative_resolution) {
         if (err == error.Throw) {
             if (meta.negative_type) |expected| return thrownErrorNameMatches(ctx, expected);
+            return true;
+        }
+        // Non-Throw resolution failures (static module link/parse errors) only
+        // satisfy SyntaxError expectations, never OutOfMemory or other types (#334).
+        if (meta.negative_type) |expected| {
+            if (!std.mem.eql(u8, expected, "SyntaxError")) return false;
         }
         return true;
     }
@@ -700,9 +721,15 @@ fn runDiag(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: []const u8
         for (detail.items) |*c| {
             if (c.* == '\n' or c.* == '\r' or c.* == '\t') c.* = ' ';
         }
-        var lb: [1024]u8 = undefined;
-        const line = std.fmt.bufPrint(&lb, "{s}\t{s}\t{s}\n", .{ @tagName(o), entry.path, detail.items }) catch continue;
-        out.writeStreamingAll(io, line) catch {};
+        if (std.fmt.allocPrint(gpa, "{s}\t{s}\t{s}\n", .{ @tagName(o), entry.path, detail.items })) |line| {
+            defer gpa.free(line);
+            out.writeStreamingAll(io, line) catch {};
+        } else |_| {
+            out.writeStreamingAll(io, @tagName(o)) catch {};
+            out.writeStreamingAll(io, "\t") catch {};
+            out.writeStreamingAll(io, entry.path) catch {};
+            out.writeStreamingAll(io, "\t<truncated>\n") catch {};
+        }
     }
     var sb: [128]u8 = undefined;
     const summary = std.fmt.bufPrint(&sb, "# {s}: {d} fail, {d} pass\n", .{ sub, n_fail, n_pass }) catch return;
@@ -766,14 +793,22 @@ fn runVmWitnessSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub
         for (vm_detail.items) |*c| {
             if (c.* == '\n' or c.* == '\r' or c.* == '\t') c.* = ' ';
         }
-        var lb: [1024]u8 = undefined;
-        const line = std.fmt.bufPrint(&lb, "{s}->{s}\t{s}\t{s}\n", .{
+        if (std.fmt.allocPrint(gpa, "{s}->{s}\t{s}\t{s}\n", .{
             @tagName(tree),
             @tagName(required),
             entry.path,
             vm_detail.items,
-        }) catch continue;
-        out.writeStreamingAll(io, line) catch {};
+        })) |line| {
+            defer gpa.free(line);
+            out.writeStreamingAll(io, line) catch {};
+        } else |_| {
+            out.writeStreamingAll(io, @tagName(tree)) catch {};
+            out.writeStreamingAll(io, "->") catch {};
+            out.writeStreamingAll(io, @tagName(required)) catch {};
+            out.writeStreamingAll(io, "\t") catch {};
+            out.writeStreamingAll(io, entry.path) catch {};
+            out.writeStreamingAll(io, "\t<truncated>\n") catch {};
+        }
     }
     var sb: [160]u8 = undefined;
     const summary = std.fmt.bufPrint(&sb, "# {s}: {d} diverge, {d} agree\n", .{ sub, n_diverge, n_agree }) catch return;
@@ -954,7 +989,7 @@ fn runModule(
                 hbuf.append(gpa, '\n') catch return .fail_other;
             }
         }
-        _ = ctx.evaluate(hbuf.items) catch {};
+        _ = ctx.evaluate(hbuf.items) catch return .fail_other;
     }
     if (bytecode_mode != .automatic) {
         ctx.setBytecodeExecutionModeForTesting(switch (bytecode_mode) {
@@ -1914,11 +1949,16 @@ fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []con
     defer if (precollected) |*list| freeRelPaths(gpa, list);
 
     var next: usize = 0;
+    // When a batched worker (>1 test) times out, fall back to single-test
+    // workers through the end of that batch so earlier passing tests are
+    // credited accurately and only the actual culprit is blamed (#337).
+    var single_until: usize = 0;
     while (true) {
         var start_buf: [24]u8 = undefined;
         const start_str = std.fmt.bufPrint(&start_buf, "{d}", .{next}) catch return;
         var limit_buf: [24]u8 = undefined;
-        const worker_limit = workerLimitForSubtree(sub);
+        const base_limit = workerLimitForSubtree(sub);
+        const worker_limit: usize = if (next < single_until) 1 else base_limit;
         const limit_str = std.fmt.bufPrint(&limit_buf, "{d}", .{worker_limit}) catch return;
         const argv = [_][]const u8{ exe, "--worker", sub, start_str, limit_str };
         const next_path_for_timeout: ?[]const u8 = if (worker_limit == 1) blk: {
@@ -1937,6 +1977,10 @@ fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []con
             .timeout = workerTimeoutForSubtreePath(sub, next_path_for_timeout),
         }) catch |err| switch (err) {
             error.Timeout => {
+                if (worker_limit > 1) {
+                    single_until = @max(single_until, next + worker_limit);
+                    continue;
+                }
                 const timed_path: ?[]const u8 = next_path_for_timeout orelse if (precollected) |list|
                     (if (next < list.items.len) list.items[next] else null)
                 else

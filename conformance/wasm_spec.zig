@@ -278,7 +278,7 @@ const prelude =
     \\function __aliasHas(list, msg) { for (var k = 0; k < list.length; k++) if (msg.indexOf(list[k]) >= 0) return true; return false; }
     \\function __compileCheck(e, text) {
     \\  if (!__isCompile(e)) return false;
-    \\  if (__msgHas(e, text) || __isUnsupported(e)) return true;
+    \\  if (__msgHas(e, text)) return true;
     \\  var al = __COMPILE_ALIASES[text];
     \\  return al !== undefined && __aliasHas(al, e.message);
     \\}
@@ -674,7 +674,9 @@ fn emitDirective(w: anytype, idx: usize, d: Directive, file: []const u8) !void {
         try jsStrLit(w, d.text orelse "");
         try w.writeAll(")){");
         try pushRecordPrefix(w, idx);
-        try w.writeAll("0});}else{");
+        try w.writeAll("0});}else if(__isUnsupported(e)){");
+        try pushRecordPrefix(w, idx);
+        try w.writeAll("2,r:\"post-MVP feature: \"+e.message});}else{");
         try pushRecordPrefix(w, idx);
         try w.writeAll("1,e:\"expected WebAssembly.CompileError containing \"+");
         try jsStrLit(w, d.text orelse "");

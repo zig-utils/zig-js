@@ -20635,8 +20635,8 @@ pub fn main(init: std.process.Init) !void {
     // generated program's exact result is predicted and checked, catching
     // wrong-value (lost/torn atomic) bugs the no-throw oracle misses.
     if (first) |a| if (std.mem.eql(u8, a, "verify")) {
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch 200;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var vfail: usize = 0;
         var vi: usize = 0;
         while (vi < iters) : (vi += 1) {
@@ -20673,8 +20673,8 @@ pub fn main(init: std.process.Init) !void {
     // update / bad nested join surfaces as a WRONG RESULT (issue #13). Arena
     // path (no GC), so it is checkable regardless of the collector.
     if (first) |a| if (std.mem.eql(u8, a, "vgraph")) {
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch 200;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var gfail: usize = 0;
         var gi: usize = 0;
         while (gi < iters) : (gi += 1) {
@@ -20709,8 +20709,8 @@ pub fn main(init: std.process.Init) !void {
     // propagated value, or a broken `e === marker` identity surfaces as a WRONG
     // RESULT. Arena path (no GC), fully checkable.
     if (first) |a| if (std.mem.eql(u8, a, "vexc")) {
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch 200;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var efail: usize = 0;
         var ei: usize = 0;
         while (ei < iters) : (ei += 1) {
@@ -20745,8 +20745,8 @@ pub fn main(init: std.process.Init) !void {
     // `threadfuzz vlock <iters> <seed>`: deterministic Lock mutual-exclusion —
     // final count must be exactly n*per; a lost update is a WRONG RESULT (#13).
     if (first) |a| if (std.mem.eql(u8, a, "vlock")) {
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch 200;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var lfail: usize = 0;
         var li: usize = 0;
         while (li < iters) : (li += 1) {
@@ -20781,8 +20781,8 @@ pub fn main(init: std.process.Init) !void {
     // `threadfuzz vwait <iters> <seed>`: deterministic typed-array waiter notify —
     // every waiter must observe its slot set; the result must be exactly n (#13).
     if (first) |a| if (std.mem.eql(u8, a, "vwait")) {
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch 200;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var wfail: usize = 0;
         var wi: usize = 0;
         while (wi < iters) : (wi += 1) {
@@ -20806,7 +20806,13 @@ pub fn main(init: std.process.Init) !void {
                 }
             } else |e| {
                 const msg_txt = if (ctx.exception) |ex| blk: {
+                    const gc_saved = js.gc.setActiveContext(ctx);
+                    defer js.gc.restoreActiveContext(gc_saved);
+                    const sa_saved = js.strcell.setActiveArena(ctx.arena());
+                    defer _ = js.strcell.setActiveArena(sa_saved);
                     var render = ctx.interpreter();
+                    const pushed = if (ctx.pushActiveInterpreter(&render)) |_| true else |_| false;
+                    defer if (pushed) ctx.popActiveInterpreter(&render);
                     break :blk render.toStringV(ex) catch "<unstringifiable>";
                 } else "<none>";
                 std.debug.print("seed {d}: unexpected throw {s}: {s}\n", .{ seed, @errorName(e), msg_txt });
@@ -20823,8 +20829,8 @@ pub fn main(init: std.process.Init) !void {
     // live (grown) length, so n threads accumulating on a grown-region index sum
     // to exactly n*per (#13).
     if (first) |a| if (std.mem.eql(u8, a, "vgrowatomic")) {
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch 200;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var gfail: usize = 0;
         var gi: usize = 0;
         while (gi < iters) : (gi += 1) {
@@ -20848,7 +20854,13 @@ pub fn main(init: std.process.Init) !void {
                 }
             } else |e| {
                 const msg_txt = if (ctx.exception) |ex| blk: {
+                    const gc_saved = js.gc.setActiveContext(ctx);
+                    defer js.gc.restoreActiveContext(gc_saved);
+                    const sa_saved = js.strcell.setActiveArena(ctx.arena());
+                    defer _ = js.strcell.setActiveArena(sa_saved);
                     var render = ctx.interpreter();
+                    const pushed = if (ctx.pushActiveInterpreter(&render)) |_| true else |_| false;
+                    defer if (pushed) ctx.popActiveInterpreter(&render);
                     break :blk render.toStringV(ex) catch "<unstringifiable>";
                 } else "<none>";
                 std.debug.print("seed {d}: unexpected throw {s}: {s}\n", .{ seed, @errorName(e), msg_txt });
@@ -20987,8 +20999,8 @@ pub fn main(init: std.process.Init) !void {
     // This makes bounded-scheduler liveness independent of host CPU count.
     if (first) |a| if (std.mem.eql(u8, a, "boundedlifecycle")) {
         iters = 20;
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch iters;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         const previous_scheduler = js.setRuntimeThreadSchedulerLimits(.{ .max_runnable_threads = 1 });
         defer _ = js.setRuntimeThreadSchedulerLimits(previous_scheduler);
         var blfail: usize = 0;
@@ -21011,8 +21023,8 @@ pub fn main(init: std.process.Init) !void {
     };
     if (first) |a| if (std.mem.eql(u8, a, "lifecycle")) {
         iters = 60;
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch iters;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var lfail: usize = 0;
         var li: usize = 0;
         while (li < iters) : (li += 1) {
@@ -21089,8 +21101,8 @@ pub fn main(init: std.process.Init) !void {
     // workload, collector budgets, and completion oracle.
     if (first) |a| if (std.mem.eql(u8, a, "midgcfinal")) {
         iters = 20;
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch iters;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var mffail: usize = 0;
         var mfi: usize = 0;
         while (mfi < iters) : (mfi += 1) {
@@ -21107,8 +21119,8 @@ pub fn main(init: std.process.Init) !void {
     // explicit `gc()` request, nested joins, and completion oracle (#1038).
     if (first) |a| if (std.mem.eql(u8, a, "midgcrestrict")) {
         iters = 20;
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch iters;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var mrfail: usize = 0;
         var mri: usize = 0;
         while (mri < iters) : (mri += 1) {
@@ -21178,8 +21190,8 @@ pub fn main(init: std.process.Init) !void {
     // parallel sweep.
     if (first) |a| if (std.mem.eql(u8, a, "midgc")) {
         iters = 20;
-        if (args.next()) |b| iters = std.fmt.parseInt(usize, b, 10) catch iters;
-        if (args.next()) |b| base_seed = std.fmt.parseInt(u64, b, 10) catch 1;
+        if (args.next()) |b| iters = parseCliUsize("iteration count", b);
+        if (args.next()) |b| base_seed = parseCliSeed(b);
         var mfail: usize = 0;
         var mi: usize = 0;
         while (mi < iters) : (mi += 1) {
@@ -21265,16 +21277,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (rest) |a| {
-        iters = std.fmt.parseInt(usize, a, 10) catch {
-            std.debug.print("threadfuzz: invalid iteration count '{s}'\n", .{a});
-            std.process.exit(2);
-        };
+        iters = parseCliUsize("iteration count", a);
     }
     if (args.next()) |a| {
-        base_seed = std.fmt.parseInt(u64, a, 10) catch {
-            std.debug.print("threadfuzz: invalid base seed '{s}'\n", .{a});
-            std.process.exit(2);
-        };
+        base_seed = parseCliSeed(a);
     }
 
     var failures: usize = 0;
@@ -21332,4 +21338,23 @@ pub fn main(init: std.process.Init) !void {
     }
     printProfileSummary(if (random_profile == .amplify) "amplify" else if (random_profile == .broad) "broad" else "default", iters, base_seed, failures, run_started_ms);
     if (failures != 0) std.process.exit(1);
+}
+
+fn parseCliUsize(label: []const u8, raw: []const u8) usize {
+    const value = std.fmt.parseInt(usize, raw, 10) catch {
+        std.debug.print("threadfuzz: invalid {s} '{s}'\n", .{ label, raw });
+        std.process.exit(2);
+    };
+    if (value == 0) {
+        std.debug.print("threadfuzz: {s} must be > 0\n", .{label});
+        std.process.exit(2);
+    }
+    return value;
+}
+
+fn parseCliSeed(raw: []const u8) u64 {
+    return std.fmt.parseInt(u64, raw, 10) catch {
+        std.debug.print("threadfuzz: invalid base seed '{s}'\n", .{raw});
+        std.process.exit(2);
+    };
 }
