@@ -63,6 +63,8 @@ const spill_base = 64;
 const spill_slots = jit.numeric_scratch_capacity - spill_base;
 
 const max_loops = 8;
+/// Loops an artifact knows of, with or without code.
+const max_entries = 32;
 const max_region_nodes = 600;
 /// Longest run of instructions between two headers. Two of them must fit
 /// between two service points.
@@ -325,6 +327,12 @@ const Builder = struct {
     types: []Type = &.{},
     /// Read by an operation, or by a block argument that is.
     read: []bool = &.{},
+    /// The value that a block argument always carries, and every other value
+    /// itself. The graph passes each local to every block, changed or not.
+    carried: []ValueId = &.{},
+    /// Arguments of the header that no way around the loop changes. They are what
+    /// the frame holds, as if they were made outside.
+    invariant: []bool = &.{},
     header_state: optimizer.FrameState = undefined,
     at_header: bool = false,
 
@@ -353,7 +361,8 @@ const Builder = struct {
 
     fn inside(self: *const Builder, id: ValueId) bool {
         const block = self.graph().nodes[id].block;
-        return block != Block.none and self.loop.body[block] and !isConstant(self.graph().nodes[id]);
+        return block != Block.none and self.loop.body[block] and !isConstant(self.graph().nodes[id]) and
+            self.carried[id] == id and !self.invariant[id];
     }
 
     fn isConstant(node: ValueNode) bool {
@@ -375,11 +384,11 @@ const Builder = struct {
 
     /// The value an operation without effect on a Number returns unchanged.
     fn resolve(self: *const Builder, id: ValueId) ValueId {
-        var current = id;
+        var current = self.carried[id];
         while (self.inside(current)) {
             const node = self.graph().nodes[current];
             switch (node.kind) {
-                .set_index => current = node.third,
+                .set_index => current = self.carried[node.third],
                 .to_numeric, .pos => {
                     const operand = self.resolve(node.lhs);
                     switch (self.types[operand]) {
@@ -457,7 +466,7 @@ const Builder = struct {
                     .bit_and, .bit_or, .bit_xor, .bit_not, .shl, .shr, .ushr => {},
                     .set_index => {
                         if (position != 2) return false;
-                        const slot = self.headerSlot(user.lhs) orelse return false;
+                        const slot = self.headerSlot(self.carried[user.lhs]) orelse return false;
                         switch (self.observedView(slot) orelse return false) {
                             .i8, .u8, .i16, .u16, .i32, .u32 => {},
                             else => return false,
@@ -495,6 +504,50 @@ const Builder = struct {
         return self.graph().edge_arguments[edge.first_argument + @as(usize, @intCast(phi.immediate))];
     }
 
+    fn findCarried(self: *Builder) error{OutOfMemory}!void {
+        const nodes = self.graph().nodes;
+        self.carried = try self.arena.alloc(ValueId, nodes.len);
+        self.invariant = try self.arena.alloc(bool, nodes.len);
+        @memset(self.invariant, false);
+        for (nodes, self.carried) |node, *carried| {
+            const follows = node.kind == .block_argument and node.block != Block.none and
+                self.loop.body[node.block] and node.block != self.loop.header;
+            // Not known yet, until an edge brings something.
+            carried.* = if (follows) none else node.id;
+        }
+        // An argument goes from unknown to one value to itself, so this ends.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (nodes) |node| {
+                if (node.kind != .block_argument or node.block == Block.none or !self.loop.body[node.block] or
+                    node.block == self.loop.header or self.carried[node.id] == node.id) continue;
+                var one = self.carried[node.id];
+                for (self.graph().edges, 0..) |edge, index| {
+                    if (edge.to != node.block) continue;
+                    const incoming = if (self.phiArgument(index, node)) |argument| self.carried[argument] else node.id;
+                    if (incoming == none or incoming == one) continue;
+                    one = if (one == none) incoming else node.id;
+                }
+                if (one != self.carried[node.id]) {
+                    self.carried[node.id] = one;
+                    changed = true;
+                }
+            }
+        }
+        for (nodes, self.carried) |node, *carried| if (carried.* == none) {
+            carried.* = node.id;
+        };
+        for (nodes) |node| {
+            if (node.kind != .block_argument or node.block != self.loop.header) continue;
+            self.invariant[node.id] = for (self.graph().edges, 0..) |edge, index| {
+                if (edge.to != node.block or edge.from == Block.none or !self.loop.body[edge.from]) continue;
+                const argument = self.phiArgument(index, node) orelse break false;
+                if (self.carried[argument] != node.id) break false;
+            } else true;
+        }
+    }
+
     fn markReads(self: *Builder) error{OutOfMemory}!void {
         const nodes = self.graph().nodes;
         self.read = try self.arena.alloc(bool, nodes.len);
@@ -502,11 +555,11 @@ const Builder = struct {
         for (nodes) |node| {
             if (!self.inside(node.id) or node.kind == .block_argument) continue;
             for ([_]ValueId{ node.lhs, node.rhs, node.third }) |operand| if (operand != none) {
-                self.read[operand] = true;
+                self.read[self.carried[operand]] = true;
             };
         }
         for (self.graph().branches) |branch| if (self.loop.body[branch.block]) {
-            self.read[branch.condition] = true;
+            self.read[self.carried[branch.condition]] = true;
         };
         var changed = true;
         while (changed) {
@@ -515,7 +568,7 @@ const Builder = struct {
                 if (!self.inside(node.id) or node.kind != .block_argument or !self.read[node.id]) continue;
                 for (self.graph().edges, 0..) |edge, index| {
                     if (edge.to != node.block or edge.from == Block.none or !self.loop.body[edge.from]) continue;
-                    const argument = self.phiArgument(index, node) orelse continue;
+                    const argument = self.carried[self.phiArgument(index, node) orelse continue];
                     if (!self.read[argument]) {
                         self.read[argument] = true;
                         changed = true;
@@ -580,7 +633,8 @@ const Builder = struct {
                     joined = join(joined, self.typeOfOperand(self.phiArgument(index, node) orelse return error.UnsupportedChunk));
                 }
                 if (node.block == self.loop.header) {
-                    if (joined == .unset) break :phi .unset;
+                    // What enters is known first: the edges of the loop depend
+                    // on this value in turn, and their types only grow.
                     // An integer that enters where the loop keeps a double is
                     // simply converted; the reverse needs the entry to be one.
                     const entering = self.observedNumber(@intCast(node.immediate));
@@ -619,7 +673,7 @@ const Builder = struct {
             .get_index => element: {
                 if (self.typeOfOperand(node.lhs) != .view) return self.unobserved(node.lhs);
                 if (try self.fromNumbers2(node.rhs, .boolean) == .unusable) break :element .unusable;
-                break :element switch (self.observedView(self.headerSlot(node.lhs).?).?) {
+                break :element switch (self.observedView(self.headerSlot(self.carried[node.lhs]).?).?) {
                     .i8, .u8, .u8c, .i16, .u16, .i32 => .int32,
                     .u32 => .uint32,
                     .f32, .f64 => .float64,
@@ -628,7 +682,7 @@ const Builder = struct {
             },
             .set_index => element: {
                 if (self.typeOfOperand(node.lhs) != .view) return self.unobserved(node.lhs);
-                switch (self.observedView(self.headerSlot(node.lhs).?).?) {
+                switch (self.observedView(self.headerSlot(self.carried[node.lhs]).?).?) {
                     .i8, .u8, .i16, .u16, .i32, .u32, .f32, .f64 => {},
                     .u8c, .f16, .i64, .u64 => break :element .unusable,
                 }
@@ -646,7 +700,7 @@ const Builder = struct {
     /// An access whose object is not a typed array now may meet one later,
     /// unless the object is made inside the loop.
     fn unobserved(self: *const Builder, object: ValueId) Refusal {
-        return if (self.inside(object)) error.UnsupportedChunk else error.Unobserved;
+        return if (self.inside(self.carried[object])) error.UnsupportedChunk else error.Unobserved;
     }
 
     fn smallConstant(self: *const Builder, id: ValueId) bool {
@@ -902,7 +956,7 @@ const Builder = struct {
             },
             .get_index, .set_index => {
                 const writes = node.kind == .set_index;
-                const view = try self.viewOf(node.lhs, writes);
+                const view = try self.viewOf(self.carried[node.lhs], writes);
                 built.kind = if (writes) .store_element else .load_element;
                 built.lhs = self.views.items[view].data;
                 built.rhs = try self.operandAs(node.rhs, if (self.types[self.resolve(node.rhs)] == .int32) .int32 else .float64);
@@ -948,6 +1002,7 @@ const Builder = struct {
         for (source_graph.edges, source_graph.edge_states) |edge, state|
             if (edge.argument_count != state.local_count + state.stack_count) return error.UnsupportedChunk;
 
+        try self.findCarried();
         try self.markReads();
         try self.inferTypes();
         for (source_graph.nodes) |node| if (self.inside(node.id) and self.types[node.id] == .unset) return error.UnsupportedChunk;
@@ -1052,7 +1107,7 @@ const Builder = struct {
                 successors[count] = self.new_block[edge.to];
                 const first: u32 = @intCast(self.edge_arguments.items.len);
                 for (source_graph.nodes) |node| {
-                    if (node.block != edge.to or node.kind != .block_argument) continue;
+                    if (node.block != edge.to or node.kind != .block_argument or !self.inside(node.id)) continue;
                     const argument = self.phiArgument(edge_index, node) orelse return error.UnsupportedChunk;
                     try self.edge_arguments.append(self.arena, try self.converted(argument, self.types[node.id].representationOf(), from, last));
                 }
@@ -1092,8 +1147,8 @@ const Builder = struct {
         const branch = for (source_graph.branches) |branch| {
             if (branch.block == index) break branch;
         } else return error.UnsupportedChunk;
-        const condition_node = source_graph.nodes[branch.condition];
-        const condition = self.resolve(if (condition_node.kind == .branch_predicate) condition_node.lhs else branch.condition);
+        const condition_node = source_graph.nodes[self.carried[branch.condition]];
+        const condition = self.resolve(if (condition_node.kind == .branch_predicate) condition_node.lhs else condition_node.id);
         if (isConstant(source_graph.nodes[condition])) return error.UnsupportedChunk;
         if (!self.types[condition].isNumeric()) return error.Unobserved;
         if (targets[0] == targets[1]) return error.UnsupportedChunk;
@@ -1986,11 +2041,19 @@ pub fn compile(
     try assembler.load64(scratch_register, frame_register, frameOffset("scratch"));
     try assembler.load64(temporary_a, frame_register, frameOffset("loop_entry"));
 
+    const loops = try findLoops(&plan, arena);
+    // The loop that is running comes first, however many the chunk has.
+    for (loops) |*loop| if (plan.blocks[loop.header].start == observation.entry_ip) std.mem.swap(SourceLoop, loop, &loops[0]);
     var compiled: usize = 0;
-    for (try findLoops(&plan, arena)) |loop| {
-        if (entries.items.len == max_loops) break;
+    for (loops) |loop| {
+        if (entries.items.len == max_entries) break;
         if (!acceptsLoop(chunk, &plan, loop)) continue;
         const entry_ip = plan.blocks[loop.header].start;
+        if (compiled == max_loops) {
+            // Its turn comes when it is the one that is running.
+            try entries.append(arena, .{ .entry_ip = entry_ip, .compiled = false });
+            continue;
+        }
         const region = buildRegion(chunk, &plan, loop, observation, arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnsupportedChunk => continue,

@@ -12,8 +12,11 @@ const std = @import("std");
 const constants = [_][]const u8{
     "0", "-0", "1",           "-1",          "2",          "3",      "7",          "31",    "32",  "33",       "255",
     "0.5", "-1.5", "4095", "65535", "1000",       "1e10",   "2147483647", "2147483648", "-2147483648", "4294967295", "4294967296",
-    "1e300", "NaN", "Infinity", "-Infinity", "5e-324",
+    "1e300", "nan", "infinite", "-infinite",   "5e-324",
 };
+
+/// Reading `NaN` and `Infinity` themselves is reading the global object.
+const names = "const nan = 0 / 0, infinite = 1 / 0;\n";
 
 /// A small integer more often than not: loops mostly compute with those.
 const small = [_][]const u8{ "0", "1", "2", "3", "4", "5", "7", "8", "15", "16", "255" };
@@ -186,7 +189,7 @@ pub const Generator = struct {
     /// A function expression without parameters that returns a string with the
     /// final value of everything it changed.
     fn program(self: *Generator) std.mem.Allocator.Error!void {
-        try self.text("(function () {{\n", .{});
+        try self.text("(function () {{\n" ++ names, .{});
         for (arrays, [_][]const u8{ "Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64" }) |name, class|
             try self.text("const {s} = new {s}Array({d}); for (let j = 0; j < {d}; j++) {s}[j] = j * {s};\n", .{
                 name, class, array_length, array_length, name, self.pick(&constants),
