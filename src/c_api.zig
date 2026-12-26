@@ -781,7 +781,7 @@ const PrivateStructure = struct {
 };
 
 const PrivateContiguousVector = struct {
-    array: *Object,
+    array_identity: u64,
     source_address: usize,
     encoded: []EncodedValue,
 };
@@ -1483,6 +1483,7 @@ const CContextGroup = struct {
     execution_deadline_ns: std.atomic.Value(u64) = .init(0),
     watchdog_fired_ns: std.atomic.Value(u64) = .init(0),
     watchdog_stop: std.atomic.Value(bool) = .init(false),
+    watchdog_lock: std.atomic.Mutex = .unlocked,
     watchdog_thread: ?std.Thread = null,
     watchdog_start_cancellation: runtime_threads.StartCancellation = .{},
     /// `JSC::VMTraps::NeedWatchdogCheck` trap bit: set by
@@ -1752,13 +1753,19 @@ const CContextGroup = struct {
         // Stop and join the host watchdog before any realm state it can touch
         // (`primary.requestTermination`) is torn down; its nap bound keeps the
         // join latency below ~1ms.
-        if (self.watchdog_thread) |thread| {
-            self.watchdog_stop.store(true, .release);
+        self.watchdog_stop.store(true, .release);
+        const watchdog_thread: ?std.Thread = blk: {
+            while (!self.watchdog_lock.tryLock()) std.atomic.spinLoopHint();
+            defer self.watchdog_lock.unlock();
+            const thread = self.watchdog_thread;
+            self.watchdog_thread = null;
+            break :blk thread;
+        };
+        if (watchdog_thread) |thread| {
             _ = self.watchdog_start_cancellation.cancel();
             var blocking = runtime_threads.beginBlocking();
             defer blocking.end();
             thread.join();
-            self.watchdog_thread = null;
         }
         if (self.usesPreciseHeap()) {
             // Every precise child carries a group reference until its physical
@@ -1907,6 +1914,8 @@ fn privateHeapSnapshotFallbackSize(cell: ReachabilityCell) !PrivateHeapSnapshotS
             );
             var external: usize = 0;
             if (object.arrayBuffer()) |buffer| {
+                buffer.lockBuffer();
+                defer buffer.unlockBuffer();
                 shallow = try std.math.add(usize, shallow, @sizeOf(value.ArrayBufferData));
                 external = if (buffer.isDetached()) 0 else buffer.bytes().len;
                 shallow = try std.math.add(usize, shallow, external);
@@ -2182,7 +2191,12 @@ fn privateSnapshotAppendFmt(
     args: anytype,
 ) !void {
     var buffer: [192]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buffer, format, args);
+    if (std.fmt.bufPrint(&buffer, format, args)) |text| {
+        try output.appendSlice(allocator, text);
+        return;
+    } else |_| {}
+    const text = try std.fmt.allocPrint(allocator, format, args);
+    defer allocator.free(text);
     try output.appendSlice(allocator, text);
 }
 
@@ -2814,6 +2828,7 @@ const CInspectorSession = struct {
     test_reporter_enabled: std.atomic.Value(bool) = .init(false),
     http_server_enabled: std.atomic.Value(bool) = .init(false),
     release_requested: bool = false,
+    vm_detached: bool = false,
     /// Process-wide broadcasts and capability-dispatched operations retain a
     /// session across arbitrary frontend callbacks. A callback may release this
     /// or a later snapshotted session; destruction waits for every temporary
@@ -2985,6 +3000,7 @@ const CPropertyNameMembership = CPrivateStringMapUnmanaged(void);
 const PropertyNameAccumulator = struct {
     names: std.ArrayListUnmanaged(*JsString) = .empty,
     seen: CPropertyNameMembership = .{},
+    seen_keys: std.ArrayListUnmanaged([]u8) = .empty,
     failed: bool = false,
 
     fn addBytes(self: *PropertyNameAccumulator, bytes: []const u8) void {
@@ -2993,14 +3009,29 @@ const PropertyNameAccumulator = struct {
             self.failed = true;
             return;
         };
-        const found_existing = (self.seen.getOrPutSecure(gpa, string.bytes) catch {
+        const owned_key = gpa.dupe(u8, bytes) catch {
+            string.release();
+            self.failed = true;
+            return;
+        };
+        const found_existing = (self.seen.getOrPutSecure(gpa, owned_key) catch {
+            gpa.free(owned_key);
             string.release();
             self.failed = true;
             return;
         }).found_existing;
         std.debug.assert(!found_existing);
+        self.seen_keys.append(gpa, owned_key) catch {
+            _ = self.seen.remove(owned_key);
+            gpa.free(owned_key);
+            string.release();
+            self.failed = true;
+            return;
+        };
         self.names.append(gpa, string) catch {
-            _ = self.seen.remove(string.bytes);
+            _ = self.seen.remove(owned_key);
+            _ = self.seen_keys.pop();
+            gpa.free(owned_key);
             string.release();
             self.failed = true;
         };
@@ -3010,6 +3041,8 @@ const PropertyNameAccumulator = struct {
         for (self.names.items) |name| name.release();
         self.names.deinit(gpa);
         self.seen.deinit(gpa);
+        for (self.seen_keys.items) |key| gpa.free(key);
+        self.seen_keys.deinit(gpa);
         self.* = .{};
     }
 };
@@ -3377,25 +3410,27 @@ fn classGet(
     key: []const u8,
 ) value.HostError!value.HostClassGetResult {
     const machine: *interp.Interpreter = @ptrCast(@alignCast(raw_machine));
+    const owned_key = gpa.dupe(u8, key) catch return error.OutOfMemory;
+    defer gpa.free(owned_key);
     const target = try classCallbackTarget(machine, object);
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         if (item.definition.has_property) |has| {
-            if (try callHasPropertyCallback(target, key, has)) {
+            if (try callHasPropertyCallback(target, owned_key, has)) {
                 if (item.definition.get_property) |get| {
-                    if (try callGetPropertyCallback(machine, target, key, get)) |result|
+                    if (try callGetPropertyCallback(machine, target, owned_key, get)) |result|
                         return .{ .value = result };
                 }
             }
         } else if (item.definition.get_property) |get| {
-            if (try callGetPropertyCallback(machine, target, key, get)) |result|
+            if (try callGetPropertyCallback(machine, target, owned_key, get)) |result|
                 return .{ .value = result };
         }
         for (item.static_values) |entry| {
             const name = entry.name orelse continue;
-            if (!std.mem.eql(u8, std.mem.span(name), key)) continue;
+            if (!std.mem.eql(u8, std.mem.span(name), owned_key)) continue;
             const getter = entry.get_property orelse return .unhandled;
-            if (try callGetPropertyCallback(machine, target, key, getter)) |result|
+            if (try callGetPropertyCallback(machine, target, owned_key, getter)) |result|
                 return .{ .value = result };
         }
     }
@@ -3456,19 +3491,21 @@ fn classHas(
     key: []const u8,
 ) value.HostError!bool {
     const machine: *interp.Interpreter = @ptrCast(@alignCast(raw_machine));
+    const owned_key = gpa.dupe(u8, key) catch return error.OutOfMemory;
+    defer gpa.free(owned_key);
     const target = try classCallbackTarget(machine, object);
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         if (item.definition.has_property) |has| {
-            if (try callHasPropertyCallback(target, key, has)) return true;
+            if (try callHasPropertyCallback(target, owned_key, has)) return true;
         } else if (item.definition.get_property) |get| {
-            if (try callGetPropertyCallback(machine, target, key, get) != null) return true;
+            if (try callGetPropertyCallback(machine, target, owned_key, get) != null) return true;
         }
         for (item.static_values) |entry| {
             const name = entry.name orelse continue;
-            if (!std.mem.eql(u8, std.mem.span(name), key)) continue;
+            if (!std.mem.eql(u8, std.mem.span(name), owned_key)) continue;
             const getter = entry.get_property orelse continue;
-            if (try callGetPropertyCallback(machine, target, key, getter) != null) return true;
+            if (try callGetPropertyCallback(machine, target, owned_key, getter) != null) return true;
         }
     }
     return false;
@@ -3480,11 +3517,13 @@ fn classDelete(
     key: []const u8,
 ) value.HostError!value.HostClassDeleteResult {
     const machine: *interp.Interpreter = @ptrCast(@alignCast(raw_machine));
+    const owned_key = gpa.dupe(u8, key) catch return error.OutOfMemory;
+    defer gpa.free(owned_key);
     const target = try classCallbackTarget(machine, object);
     var class: ?*CClass = target.class;
     while (class) |item| : (class = item.parent) {
         if (item.definition.delete_property) |callback| {
-            const property_name = try callbackPropertyName(key);
+            const property_name = try callbackPropertyName(owned_key);
             defer JSStringRelease(property_name);
             try protectCallbackRef(target.context, target.object_ref);
             defer unprotectCallbackRef(target.context, target.object_ref);
@@ -3500,7 +3539,7 @@ fn classDelete(
         }
         for (item.static_values) |entry| {
             const name = entry.name orelse continue;
-            if (!std.mem.eql(u8, std.mem.span(name), key)) continue;
+            if (!std.mem.eql(u8, std.mem.span(name), owned_key)) continue;
             return .{ .accepted = (entry.attributes & kJSPropertyAttributeDontDelete) == 0 };
         }
     }
@@ -3551,12 +3590,18 @@ fn classOwnKeys(
         }
     }
     const result = try result_allocator.alloc([]const u8, accumulator.names.items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (result[0..filled]) |entry| result_allocator.free(entry);
+        result_allocator.free(result);
+    }
     var wtf8_scratch: std.ArrayListUnmanaged(u8) = .empty;
     defer wtf8_scratch.deinit(gpa);
     for (accumulator.names.items, result) |name, *slot| {
         wtf8_scratch.clearRetainingCapacity();
         const key_wtf8 = try jsStringAsWtf8(name, &wtf8_scratch);
         slot.* = try result_allocator.dupe(u8, key_wtf8);
+        filled += 1;
     }
     return result;
 }
@@ -6231,7 +6276,14 @@ export fn JSC__JSValue__createRopeString(
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
-    const left_raw = machine.toStringWtf8RootedIn(tmp, left, &roots_buf[0]) catch |err| {
+    roots_buf[0] = left;
+    const right = privateValueFrom(global, right_encoded) orelse {
+        const err = machine.throwError("TypeError", "Rope string value belongs to another VM");
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    roots_buf[1] = right;
+    const left_raw = machine.toStringWtf8RootedIn(tmp, roots_buf[0], &roots_buf[0]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -6239,12 +6291,7 @@ export fn JSC__JSValue__createRopeString(
         privateSetPendingAbrupt(context, &machine, error.OutOfMemory);
         return .empty;
     };
-    const right = privateValueFrom(global, right_encoded) orelse {
-        const err = machine.throwError("TypeError", "Rope string value belongs to another VM");
-        privateSetPendingAbrupt(context, &machine, err);
-        return .empty;
-    };
-    const right_string = machine.toStringWtf8RootedIn(tmp, right, &roots_buf[1]) catch |err| {
+    const right_string = machine.toStringWtf8RootedIn(tmp, roots_buf[1], &roots_buf[1]) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
     };
@@ -14456,11 +14503,11 @@ export fn WebCore__FetchHeaders__createFromJS(global: JSContextRef, encoded: Enc
         return null;
     };
     defer machine.restoreTempRoots(init_root);
+    headers_adopted = true;
     const wrapper = interp.fetchHeadersCreateWithRecord(&machine, headers) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return null;
     };
-    headers_adopted = true;
     const pinned = headers.retain();
     defer pinned.release();
     const wrapper_root = machine.pushTempRoot(wrapper) catch |err| {
@@ -14770,6 +14817,8 @@ export fn URL__fragmentIdentifier(raw: ?*anyopaque) callconv(.c) PrivateBunStrin
 /// exception; success returns the owned native record (`URL__deinit` frees).
 export fn URL__fromJS(encoded: EncodedValue, global: JSContextRef) callconv(.c) ?*anyopaque {
     const context = ctxForEvaluation(global) orelse return null;
+    const group = privatePropertyBoundaryGroup(context) orelse return null;
+    if (group.pending_exception != null) return null;
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -14786,7 +14835,12 @@ export fn URL__fromJS(encoded: EncodedValue, global: JSContextRef) callconv(.c) 
         privateSetPendingAbrupt(context, &machine, err);
         return null;
     };
-    const text = machine.toStringV(internal) catch |err| {
+    const internal_root = machine.pushTempRoot(internal) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return null;
+    };
+    defer machine.restoreTempRoots(internal_root);
+    const text = machine.toStringV(machine.tempRoot(internal_root, internal)) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return null;
     };
@@ -14801,6 +14855,8 @@ export fn URL__fromJS(encoded: EncodedValue, global: JSContextRef) callconv(.c) 
 /// (exception published), when empty, or when invalid.
 export fn URL__getHrefFromJS(encoded: EncodedValue, global: JSContextRef) callconv(.c) PrivateBunString {
     const context = ctxForEvaluation(global) orelse return PrivateBunString.dead();
+    const group = privatePropertyBoundaryGroup(context) orelse return PrivateBunString.dead();
+    if (group.pending_exception != null) return PrivateBunString.dead();
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -14817,7 +14873,12 @@ export fn URL__getHrefFromJS(encoded: EncodedValue, global: JSContextRef) callco
         privateSetPendingAbrupt(context, &machine, err);
         return PrivateBunString.dead();
     };
-    const text = machine.toStringV(internal) catch |err| {
+    const internal_root = machine.pushTempRoot(internal) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return PrivateBunString.dead();
+    };
+    defer machine.restoreTempRoots(internal_root);
+    const text = machine.toStringV(machine.tempRoot(internal_root, internal)) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return PrivateBunString.dead();
     };
@@ -14957,6 +15018,8 @@ fn privateCreateDomUrlValue(context: *Context, machine: *interp.Interpreter, inp
 /// and returns an empty handle (Bun's `RETURN_IF_EXCEPTION → {}`).
 export fn BunString__toJSDOMURL(global: JSContextRef, input: ?*const PrivateBunString) callconv(.c) EncodedValue {
     const context = ctxForEvaluation(global) orelse return .empty;
+    const group = privatePropertyBoundaryGroup(context) orelse return .empty;
+    if (group.pending_exception != null) return .empty;
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -14979,6 +15042,8 @@ export fn BunString__toJSDOMURL(global: JSContextRef, input: ?*const PrivateBunS
 /// invalid input publishes the TypeError and returns an empty handle.
 export fn BunString__toURL(input: ?*const PrivateZigString, global: JSContextRef) callconv(.c) EncodedValue {
     const context = ctxForEvaluation(global) orelse return .empty;
+    const group = privatePropertyBoundaryGroup(context) orelse return .empty;
+    if (group.pending_exception != null) return .empty;
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -15232,7 +15297,7 @@ export fn Bun__JSArray__getContiguousVector(
         return null;
     };
     record.* = .{
-        .array = object,
+        .array_identity = privateObjectIdentity(boxed.owner, object),
         .source_address = snapshot.source_address,
         .encoded = vector,
     };
@@ -15269,15 +15334,18 @@ export fn Bun__JSArray__contiguousVectorIsStillValid(
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
     const record = group.private_contiguous_vectors.get(@intFromPtr(expected_vector)) orelse return false;
     const object = boxed.value.asObj();
-    if (record.array != object or record.encoded.len != expected_length) return false;
+    if (record.array_identity != privateObjectIdentity(boxed.owner, object) or record.encoded.len != expected_length)
+        return false;
 
     const snapshot = privateContiguousSnapshot(boxed, object) orelse return false;
     defer gpa.free(snapshot.values);
     if (snapshot.source_address != record.source_address or
         snapshot.values.len != record.encoded.len or
         !privateContiguousStorageSupported(snapshot.values)) return false;
+    const global: JSContextRef = @ptrCast(boxed.owner);
     for (snapshot.values, record.encoded) |item, previous| {
-        if (privateEncodedFromValue(boxed.owner, item) != previous) return false;
+        const prev_val = privateValueFrom(global, previous) orelse return false;
+        if (item.bits != prev_val.bits) return false;
     }
     return true;
 }
@@ -16606,14 +16674,16 @@ export fn JSGlobalObject__clearExceptionExceptTermination(global: JSContextRef) 
 /// so the override flows to the Intl/Temporal default-zone consumers.
 export fn JSGlobalObject__setTimeZone(global: JSContextRef, time_zone: ?*const PrivateZigString) callconv(.c) bool {
     const context = ctxForHandleInspection(global) orelse return false;
+    const group: ?*CContextGroup = if (context.c_api_group) |opaque_group|
+        @ptrCast(@alignCast(opaque_group))
+    else
+        null;
+    if (group != null and group.?.pending_exception != null) return false;
     const string_ref = time_zone orelse return false;
     const decoded = privateZigStringValue(context, string_ref) catch {
         // Conversion failures (dead strings, OOM) surface only as the pinned
-        // false return; clear any transient boundary exception they published.
-        if (context.c_api_group) |opaque_group| {
-            const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
-            group.setPendingException(null);
-        }
+        // false return; clear only the transient boundary exception we caused.
+        if (group) |g| g.setPendingException(null);
         return false;
     };
     const bytes = privateCanonicalStringBytes(context, decoded) catch return false;
@@ -16843,9 +16913,14 @@ export fn JSC__VM__setExecutionTimeLimit(vm_ref: ?*anyopaque, timeout: f64) call
         const delta: u64 = @intFromFloat(ns);
         break :blk std.math.add(u64, now, delta) catch std.math.maxInt(u64);
     };
+    while (!group.watchdog_lock.tryLock()) std.atomic.spinLoopHint();
+    defer group.watchdog_lock.unlock();
+    // Disarm before clearing `watchdog_fired_ns` so the watchdog thread cannot
+    // observe `fired == 0` alongside an old already-elapsed deadline (#311).
+    group.execution_deadline_ns.store(0, .release);
     group.watchdog_fired_ns.store(0, .release);
     group.execution_deadline_ns.store(deadline, .release);
-    if (deadline != 0 and group.watchdog_thread == null) {
+    if (deadline != 0 and group.watchdog_thread == null and !group.watchdog_stop.load(.acquire)) {
         group.watchdog_thread = runtime_threads.spawnCancelable(
             .execution_watchdog,
             .{},
@@ -17334,6 +17409,11 @@ fn privateModuleLoaderEvaluateError(
     const sa_saved = strcell.setActiveArena(context.arena());
     defer _ = strcell.setActiveArena(sa_saved);
     var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch {
+        privateSetPendingOutOfMemory(context);
+        return .empty;
+    };
+    defer context.popActiveInterpreter(&machine);
     const reason = machine.makeError(kind, message) catch {
         privateSetPendingOutOfMemory(context);
         return .empty;
@@ -17463,7 +17543,11 @@ export fn Bun__StrongRef__new(global: JSContextRef, encoded: EncodedValue) callc
     };
     group.primary.realmLock();
     defer group.primary.realmUnlock();
-    gc_mod.barrierValue(internal);
+    {
+        const gc_saved = gc_mod.setActiveContext(group.primary);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        gc_mod.barrierValue(internal);
+    }
     group.primary.private_strong_roots.append(group.primary.gpa, &ref.root) catch return null;
     ok = true;
     return ref;
@@ -17481,7 +17565,11 @@ export fn Bun__StrongRef__set(ref: ?*PrivateStrongRef, global: JSContextRef, enc
     if (!strong.alive) return;
     // Publish the traced value and consumer-visible encoding as one operation
     // with respect to the collector's root snapshot.
-    gc_mod.barrierValue(internal);
+    {
+        const gc_saved = gc_mod.setActiveContext(primary);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        gc_mod.barrierValue(internal);
+    }
     strong.root.value = internal;
     strong.root.boxed_slot = boxed_slot;
     strong.encoded = encoded;
@@ -17694,7 +17782,11 @@ export fn MarkedArgumentBuffer__append(raw: ?*anyopaque, encoded: EncodedValue) 
         if (retained_new_group) group.releaseHostReference();
         return;
     };
-    gc_mod.barrierValue(boxed.value);
+    {
+        const gc_saved = gc_mod.setActiveContext(primary);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        gc_mod.barrierValue(boxed.value);
+    }
     primary.private_strong_roots.appendAssumeCapacity(root);
     buffer.roots.appendAssumeCapacity(root);
     buffer.values.appendAssumeCapacity(encoded);
@@ -17734,7 +17826,11 @@ export fn JSCommonJSExtensions__appendFunction(global: JSContextRef, encoded: En
         return std.math.maxInt(u32);
     };
     const index: u32 = @intCast(context.private_commonjs_functions.items.len);
-    gc_mod.barrierValue(internal);
+    {
+        const gc_saved = gc_mod.setActiveContext(context);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        gc_mod.barrierValue(internal);
+    }
     context.private_commonjs_functions.appendAssumeCapacity(root);
     context.private_strong_roots.appendAssumeCapacity(root);
     context.realmUnlock();
@@ -17747,7 +17843,11 @@ export fn JSCommonJSExtensions__setFunction(global: JSContextRef, index: u32, en
     context.realmLock();
     defer context.realmUnlock();
     if (index >= context.private_commonjs_functions.items.len) return;
-    gc_mod.barrierValue(internal);
+    {
+        const gc_saved = gc_mod.setActiveContext(context);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        gc_mod.barrierValue(internal);
+    }
     context.private_commonjs_functions.items[index].value = internal;
 }
 
@@ -18504,6 +18604,11 @@ fn privateAbortEnsureRoot(signal: *PrivateAbortSignal) bool {
     const primary = signal.group.primary;
     primary.realmLock();
     defer primary.realmUnlock();
+    {
+        const gc_saved = gc_mod.setActiveContext(primary);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        gc_mod.barrierValue(signal.root.value);
+    }
     primary.private_strong_roots.append(primary.gpa, &signal.root) catch return false;
     signal.rooted = true;
     return true;
@@ -18774,7 +18879,15 @@ export fn WebCore__AbortSignal__addListener(
     const signal = privateAbortValid(signal_) orelse return null;
     const function = callback orelse return signal;
     if (interp.abortSignalAborted(signal.liveObject())) {
-        function(listener_context, WebCore__AbortSignal__abortReason(signal));
+        if (!privateAbortBeginOperation(signal)) return null;
+        defer privateAbortEndOperation(signal);
+        const reason = WebCore__AbortSignal__abortReason(signal);
+        const reason_box = if (reason.isCell()) privateBoxedFrom(reason) else null;
+        const reason_protected = if (reason_box) |boxed| valueProtectInContext(signal.context, boxed, @ptrCast(boxed)) else false;
+        defer if (reason_protected) {
+            _ = valueUnprotectInContext(signal.context, reason_box.?, @ptrCast(reason_box.?));
+        };
+        function(listener_context, reason);
         return signal;
     }
     signal.listeners.append(signal.context.gpa, .{ .context = listener_context, .callback = function }) catch return null;
@@ -18934,13 +19047,15 @@ fn makeEvaluationSyntaxError(
     defer ctx.popActiveInterpreter(&machine);
 
     const err = try machine.makeError("SyntaxError", message);
-    const obj = err.asObj();
+    const err_root = try machine.pushTempRoot(err);
+    defer machine.restoreTempRoots(err_root);
     const source_name_copy = try ctx.arena().dupe(u8, source_name);
-    try setDiagnosticField(ctx, obj, "sourceURL", try Value.strOwned(ctx.arena(), source_name_copy));
-    try setDiagnosticField(ctx, obj, "line", Value.num(@floatFromInt(line)));
-    try setDiagnosticField(ctx, obj, "column", Value.num(@floatFromInt(column)));
-    try setDiagnosticField(ctx, obj, "byteOffset", Value.num(@floatFromInt(byte_offset)));
-    return err;
+    const source_url_val = try Value.strOwned(ctx.arena(), source_name_copy);
+    try setDiagnosticField(ctx, machine.tempRoot(err_root, err).asObj(), "sourceURL", source_url_val);
+    try setDiagnosticField(ctx, machine.tempRoot(err_root, err).asObj(), "line", Value.num(@floatFromInt(line)));
+    try setDiagnosticField(ctx, machine.tempRoot(err_root, err).asObj(), "column", Value.num(@floatFromInt(column)));
+    try setDiagnosticField(ctx, machine.tempRoot(err_root, err).asObj(), "byteOffset", Value.num(@floatFromInt(byte_offset)));
+    return machine.tempRoot(err_root, err);
 }
 
 fn evaluationSourceName(source_url: JSStringRef) []const u8 {
@@ -19171,12 +19286,7 @@ export fn ZJSContextSetScriptCacheDirectory(ctx: JSContextRef, path: [*c]const u
 /// Relocation-stable non-zero identity token for a JS object handle, or 0 for
 /// non-objects / invalid handles. Used by the Objective-C bridge to key its
 /// per-context JSValue wrapper table in O(1) across moving GC cycles.
-export fn ZJSValueObjectIdentity(ctx: JSContextRef, value_ref: JSValueRef) callconv(.c) u64 {
-    const c = ctxForHandleInspection(ctx) orelse return 0;
-    const v = valueFromContext(c, value_ref) orelse return 0;
-    if (!v.isObject()) return 0;
-    const obj = v.asObj();
-    if (obj.is_symbol or obj.is_bigint) return 0;
+fn privateObjectIdentity(c: *Context, obj: *Object) u64 {
     if (c.gc) |heap| {
         if (heap.cellMetadata(obj)) |metadata| {
             const raw: u64 = @intCast(@backingInt(metadata.id));
@@ -19186,10 +19296,42 @@ export fn ZJSValueObjectIdentity(ctx: JSContextRef, value_ref: JSValueRef) callc
     return @as(u64, @intFromPtr(obj)) & ~@as(u64, 1);
 }
 
+export fn ZJSValueObjectIdentity(ctx: JSContextRef, value_ref: JSValueRef) callconv(.c) u64 {
+    const c = ctxForHandleInspection(ctx) orelse return 0;
+    const v = valueFromContext(c, value_ref) orelse return 0;
+    if (!v.isObject()) return 0;
+    const obj = v.asObj();
+    if (obj.is_symbol or obj.is_bigint) return 0;
+    return privateObjectIdentity(c, obj);
+}
+
 export fn ZJSValueIsReachable(ctx: JSContextRef, value_ref: JSValueRef) callconv(.c) bool {
     const c = ctxFrom(ctx) orelse return false;
     const value_to_find = valueFromContext(c, value_ref) orelse return false;
     if (!value_to_find.isObject()) return true;
+    const primary = if (c.c_api_group) |opaque_group|
+        @as(*CContextGroup, @ptrCast(@alignCast(opaque_group))).primary
+    else
+        c;
+    var temp_machine: interp.Interpreter = undefined;
+    var pushed_machine = false;
+    var mutator_stop: ?Context.MutatorStop = null;
+    defer {
+        if (mutator_stop) |*stop| stop.end();
+        if (pushed_machine) primary.popActiveInterpreter(&temp_machine);
+    }
+    if (primary.parallel_js) {
+        const active_machine: *interp.Interpreter = blk: {
+            if (gc_mod.currentInterpreter()) |current| {
+                if (current.gc_realm_context == @as(*anyopaque, @ptrCast(primary))) break :blk current;
+            }
+            temp_machine = primary.interpreter();
+            primary.pushActiveInterpreter(&temp_machine) catch return true;
+            pushed_machine = true;
+            break :blk &temp_machine;
+        };
+        mutator_stop = primary.beginMutatorStop(active_machine);
+    }
     var visitor = ReachabilityVisitor{ .allocator = gpa };
     defer visitor.deinit();
     if (c.c_api_group) |opaque_group| {
@@ -19206,6 +19348,9 @@ export fn ZJSValueIsReachable(ctx: JSContextRef, value_ref: JSValueRef) callconv
     }
     visitor.drain();
     visitor.finishEphemerons();
+    // Conservatively report reachable on OOM so callers like JSManagedValue
+    // never drop live objects (#316).
+    if (visitor.failed) return true;
     return visitor.isMarked(value_to_find.asObj());
 }
 
@@ -19806,7 +19951,7 @@ fn releasePrivateInspectorBroadcastRef(session: *CInspectorSession) void {
     lockPrivateInspectorSessions();
     std.debug.assert(session.broadcast_refs > 0);
     session.broadcast_refs -= 1;
-    const destroy = session.broadcast_refs == 0 and session.release_requested and
+    const destroy = session.broadcast_refs == 0 and session.release_requested and session.vm_detached and
         session.state.operation_depth == 0 and session.state.callback_depth == 0;
     private_inspector_sessions_lock.unlock();
     if (destroy) _ = releaseInspectorSessionNow(session);
@@ -21516,9 +21661,20 @@ fn createInspectorSession(
     const session = gpa.create(CInspectorSession) catch return null;
     errdefer gpa.destroy(session);
     session.* = .{ .state = state.?, .callback = cb, .user_data = user_data };
-    state.?.sessions.append(gpa, session) catch return null;
+    {
+        lockPrivateInspectorSessions();
+        defer private_inspector_sessions_lock.unlock();
+        state.?.sessions.append(gpa, session) catch return null;
+    }
     registerPrivateInspectorSession(session) catch {
-        _ = state.?.sessions.pop();
+        lockPrivateInspectorSessions();
+        defer private_inspector_sessions_lock.unlock();
+        for (state.?.sessions.items, 0..) |candidate, index| {
+            if (candidate == session) {
+                _ = state.?.sessions.swapRemove(index);
+                break;
+            }
+        }
         return null;
     };
     const handle = session.handle;
@@ -21546,26 +21702,57 @@ export fn ZJSInspectorSessionCreate(
     return createInspectorSession(ctx, callback, user_data, null, null);
 }
 
-fn releaseInspectorSessionNow(session: *CInspectorSession) bool {
+fn detachInspectorSessionFromContext(session: *CInspectorSession) void {
     const state = session.state;
+    const should_detach = blk: {
+        lockPrivateInspectorSessions();
+        defer private_inspector_sessions_lock.unlock();
+        if (session.vm_detached) break :blk false;
+        session.vm_detached = true;
+        break :blk true;
+    };
+    if (!should_detach) return;
     const ctx: JSContextRef = @ptrCast(state.context);
-    std.debug.assert(session.broadcast_refs == 0);
-    std.debug.assert(unregisterPrivateInspectorSession(session));
     if (state.next_pause_owner == session) state.next_pause_owner = null;
     releaseInspectorRemotes(state, session, null, false);
-    for (state.sessions.items, 0..) |candidate, index| {
-        if (candidate != session) continue;
-        _ = state.sessions.swapRemove(index);
-        break;
-    }
-    gpa.destroy(session);
     refreshInspectorDebuggerHook(state);
-    if (state.sessions.items.len == 0) {
+    const has_live_context_sessions = blk: {
+        lockPrivateInspectorSessions();
+        defer private_inspector_sessions_lock.unlock();
+        for (state.sessions.items) |candidate| {
+            if (!candidate.vm_detached) break :blk true;
+        }
+        break :blk false;
+    };
+    if (!has_live_context_sessions) {
         state.context.lockDebugRegistry();
-        state.context.c_api_inspector_state = null;
-        state.context.debug_script_notify_ctx = null;
-        state.context.debug_script_notify_hook = null;
+        if (state.context.c_api_inspector_state == @as(?*anyopaque, @ptrCast(state))) {
+            state.context.c_api_inspector_state = null;
+            state.context.debug_script_notify_ctx = null;
+            state.context.debug_script_notify_hook = null;
+        }
         state.context.unlockDebugRegistry();
+    }
+    JSGlobalContextRelease(ctx);
+}
+
+fn releaseInspectorSessionNow(session: *CInspectorSession) bool {
+    const state = session.state;
+    std.debug.assert(session.broadcast_refs == 0);
+    if (!session.vm_detached) detachInspectorSessionFromContext(session);
+    std.debug.assert(unregisterPrivateInspectorSession(session));
+    const empty = blk: {
+        lockPrivateInspectorSessions();
+        defer private_inspector_sessions_lock.unlock();
+        for (state.sessions.items, 0..) |candidate, index| {
+            if (candidate != session) continue;
+            _ = state.sessions.swapRemove(index);
+            break;
+        }
+        break :blk state.sessions.items.len == 0;
+    };
+    gpa.destroy(session);
+    if (empty) {
         state.sessions.deinit(gpa);
         state.scripts.deinit(gpa);
         for (state.breakpoints.items) |bp| {
@@ -21574,38 +21761,63 @@ fn releaseInspectorSessionNow(session: *CInspectorSession) bool {
         state.breakpoints.deinit(gpa);
         state.resolved_breakpoints.deinit(gpa);
         state.remote_objects.deinit(gpa);
+        for (state.async_calls.items) |*call| call.deinit();
         state.async_calls.deinit(gpa);
+        for (state.active_async_calls.items) |*call| call.deinit();
         state.active_async_calls.deinit(gpa);
         gpa.destroy(state);
-        JSGlobalContextRelease(ctx);
         return true;
     }
-    JSGlobalContextRelease(ctx);
     return false;
-}
-
-fn drainDeferredInspectorReleases(state: *CInspectorState) void {
-    var index: usize = state.sessions.items.len;
-    while (index > 0) {
-        index -= 1;
-        const session = state.sessions.items[index];
-        lockPrivateInspectorSessions();
-        const ready = session.release_requested and session.broadcast_refs == 0 and
-            state.operation_depth == 0 and state.callback_depth == 0;
-        private_inspector_sessions_lock.unlock();
-        if (!ready) continue;
-        if (releaseInspectorSessionNow(session)) return;
-        index = @min(index, state.sessions.items.len);
-    }
 }
 
 fn finishInspectorOperation(state: *CInspectorState) void {
     lockPrivateInspectorSessions();
     std.debug.assert(state.operation_depth > 0);
-    state.operation_depth -= 1;
-    const should_drain = state.operation_depth == 0 and state.callback_depth == 0;
+    if (state.operation_depth > 1) {
+        state.operation_depth -= 1;
+        private_inspector_sessions_lock.unlock();
+        return;
+    }
+    // Keep `operation_depth == 1` while detaching VM-affine state on the owner
+    // thread so foreign broadcast threads cannot destroy `state` mid-drain (#312).
     private_inspector_sessions_lock.unlock();
-    if (should_drain) drainDeferredInspectorReleases(state);
+
+    while (true) {
+        const to_detach: ?*CInspectorSession = blk: {
+            lockPrivateInspectorSessions();
+            defer private_inspector_sessions_lock.unlock();
+            for (state.sessions.items) |session| {
+                if (session.release_requested and !session.vm_detached) break :blk session;
+            }
+            break :blk null;
+        };
+        if (to_detach) |session| {
+            detachInspectorSessionFromContext(session);
+            continue;
+        }
+        break;
+    }
+
+    while (true) {
+        lockPrivateInspectorSessions();
+        var to_destroy: ?*CInspectorSession = null;
+        if (state.callback_depth == 0) {
+            for (state.sessions.items) |session| {
+                if (session.release_requested and session.vm_detached and session.broadcast_refs == 0) {
+                    to_destroy = session;
+                    break;
+                }
+            }
+        }
+        if (to_destroy == null) {
+            state.operation_depth -= 1;
+            private_inspector_sessions_lock.unlock();
+            return;
+        }
+        private_inspector_sessions_lock.unlock();
+        if (releaseInspectorSessionNow(to_destroy.?)) return;
+    }
 }
 
 export fn ZJSInspectorSessionRelease(session_ref: ZJSInspectorSessionRef) callconv(.c) void {
@@ -21637,28 +21849,27 @@ export fn ZJSInspectorSessionRelease(session_ref: ZJSInspectorSessionRef) callco
     session.lifecycle_preventing_exit.store(false, .release);
     session.test_reporter_enabled.store(false, .release);
     session.http_server_enabled.store(false, .release);
-    const defer_release = state.operation_depth > 0 or state.callback_depth > 0 or session.broadcast_refs != 0;
+    const in_operation = state.operation_depth > 0;
+    if (!in_operation) state.operation_depth += 1;
     private_inspector_sessions_lock.unlock();
-    if (defer_release) {
-        session.debugger_enabled = false;
-        if (state.next_pause_owner == session) state.next_pause_owner = null;
-        if (state.pause_owner == session) {
-            if (state.paused_machine) |machine| {
-                machine.debug_statement_ctx = null;
-                machine.debug_statement_hook = null;
-                machine.debug_exception_ctx = null;
-                machine.debug_exception_hook = null;
-            }
-            state.pause_owner = null;
-            state.paused = false;
-            state.paused_machine = null;
-            state.detached_resume_pending = true;
-            releaseInspectorRemotes(state, null, null, true);
+
+    session.debugger_enabled = false;
+    if (state.next_pause_owner == session) state.next_pause_owner = null;
+    if (state.pause_owner == session) {
+        if (state.paused_machine) |machine| {
+            machine.debug_statement_ctx = null;
+            machine.debug_statement_hook = null;
+            machine.debug_exception_ctx = null;
+            machine.debug_exception_hook = null;
         }
-        refreshInspectorDebuggerHook(state);
-        return;
+        state.pause_owner = null;
+        state.paused = false;
+        state.paused_machine = null;
+        state.detached_resume_pending = true;
+        releaseInspectorRemotes(state, null, null, true);
     }
-    _ = releaseInspectorSessionNow(session);
+    refreshInspectorDebuggerHook(state);
+    if (!in_operation) finishInspectorOperation(state);
 }
 
 export fn ZJSInspectorSessionDispatch(
@@ -22462,6 +22673,57 @@ export fn JSValueCompare(
     // Both primitives are now converted; null and undefined are NOT equal in
     // numeric relational comparison (ToNumber(undefined) = NaN -> .undefined).
     if (a.isUndefined() or b.isUndefined()) return .undefined;
+    if (a.isString() and b.isString()) {
+        inline for (.{
+            .{ .op = ast.BinaryOp.lt, .condition = JSRelationCondition.less_than },
+            .{ .op = ast.BinaryOp.gt, .condition = JSRelationCondition.greater_than },
+        }) |comparison| {
+            const result = machine.applyBinary(
+                comparison.op,
+                machine.tempRoot(roots, a),
+                machine.tempRoot(roots + 1, b),
+            ) catch |err| {
+                if (err == error.Throw) {
+                    if (exception != null) exception[0] = box(c, machine.exception);
+                } else {
+                    setException(c, exception, @errorName(err));
+                }
+                return .undefined;
+            };
+            if (result.toBoolean()) return comparison.condition;
+        }
+        return .equal;
+    }
+    const a_is_bigint = a.isObject() and a.asObj().is_bigint;
+    const b_is_bigint = b.isObject() and b.asObj().is_bigint;
+    if (!a_is_bigint and !b_is_bigint) {
+        const nx = numberConstructorConversion(&machine, machine.tempRoot(roots, a)) catch |err| {
+            if (err == error.Throw) {
+                if (exception != null) exception[0] = box(c, machine.exception);
+            } else {
+                setException(c, exception, @errorName(err));
+            }
+            return .undefined;
+        };
+        const ny = numberConstructorConversion(&machine, machine.tempRoot(roots + 1, b)) catch |err| {
+            if (err == error.Throw) {
+                if (exception != null) exception[0] = box(c, machine.exception);
+            } else {
+                setException(c, exception, @errorName(err));
+            }
+            return .undefined;
+        };
+        if (std.math.isNan(nx) or std.math.isNan(ny)) return .undefined;
+        if (nx < ny) return .less_than;
+        if (nx > ny) return .greater_than;
+        return .equal;
+    }
+    // At least one primitive is a BigInt; normalize `null` -> `0` so relational
+    // trichotomy holds for `null` vs `0n` just as for `null` vs `0` (#322).
+    const a_cmp = if (a.isNull()) Value.num(0) else a;
+    const b_cmp = if (b.isNull()) Value.num(0) else b;
+    machine.setTempRoot(roots, a_cmp);
+    machine.setTempRoot(roots + 1, b_cmp);
     inline for (.{
         .{ .op = ast.BinaryOp.lt, .condition = JSRelationCondition.less_than },
         .{ .op = ast.BinaryOp.gt, .condition = JSRelationCondition.greater_than },
@@ -22469,8 +22731,8 @@ export fn JSValueCompare(
     }) |comparison| {
         const result = machine.applyBinary(
             comparison.op,
-            machine.tempRoot(roots, a),
-            machine.tempRoot(roots + 1, b),
+            machine.tempRoot(roots, a_cmp),
+            machine.tempRoot(roots + 1, b_cmp),
         ) catch |err| {
             if (err == error.Throw) {
                 if (exception != null) exception[0] = box(c, machine.exception);
@@ -22939,7 +23201,11 @@ fn valueProtectInContext(c: *Context, boxed: *Boxed, raw: *anyopaque) bool {
     // VM exactly once after removing the root.
     if (group) |owner| if (!owner.retain()) return false;
     const new_idx = root_context.c_api_handles.items.len;
-    gc_mod.barrierValue(boxed.value);
+    {
+        const gc_saved = gc_mod.setActiveContext(root_context);
+        defer gc_mod.restoreActiveContext(gc_saved);
+        gc_mod.barrierValue(boxed.value);
+    }
     root_context.c_api_handles.appendAssumeCapacity(.{
         .ref = raw,
         .count = 1,
@@ -24979,6 +25245,29 @@ export fn JSObjectSetProperty(ctx: JSContextRef, object: JSObjectRef, name: JSSt
         setException(c, exception, "OutOfMemory");
         return;
     };
+    if (attrs != kJSPropertyAttributeNone) {
+        const attr = propAttrFromC(attrs);
+        const accepted = builtins.defineDescriptorResult(
+            &machine,
+            machine.tempRoot(roots, Value.obj(obj)).asObj(),
+            key_bytes,
+            .{
+                .value = machine.tempRoot(roots + 1, property_value),
+                .writable = attr.writable,
+                .enumerable = attr.enumerable,
+                .configurable = attr.configurable,
+            },
+        ) catch |err| {
+            if (err == error.Throw) {
+                if (exception != null) exception[0] = box(c, machine.exception);
+            } else setException(c, exception, @errorName(err));
+            return;
+        };
+        if (!accepted) {
+            setException(c, exception, "TypeError: property definition was rejected");
+        }
+        return;
+    }
     const had_own = interp.objectHasOwn(machine.tempRoot(roots, Value.obj(obj)).asObj(), key_bytes);
     const target_val = machine.tempRoot(roots, Value.obj(obj));
     const accepted = machine.setMemberResult(target_val, key_bytes, machine.tempRoot(roots + 1, property_value), target_val) catch |err| {
@@ -25059,6 +25348,29 @@ export fn JSObjectSetPropertyForKey(
     var key_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer key_buf.deinit(gpa);
     const key = propertyKeyBytesOwned(c, &machine, property_key, &key_buf, exception) orelse return;
+    if (attrs != kJSPropertyAttributeNone) {
+        const attr = propAttrFromC(attrs);
+        const accepted = builtins.defineDescriptorResult(
+            &machine,
+            machine.tempRoot(roots, Value.obj(obj)).asObj(),
+            key,
+            .{
+                .value = machine.tempRoot(roots + 1, property_value),
+                .writable = attr.writable,
+                .enumerable = attr.enumerable,
+                .configurable = attr.configurable,
+            },
+        ) catch |err| {
+            if (err == error.Throw) {
+                if (exception != null) exception[0] = box(c, machine.exception);
+            } else setException(c, exception, @errorName(err));
+            return;
+        };
+        if (!accepted) {
+            setException(c, exception, "TypeError: property definition was rejected");
+        }
+        return;
+    }
     const had_own = interp.objectHasOwn(machine.tempRoot(roots, Value.obj(obj)).asObj(), key);
     const target_val = machine.tempRoot(roots, Value.obj(obj));
     const accepted = machine.setMemberResult(target_val, key, machine.tempRoot(roots + 1, property_value), target_val) catch |err| {
@@ -25177,10 +25489,7 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
         setException(c, exception, "TypeError: argc > 0 requires non-null argv");
         return null;
     }
-    const obj = objectArgFrom(c, function, exception) orelse {
-        setException(c, exception, "TypeError: value is not a function");
-        return null;
-    };
+    const obj = objectArgFrom(c, function, exception) orelse return null;
     const this_ref = if (this_object) |_|
         if (objectArgFrom(c, this_object, exception) != null) this_object else return null
     else
@@ -25191,7 +25500,10 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
     var collected = collectArgs(c, argc, argv, exception) orelse return null;
     defer collected.deinit();
     const args = collected.slice();
-    if (!obj.isCallableObject()) return null;
+    if (!obj.isCallableObject()) {
+        setException(c, exception, "TypeError: value is not a function");
+        return null;
+    }
     const completion = boxFresh(c, Value.undef()) orelse {
         setException(c, exception, "OutOfMemory");
         return null;
