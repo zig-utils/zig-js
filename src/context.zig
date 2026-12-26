@@ -187,7 +187,8 @@ const gc_auto_compaction_min_reclaimable_bytes: usize = 512 * 1024;
 /// application whose start-up builds a few megabytes of objects that all stay
 /// alive would trace them once per doubling. A Context that promotes less than
 /// this never needs the collection. Contexts with a heap limit keep the small
-/// threshold.
+/// threshold, and so do Contexts with JavaScript threads, which trace while
+/// their peers run instead of stopping at an evaluation boundary.
 const runtime_gc_first_full_bytes: usize = 16 * 1024 * 1024;
 
 /// Serializes calls into an embedder allocator that may not itself be safe for
@@ -6077,7 +6078,7 @@ pub const Context = struct {
             h.setNurseryMinimumBytes(runtime_gc_nursery_minimum_bytes);
             h.setNurseryEnabled(true);
             h.setMovingNurseryEnabled(true);
-            if (options.heap_limit_bytes == null) {
+            if (options.heap_limit_bytes == null and !options.enable_threads) {
                 h.threshold_bytes = runtime_gc_first_full_bytes;
                 gc_state.quiescent_full_live_bytes = runtime_gc_first_full_bytes;
             }
@@ -31661,6 +31662,10 @@ test "enable_gc: a Context without a heap limit starts with room for its first l
     const limited = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .heap_limit_bytes = 8 * 1024 * 1024 });
     defer limited.destroy();
     try std.testing.expect(limited.gc.?.threshold_bytes < runtime_gc_first_full_bytes);
+    if (builtin.single_threaded) return;
+    const threaded = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_threads = true });
+    defer threaded.destroy();
+    try std.testing.expect(threaded.gc.?.threshold_bytes < runtime_gc_first_full_bytes);
 }
 
 test "enable_gc: quiescent promotion debt reclaims a transient tenured burst" {
