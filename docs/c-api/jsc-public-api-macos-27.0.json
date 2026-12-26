@@ -181,7 +181,7 @@
     "ZJSContextDrainMicrotasks", "ZJSReadableStreamIsDisturbed", "ZJSWeakCollectionGetSize",
     "ZJSContextSetStackFrameMapper", "ZJSContextSetUncaughtExceptionHandler", "ZJSEventTargetCopyListeners",
     "ZJSEventTargetObserveListeners", "ZJSEventTargetDispatchTrusted", "ZJSEventListenerOptionsResistStop", "ZJSMessageEventCreate", "ZJSContextSetDateNow", "ZJSErrorCopyStackFrames", "ZJSErrorCaptureStackFrames",
-    "ZJSSetAsyncWaitWake", "ZJSContextPollAsyncWaits", "ZJSContextSetDynamicImportFunction", "ZJSFunctionSetModuleReferrer", "ZJSValueDeserialize",
+    "ZJSSetAsyncWaitWake", "ZJSContextPollAsyncWaits", "ZJSHeadersLimitValues", "ZJSGlobalContextDestroy", "ZJSContextSetDynamicImportFunction", "ZJSFunctionSetModuleReferrer", "ZJSValueDeserialize",
     "ZJSWasmStreamingCompilerCreate", "ZJSWasmStreamingCompilerFinalize",
     "ZJSWasmStreamingCompilerRelease",
     "ScriptExecutionContextIdentifier__getGlobalObject",

@@ -1663,6 +1663,18 @@ const CContextGroup = struct {
         _ = self.drainIfOwnedOnlyByRetiringRealms();
     }
 
+    /// Undoes every protection of `realm`. The caller holds a reference of its
+    /// own, so none of these is the last.
+    fn dropProtected(self: *CContextGroup, realm: *Context) void {
+        _ = self;
+        while (realm.c_api_handles.items.len != 0) {
+            const handle = &realm.c_api_handles.items[realm.c_api_handles.items.len - 1];
+            handle.count = 1;
+            const raw = handle.ref;
+            if (!valueUnprotectInContext(realm, @ptrCast(@alignCast(raw)), raw)) unreachable;
+        }
+    }
+
     fn setPendingException(self: *CContextGroup, exception: ?*Boxed) void {
         self.primary.realmLock();
         defer self.primary.realmUnlock();
@@ -12147,6 +12159,8 @@ fn privateDispatchProcessCodeEvent(global: JSContextRef, event: []const u8, code
         return;
     };
     defer context.popActiveInterpreter(&machine);
+    const scope = machine.enterAsyncContextScope();
+    defer scope.leave();
 
     if (once) {
         const process_value = machine.env.get("process") orelse return;
@@ -16607,7 +16621,7 @@ fn objectTypeCountsJSON(group: *CContextGroup, context: *Context, allocator: std
         try scope.enter();
         defer scope.leave();
         heap.forEachCell(&counter, struct {
-            fn visit(found: *ObjectTypeCounter, entry: anytype) void {
+            fn visit(found: *ObjectTypeCounter, entry: gc_mod.Heap.CellEntry) void {
                 found.cell(entry);
             }
         }.visit);
@@ -17336,6 +17350,8 @@ fn privateDrainMicrotasks(context: *Context) void {
         return;
     };
     defer context.popActiveInterpreter(&machine);
+    const scope = machine.enterAsyncContextScope();
+    defer scope.leave();
     machine.drainMicrotasks() catch |err| privateSetPendingAbrupt(context, &machine, err);
 }
 
@@ -17515,6 +17531,8 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
         return;
     };
     defer context.popActiveInterpreter(&machine);
+    const scope = machine.enterAsyncContextScope();
+    defer scope.leave();
 
     while (promise.takeUnhandledRejection(&machine)) |notification| {
         const roots = machine.pushTempRootSlice(&.{ notification.reason, notification.promise, Value.undef() }) catch |err| {
@@ -20049,6 +20067,29 @@ export fn JSGlobalContextRelease(ctx: JSContextRef) callconv(.c) void {
             group.retirePreciseContext(c);
         } else group.releaseHostReference();
     } else c.destroy();
+}
+
+/// Ends the VM of `ctx`, the host's last use of it, whatever is still protected
+/// or retained: a protected value holds its VM otherwise, and a host that stops
+/// a thread cannot always reach each one. No context, value or group of this VM
+/// may be used afterwards.
+export fn ZJSGlobalContextDestroy(ctx: JSContextRef) callconv(.c) void {
+    const c = ctxForLifecycle(ctx) orelse return;
+    const opaque_group = c.c_api_group orelse return c.destroy();
+    const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+    if (group.usesPreciseHeap()) {
+        group.dropProtected(group.primary);
+        for (group.contexts.items) |context| if (context != group.primary) group.dropProtected(context);
+        for (group.retiring_precise_contexts.items) |context| group.dropProtected(context);
+        while (group.contexts.items.len != 0) {
+            const context = group.contexts.items[group.contexts.items.len - 1];
+            context.c_api_ref_count.store(0, .release);
+            group.retirePreciseContext(context);
+        }
+    }
+    group.primary.c_api_ref_count.store(0, .release);
+    group.setPendingException(null);
+    group.releaseHostReference();
 }
 
 export fn JSGlobalContextRetain(ctx: JSContextRef) callconv(.c) JSContextRef {
@@ -22870,6 +22911,8 @@ export fn ZJSContextDrainMicrotasks(ctx: JSContextRef, exception: ExceptionRef) 
     var machine = c.interpreter();
     c.pushActiveInterpreter(&machine) catch |err| return setException(c, exception, @errorName(err));
     defer c.popActiveInterpreter(&machine);
+    const scope = machine.enterAsyncContextScope();
+    defer scope.leave();
     machine.drainNestedCheckpoint() catch |err| setException(c, exception, @errorName(err));
 }
 
@@ -22881,10 +22924,17 @@ export fn ZJSSetAsyncWaitWake(wake: ?*const fn () callconv(.c) void) callconv(.c
     agent.async_wake.store(wake, .release);
 }
 
+/// Lowers how long one value of a Headers object may become, and with it how
+/// many Set-Cookie values one may have, for the tests of an embedder.
+export fn ZJSHeadersLimitValues(bytes: usize) callconv(.c) void {
+    fetch_headers.limitValues(bytes);
+}
+
 /// Settles the async waits of `ctx` that were notified or timed out, with the
 /// jobs that follow. Returns the milliseconds until the next one times out,
 /// infinity if those that are left have no time limit, and -1 if none is left.
-export fn ZJSContextPollAsyncWaits(ctx: JSContextRef, exception: ExceptionRef) callconv(.c) f64 {
+export fn ZJSContextPollAsyncWaits(ctx: JSContextRef, settled: ?*bool, exception: ExceptionRef) callconv(.c) f64 {
+    if (settled) |out| out.* = false;
     const c = ctxFrom(ctx) orelse return -1;
     if (c.async_waiters.items.len == 0) return -1;
     const gc_saved = gc_mod.setActiveContext(c);
@@ -22897,10 +22947,13 @@ export fn ZJSContextPollAsyncWaits(ctx: JSContextRef, exception: ExceptionRef) c
         return -1;
     };
     defer c.popActiveInterpreter(&machine);
+    const scope = machine.enterAsyncContextScope();
+    defer scope.leave();
     const left = machine.pollAsyncWaiters() catch |err| {
         setException(c, exception, @errorName(err));
         return 0;
     };
+    if (settled) |out| out.* = left.settled != 0;
     if (left.outstanding == 0) return -1;
     const deadline = left.deadline_ns orelse return std.math.inf(f64);
     const now = std.Io.Timestamp.now(agent.engineIo(), .awake).nanoseconds;
@@ -22922,6 +22975,8 @@ export fn ZJSValueDeserialize(ctx: JSContextRef, data: [*c]const u8, size: usize
         return null;
     };
     defer c.popActiveInterpreter(&machine);
+    const scope = machine.enterAsyncContextScope();
+    defer scope.leave();
     if (data == null and size != 0) {
         setException(c, exception, "TypeError: Invalid serialized byte span");
         return null;
@@ -26226,6 +26281,7 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
         // Preserve the caller's original C handles, including an echoed result.
         c.recordExecutionTier(.host_callbacks);
         result_ref = cb(ctx, function, this_ref, argc, argv, &thrown_ref);
+        if (thrown_ref != null) result_ref = null;
         if (result_ref) |ref| {
             if (valueArgFrom(c, ref, &thrown_ref)) |v| result_value = v else result_ref = null;
         } else if (thrown_ref == null) {
@@ -26346,11 +26402,12 @@ fn hostCallbackNative(ctx: *anyopaque, this: Value, args: []const Value) value.H
     defer unprotectCallbackRef(c, this_ref);
     var exception: JSValueRef = null;
     const result = cb(@ptrCast(c), fn_ref, this_ref, args.len, js_args.ptr, &exception);
-    if (result) |ref| return valueFromContext(c, ref) orelse return machine.throwError("TypeError", "host callback returned invalid value");
+    // An exception counts whatever was returned beside it, as in JavaScriptCore.
     if (exception) |ref| {
         machine.exception = valueFromContext(c, ref) orelse Value.str("TypeError: host callback set invalid exception");
         return error.Throw;
     }
+    if (result) |ref| return valueFromContext(c, ref) orelse return machine.throwError("TypeError", "host callback returned invalid value");
     return machine.throwError("TypeError", "host callback returned null without exception");
 }
 
@@ -28279,7 +28336,13 @@ fn testEvaluateText(ctx: JSContextRef, source: [*:0]const u8, url: ?[*:0]const u
     defer if (source_url) |text| JSStringRelease(text);
     var exception: JSValueRef = null;
     const result = JSEvaluateScript(ctx, script, null, source_url, 1, &exception);
-    try std.testing.expect(exception == null);
+    if (exception) |thrown| {
+        var reason: [512]u8 = undefined;
+        const text = JSValueToStringCopy(ctx, thrown, null) orelse return error.ScriptThrew;
+        defer JSStringRelease(text);
+        std.debug.print("the script threw: {s}\n", .{reason[0 .. JSStringGetUTF8CString(text, &reason, reason.len) - 1]});
+        return error.ScriptThrew;
+    }
     const text = JSValueToStringCopy(ctx, result, &exception) orelse return error.StringInitFailed;
     defer JSStringRelease(text);
     return buffer[0 .. JSStringGetUTF8CString(text, buffer.ptr, buffer.len) - 1];
@@ -28445,6 +28508,7 @@ test "C-API: heap statistics, snapshot, and a collection inside running JavaScri
         defer JSStringRelease(kept);
         _ = JSEvaluateScript(ctx, kept, null, null, 1, &exception);
         try std.testing.expect(exception == null);
+        JSGarbageCollect(ctx);
         const counts = ZJSContextCreateObjectTypeCounts(ctx) orelse return error.NoCounts;
         defer JSStringRelease(counts);
         const capacity = JSStringGetMaximumUTF8CStringSize(counts);
@@ -39387,10 +39451,52 @@ test "an embedder lists and observes the listeners of a target, and dispatches t
         \\target.removeEventListener("x", a); log.push(listeners(target, "x").length, event.isTrusted);
         \\observe(target); target.addEventListener("z", a, { signal: controller.signal }); controller.abort(); log.push(listeners(target, "z").length, listeners(target, "y").length);
         \\for (var f of [() => listeners({}, "x"), () => observe(target, 1), () => dispatch(target, {})]) try { f(); log.push("no error"); } catch (e) { log.push(e.name); }
-        \\addEventListener("g", a); log.push(listeners(globalThis, "g")[0] === a);
+        \\target.addEventListener.call(globalThis, "g", a); log.push(listeners(globalThis, "g")[0] === a);
         \\var empty = message(undefined), full = message(3, [1]); log.push(empty.type, empty instanceof MessageEvent, empty.data === undefined, empty.ports.length, empty.source === null, full.data, Object.isFrozen(full.ports));
         \\var stopped = new EventTarget(), options = resist({ once: true }); stopped.addEventListener("s", e => { log.push("stop"); e.stopImmediatePropagation(); }); stopped.addEventListener("s", () => log.push("suppressed")); stopped.addEventListener("s", () => log.push("teardown"), options);
         \\stopped.dispatchEvent(new Event("s")); log.push(Reflect.ownKeys(options).length - 1); log.join();
+    , null, &buffer));
+}
+
+test "native code that takes a name out of Headers leaves their iterators in place" {
+    const context = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(context);
+    const strip = struct {
+        fn call(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, args: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+            const headers = WebCore__FetchHeaders__cast_(privateEncodedFromRef(args[0]), JSC__JSGlobalObject__vm(ctx));
+            // Content-Length, which is there, and Transfer-Encoding, which is not
+            inline for (.{ "Content-Length", "Transfer-Encoding" }) |name| WebCore__FetchHeaders__fastRemove_(headers, comptime fetch_headers.knownNameIndex(name).?);
+            return JSValueMakeUndefined(ctx);
+        }
+    }.call;
+    const name = JSStringCreateWithUTF8CString("strip") orelse return error.StringCreateFailed;
+    defer JSStringRelease(name);
+    const function = JSObjectMakeFunctionWithCallback(context, name, strip) orelse return error.FunctionInitFailed;
+    JSObjectSetProperty(context, JSContextGetGlobalObject(context), name, @ptrCast(function), 0, null);
+    var buffer: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("a h x|a h x|a content-length h x|a content-length h x|a content-length x z", try testEvaluateText(context,
+        \\var walk = (steps, later) => {
+        \\  var headers = new Headers({ a: "1", "content-length": "2", h: "3", x: "4" }), names = headers.keys(), seen = [];
+        \\  while (steps--) seen.push(names.next().value);
+        \\  strip(headers); if (later) headers.set("z", "5");
+        \\  return [...seen, ...names].join(" ");
+        \\};
+        \\[walk(0), walk(1), walk(2), walk(3), walk(2, true)].join("|");
+    , null, &buffer));
+}
+
+test "an embedder can lower how long the values of Headers may be" {
+    const context = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(context);
+    ZJSHeadersLimitValues(64);
+    defer ZJSHeadersLimitValues(std.math.maxInt(usize));
+    var buffer: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("RangeError: Out of memory|30|RangeError: Out of memory|8|RangeError: Out of memory|2", try testEvaluateText(context,
+        \\var half = "a".repeat(30), attempt = f => { try { f(); return "fine"; } catch (e) { return String(e); } };
+        \\var joined = new Headers({ accept: half }), long = half + "aaa", list = new Headers(), pair = new Headers([["set-cookie", half + "aa"], ["set-cookie", half + "aa"]]);
+        \\for (var i = 0; i < 8; i++) list.append("set-cookie", "a");
+        \\[attempt(() => joined.append("accept", long)), joined.get("accept").length, attempt(() => list.append("set-cookie", "a")), list.getSetCookie().length,
+        \\ attempt(() => pair.get("set-cookie")), pair.getSetCookie().length].join("|");
     , null, &buffer));
 }
 
@@ -41257,29 +41363,91 @@ test "C-API: an embedder with an event loop settles Atomics.waitAsync itself" {
     defer ZJSSetAsyncWaitWake(null);
     const context = ctxForEvaluation(global).?;
     var exception: JSValueRef = null;
-    try std.testing.expectEqual(@as(f64, -1), ZJSContextPollAsyncWaits(global, &exception));
+    try std.testing.expectEqual(@as(f64, -1), ZJSContextPollAsyncWaits(global, null, &exception));
 
     // Without the wake function this evaluation would not come back.
     _ = try context.evaluate(
         \\var view = new Int32Array(new SharedArrayBuffer(8)), log = '';
         \\Atomics.waitAsync(view, 0, 0).value.then(v => { log += v + ';' });
     );
-    try std.testing.expect(std.math.isInf(ZJSContextPollAsyncWaits(global, &exception)));
+    try std.testing.expect(std.math.isInf(ZJSContextPollAsyncWaits(global, null, &exception)));
     try std.testing.expectEqual(@as(usize, 0), Wake.count.load(.acquire));
     try std.testing.expectEqual(@as(f64, 1), (try context.evaluate("Atomics.notify(view, 0)")).asNum());
     try std.testing.expectEqual(@as(usize, 1), Wake.count.load(.acquire));
-    try std.testing.expectEqual(@as(f64, -1), ZJSContextPollAsyncWaits(global, &exception));
+    try std.testing.expectEqual(@as(f64, -1), ZJSContextPollAsyncWaits(global, null, &exception));
     try std.testing.expectEqualStrings("ok;", (try context.evaluate("log")).asStr());
 
     _ = try context.evaluate("log = ''; Atomics.waitAsync(view, 1, 0, 40).value.then(v => { log += v + ';' });");
-    const first = ZJSContextPollAsyncWaits(global, &exception);
+    var settled = true;
+    const first = ZJSContextPollAsyncWaits(global, &settled, &exception);
     try std.testing.expect(first <= 40);
     var rounds: usize = 0;
-    while (ZJSContextPollAsyncWaits(global, &exception) >= 0) : (rounds += 1) {
+    while (!settled) : (rounds += 1) {
         if (rounds == 10_000) return error.NeverTimedOut;
         std.Io.sleep(agent.engineIo(), .fromMilliseconds(1), .awake) catch {};
+        _ = ZJSContextPollAsyncWaits(global, &settled, &exception);
     }
+    try std.testing.expectEqual(@as(f64, -1), ZJSContextPollAsyncWaits(global, &settled, &exception));
+    try std.testing.expect(!settled);
     try std.testing.expectEqualStrings("timed-out;", (try context.evaluate("log")).asStr());
+    try std.testing.expect(exception == null);
+}
+
+test "C-API: an embedder can end a VM whose values it still protects" {
+    const Sibling = enum { none, live, released };
+    for ([_]Sibling{ .none, .live, .released }) |sibling| {
+        const global = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.ContextCreateFailed;
+        var exception: JSValueRef = null;
+        const group = JSContextGetGroup(global);
+        const other = if (sibling == .none) null else JSGlobalContextCreateInGroup(group, null) orelse return error.ContextCreateFailed;
+        for ([_]JSContextRef{ global, other }) |ctx| {
+            if (ctx == null) continue;
+            const source = JSStringCreateWithUTF8CString("({ registry: new FinalizationRegistry(() => {}), list: [1, 2, 3] })") orelse return error.StringCreateFailed;
+            defer JSStringRelease(source);
+            const kept = JSEvaluateScript(ctx, source, null, null, 1, &exception) orelse return error.EvaluateFailed;
+            JSValueProtect(ctx, kept);
+            JSValueProtect(ctx, kept);
+            JSValueProtect(ctx, JSContextGetGlobalObject(ctx));
+        }
+        if (sibling == .released) JSGlobalContextRelease(other);
+        // The testing allocator is not the VM's: what is checked is that each
+        // realm goes, in order, with nothing asserting that it is still held.
+        ZJSGlobalContextDestroy(global);
+        try std.testing.expect(exception == null);
+    }
+}
+
+test "C-API: jobs that an embedder drains can be the first to call a method" {
+    const global = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(global);
+    defer agent.reset();
+    ZJSSetAsyncWaitWake(struct {
+        fn wake() callconv(.c) void {}
+    }.wake);
+    defer ZJSSetAsyncWaitWake(null);
+    const context = ctxForEvaluation(global).?;
+    // A method's body is copied for its class when it is first called.
+    _ = try context.evaluate(
+        \\var log = '', view = new Int32Array(new SharedArrayBuffer(4)), settle, settled = new Promise(resolve => { settle = resolve; });
+        \\class First { waited(text) { const add = part => { log += part + ';'; }; add(text); return this; } drained(text) { const add = part => { log += part + ';'; }; add(text); return this; } }
+        \\Atomics.waitAsync(view, 0, 0).value.then(text => new First().waited(text)).catch(error => { log += String(error); });
+        \\settled.then(text => new First().drained(text)).catch(error => { log += String(error); });
+    );
+    _ = try context.evaluate("Atomics.notify(view, 0)");
+    var exception: JSValueRef = null;
+    try std.testing.expectEqual(@as(f64, -1), ZJSContextPollAsyncWaits(global, null, &exception));
+    try std.testing.expectEqualStrings("ok;", (try context.evaluate("log")).asStr());
+    const queue = struct {
+        fn call(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+            ZJSContextDrainMicrotasks(ctx, null);
+            return JSValueMakeUndefined(ctx);
+        }
+    }.call;
+    const name = JSStringCreateWithUTF8CString("drain") orelse return error.StringCreateFailed;
+    defer JSStringRelease(name);
+    const function = JSObjectMakeFunctionWithCallback(global, name, queue) orelse return error.FunctionInitFailed;
+    JSObjectSetProperty(global, JSContextGetGlobalObject(global), name, @ptrCast(function), 0, null);
+    try std.testing.expectEqualStrings("ok;drained;", (try context.evaluate("settle('drained'); drain(); log")).asStr());
     try std.testing.expect(exception == null);
 }
 

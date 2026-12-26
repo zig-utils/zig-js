@@ -258,6 +258,14 @@ pub fn knownNameIndex(name: []const u8) ?u8 {
 /// WTF::String::MaxLength: no value may grow past what a string can hold.
 pub const max_value_len: usize = std.math.maxInt(i32);
 
+/// What an embedder lowers `max_value_len` to, for its tests. It bounds the
+/// list of Set-Cookie values too, at a pointer for each.
+var value_limit: std.atomic.Value(usize) = .init(max_value_len);
+
+pub fn limitValues(bytes: usize) void {
+    value_limit.store(@min(bytes, max_value_len), .monotonic);
+}
+
 pub fn validName(name: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |char| if (!valid_name_lut[char]) return false;
@@ -706,7 +714,7 @@ pub const Record = struct {
 
     /// `value` after what the entry has already.
     fn extendValueLocked(self: *Record, entry: *Entry, separator: []const u8, value: []const u8) Error!void {
-        if (entry.value.len + separator.len + value.len > max_value_len) return error.ValueTooLong;
+        if (entry.value.len + separator.len + value.len > value_limit.load(.monotonic)) return error.ValueTooLong;
         const joined = std.mem.concat(self.allocator, u8, &.{ entry.value, separator, value }) catch return error.OutOfMemory;
         self.allocator.free(entry.value);
         entry.value = joined;
@@ -721,6 +729,12 @@ pub const Record = struct {
         return s;
     }
 
+    fn knownCountLocked(self: *const Record, index: u8) usize {
+        var found: usize = 0;
+        for (self.entries.items) |entry| found += @intFromBool(!entry.deleted and entry.known_index == index);
+        return found;
+    }
+
     fn appendWithKnownLocked(self: *Record, name: []const u8, value: []const u8, known_index: ?u8, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
         self.revision += 1;
         if (known_index) |ki| {
@@ -728,6 +742,9 @@ pub const Record = struct {
                 if (self.findKnownLocked(ki)) |index| {
                     return self.extendValueLocked(&self.entries.items[index], if (ki == cookie_index) "; " else ", ", value);
                 }
+            } else {
+                const most = value_limit.load(.monotonic) / @sizeOf(usize);
+                if (self.entries.items.len >= most and self.knownCountLocked(ki) >= most) return error.ValueTooLong;
             }
             const entry = try self.makeEntry(name, value, ki);
             errdefer entry.deinit(self.allocator);
@@ -994,7 +1011,7 @@ pub const Record = struct {
             matches += 1;
         };
         if (matches == 0) return null;
-        if (total > max_value_len) return error.ValueTooLong;
+        if (total > value_limit.load(.monotonic)) return error.ValueTooLong;
         const result = allocator.alloc(u8, total) catch return error.OutOfMemory;
         var used: usize = 0;
         var seen: usize = 0;

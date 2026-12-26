@@ -1072,6 +1072,9 @@ pub const Parser = struct {
         return parser;
     }
 
+    /// The most that `initForScript` reserves: the tokens of ~1.5 MB of code.
+    const max_reserved_tokens = 1 << 19;
+
     /// Like `initWithScratchDiagnostic`, for a whole script the caller parses
     /// once: the token buffer lives in `scratch_allocator`, sized up front from
     /// the source length, and `deinit` returns it. Nothing the parse produces
@@ -1093,8 +1096,10 @@ pub const Parser = struct {
             .stack_floor = stack_scan.nestingStackFloor(),
         };
         // Minified code averages one token per ~2.6 source bytes. A short
-        // estimate costs one regrow; the buffer is freed with the parser.
-        parser.tokens.ensureTotalCapacity(scratch_allocator, source.len / 3 + 16) catch return error.OutOfMemory;
+        // estimate costs one regrow; the buffer is freed with the parser. A
+        // long source may be mostly text, so it only gets a start: the
+        // estimate for 20 MB of comments would be 560 MB.
+        parser.tokens.ensureTotalCapacity(scratch_allocator, @min(source.len / 3 + 16, max_reserved_tokens)) catch return error.OutOfMemory;
         parser.fillTokenRun(.div);
         if (parser.tokens.items.len != 0) parser.current_token = &parser.tokens.items[0];
         return parser;
@@ -8033,6 +8038,21 @@ fn compileRegexLiteralForValidation(scratch_allocator: std.mem.Allocator, patter
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "a long text does not reserve tokens for its length" {
+    const gpa = std.testing.allocator;
+    const source = try gpa.alloc(u8, 8 << 20);
+    defer gpa.free(source);
+    @memset(source, ' ');
+    @memcpy(source[source.len - 6 ..], "1 + 2;");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diagnostic: ?SourceLocation = null;
+    var parser = try Parser.initForScript(arena.allocator(), gpa, source, &diagnostic);
+    defer parser.deinit();
+    try std.testing.expect(parser.tokens.capacity < 2 * Parser.max_reserved_tokens);
+    _ = try parser.parseProgram();
+}
 
 test "an adopted arrow lookahead keeps only tokens the grammar reads the same way" {
     // The outer parenthesis is looked ahead across the whole body, whose

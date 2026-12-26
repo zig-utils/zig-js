@@ -56,6 +56,8 @@ fn convertText(self: *Interpreter, tmp: std.mem.Allocator, v: Value) EvalError!T
 }
 
 pub fn headersStringValue(self: *Interpreter, bytes: []const u8) EvalError!Value {
+    if (bytes.len == 0) return Value.str("");
+    if (bytes.len == 1 and bytes[0] < 0x80) return Value.strCell(ascii_characters[bytes[0]]);
     for (bytes) |byte| if (byte >= 0x80) {
         var scratch = self.stringScratch();
         defer scratch.deinit();
@@ -277,6 +279,31 @@ fn toJsonFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     return Value.obj(object);
 }
 
+/// The names that `fetch_headers` knows, in lower case, and the characters of
+/// ASCII: walking a Headers makes no String for either.
+const known_names: [256]?*const strcell.StringCell = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var names: [256]?*const strcell.StringCell = @splat(null);
+    for (0..256) |index| if (fetch_headers.knownName(index)) |name| {
+        var lower: [name.len]u8 = undefined;
+        for (&lower, name) |*to, from| to.* = std.ascii.toLower(from);
+        const final = lower;
+        names[index] = strcell.staticCell(&final);
+    };
+    break :blk names;
+};
+const ascii_characters: [128]*const strcell.StringCell = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var characters: [128]*const strcell.StringCell = undefined;
+    for (&characters, 0..) |*character, byte| character.* = strcell.staticCell(&[_]u8{byte});
+    break :blk characters;
+};
+
+fn lowerNameValue(self: *Interpreter, name: []const u8) EvalError!Value {
+    if (fetch_headers.knownNameIndex(name)) |index| return Value.strCell(known_names[index].?);
+    return headersStringValue(self, name);
+}
+
 const Iterator = webidl.PairIterator("Headers", struct {
     /// The sorted names and values, one after the other, and the revision they are of.
     const entries_slot = "\x00Ientries";
@@ -310,7 +337,7 @@ const Iterator = webidl.PairIterator("Headers", struct {
             }
             const entries = try scope.keep(try self.newArray());
             for (snapshot.rows) |row| {
-                try entries.asObj().appendElement(self.arena, try headersStringValue(self, row.name));
+                try entries.asObj().appendElement(self.arena, try lowerNameValue(self, row.name));
                 try entries.asObj().appendElement(self.arena, try headersStringValue(self, row.value));
             }
             try iterator.setOwn(self.arena, self.root_shape, entries_slot, entries);
