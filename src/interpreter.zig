@@ -24,6 +24,7 @@ const runtime_threads = @import("runtime_threads.zig");
 const jit = @import("jit.zig");
 const jsthread = @import("jsthread.zig");
 const parser_mod = @import("parser.zig");
+const script_cache = @import("script_cache.zig");
 const iana_zones = @import("iana_zones.zig");
 const iana_offsets = @import("iana_offsets.zig");
 const dn_data = @import("intl_displaynames_data.zig");
@@ -7783,6 +7784,15 @@ pub const Interpreter = struct {
         );
     }
 
+    /// Whether scripts made at run time are listed for a debugger or a
+    /// profiler, with all of their statements.
+    fn registersDynamicScripts(self: *const Interpreter) bool {
+        return self.retain_dynamic_debug_scripts or
+            self.debug_statement_hook != null or
+            self.profile_statement_hook != null or
+            self.debug_dynamic_url_override != null;
+    }
+
     pub fn registerParsedDynamicDebugScript(
         self: *Interpreter,
         code_owner: ?*value.Object,
@@ -7793,13 +7803,8 @@ pub const Interpreter = struct {
     ) EvalError!void {
         const url = self.debug_dynamic_url_override orelse dynamicDebugSourceUrl(source, fallback_url);
         const effective_start_line = if (self.debug_dynamic_url_override != null) self.debug_dynamic_start_line else start_line;
-        if (self.retain_dynamic_debug_scripts or
-            self.debug_statement_hook != null or
-            self.profile_statement_hook != null or
-            self.debug_dynamic_url_override != null)
-        {
+        if (self.registersDynamicScripts())
             return self.registerParsedDebugScript(source, url, effective_start_line, parser);
-        }
         if (code_owner) |owner| {
             try ownedCodeArenaOf(owner).registerDebugLocations(
                 url,
@@ -9403,8 +9408,10 @@ pub const Interpreter = struct {
             owned.allocator()
         else
             self.arena;
-        if ((fnode.is_generator or fnode.is_async) and shared_code == null and self.deferUnreadCode(func, fnode)) {
-            func.lazy_template = try compiler_mod.LazyFunction.forUnreadFunction(compile_arena, fnode, owned_code != null);
+        if ((fnode.is_generator or fnode.is_async) and shared_code == null and self.deferUnreadCode(fnode)) {
+            // Not shared, so it lives where the function itself does.
+            const arena = if (owned_code) |owned| owned.allocator() else self.arena;
+            func.lazy_template = try compiler_mod.LazyFunction.forUnreadFunction(arena, fnode, owned_code != null);
             admission_reason = if (fnode.is_generator) .generator_compiled else .async_compiled;
         } else if (fnode.is_generator) {
             const admission = if (shared_code) |shared|
@@ -9507,8 +9514,8 @@ pub const Interpreter = struct {
     /// its first call: compiling it would build a tree that a cached script
     /// left unread. From the second function on, the node's code is shared, so
     /// it is compiled as usual (see `SharedFunctionCode`).
-    fn deferUnreadCode(self: *Interpreter, func: *const Function, fnode: *const ast.FunctionNode) bool {
-        return fnode.body.unread() != null and activeSourceCodeOwnerFrom(func.code_owner) == null and
+    fn deferUnreadCode(self: *Interpreter, fnode: *const ast.FunctionNode) bool {
+        return fnode.body.unread() != null and
             self.call_state.bytecode_execution_mode == .automatic and
             self.debug_statement_hook == null and !compiler_mod.SharedFunctionCode.wanted(fnode);
     }
@@ -9620,7 +9627,7 @@ pub const Interpreter = struct {
                     func.deferred_policy_ast.store(fnode, .release);
                 return reason;
             };
-        if (self.deferUnreadCode(func, fnode) and compiler_mod.SharedFunctionCode.of(fnode) == null) {
+        if (self.deferUnreadCode(fnode) and compiler_mod.SharedFunctionCode.of(fnode) == null) {
             const arena = if (func.code_owner) |owner| ownedCodeArenaOf(owner).allocator() else self.arena;
             func.lazy_template = try compiler_mod.LazyFunction.forUnreadFunction(arena, fnode, func.code_owner != null);
             return .plain_compiled;
@@ -10098,6 +10105,18 @@ pub const Interpreter = struct {
         /// arena (`owns_source_nodes == true`), traced and relocated while this
         /// arena stays alive (#1149).
         shared_codes: std.ArrayListUnmanaged(*const compiler_mod.SharedFunctionCode) = .empty,
+        /// The text and the condensed tree of large dynamic code; empty
+        /// otherwise (see `DynamicSyntax`).
+        condensed: []const u8 = &.{},
+        /// The arena that dynamic code was parsed in, when its tree was kept.
+        syntax: ?std.heap.ArenaAllocator = null,
+
+        /// Release everything but the state itself, which `gpa` allocated.
+        fn deinit(self: *OwnedCodeArena, gpa: std.mem.Allocator) void {
+            self.arena_state.deinit();
+            if (self.syntax) |*syntax| syntax.deinit();
+            gpa.free(self.condensed);
+        }
 
         pub fn publishSharedFunctionCode(
             self: *OwnedCodeArena,
@@ -10190,10 +10209,22 @@ pub const Interpreter = struct {
             root_shape: *Shape,
         ) EvalError!void {
             if (locations.len == 0) return;
+            const owned_url = try self.allocator().dupe(u8, source_url);
+            return self.registerDebugLocationsOf(owned_url, start_line, locations, root_shape);
+        }
+
+        /// `owned_url` must live as long as this arena.
+        fn registerDebugLocationsOf(
+            self: *OwnedCodeArena,
+            owned_url: []const u8,
+            start_line: usize,
+            locations: []const parser_mod.StatementLocation,
+            root_shape: *Shape,
+        ) error{OutOfMemory}!void {
+            if (locations.len == 0) return;
             self.acquire();
             defer self.lock.unlock();
             const alloc = self.arena_state.allocator();
-            const owned_url = try alloc.dupe(u8, source_url);
             const effective_start_line = @max(start_line, 1);
             const additional = std.math.cast(u32, locations.len) orelse return error.OutOfMemory;
             try self.debug_locations.ensureUnusedCapacity(alloc, additional, root_shape);
@@ -10264,6 +10295,99 @@ pub const Interpreter = struct {
             self.acquire();
             defer self.lock.unlock();
             self.arena_state.allocator().rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    /// Where code made at run time (`eval`, `new Function`) is parsed. Tokens
+    /// and the tree take some fifty times the memory of the text, and a module
+    /// loader evaluates megabytes of text of which it calls a few functions.
+    /// Larger code is therefore parsed in an arena of its own, and what stays
+    /// is its text with the condensed tree (see `script_cache.condense`), of
+    /// which each function's body is read at its first call.
+    pub const DynamicSyntax = struct {
+        /// Shorter code keeps its tree: there is little to gain, and it may be
+        /// evaluated often.
+        const min_condensed_source = 2 * 1024;
+
+        aside: ?std.heap.ArenaAllocator,
+        code: std.mem.Allocator,
+
+        /// `code` belongs to `owner`, or to the Context without one.
+        pub fn init(self: *Interpreter, owner: ?*value.Object, code: std.mem.Allocator, source_len: usize) DynamicSyntax {
+            const condensed = owner != null and source_len >= min_condensed_source and !self.registersDynamicScripts();
+            return .{ .aside = if (condensed) .init(gc_mod.temporaryAllocator(self.arena)) else null, .code = code };
+        }
+
+        pub fn allocator(self: *DynamicSyntax) std.mem.Allocator {
+            return if (self.aside) |*aside| aside.allocator() else self.code;
+        }
+
+        pub fn deinit(self: *DynamicSyntax) void {
+            if (self.aside) |*aside| aside.deinit();
+            self.aside = null;
+        }
+
+        /// Register the statement locations of a tree that stays where it is;
+        /// `finish` does so for the others.
+        pub fn register(self: *const DynamicSyntax, interpreter: *Interpreter, owner: ?*value.Object, source: []const u8, fallback_url: []const u8, parser: *const Parser) EvalError!void {
+            if (self.aside == null) try interpreter.registerParsedDynamicDebugScript(owner, source, fallback_url, 1, parser);
+        }
+
+        /// Hand the parsed `program` over to `owner`, and release what the
+        /// parser needed. Returns the tree to evaluate; `source`, `parser` and
+        /// the given tree must not be used afterwards.
+        pub fn finish(
+            self: *DynamicSyntax,
+            interpreter: *Interpreter,
+            owner: ?*value.Object,
+            source: []const u8,
+            fallback_url: []const u8,
+            parser: *Parser,
+            program: *Node,
+        ) EvalError!*Node {
+            if (self.aside == null) {
+                parser.deinit();
+                return program;
+            }
+            const state = ownedCodeArenaOf(owner.?);
+            const Locations = struct {
+                state: *OwnedCodeArena,
+                url: []const u8,
+                root_shape: *Shape,
+
+                fn register(raw: *anyopaque, locations: []const parser_mod.StatementLocation) error{OutOfMemory}!void {
+                    const record: *@This() = @ptrCast(@alignCast(raw));
+                    return record.state.registerDebugLocationsOf(record.url, 1, locations, record.root_shape);
+                }
+            };
+            const locations = try self.code.create(Locations);
+            locations.* = .{
+                .state = state,
+                .url = try self.code.dupe(u8, dynamicDebugSourceUrl(source, fallback_url)),
+                .root_shape = interpreter.root_shape,
+            };
+            const gpa = gc_mod.temporaryAllocator(interpreter.arena);
+            if (try script_cache.condense(gpa, source, .{
+                .program = program,
+                .statement_locations = parser.statement_locations.items,
+                .strict = parser.strict,
+            })) |entry| {
+                std.debug.assert(state.condensed.len == 0);
+                state.condensed = entry;
+                if (try script_cache.expand(self.code, gpa, entry, source.len)) |parsed| {
+                    try Locations.register(locations, parsed.statement_locations);
+                    parsed.script.?.setSink(.{ .owner = locations, .register = Locations.register });
+                    parser.deinit();
+                    self.deinit();
+                    return parsed.program;
+                }
+            }
+            // Not a tree that can be condensed: keep it as it is.
+            parser.deinit();
+            state.syntax = self.aside;
+            self.aside = null;
+            try Locations.register(locations, parser.statement_locations.items);
+            return program;
         }
     };
 
@@ -27723,7 +27847,11 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         null;
     const eval_code_owner_root = if (eval_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
     const code_alloc: std.mem.Allocator = if (eval_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
-    const src = try self.tempRoot(src_arg_root, args[0]).asWtf8Owned(code_alloc);
+    // A direct eval's tree may still be rewritten for its class's private names.
+    var syntax = Interpreter.DynamicSyntax.init(self, if (self.direct_eval_call) null else eval_code_owner, code_alloc, args[0].asStringCell().bytes.len);
+    defer syntax.deinit();
+    const syntax_alloc = syntax.allocator();
+    const src = try self.tempRoot(src_arg_root, args[0]).asWtf8Owned(syntax_alloc);
     if (sourceOnlyEmptyBlocks(src)) return Value.undef();
     // An INDIRECT eval runs global code, which has no new.target binding. The
     // caller's permission has to be cleared for the whole evaluation, not just
@@ -27735,8 +27863,9 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     defer self.call_state.direct_eval_new_target_allowed = saved_eval_new_target;
     if (!self.direct_eval_call) self.call_state.direct_eval_new_target_allowed = false;
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(syntax_alloc, self.scratch_allocator orelse gc_mod.temporaryAllocator(syntax_alloc), src, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     // Direct eval inherits the caller's strictness for early errors; indirect
     // eval is global code in the eval function's realm and only becomes strict
@@ -27750,18 +27879,13 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         parser.in_class = true;
         parser.eval_private_names = self.call_state.current_private_map;
     }
-    const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxError(&parser, err);
+    var prog = parser.parseProgram() catch |err| return self.throwParserSyntaxError(&parser, err);
     const live_eval_code_owner: ?*value.Object = if (eval_code_owner_root) |root|
         self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj()
     else
         null;
-    try self.registerParsedDynamicDebugScript(
-        live_eval_code_owner,
-        src,
-        if (self.direct_eval_call) "direct-eval" else "indirect-eval",
-        1,
-        &parser,
-    );
+    const fallback_url = if (self.direct_eval_call) "direct-eval" else "indirect-eval";
+    try syntax.register(self, live_eval_code_owner, src, fallback_url, &parser);
     if (self.direct_eval_call) if (self.call_state.current_private_map) |pm|
         try self.rewritePrivateNamesInNode(prog, @constCast(pm));
 
@@ -27801,6 +27925,14 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
                 return self.throwError("SyntaxError", "eval: cannot declare 'arguments' in a parameter expression");
         }
     }
+    prog = try syntax.finish(
+        self,
+        if (eval_code_owner_root) |root| self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj() else null,
+        src,
+        fallback_url,
+        &parser,
+        prog,
+    );
 
     if (self.direct_eval_call) if (self.direct_eval_environment_hook) |hook| {
         const hook_ctx = self.direct_eval_environment_hook_ctx orelse
@@ -28706,7 +28838,7 @@ pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void 
                 jit_owner.reclaimDetachedChunkTiers(&chunk.tier, &chunk.optimizer_tier);
             }
         }
-        owned.arena_state.deinit();
+        owned.deinit(gpa);
         gpa.destroy(owned);
         return;
     }
@@ -33555,13 +33687,17 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
                 null;
             const fn_code_owner_root = if (fn_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
             const code_alloc: std.mem.Allocator = if (fn_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
-            const source = try std.fmt.allocPrint(code_alloc, "({s}({s}\n) {{\n{s}\n}})", .{ prefix, params.items, body });
+            var syntax = Interpreter.DynamicSyntax.init(self, fn_code_owner, code_alloc, params.items.len + body.len);
+            defer syntax.deinit();
+            const syntax_alloc = syntax.allocator();
+            const source = try std.fmt.allocPrint(syntax_alloc, "({s}({s}\n) {{\n{s}\n}})", .{ prefix, params.items, body });
             var lex_diagnostic: ?parser_mod.SourceLocation = null;
-            var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
+            var parser = Parser.initForScript(syntax_alloc, self.scratch_allocator orelse gc_mod.temporaryAllocator(syntax_alloc), source, &lex_diagnostic) catch |err|
                 return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
+            defer parser.deinit();
             parser.useRealmHashKeys(self.root_shape);
             const synthetic_suffix_start = source.len - 3;
-            const prog = parser.parseProgram() catch |err| {
+            var prog = parser.parseProgram() catch |err| {
                 parser.classifySyntheticSuffixAsEndOfScript(synthetic_suffix_start, err);
                 return self.throwParserSyntaxError(&parser, err);
             };
@@ -33578,7 +33714,8 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
                 self.tempRoot(root, Value.obj(fn_code_owner.?)).asObj()
             else
                 null;
-            try self.registerParsedDynamicDebugScript(live_code_owner, source, fallback_url, 1, &parser);
+            try syntax.register(self, live_code_owner, source, fallback_url, &parser);
+            prog = try syntax.finish(self, live_code_owner, source, fallback_url, &parser, prog);
             self.call_state.current_code_owner = live_code_owner;
             var fnval = try self.eval(prog);
             const function_root = try self.pushTempRoot(fnval);

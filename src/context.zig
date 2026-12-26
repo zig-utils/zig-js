@@ -32852,6 +32852,141 @@ test "script cache: unread function bodies evaluate as a fresh parse does" {
     }
 }
 
+/// A program that evaluates `code` indirectly, as a module loader does.
+fn dynamicEvaluation(program: *std.ArrayListUnmanaged(u8), code: []const u8) !void {
+    const allocator = std.testing.allocator;
+    program.clearRetainingCapacity();
+    try program.appendSlice(allocator, "(0, eval)(\"");
+    for (code) |byte| switch (byte) {
+        '\n' => try program.appendSlice(allocator, "\\n"),
+        '"', '\\' => try program.appendSlice(allocator, &.{ '\\', byte }),
+        else => try program.append(allocator, byte),
+    };
+    try program.appendSlice(allocator, "\")");
+}
+
+test "dynamic code: condensed trees evaluate as kept ones do" {
+    const allocator = std.testing.allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    var program: std.ArrayListUnmanaged(u8) = .empty;
+    defer program.deinit(allocator);
+    for (script_cache_cases) |case| {
+        try ScriptCacheComparison.pad(&source, case.source);
+        try dynamicEvaluation(&program, source.items);
+        for ([_]Context.TestingOptions{ .{}, .{ .enable_gc = true } }) |options| {
+            const ctx = try Context.createWithTestingOptions(allocator, options);
+            defer ctx.destroy();
+            const text = (try ctx.evaluate(program.items)).asStr();
+            std.testing.expectEqualStrings(case.expected, text) catch |err| {
+                std.debug.print("gc {}: {s}\n", .{ options.enable_gc, case.source });
+                return err;
+            };
+            // Only code with an owner is condensed: the Context's own arena
+            // would not return what the parser used.
+            const uncalled: *interp.Function = @ptrCast(@alignCast(ctx.global_object.getOwn("pad0").?.asObj().jsFunction().?));
+            try std.testing.expectEqual(options.enable_gc, uncalled.body.unread() != null);
+        }
+    }
+}
+
+test "dynamic code: a loaded module keeps a small multiple of its text" {
+    const allocator = std.testing.allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    try ScriptCacheComparison.pad(&source, "return { never: pad1, once: pad2 }; })");
+    try source.insertSlice(allocator, 0, "(function () { ");
+    var program: std.ArrayListUnmanaged(u8) = .empty;
+    defer program.deinit(allocator);
+    try dynamicEvaluation(&program, source.items);
+    const ctx = try Context.createWith(allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    try program.insertSlice(allocator, 0, "var factory = ");
+    _ = try ctx.evaluate(program.items);
+    const function: *interp.Function = @ptrCast(@alignCast(ctx.global_object.getOwn("factory").?.asObj().jsFunction().?));
+    const code = interp.Interpreter.ownedCodeArenaOf(function.code_owner.?);
+    try std.testing.expect(code.condensed.len > source.items.len and code.syntax == null);
+    try std.testing.expect(code.condensed.len + code.arena_state.queryCapacity() < 4 * source.items.len);
+    // `new Function` takes the same way, and the text of both stays exact.
+    try std.testing.expectEqualStrings("true,true,3,1002,1001,2,function pad1", (try ctx.evaluate(
+        \\var body = ''; for (var i = 0; i < 100; i++) body += 'function g' + i + '(x) { return x + ' + i + ' + arguments.length; }\n';
+        \\var made = new Function('a', 'b', body + 'return g0(a) + g1(b);');
+        \\var text = String(made);
+        \\var AsyncFunction = (async function () {}).constructor;
+        \\var later = new AsyncFunction('a', body + 'return g0(await a);');
+        \\[text === 'function anonymous(a,b\n) {\n' + body + 'return g0(a) + g1(b);\n}', String(later).includes(body),
+        \\ made(0, 0), made(0, 999), made(999, 0) - 1, made.length, 'function pad1'].join();
+    )).asStr());
+}
+
+test "dynamic code: condensing changes neither errors nor their positions" {
+    const allocator = std.testing.allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    var program: std.ArrayListUnmanaged(u8) = .empty;
+    defer program.deinit(allocator);
+    for ([_][]const u8{
+        "function first() {\n  var padding = 'statements before the one that throws';\n  return second(padding);\n}\nconst second = (value) => {\n  if (value)\n    throw new Error(value);\n};\nclass Thrower { static run() { first(); } }\nThrower.run();",
+        "function never() { return function () { 'use strict'; let a; let a; return 'never reached, never called'; }; }",
+        "class C { method() { return this.#undeclared + 'never reached, never called, long'; } }",
+        "function never() { return function () { super.property; return 'never reached, never called'; }; }",
+        "function open() { return [1, 2",
+    }) |body| {
+        try ScriptCacheComparison.pad(&source, body);
+        try dynamicEvaluation(&program, source.items);
+        try program.insertSlice(allocator, 0, "var seen; try { ");
+        try program.appendSlice(allocator, "; seen = 'nothing thrown'; } catch (e) { seen = [e.name, e.message, e.line, e.column, e.stack].join('|'); } seen");
+        var expected: ?[]u8 = null;
+        defer if (expected) |text| allocator.free(text);
+        for ([_]Context.TestingOptions{ .{}, .{ .enable_gc = true } }) |options| {
+            const ctx = try Context.createWithTestingOptions(allocator, options);
+            defer ctx.destroy();
+            const text = (try ctx.evaluate(program.items)).asStr();
+            try std.testing.expect(!std.mem.eql(u8, text, "nothing thrown"));
+            if (expected) |known| try std.testing.expectEqualStrings(known, text) else expected = try allocator.dupe(u8, text);
+        }
+    }
+}
+
+test "dynamic code: condensed classes and closures survive collections and are released" {
+    const allocator = std.testing.allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    try ScriptCacheComparison.pad(&source,
+        \\return class Loaded {
+        \\  #v; constructor(v) { this.#v = v; this.tag = 'constructed inside of a loaded module'; }
+        \\  read(o) { const f = () => o.#v + ' read through a private name'; return parseInt(f()); }
+        \\  async later() { await null; return this.#v + pad3(0); }
+        \\  *each() { for (let i = 0; i < 2; i++) yield this.#v + i; }
+        \\}; })
+    );
+    try source.insertSlice(allocator, 0, "(function () { ");
+    var program: std.ArrayListUnmanaged(u8) = .empty;
+    defer program.deinit(allocator);
+    try dynamicEvaluation(&program, source.items);
+    try program.insertSlice(allocator, 0, "function load() { return ");
+    try program.appendSlice(allocator,
+        \\; }
+        \\var late, First = load()(), first = new First(7), sums = [];
+        \\for (var i = 0; i < 12; i++) { var Other = load()(), other = new Other(i); sums.push(other.read(other)); }
+        \\var foreign; try { first.read(other); } catch (e) { foreign = e.name; }
+        \\first.later().then(v => { late = [first.read(first), v, [...first.each()].join('+'), foreign, sums.join('')].join(); });
+        \\0
+    );
+    for ([_]Context.TestingOptions{
+        .{ .enable_gc = true },
+        .{ .enable_gc = true, .heap_limit_bytes = 48 * 1024 * 1024 },
+        .{ .enable_gc = true, .enable_jit = false },
+    }) |options| {
+        const ctx = try Context.createWithTestingOptions(allocator, options);
+        defer ctx.destroy();
+        _ = try ctx.evaluate(program.items);
+        ctx.collectGarbage();
+        try std.testing.expectEqualStrings("7,10,7+8,TypeError,01234567891011", ctx.global_object.getOwn("late").?.asStr());
+        try std.testing.expectEqual(@as(f64, 7), (try ctx.evaluate("first.read(first)")).asNum());
+    }
+}
+
 test "script cache: legacy caller and arguments reads are unaffected by unread bodies" {
     var comparison = ScriptCacheComparison.init();
     defer comparison.tmp.cleanup();
@@ -32969,7 +33104,19 @@ test "script cache: bodies first read on other threads" {
     for (0..4) |_| for ([_]Context.TestingOptions{
         .{ .enable_gc = true, .enable_threads = true },
         .{ .enable_gc = true, .parallel_gc = true, .enable_threads = true, .parallel_js = true },
-    }) |options| try comparison.expect(options, source, expected);
+    }) |options| {
+        try comparison.expect(options, source, expected);
+        // The same functions, condensed when they were made at run time.
+        var padded: std.ArrayListUnmanaged(u8) = .empty;
+        defer padded.deinit(std.testing.allocator);
+        try ScriptCacheComparison.pad(&padded, source);
+        var program: std.ArrayListUnmanaged(u8) = .empty;
+        defer program.deinit(std.testing.allocator);
+        try dynamicEvaluation(&program, padded.items);
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, options);
+        defer ctx.destroy();
+        try std.testing.expectEqualStrings(expected, (try ctx.evaluate(program.items)).asStr());
+    };
 }
 
 test "script cache: classes with private names copy a method when it is called" {

@@ -86,6 +86,9 @@ pub const Script = struct {
     /// since.
     bodies: ?*Body = null,
     sink: ?Sink = null,
+    /// The payload never left this process: nothing can have damaged it, and
+    /// the tree may point into it.
+    in_memory: bool = false,
 
     /// Where the statement locations of bodies read later go. Called with the
     /// script locked.
@@ -171,7 +174,7 @@ const Body = struct {
 
     fn readLocked(self: *Body) ast.FunctionBody.Error!*Node {
         const tree = self.decodeTree() catch |first| repaired: {
-            if (first != error.Corrupt) return callError(first);
+            if (first != error.Corrupt or self.script.in_memory) return callError(first);
             self.script.rebuildPayload() catch |err| return callError(err);
             break :repaired self.decodeTree() catch |err| return callError(err);
         };
@@ -836,7 +839,7 @@ const Decoder = struct {
         if (pos != bytes.len) return error.Corrupt;
         return .{
             .source = script.source,
-            .encoded = try script.arena.dupe(u8, bytes[start..]),
+            .encoded = if (script.in_memory) bytes[start..] else try script.arena.dupe(u8, bytes[start..]),
             .referenced = referenced,
             .declared = declared,
             .calls_eval = bytes[0] & 1 != 0,
@@ -895,6 +898,38 @@ fn decodeParts(decoder: *Decoder) DecodeError!Parsed {
     const program = try decoder.pointer(*Node, Node);
     const locations = try decoder.script.arena.dupe(StatementLocation, decoder.locations.items);
     return .{ .program = program, .statement_locations = locations, .strict = strict, .script = decoder.script };
+}
+
+// ---- in memory --------------------------------------------------------------
+
+/// `source` and the encoded tree of `parsed`, in one allocation of `gpa`: a
+/// form some twenty times smaller than the tree, for code that a process keeps
+/// but mostly never calls. Null for a tree the encoding cannot describe.
+pub fn condense(gpa: std.mem.Allocator, source: []const u8, parsed: Parsed) error{OutOfMemory}!?[]u8 {
+    const entry = (try encodePayload(gpa, source, parsed, source.len)) orelse return null;
+    @memcpy(entry[0..source.len], source);
+    return entry;
+}
+
+/// The tree of a `condense`d script, with its function bodies unread. It refers
+/// to `entry`, which must outlive it. `arena` must be safe to use from every
+/// thread that may call the script's functions.
+pub fn expand(arena: std.mem.Allocator, gpa: std.mem.Allocator, entry: []const u8, source_len: usize) error{OutOfMemory}!?Parsed {
+    const script = try arena.create(Script);
+    script.* = .{
+        .arena = arena,
+        .gpa = gpa,
+        .source = entry[0..source_len],
+        .payload = entry[source_len..],
+        .objects_left = std.math.maxInt(usize),
+        .in_memory = true,
+    };
+    var decoder = Decoder{ .bytes = script.payload, .script = script, .stack_floor = stack_scan.nestingStackFloor() };
+    defer decoder.locations.deinit(gpa);
+    return decodeParts(&decoder) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Corrupt, error.TooDeep => return null,
+    };
 }
 
 // ---- files ------------------------------------------------------------------
