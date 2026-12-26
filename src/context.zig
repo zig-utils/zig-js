@@ -38335,7 +38335,7 @@ test "a direct native call installs the callee's closure environment" {
     // bindings in an Environment Record, not in frame slots, so its
     // `load_var`s resolve through `vm.env` — which must be the closure's
     // defining scope, not the caller's. The 8th plain call of the yielded
-    // function used to throw "Can't find variable: i"; method calls, `.call`
+    // function used to throw "i is not defined"; method calls, `.call`
     // and arrows never took the fast path and hid the defect.
     for ([_]interp.BytecodeExecutionMode{ .automatic, .required }) |mode| {
         for ([_]struct { name: []const u8, source: []const u8 }{
@@ -38353,6 +38353,32 @@ test "a direct native call installs the callee's closure environment" {
             });
             defer ctx.destroy();
             try std.testing.expect((try ctx.evaluate(case.source)).toBoolean());
+        }
+    }
+}
+
+test "a name that nothing defines is told apart by the text of its error" {
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .automatic, .required }) |mode| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = true,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        for ([_][]const u8{
+            "function f(){return seo ?? {}}",
+            "function f(){'use strict'; seo = 1}",
+            "function f(){return seo.x}",
+            "function f(){seo()}",
+            "function f(){return new seo()}",
+            "function f(){with({}){return seo}}",
+            "function f(){return (0,eval)('seo')}",
+        }) |source| {
+            errdefer std.debug.print("undefined name {s} ({s})\n", .{ source, @tagName(mode) });
+            _ = try ctx.evaluate(source);
+            try std.testing.expect((try ctx.evaluate(
+                "try{f();false}catch(e){e.constructor===ReferenceError&&e.message==='seo is not defined'}",
+            )).toBoolean());
         }
     }
 }

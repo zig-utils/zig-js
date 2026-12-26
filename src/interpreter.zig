@@ -6766,10 +6766,10 @@ pub const Interpreter = struct {
         return self.throwError("ReferenceError", shape.message());
     }
 
-    /// GetValue/PutValue on an unresolvable Reference. JavaScriptCore words this
-    /// "Can't find variable: x"; the name is the only thing a caller can act on.
+    /// GetValue/PutValue on an unresolvable Reference. Worded as V8 and
+    /// Bun do, "x is not defined", which programs match on to find the name.
     pub fn throwNotDefined(self: *Interpreter, name: []const u8) EvalError {
-        return self.throwErrorFmt("ReferenceError", "Can't find variable: {s}", .{name});
+        return self.throwErrorFmt("ReferenceError", "{s} is not defined", .{name});
     }
 
     /// A declarative binding read or written inside its temporal dead zone.
