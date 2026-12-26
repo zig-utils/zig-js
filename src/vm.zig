@@ -27587,7 +27587,7 @@ const LightCallHost = struct {
     /// How a program ended: its value or the message it threw, and its steps.
     const End = struct { text: []const u8, steps: u64, light: u64 };
 
-    const Limits = struct { step_budget: ?u64 = null, depth: u32 = 0 };
+    const Limits = struct { step_budget: ?u64 = null, depth: u32 = 0, mutator_stop_request: ?*const std.atomic.Value(u64) = null };
 
     fn runProgram(allocator: std.mem.Allocator, source: []const u8, limits: Limits) !End {
         var parser = try Parser.init(allocator, source);
@@ -27600,6 +27600,7 @@ const LightCallHost = struct {
         stop.store(false, .monotonic);
         machine.stop_flag = &stop;
         machine.depth = limits.depth;
+        machine.mutator_stop_request = limits.mutator_stop_request;
         if (limits.step_budget) |budget| machine.step_budget = budget;
         const before = light_call_hits.load(.monotonic) + light_call_suspensions.load(.monotonic);
         const text = if (run(&machine, chunk, null)) |result| result.asStr() else |err| thrown: {
@@ -27791,6 +27792,7 @@ test "vm: functions that depend on their activation are not called lightly" {
         .{ .source = "function* f(a) { yield a; } f(1).next().value + f(2).next().value", .expected = "3" },
         .{ .source = "async function f(a) { return a; } String(f(1)) + f(2)", .expected = "[object Promise][object Promise]" },
         .{ .source = "async function* f(a) { yield a; } String(f(1))", .expected = "[object AsyncGenerator]" },
+        .{ .source = "const f = a => { if (a) import('nowhere').catch(() => {}); return 1; }; f(false) + f(false)", .expected = "2" },
         .{ .source = "class C {} let n = 0; for (const f of [C, C]) try { f(); } catch (e) { n += e instanceof TypeError; } n", .expected = "2" },
     }) |case| {
         const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{ .enable_jit = false });
@@ -27807,9 +27809,23 @@ test "vm: functions that depend on their activation are not called lightly" {
             return err;
         };
     }
-    // The strict counterparts of a plain `this` do qualify.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+    // Nothing qualifies without the GIL, whichever of its two signs is there.
+    const plain = "const f = a => { const b = a + 1; return b; }; String(f(1) + f(2))";
+    {
+        const old_parallel = bc.ic_seqlock_enabled.load(.monotonic);
+        defer bc.ic_seqlock_enabled.store(old_parallel, .monotonic);
+        bc.ic_seqlock_enabled.store(true, .monotonic);
+        const parallel = try LightCallHost.compare(arena.allocator(), plain, .{});
+        try std.testing.expectEqualStrings("5", parallel.text);
+        try std.testing.expectEqual(@as(u64, 0), parallel.light);
+    }
+    const no_request: std.atomic.Value(u64) = .init(0);
+    const stoppable = try LightCallHost.compare(arena.allocator(), plain, .{ .mutator_stop_request = &no_request });
+    try std.testing.expectEqual(@as(u64, 0), stoppable.light);
+    try std.testing.expect((try LightCallHost.compare(arena.allocator(), plain, .{})).light >= 2);
+    // The strict counterparts of a plain `this` do qualify.
     const strict = try LightCallHost.compare(arena.allocator(),
         \\"use strict"; function f() { return typeof this; }
         \\const o = { f, x: 3, g() { return this.x; } };
@@ -27817,6 +27833,100 @@ test "vm: functions that depend on their activation are not called lightly" {
     , .{});
     try std.testing.expectEqualStrings("undefined,object,string,3", strict.text);
     try std.testing.expect(strict.light >= 4);
+}
+
+test "vm: import() after a light call resolves against the module it is written in" {
+    const Context = @import("context.zig").Context;
+    const Host = struct {
+        dynamic: std.ArrayListUnmanaged(u8) = .empty,
+
+        fn load(raw: *anyopaque, referrer: []const u8, specifier: []const u8, out_path: *[]const u8) ?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, specifier, "./helpers.js")) {
+                out_path.* = "lib/helpers.js";
+                return
+                \\const name = x => { const path = "./" + x; return path; };
+                \\const load = path => import(path);
+                \\// Calls a small function and imports; is small, and calls one that imports.
+                \\export const direct = x => { const path = name(x); return import(path); };
+                \\export const nested = x => { const path = name(x); return load(path); };
+                ;
+            }
+            self.dynamic.print(std.testing.allocator, "{s} from {s};", .{ specifier, referrer }) catch return null;
+            out_path.* = specifier[2..];
+            return "export const value = 1;";
+        }
+    };
+    for ([_]bool{ false, true }) |off| {
+        light_calls_off.store(off, .monotonic);
+        defer light_calls_off.store(false, .monotonic);
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_jit = false });
+        defer ctx.destroy();
+        var host = Host{};
+        defer host.dynamic.deinit(std.testing.allocator);
+        const before = light_call_hits.load(.monotonic);
+        _ = try ctx.evaluateModule("entry.js",
+            \\import { direct, nested } from "./helpers.js";
+            \\const local = x => { const path = "./" + x; return path; };
+            \\await direct("a.js"); await nested("b.js"); await import(local("c.js"));
+        , .{ .ctx = &host, .load = Host.load });
+        try std.testing.expectEqualStrings("./a.js from lib/helpers.js;./b.js from lib/helpers.js;./c.js from entry.js;", host.dynamic.items);
+        try std.testing.expectEqual(!off, light_call_hits.load(.monotonic) > before);
+    }
+}
+
+test "vm: a debugger paused in a small function reads its scopes" {
+    const Pause = struct {
+        var values: [3]f64 = undefined;
+        var hits: usize = 0;
+
+        fn hook(_: *anyopaque, machine: *Interpreter, location: interp.DebugStatementLocation) EvalError!void {
+            if (!location.debugger_statement) return;
+            // An argument, a local, a captured variable and the caller's local.
+            const own = try machine.evaluateForDebugger("x * 100 + held * 10 + outside", machine.env, machine.this_value, machine.strict);
+            const callee = machine.debug_call_frame orelse return error.OutOfMemory;
+            const frame = callee.caller orelse return error.OutOfMemory;
+            const around = try machine.evaluateForDebugger("kept", frame.environment, frame.this_value, machine.strict);
+            if (hits < values.len) values[hits] = own.asNum() * 10 + around.asNum();
+            hits += 1;
+        }
+
+        fn attach(ctx: *anyopaque, _: Value, _: []const Value) value.HostError!Value {
+            const machine: *Interpreter = @ptrCast(@alignCast(ctx));
+            machine.debug_statement_ctx = machine;
+            machine.debug_statement_hook = hook;
+            return Value.undef();
+        }
+    };
+    for ([_]bool{ false, true }) |off| {
+        light_calls_off.store(off, .monotonic);
+        defer light_calls_off.store(false, .monotonic);
+        Pause.hits = 0;
+        const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_jit = false,
+            .bytecode_execution_mode = .required,
+        });
+        defer ctx.destroy();
+        try ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "attach", try LightCallHost.native(ctx.arena(), Pause.attach));
+        const before = light_call_hits.load(.monotonic);
+        const total = try ctx.evaluate(
+            \\const total = (() => {
+            \\  const outside = 3;
+            \\  const small = x => { const held = x + 1; debugger; return held + outside; };
+            \\  const caller = x => { const kept = x + 5; return small(x) + kept; };
+            \\  let sum = 0;
+            \\  for (let i = 0; i < 4; i++) { if (i === 2) attach(); sum += caller(i); }
+            \\  return sum;
+            \\})();
+            \\total
+        );
+        try std.testing.expectEqual(@as(f64, 48), total.asNum());
+        // Attached before the third call, which ran lightly until then.
+        try std.testing.expectEqual(@as(usize, 2), Pause.hits);
+        try std.testing.expectEqual(@as(f64, 2337), Pause.values[0]);
+        try std.testing.expectEqual(@as(f64, 3438), Pause.values[1]);
+        try std.testing.expectEqual(@as(u64, if (off) 0 else 4), light_call_hits.load(.monotonic) - before);
+    }
 }
 
 test "vm: a light call suspended at any instruction survives a moving collection" {
