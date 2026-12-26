@@ -1,7 +1,8 @@
 //! Script code cache: the parsed tree of a script, stored in a file named by a
-//! digest of the script's exact source and the identity of the engine's binary, so a later evaluation of the same
-//! source (the next launch of an app evaluating the same bundle) builds its
-//! tree from the file instead of lexing and parsing the text again.
+//! digest of the script's exact source and the identity of the engine's binary,
+//! so a later evaluation of the same source (the next launch of an app
+//! evaluating the same bundle) builds its tree from the file instead of lexing
+//! and parsing the text again.
 //!
 //! An entry is reused only when every part of its identity matches:
 //!   - the format version and a fingerprint of the tree's type layout, so an
@@ -238,6 +239,41 @@ pub fn digestSource(source: []const u8) Digest {
 
 const digest_digits = 2 * @sizeOf(Digest);
 const identity_digits = 2 * @sizeOf(u64);
+
+/// An entry's modification time is the time of its last use, to this many
+/// nanoseconds: a start writes it at most once a day per entry.
+const use_granularity_ns: i96 = std.time.ns_per_day;
+
+/// The entries this process has read. A last use is only known to the day, and
+/// a day's work can fill the cache, so pruning keeps these to the end: they
+/// include the embedder's own scripts, which every process reads at its start.
+/// When the list is full the first entries stay in it.
+const UsedEntries = struct {
+    /// The first eight bytes of their digests; zero is free.
+    keys: [64]std.atomic.Value(u64) = @splat(.init(0)),
+
+    fn keyOf(digest: *const Digest) u64 {
+        return std.mem.readInt(u64, digest[0..8], .big);
+    }
+
+    fn add(self: *UsedEntries, key: u64) void {
+        if (key == 0) return;
+        for (&self.keys) |*slot| {
+            const taken = slot.load(.monotonic);
+            if (taken == key) return;
+            if (taken != 0) continue;
+            const winner = slot.cmpxchgStrong(0, key, .monotonic, .monotonic) orelse return;
+            if (winner == key) return;
+        }
+    }
+
+    fn has(self: *const UsedEntries, key: u64) bool {
+        if (key == 0) return false;
+        for (&self.keys) |*slot| if (slot.load(.monotonic) == key) return true;
+        return false;
+    }
+};
+var used_entries: UsedEntries = .{};
 
 /// `<dir>/<digest>-<executable's identity>.zjsast`, both in hex. Without the
 /// identity, two binaries running the same scripts would replace each other's
@@ -998,7 +1034,17 @@ pub const Entry = struct {
         const size = std.math.cast(usize, stat.size) orelse return null;
         if (stat.kind != .file or size == 0 or size > max_bytes) return null;
         const bytes = std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return null;
+        noteUse(io, file, stat);
         return .{ .bytes = bytes };
+    }
+
+    /// Without the right to write, or with two processes here at once, the time
+    /// is an old one or either's; both only affect what is evicted first. A time
+    /// in the future is corrected, or its entry would outlive all others.
+    fn noteUse(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat) void {
+        const age = std.Io.Timestamp.now(io, .real).nanoseconds -| stat.mtime.nanoseconds;
+        if (age < use_granularity_ns and age > -use_granularity_ns) return;
+        file.setTimestamps(io, .{ .modify_timestamp = .now }) catch {};
     }
 
     pub fn close(self: Entry, gpa: std.mem.Allocator) void {
@@ -1026,8 +1072,10 @@ pub fn loadWithPolicy(
     const path = entryPath(&path_buf, dir, digest, executableIdentity(io)) orelse return null;
     const entry = (try Entry.open(gpa, io, path, policy.max_entry_bytes)) orelse return null;
     errdefer entry.close(gpa);
-    if (try decodeWithPolicy(arena, gpa, io, source, digest, entry.bytes, policy)) |parsed|
+    if (try decodeWithPolicy(arena, gpa, io, source, digest, entry.bytes, policy)) |parsed| {
+        used_entries.add(UsedEntries.keyOf(digest));
         return .{ .parsed = parsed, .entry = entry };
+    }
     entry.close(gpa);
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
     return null;
@@ -1056,7 +1104,7 @@ fn binaryIsGone(io: std.Io, handle: std.Io.Dir, name: []const u8, executable: u6
 /// Remove `.zjsast` files from `dir` until their number and size fit `policy`
 /// (#480 / #492 / #1246), and `.tmp` files left behind by a writer that died.
 /// Entries of binaries that are gone go first, as each upgrade leaves some;
-/// the rest go by age.
+/// those this process uses go last; the order within each is that of last use.
 pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, policy: CachePolicy) error{OutOfMemory}!PruneReport {
     var report = PruneReport{};
     var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return report;
@@ -1067,6 +1115,7 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
         size: u64,
         mtime_ns: i128,
         gone: bool = false,
+        used: bool = false,
     };
     var entries: std.ArrayListUnmanaged(File) = .empty;
     defer {
@@ -1125,7 +1174,11 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
             entry.gone = true;
             continue;
         };
-        if (executable == own) continue;
+        if (executable == own) {
+            const key = std.fmt.parseInt(u64, entry.name[0..16], 16) catch 0;
+            entry.used = used_entries.has(key);
+            continue;
+        }
         const known = try binaries.getOrPut(gpa, executable);
         if (!known.found_existing) known.value_ptr.* = binaryIsGone(io, handle, entry.name, executable);
         entry.gone = known.value_ptr.*;
@@ -1135,6 +1188,7 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
     const Sort = struct {
         fn lessThan(_: void, a: File, b: File) bool {
             if (a.gone != b.gone) return a.gone;
+            if (a.used != b.used) return b.used;
             if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
             return std.mem.order(u8, a.name, b.name) == .lt;
         }
@@ -1426,7 +1480,7 @@ test "script_cache: no single damaged byte with a matching checksum escapes the 
     }
 }
 
-test "script_cache: bounded CachePolicy evicts oldest entries and removes orphan .tmp files (#480 / #492 / #1246)" {
+test "script_cache: bounded CachePolicy evicts the least recently used entries and removes orphan .tmp files (#480 / #492 / #1246)" {
     const alloc = std.testing.allocator;
     const engine_io = @import("engine_io.zig");
     const io = engine_io.get();
@@ -1590,4 +1644,106 @@ test "script_cache: binaries keep their entries apart, and those of a binary tha
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other_path, .data = "another build at the same place" });
     report = try pruneDirectory(alloc, io, dir.path(), .{ .max_entries = 1 });
     try std.testing.expect(dir.has(io, shared, own) and !dir.has(io, shared, other));
+}
+
+test "script_cache: a read keeps an entry's time of last use to the day" {
+    if (!Entry.maps) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = @import("engine_io.zig").get();
+    const day = std.time.ns_per_day;
+    const hour = std.time.ns_per_hour;
+    var dir: TestDirectory = .{};
+    try dir.create(io);
+    defer dir.remove(io);
+    const own = executableIdentity(io);
+
+    const source = "const used = 1; used;";
+    const digest = digestSource(source);
+    try dir.put(alloc, io, source, "", own, 0);
+    const Case = struct { age: i96, least: i96, most: i96 };
+    for ([_]Case{
+        // Recent: not written again.
+        .{ .age = 20 * hour, .least = 19 * hour, .most = 21 * hour },
+        .{ .age = 25 * hour, .least = -hour, .most = hour },
+        .{ .age = 300 * day, .least = -hour, .most = hour },
+        // A clock that was ahead.
+        .{ .age = -300 * day, .least = -hour, .most = hour },
+    }) |case| {
+        try dir.age(io, source, own, case.age);
+        for (0..2) |_| {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const loaded = (try load(arena.allocator(), alloc, io, dir.path(), source, &digest)) orelse return error.TestUnexpectedResult;
+            loaded.entry.close(alloc);
+        }
+        const age = dir.ageOf(io, source, own).?;
+        try std.testing.expect(age >= case.least and age <= case.most);
+    }
+
+    // Nothing in a read-only folder keeps an old entry from being used.
+    try dir.age(io, source, own, 300 * day);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.setFilePermissions(io, entryPath(&buf, dir.path(), &digest, own).?, .fromMode(0o444), .{});
+    try cwd.setFilePermissions(io, dir.path(), .fromMode(0o555), .{});
+    defer cwd.setFilePermissions(io, dir.path(), .fromMode(0o755), .{}) catch {};
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const loaded = (try load(arena.allocator(), alloc, io, dir.path(), source, &digest)) orelse return error.TestUnexpectedResult;
+    loaded.entry.close(alloc);
+}
+
+test "script_cache: a runtime script's entry survives many other scripts" {
+    const alloc = std.testing.allocator;
+    const io = @import("engine_io.zig").get();
+    const hour = std.time.ns_per_hour;
+    var dir: TestDirectory = .{};
+    try dir.create(io);
+    defer dir.remove(io);
+    const own = executableIdentity(io);
+    // What other tests read must not take the places.
+    used_entries = .{};
+    defer used_entries = .{};
+    const policy = CachePolicy{ .max_entries = 8 };
+
+    const runtime = "const runtime = 'read at every start'; runtime;";
+    const idle = "const idle = 'not read by this process'; idle;";
+    const digest = digestSource(runtime);
+    try dir.put(alloc, io, runtime, "", own, 20 * hour);
+    try dir.put(alloc, io, idle, "", own, 10 * hour);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    {
+        const loaded = (try loadWithPolicy(arena.allocator(), alloc, io, dir.path(), runtime, &digest, policy)) orelse return error.TestUnexpectedResult;
+        loaded.entry.close(alloc);
+    }
+    for (0..40) |index| {
+        const source = try std.fmt.allocPrint(arena.allocator(), "const other = {d}; other;", .{index});
+        var parser = try parser_mod.Parser.init(arena.allocator(), source);
+        defer parser.deinit();
+        const program = try parser.parseProgram();
+        storeWithPolicy(alloc, io, dir.path(), source, &digestSource(source), .{
+            .program = program,
+            .statement_locations = parser.statement_locations.items,
+            .strict = parser.strict,
+        }, policy);
+    }
+    try std.testing.expect(dir.has(io, runtime, own));
+    try std.testing.expect(!dir.has(io, idle, own));
+    const report = try pruneDirectory(alloc, io, dir.path(), policy);
+    try std.testing.expectEqual(@as(usize, 8), report.entries_after);
+    // The limits hold for it as well.
+    _ = try pruneDirectory(alloc, io, dir.path(), .{ .max_total_bytes = 1 });
+    try std.testing.expect(!dir.has(io, runtime, own));
+}
+
+test "script_cache: the list of used entries keeps the first ones" {
+    var used: UsedEntries = .{};
+    for (1..200) |key| {
+        used.add(key);
+        used.add(1);
+    }
+    try std.testing.expect(!used.has(0));
+    for (1..200) |key| try std.testing.expectEqual(key <= used.keys.len, used.has(key));
 }
