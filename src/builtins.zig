@@ -344,15 +344,94 @@ pub fn parseIntFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!V
     }
     if (!any) return Value.num(std.math.nan(f64));
     // The digit-by-digit accumulation above drifts by up to a few ULP once the
-    // value exceeds 2^53. For decimal (the common case) re-parse the digit run
-    // with a correctly-rounded string→f64 conversion so large inputs round like
-    // the spec (and other engines) require.
+    // value exceeds 2^53. Re-parse large inputs with exact IEEE-754 rounding.
     if (radix == 10 and i - digit_start > 15) {
         if (std.fmt.parseFloat(f64, s[digit_start..i])) |exact| {
             return Value.num(if (neg) -exact else exact);
         } else |_| {}
+    } else if (radix != 10) {
+        var first_nz = digit_start;
+        while (first_nz < i and s[first_nz] == '0') : (first_nz += 1) {}
+        if (first_nz == i) return Value.num(if (neg) -0.0 else 0.0);
+        // Any 10-digit value in radix <= 36 fits below 2^52 (exact in f64).
+        if (i - first_nz > 10) {
+            const exact = parseLargeRadixIntegerToF64(s[first_nz..i], @intCast(radix));
+            return Value.num(if (neg) -exact else exact);
+        }
     }
     return Value.num(if (neg) -acc else acc);
+}
+
+fn parseLargeRadixIntegerToF64(digits: []const u8, radix: u32) f64 {
+    // 33 limbs of u32 = 1056 bits > 1024 (f64 max finite exponent).
+    var limbs: [34]u32 = @splat(0);
+    var limb_len: usize = 0;
+    for (digits) |ch| {
+        const d: u64 = digitValue(ch).?;
+        var carry: u64 = d;
+        var idx: usize = 0;
+        while (idx < limb_len) : (idx += 1) {
+            const prod = @as(u64, limbs[idx]) * @as(u64, radix) + carry;
+            limbs[idx] = @truncate(prod);
+            carry = prod >> 32;
+        }
+        if (carry != 0) {
+            if (limb_len >= 33) return std.math.inf(f64);
+            limbs[limb_len] = @truncate(carry);
+            limb_len += 1;
+        }
+        if (limb_len > 32) return std.math.inf(f64);
+    }
+    if (limb_len == 0) return 0.0;
+    const top_limb = limbs[limb_len - 1];
+    const top_bits: usize = 32 - @as(usize, @clz(top_limb));
+    const total_bits: usize = (limb_len - 1) * 32 + top_bits;
+    if (total_bits > 1024) return std.math.inf(f64);
+    if (total_bits <= 53) {
+        var val: u64 = 0;
+        var k: usize = limb_len;
+        while (k > 0) {
+            k -= 1;
+            val = (val << 32) | limbs[k];
+        }
+        return @floatFromInt(val);
+    }
+    // Extract top 53 bits, guard bit, and sticky bit for IEEE-754 round-to-nearest-even.
+    const shift = total_bits - 53;
+    const bitAt = struct {
+        fn get(ls: []const u32, pos: usize) u1 {
+            return @truncate(ls[pos >> 5] >> @intCast(pos & 31));
+        }
+    }.get;
+    var mant: u64 = 0;
+    var b: usize = total_bits;
+    while (b > shift) {
+        b -= 1;
+        mant = (mant << 1) | bitAt(&limbs, b);
+    }
+    const guard = bitAt(&limbs, shift - 1) != 0;
+    var sticky = false;
+    const rem_bits = shift - 1;
+    const full_limbs = rem_bits >> 5;
+    for (0..full_limbs) |li| {
+        if (limbs[li] != 0) {
+            sticky = true;
+            break;
+        }
+    }
+    if (!sticky and (rem_bits & 31) != 0) {
+        const mask = (@as(u32, 1) << @intCast(rem_bits & 31)) - 1;
+        if ((limbs[full_limbs] & mask) != 0) sticky = true;
+    }
+    if (guard and (sticky or (mant & 1) != 0)) {
+        mant += 1;
+        if (mant == (@as(u64, 1) << 53)) {
+            if (total_bits == 1024) return std.math.inf(f64);
+            mant >>= 1;
+            return std.math.ldexp(@as(f64, @floatFromInt(mant)), @intCast(shift + 1));
+        }
+    }
+    return std.math.ldexp(@as(f64, @floatFromInt(mant)), @intCast(shift));
 }
 
 fn digitValue(c: u8) ?u8 {
@@ -1383,7 +1462,8 @@ pub fn arrayFrom(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
                 self.iteratorCloseKeepingThrow(self.tempRoot(iterator_root, it));
                 return e;
             } else self.tempRoot(v_root, v);
-            createDataIndexOrThrow(self, self.tempRoot(result_root, result), k, mapped) catch |e| {
+            self.setTempRoot(v_root, mapped);
+            createDataIndexOrThrow(self, self.tempRoot(result_root, result), k, self.tempRoot(v_root, mapped)) catch |e| {
                 self.iteratorCloseKeepingThrow(self.tempRoot(iterator_root, it));
                 return e;
             };
@@ -1420,8 +1500,11 @@ pub fn arrayFrom(ctx: *anyopaque, this: Value, args: []const Value) HostError!Va
         var key_buf: [24]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{d}", .{i}) catch unreachable;
         const v = try self.getProperty(self.tempRoot(array_like_root, Value.obj(array_like)), key);
-        const mapped: Value = if (mapping) try self.callValueWithThis(self.tempRoot(map_root, map_fn), &.{ v, Value.num(@floatFromInt(i)) }, self.tempRoot(this_root, this_arg)) else v;
-        try createDataIndexOrThrow(self, self.tempRoot(result_root, result), i, mapped);
+        const mapped_root = try self.pushTempRoot(v);
+        defer self.restoreTempRoots(mapped_root);
+        const mapped: Value = if (mapping) try self.callValueWithThis(self.tempRoot(map_root, map_fn), &.{ self.tempRoot(mapped_root, v), Value.num(@floatFromInt(i)) }, self.tempRoot(this_root, this_arg)) else self.tempRoot(mapped_root, v);
+        self.setTempRoot(mapped_root, mapped);
+        try createDataIndexOrThrow(self, self.tempRoot(result_root, result), i, self.tempRoot(mapped_root, mapped));
     }
     try setLengthOrThrow(self, self.tempRoot(result_root, result), len);
     return self.tempRoot(result_root, result);
@@ -1575,12 +1658,13 @@ fn createFromAsyncState(
     self.gc_operand_roots = &roots;
     defer self.gc_operand_roots = roots.previous;
 
+    const realm_pd: ?*anyopaque = @ptrCast(self.rootEnv());
     const fulfill_cb = try gc_mod.allocObj(self.arena);
-    fulfill_cb.* = .{ .native = fromAsyncFulfillFn };
+    fulfill_cb.* = .{ .native = fromAsyncFulfillFn, .private_data = realm_pd };
     slots[6] = Value.obj(fulfill_cb);
 
     const reject_cb = try gc_mod.allocObj(self.arena);
-    reject_cb.* = .{ .native = fromAsyncRejectFn };
+    reject_cb.* = .{ .native = fromAsyncRejectFn, .private_data = realm_pd };
     slots[7] = Value.obj(reject_cb);
 
     const state = try gc_mod.allocObj(self.arena);
@@ -1825,6 +1909,8 @@ fn fromAsyncStoreAndAdvance(self: *Interpreter, state_v: Value, val: Value) Host
 fn fromAsyncFulfillFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const realm = try enterActiveNativeRealm(self);
+    defer leaveActiveNativeRealm(self, realm);
     const settled = arg(args, 0);
     const state_v = arg(args, 1);
     if (!state_v.isObject()) return Value.undef();
@@ -1935,6 +2021,8 @@ fn fromAsyncFulfillFn(ctx: *anyopaque, this: Value, args: []const Value) HostErr
 fn fromAsyncRejectFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     _ = this;
     const self = interp(ctx);
+    const realm = try enterActiveNativeRealm(self);
+    defer leaveActiveNativeRealm(self, realm);
     const reason = arg(args, 0);
     const state_v = arg(args, 1);
     if (!state_v.isObject()) return Value.undef();
@@ -2410,7 +2498,7 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
     d = descriptor_root.get(self);
     get = d.get;
     set = d.set;
-    const indexed_locked = value.canonicalIndex(key) != null;
+    var indexed_locked = value.canonicalIndex(key) != null;
     if (indexed_locked) target.lockIndexedProperty();
     defer if (indexed_locked) target.unlockIndexedProperty();
     // Array `length` is a data property { writable, !enumerable, !configurable }.
@@ -2453,6 +2541,7 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
         var lattr: value.PropAttr = .{ .writable = cur_writable, .enumerable = false, .configurable = false };
         if (d.writable) |w| lattr.writable = w;
         try target.setAttr(self.arena, "length", lattr);
+        self.invalidateJitHeapFactsFor(target);
         return ok;
     }
     // Array index with a data descriptor: keep the value in the dense element
@@ -2505,6 +2594,11 @@ fn applyDescriptor(self: *Interpreter, target_input: *value.Object, key: []const
                 // Redefining a mapped index as non-writable severs the parameter link.
                 if (am_mapped and !attr.writable) interpreter.argMapSever(target, i);
                 if (!target.is_arguments) try target.extendArrayLengthFloor(self.arena, i + 1);
+                if (indexed_locked) {
+                    target.unlockIndexedProperty();
+                    indexed_locked = false;
+                }
+                self.invalidateJitHeapFactsFor(target);
                 return true;
             }
         }
@@ -2746,6 +2840,7 @@ fn applyProperties(self: *Interpreter, target_input: *value.Object, props: Value
     var key_snapshot = try self.objectOwnKeysList(props_obj);
     defer key_snapshot.deinit();
     for (key_snapshot.items) |key| {
+        if (value.isPrivateKey(key) or value.isHiddenInternalKey(key)) continue;
         const key_val = try self.keyToValue(key);
         const prop_desc = try objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(props_root, props_value), key_val });
         if (!prop_desc.isObject() or !completedDescAttr(prop_desc.asObj()).enumerable) continue;
@@ -3012,13 +3107,17 @@ fn isLocked(self: *Interpreter, ov: Value, frozen: bool) HostError!bool {
     var key_snapshot = Interpreter.OwnKeySnapshot.init(self);
     defer key_snapshot.deinit();
     for (try o.ownKeysWithScratch(key_snapshot.arena.allocator(), self.scratch_allocator orelse self.arena)) |key| {
-        if (value.isPrivateKey(key)) continue;
+        if (value.isPrivateKey(key) or value.isHiddenInternalKey(key)) continue;
         const attr = o.getAttr(key);
         if (attr.configurable) return false;
         // TestIntegrityLevel step 9.b.ii: only a DATA descriptor's [[Writable]]
         // matters; an accessor has none, so a sealed object whose properties are
         // all accessors is frozen. The stored attribute defaults to writable.
         if (frozen and attr.writable and o.getAccessor(key) == null) return false;
+    }
+    for (try o.accessorKeysSnapshot(key_snapshot.arena.allocator())) |key| {
+        if (value.isPrivateKey(key) or value.isHiddenInternalKey(key)) continue;
+        if (o.getAttr(key).configurable) return false;
     }
     return true;
 }
@@ -3066,7 +3165,11 @@ pub fn objectGetOwnPropertySymbols(ctx: *anyopaque, this: Value, args: []const V
     _ = this;
     const self = interp(ctx);
     const o = try self.toObject(arg(args, 0));
-    var keys_snapshot = try self.objectOwnKeysList(o);
+    var obj_root: interpreter.OperandFrame(1) = .{};
+    obj_root.enter(self);
+    defer obj_root.leave(self);
+    obj_root.slot(0).* = Value.obj(o);
+    var keys_snapshot = try self.objectOwnKeysList(obj_root.slot(0).*.asObj());
     defer keys_snapshot.deinit();
     const keys = keys_snapshot.items;
     const result = try self.newArray();
@@ -3098,7 +3201,7 @@ pub fn objectGetOwnPropertyDescriptors(ctx: *anyopaque, this: Value, args: []con
     const result = try self.newObject();
     const result_root = try self.pushTempRoot(result);
     for (keys) |k| {
-        if (value.isPrivateKey(k)) continue; // private slots aren't reflected
+        if (value.isPrivateKey(k) or value.isHiddenInternalKey(k)) continue; // private/internal slots aren't reflected
         const key_val = try self.keyToValue(k);
         const d = try objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(object_root, ov), key_val });
         if (d.isUndefined()) continue; // CreateDataPropertyOrThrow only for present descs
@@ -3366,7 +3469,11 @@ pub fn objectGetOwnPropertyNames(ctx: *anyopaque, this: Value, args: []const Val
     // ToObject(arg): null/undefined throw; a primitive boxes (a String exposes
     // its character indices + "length").
     const o = try self.toObject(arg(args, 0));
-    var keys_snapshot = try self.objectOwnKeysList(o);
+    var obj_root: interpreter.OperandFrame(1) = .{};
+    obj_root.enter(self);
+    defer obj_root.leave(self);
+    obj_root.slot(0).* = Value.obj(o);
+    var keys_snapshot = try self.objectOwnKeysList(obj_root.slot(0).*.asObj());
     defer keys_snapshot.deinit();
     const keys = keys_snapshot.items;
     const result = try self.newArray();
@@ -4133,7 +4240,13 @@ const Stringifier = struct {
                 .string => {
                     v = try self.toStringValue(v);
                 },
-                else => v = p,
+                .boolean => v = p,
+                // ECMA-262 25.5.2.1 step 4.d unwraps [[BigIntData]] (which then
+                // throws TypeError below), while boxed Symbol objects stay objects ("{}").
+                .object => if (p.asObj().is_bigint) {
+                    v = p;
+                },
+                else => {},
             }
             self.setTempRoot(v_root, v);
             v = self.tempRoot(v_root, v);
@@ -5569,24 +5682,26 @@ const JsonParser = struct {
 
     fn parseArray(p: *JsonParser) JErr!JsonParsed {
         p.i += 1; // [
-        const result = try p.interp.newUnpublishedArray();
+        var root_frame: interpreter.OperandFrame(1) = .{};
+        root_frame.enter(p.interp);
+        defer root_frame.leave(p.interp);
+        root_frame.slot(0).* = try p.interp.newUnpublishedArray();
         var elements: std.ArrayListUnmanaged(*JsonParseRecord) = .empty;
         p.skipWs();
         if (p.i < p.s.len and p.s[p.i] == ']') {
             p.i += 1;
-            return p.parsed(result, null, .{ .elements = elements });
+            return p.parsed(root_frame.slot(0).*, null, .{ .elements = elements });
         }
         var unpublished_elements: ?value.Object.UnpublishedElementAppender = null;
         while (true) {
             const child = try p.parseValue();
-            // No parser callback can observe a partially-built container. Keep
-            // the ordinary dense-element barrier and storage ownership, but do
-            // not repeat synchronization, storage lookup, or allocator selection
-            // that are reserved for independently published array mutations.
+            // Reload container pointer after recursive parseValue() in case moving GC ran.
+            const live_arr = root_frame.slot(0).*.asObj();
             if (unpublished_elements) |*appender| {
+                appender.owner = live_arr;
                 try appender.append(child.value);
             } else {
-                unpublished_elements = try result.asObj().beginUnpublishedElementAppend(p.interp.arena, child.value);
+                unpublished_elements = try live_arr.beginUnpublishedElementAppend(p.interp.arena, child.value);
             }
             if (p.track_records) try elements.append(p.scratchAllocator(), child.record.?);
             p.skipWs();
@@ -5601,7 +5716,7 @@ const JsonParser = struct {
             }
             if (p.s[p.i] == ']') {
                 p.i += 1;
-                return p.parsed(result, null, .{ .elements = elements });
+                return p.parsed(root_frame.slot(0).*, null, .{ .elements = elements });
             }
             return p.fail(.expected_array_close);
         }
@@ -5666,16 +5781,18 @@ const JsonParser = struct {
 
     fn parseObject(p: *JsonParser) JErr!JsonParsed {
         p.i += 1; // {
-        const result = try p.interp.newUnpublishedObject();
+        var root_frame: interpreter.OperandFrame(1 + value.Object.inline_slot_capacity) = .{};
+        root_frame.enter(p.interp);
+        defer root_frame.leave(p.interp);
+        root_frame.slot(0).* = try p.interp.newUnpublishedObject();
         var entries: JsonParseEntries = .{};
         p.skipWs();
         if (p.i < p.s.len and p.s[p.i] == '}') {
             p.i += 1;
-            return p.parsed(result, null, .{ .entries = entries });
+            return p.parsed(root_frame.slot(0).*, null, .{ .entries = entries });
         }
         var after_comma = false;
         var buffered_keys: [value.Object.inline_slot_capacity][]const u8 = undefined;
-        var buffered_values: [value.Object.inline_slot_capacity]Value = undefined;
         var buffered_len: usize = 0;
         var buffering = true;
         while (true) {
@@ -5704,14 +5821,15 @@ const JsonParser = struct {
             // and neither path needs the unpublished Object's property mutex.
             if (buffering and buffered_len < buffered_keys.len) {
                 buffered_keys[buffered_len] = storage_key;
-                buffered_values[buffered_len] = child.value;
+                root_frame.slot(1 + buffered_len).* = child.value;
                 buffered_len += 1;
             } else {
                 if (buffering) {
-                    try p.finishBufferedObject(result.asObj(), buffered_keys[0..buffered_len], buffered_values[0..buffered_len]);
+                    try p.finishBufferedObject(root_frame.slot(0).*.asObj(), buffered_keys[0..buffered_len], root_frame.values[1 .. 1 + buffered_len]);
+                    @memset(root_frame.values[1 .. 1 + buffered_len], Value.undef());
                     buffering = false;
                 }
-                try result.asObj().setOwnUnpublished(p.interp.arena, p.interp.root_shape, storage_key, child.value);
+                try root_frame.slot(0).*.asObj().setOwnUnpublished(p.interp.arena, p.interp.root_shape, storage_key, child.value);
             }
             if (p.track_records) try entries.putWithContext(
                 p.scratchAllocator(),
@@ -5729,8 +5847,8 @@ const JsonParser = struct {
             if (p.s[p.i] == '}') {
                 p.i += 1;
                 if (buffering)
-                    try p.finishBufferedObject(result.asObj(), buffered_keys[0..buffered_len], buffered_values[0..buffered_len]);
-                return p.parsed(result, null, .{ .entries = entries });
+                    try p.finishBufferedObject(root_frame.slot(0).*.asObj(), buffered_keys[0..buffered_len], root_frame.values[1 .. 1 + buffered_len]);
+                return p.parsed(root_frame.slot(0).*, null, .{ .entries = entries });
             }
             return p.fail(.expected_object_close);
         }

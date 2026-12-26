@@ -358,7 +358,8 @@ fn validateLabel(cps: []const u21) bool {
     }
     if (!has_context_zwnj) return true;
 
-    // Before: skip {T,R}, require {L,D}. (ICU is looser than strict RFC 5892, which forbids R before.)
+    // RFC 5892 Appendix A.1 (ContextJ ZWNJ):
+    // Before: zero or more Transparent (T) preceded by Left_Joining (L) or Dual_Joining (D).
     var before_ok = false;
     for (cps, 0..) |cp, i| {
         if (cp == 0x200C and !isVirama(cps[i - 1])) {
@@ -367,11 +368,11 @@ fn validateLabel(cps: []const u21) bool {
         const jt = joinType(cp);
         if (jt == .l or jt == .d) {
             before_ok = true;
-        } else if (jt != .t and jt != .r) {
+        } else if (jt != .t) {
             before_ok = false;
         }
     }
-    // After: skip {T,L}, require {R,D}.
+    // After: zero or more Transparent (T) followed by Right_Joining (R) or Dual_Joining (D).
     var after_ok = false;
     var i: usize = cps.len;
     while (i > 0) {
@@ -383,7 +384,7 @@ fn validateLabel(cps: []const u21) bool {
         const jt = joinType(cp);
         if (jt == .r or jt == .d) {
             after_ok = true;
-        } else if (jt != .t and jt != .l) {
+        } else if (jt != .t) {
             after_ok = false;
         }
     }
