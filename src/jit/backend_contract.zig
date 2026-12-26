@@ -320,16 +320,21 @@ pub const ArtifactEnvelope = struct {
         std.mem.writeInt(u64, &len_buf, self.inline_frames.len, .little);
         hasher.update(&len_buf);
         for (self.inline_frames) |frame| {
-            var fbuf: [42]u8 = undefined;
+            var fbuf: [51]u8 = undefined;
             fbuf[0] = @intFromBool(frame.parent != null);
             std.mem.writeInt(u32, fbuf[1..5], frame.parent orelse 0, .little);
             std.mem.writeInt(u64, fbuf[5..13], frame.script_id, .little);
             fbuf[13] = @intFromBool(frame.bytecode_offset != null);
             std.mem.writeInt(u32, fbuf[14..18], frame.bytecode_offset orelse 0, .little);
-            std.mem.writeInt(u64, fbuf[18..26], frame.function_identity, .little);
-            std.mem.writeInt(u64, fbuf[26..34], frame.source_byte_offset, .little);
-            std.mem.writeInt(u32, fbuf[34..38], frame.source_line, .little);
-            std.mem.writeInt(u32, fbuf[38..42], frame.source_column, .little);
+            std.mem.writeInt(u64, fbuf[18..26], @intCast(frame.function_identity), .little);
+            if (frame.source) |src| {
+                fbuf[26] = 1;
+                std.mem.writeInt(u64, fbuf[27..35], @intCast(src.byte_offset), .little);
+                std.mem.writeInt(u64, fbuf[35..43], @intCast(src.line), .little);
+                std.mem.writeInt(u64, fbuf[43..51], @intCast(src.column), .little);
+            } else {
+                @memset(fbuf[26..51], 0);
+            }
             hasher.update(&fbuf);
             std.mem.writeInt(u64, &len_buf, frame.function_name.len, .little);
             hasher.update(&len_buf);

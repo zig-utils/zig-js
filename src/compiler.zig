@@ -3011,7 +3011,7 @@ pub const Compiler = struct {
         var inventory: FunctionBindingInventory = .{ .bindings = .{ .state = hash_state } };
         const ParamShadowCollector = struct {
             bindings: *SecureStringMapUnmanaged(ShadowBind),
-            pub fn add(self: *@This(), alloc: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
+            pub fn add(self: *@This(), alloc: std.mem.Allocator, name: []const u8) CompileError!void {
                 try shadowAdd(alloc, self.bindings, name, false);
             }
         };

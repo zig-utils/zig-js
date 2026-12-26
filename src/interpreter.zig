@@ -28831,9 +28831,9 @@ fn objectGroupByFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     roots.slot(1).*.asObj().setProtoAtomic(null); // groupBy result has a null prototype
     var k: usize = 0;
     while (true) : (k += 1) {
-        const next_opt = try self.iterStepM(roots.slot(2).*, roots.slot(3).*);
-        const el = next_opt orelse break;
-        roots.slot(4).* = el;
+        const step = try self.iterStepM(roots.slot(2).*, roots.slot(3).*);
+        if (step.done) break;
+        roots.slot(4).* = step.value;
         const kv = self.callValue(roots.slot(0).*, &.{ roots.slot(4).*, Value.num(@floatFromInt(k)) }) catch |err| {
             if (err == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(2).*);
             return err;
@@ -28878,9 +28878,9 @@ fn mapGroupByFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     roots.slot(1).* = try self.makeMap(Value.undef());
     var k: usize = 0;
     while (true) : (k += 1) {
-        const next_opt = try self.iterStepM(roots.slot(2).*, roots.slot(3).*);
-        const el = next_opt orelse break;
-        roots.slot(4).* = el;
+        const step = try self.iterStepM(roots.slot(2).*, roots.slot(3).*);
+        if (step.done) break;
+        roots.slot(4).* = step.value;
         roots.slot(5).* = self.callValue(roots.slot(0).*, &.{ roots.slot(4).*, Value.num(@floatFromInt(k)) }) catch |err| {
             if (err == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(2).*);
             return err;
