@@ -1379,10 +1379,10 @@ inline fn quickPropertyAccessAllowed(object: *const value.Object) bool {
     return owner == 0 or owner == @as(u64, @intCast(std.Thread.getCurrentId()));
 }
 
-inline fn quickPlainObject(value_: Value) ?*value.Object {
+inline fn quickPlainObject(vm: *const Interpreter, value_: Value) ?*value.Object {
     if (!value_.isObject()) return null;
     const object = value_.asObj();
-    if (!quickPropertyAccessAllowed(object) or object.is_array or object.is_symbol or object.is_bigint or
+    if (object == vm.global_object or !quickPropertyAccessAllowed(object) or object.is_array or object.is_symbol or object.is_bigint or
         object.is_arguments or object.proxyHandler() != null or object.proxy_revoked or
         object.moduleNs() != null or object.typedArray() != null or object.cApiObjectOwner() != null or
         object.accessorsMap() != null or object.attrsMap() != null or !object.isExtensible())
@@ -2425,6 +2425,40 @@ fn specializeQuickPropertyOps(target_local: u32, ops: []const QuickNumericOp) Qu
     return .generic;
 }
 
+fn codeHasJumpOrHandlerTargetInRange(code: []const bc.Inst, range_start: usize, range_end: usize, exclude_pc: ?usize) bool {
+    if (range_start >= range_end) return false;
+    for (code, 0..) |inst, idx| {
+        if (exclude_pc) |ex| if (idx == ex) continue;
+        switch (inst.op) {
+            .jump,
+            .jump_env,
+            .jump_if_false,
+            .jump_if_true_peek,
+            .jump_if_false_peek,
+            .jump_if_nullish_peek,
+            .jump_if_not_nullish_peek,
+            .abrupt_break,
+            .abrupt_continue,
+            => {
+                const target: usize = @intCast(inst.a);
+                if (target >= range_start and target < range_end) return true;
+            },
+            .push_handler, .push_handler_catch, .push_handler_outer => {
+                if (inst.a != Handler.none) {
+                    const target: usize = @intCast(inst.a);
+                    if (target >= range_start and target < range_end) return true;
+                }
+                if (inst.b != Handler.none) {
+                    const target: usize = @intCast(inst.b);
+                    if (target >= range_start and target < range_end) return true;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 fn compileQuickPropertyPlan(chunk: *Chunk, start: usize) ?*QuickPropertyPlan {
     if (builtin.is_test) _ = quick_property_plan_decode_attempts.fetchAdd(1, .monotonic);
     const code = chunk.code.items;
@@ -2480,6 +2514,8 @@ fn compileQuickPropertyPlan(chunk: *Chunk, start: usize) ?*QuickPropertyPlan {
             },
             .set_prop => {
                 if (depth != 1 or cursor + 1 >= code.len or code[cursor + 1].op != .pop) return null;
+                // Never fuse across an interior jump or exception-handler target.
+                if (codeHasJumpOrHandlerTargetInRange(code, start + 1, cursor + 2, null)) return null;
                 var executed = cursor + 2 - start;
                 plan.target_instruction = @intCast(cursor);
                 plan.next_ip = @intCast(cursor + 2);
@@ -2509,6 +2545,9 @@ fn compileQuickPropertyPlan(chunk: *Chunk, start: usize) ?*QuickPropertyPlan {
 
                     const condition: usize = @intCast(code[tail_start + 5].a);
                     if (condition + 3 >= code.len or condition >= start or condition + 4 > start) break :tail;
+                    if (codeHasJumpOrHandlerTargetInRange(code, tail_start, tail_start + 6, null) or
+                        codeHasJumpOrHandlerTargetInRange(code, condition + 1, condition + 4, null))
+                        break :tail;
                     const condition_counter = code[condition];
                     const load_bound = code[condition + 1];
                     const comparison = code[condition + 2];
@@ -2585,6 +2624,7 @@ inline fn quickPropertySiteMayApply(chunk: *Chunk, start: usize, parallel_sync: 
 }
 
 inline fn quickPropertyNumber(
+    vm: *const Interpreter,
     chunk: *Chunk,
     frame: *Frame,
     target: *value.Object,
@@ -2596,7 +2636,7 @@ inline fn quickPropertyNumber(
     else object: {
         const index: usize = @intCast(operand.local);
         if (index >= frame.slots.len) return null;
-        break :object quickPlainObject(frame.slots[index]) orelse return null;
+        break :object quickPlainObject(vm, frame.slots[index]) orelse return null;
     };
     const slot = quickPropertySlot(chunk, operand.instruction, object) orelse return null;
     const property = object.slotsItems()[slot];
@@ -2646,11 +2686,11 @@ fn quickResolvedSlots(plan: *QuickPropertyPlan, chunk: *Chunk, target: *value.Ob
 /// Execute a predecoded, warmed `base.property = numeric expression` trace.
 /// Every runtime shape/type guard succeeds before the sole mutation; a miss
 /// safely resumes the ordinary bytecode at `start`.
-fn tryNumericPropertyUpdate(chunk: *Chunk, frame: *Frame, start: usize, max_extra_steps: u64) ?QuickPropertyUpdate {
+fn tryNumericPropertyUpdate(vm: *const Interpreter, chunk: *Chunk, frame: *Frame, start: usize, max_extra_steps: u64) ?QuickPropertyUpdate {
     const plan = quickPropertyPlan(chunk, start) orelse return null;
     const target_index: usize = @intCast(plan.target_local);
     if (target_index >= frame.slots.len) return null;
-    const target = quickPlainObject(frame.slots[target_index]) orelse return null;
+    const target = quickPlainObject(vm, frame.slots[target_index]) orelse return null;
 
     var specialized = true;
     var specialized_target_slot: ?usize = null;
@@ -2699,7 +2739,7 @@ fn tryNumericPropertyUpdate(chunk: *Chunk, frame: *Frame, start: usize, max_extr
                     depth += 1;
                 },
                 .property => |operand| {
-                    numbers[depth] = quickPropertyNumber(chunk, frame, target, plan.target_local, operand) orelse return null;
+                    numbers[depth] = quickPropertyNumber(vm, chunk, frame, target, plan.target_local, operand) orelse return null;
                     depth += 1;
                 },
                 .add, .sub, .mul, .div, .mod => {
@@ -3102,26 +3142,21 @@ fn nativePropertyCacheSlot(cache: ?*const jit.NativePropertyCache, object: *cons
 
 fn nativeInheritedPropertyCacheValue(
     cache: ?*const jit.NativePropertyCache,
-    receiver: *const value.Object,
+    receiver_shape_token: u64,
+    holder: *value.Object,
     name: []const u8,
+    parallel: bool,
 ) ?Value {
-    // A declined host get is still an observable step before the prototype.
-    // Its next result is independent of both receiver and holder shapes.
-    if (receiver.hostClassHooks()) |hooks| if (hooks.get != null) return null;
     const property_cache = cache orelse return null;
-    const receiver_shape_token = if (receiver.shape) |shape|
-        @intFromPtr(shape)
-    else
-        jit.NativePropertyCache.empty_receiver_shape_token;
-    if (receiver.shape) |shape| if (shape.lookup(name) != null) return null;
-    const holder = receiver.protoAtomic() orelse return null;
-    holder.lockProperties();
-    defer holder.unlockProperties();
+    if (parallel) holder.lockProperties();
+    defer if (parallel) holder.unlockProperties();
     // Claims preserve shapes. Recheck the holder while its slot is locked,
     // then let the canonical lookup throw after the caller releases its locks.
     if (!quickPropertyAccessAllowed(holder)) return null;
     if (holder.is_array or holder.is_arguments or holder.is_symbol or holder.is_bigint or
-        holder.proxyHandler() != null or holder.proxy_revoked or holder.accessorsMap() != null)
+        holder.proxyHandler() != null or holder.proxy_revoked or holder.accessorsMap() != null or
+        holder.cApiObjectOwner() != null or holder.moduleNs() != null or
+        holder.typedArray() != null or holder.primitiveVal() != null)
         return null;
     const holder_shape = holder.shape orelse return null;
     const cached = property_cache.lookupInherited(receiver_shape_token, @intFromPtr(holder_shape)) orelse return null;
@@ -3190,17 +3225,32 @@ fn nativeGetPropertyAtSite(
         const object = object_value.asObj();
         try vm.checkRestricted(object);
         const parallel = bc.ic_seqlock_enabled.load(.monotonic);
-        if (parallel) object.lockProperties();
-        defer if (parallel) object.unlockProperties();
-        if (!object.is_array and !object.is_arguments and !object.is_symbol and !object.is_bigint and
-            object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null and
-            object.cApiObjectOwner() == null and object.moduleNs() == null)
+        var inherited_holder: ?*value.Object = null;
+        var receiver_shape_token: u64 = jit.NativePropertyCache.empty_receiver_shape_token;
         {
-            if (nativePropertyCacheSlot(cache, object)) |slot| {
-                if (builtin.is_test) _ = optimizer_native_property_read_cache_hits.fetchAdd(1, .monotonic);
-                return object.slotsItems()[slot];
+            if (parallel) object.lockProperties();
+            defer if (parallel) object.unlockProperties();
+            if (!object.is_array and !object.is_arguments and !object.is_symbol and !object.is_bigint and
+                object.proxyHandler() == null and !object.proxy_revoked and object.accessorsMap() == null and
+                object.cApiObjectOwner() == null and object.moduleNs() == null and
+                object.typedArray() == null and object.primitiveVal() == null)
+            {
+                if (nativePropertyCacheSlot(cache, object)) |slot| {
+                    if (builtin.is_test) _ = optimizer_native_property_read_cache_hits.fetchAdd(1, .monotonic);
+                    return object.slotsItems()[slot];
+                }
+                const has_host_get = if (object.hostClassHooks()) |hooks| hooks.get != null else false;
+                const own_present = if (object.shape) |shape| shape.lookup(name) != null else false;
+                if (!has_host_get and !own_present) {
+                    if (object.shape) |shape| receiver_shape_token = @intFromPtr(shape);
+                    inherited_holder = object.protoAtomic();
+                }
             }
-            if (nativeInheritedPropertyCacheValue(cache, object, name)) |inherited| {
+        }
+        // Release `object.lockProperties()` before acquiring `holder.lockProperties()`
+        // so concurrent threads walking prototype cycles or opposite orders never deadlock.
+        if (inherited_holder) |holder| {
+            if (nativeInheritedPropertyCacheValue(cache, receiver_shape_token, holder, name, parallel)) |inherited| {
                 if (builtin.is_test) _ = optimizer_native_property_read_cache_hits.fetchAdd(1, .monotonic);
                 return inherited;
             }
@@ -5990,6 +6040,41 @@ fn reconstructNativeSideExit(
     return reconstructNativeSideExitWithVm(metadata, native_frame, slots, scratch, exec, allocator, null);
 }
 
+const ReconstructedHandlerEnv = struct {
+    environment: ?*Environment,
+    private_map: ?*interp.PrivateMap,
+    code_owner: ?*value.Object,
+};
+
+fn reconstructHandlerEnvAtDepth(
+    maybe_vm: ?*Interpreter,
+    current_depth: u32,
+    target_depth: u32,
+) ?ReconstructedHandlerEnv {
+    const interp_vm = maybe_vm orelse return .{
+        .environment = null,
+        .private_map = null,
+        .code_owner = null,
+    };
+    if (target_depth > current_depth) return null;
+    var env = interp_vm.env;
+    var private_map = interp_vm.call_state.current_private_map;
+    var code_owner = interp_vm.call_state.current_code_owner;
+    var d = current_depth;
+    while (d > target_depth) : (d -= 1) {
+        if (env.class_private_environment_active) {
+            private_map = env.class_outer_private_map;
+            code_owner = env.class_outer_code_owner;
+        }
+        env = env.parent orelse return null;
+    }
+    return .{
+        .environment = env,
+        .private_map = private_map,
+        .code_owner = code_owner,
+    };
+}
+
 fn reconstructNativeSideExitWithVm(
     metadata: *const jit.DeoptMetadata,
     native_frame: *const jit.NativeFrame,
@@ -6029,19 +6114,30 @@ fn reconstructNativeSideExitWithVm(
         if (index < exec.handlers.items.len and
             exec.handlers.items[index].catch_pc == handler.catch_ip and
             exec.handlers.items[index].finally_pc == handler.finally_ip and
-            exec.handlers.items[index].stack_depth == handler.stack_depth)
+            exec.handlers.items[index].stack_depth == handler.stack_depth and
+            exec.handlers.items[index].environment_depth == handler.environment_depth and
+            exec.handlers.items[index].class_strict_depth == handler.class_strict_depth)
         {
             recovered_handlers[index] = exec.handlers.items[index];
         } else {
+            const target_env_depth: u32 = if (handler.environment_depth <= exec.environment_depth)
+                handler.environment_depth
+            else
+                return false;
+            const target_class_strict: u32 = if (handler.class_strict_depth <= exec.class_strict_depth)
+                handler.class_strict_depth
+            else
+                return false;
+            const env_info = reconstructHandlerEnvAtDepth(maybe_vm, exec.environment_depth, target_env_depth) orelse return false;
             recovered_handlers[index] = .{
                 .catch_pc = handler.catch_ip,
                 .finally_pc = handler.finally_ip,
                 .stack_depth = handler.stack_depth,
-                .environment = if (maybe_vm) |interp_vm| interp_vm.env else null,
-                .environment_depth = exec.environment_depth,
-                .class_strict_depth = exec.class_strict_depth,
-                .private_map = if (maybe_vm) |interp_vm| interp_vm.call_state.current_private_map else null,
-                .code_owner = if (maybe_vm) |interp_vm| interp_vm.call_state.current_code_owner else null,
+                .environment = env_info.environment,
+                .environment_depth = target_env_depth,
+                .class_strict_depth = target_class_strict,
+                .private_map = env_info.private_map,
+                .code_owner = env_info.code_owner,
             };
         }
     }
@@ -6095,6 +6191,10 @@ fn reconstructNativeOperationException(
     try exec.handlers.ensureTotalCapacity(allocator, target.handler_count);
     if (!try reconstructNativeSideExitWithVm(deopt, native_frame, slots, scratch, exec, allocator, maybe_vm)) return false;
     if (target.unwind_stack_depth > exec.stack.items.len) return false;
+    const popped_handler: ?Handler = if (target.handler_count < exec.handlers.items.len)
+        exec.handlers.items[target.handler_count]
+    else
+        null;
 
     var recovered_handlers: [64]Handler = undefined;
     for (deopt.handlers[target.first_handler .. target.first_handler + target.handler_count], 0..) |handler, index| {
@@ -6104,23 +6204,42 @@ fn reconstructNativeOperationException(
         if (index < exec.handlers.items.len and
             exec.handlers.items[index].catch_pc == handler.catch_ip and
             exec.handlers.items[index].finally_pc == handler.finally_ip and
-            exec.handlers.items[index].stack_depth == handler.stack_depth)
+            exec.handlers.items[index].stack_depth == handler.stack_depth and
+            exec.handlers.items[index].environment_depth == handler.environment_depth and
+            exec.handlers.items[index].class_strict_depth == handler.class_strict_depth)
         {
             recovered_handlers[index] = exec.handlers.items[index];
         } else {
+            const target_env_depth: u32 = if (handler.environment_depth <= exec.environment_depth)
+                handler.environment_depth
+            else
+                return false;
+            const target_class_strict: u32 = if (handler.class_strict_depth <= exec.class_strict_depth)
+                handler.class_strict_depth
+            else
+                return false;
+            const env_info = reconstructHandlerEnvAtDepth(maybe_vm, exec.environment_depth, target_env_depth) orelse return false;
             recovered_handlers[index] = .{
                 .catch_pc = handler.catch_ip,
                 .finally_pc = handler.finally_ip,
                 .stack_depth = handler.stack_depth,
-                .environment = if (maybe_vm) |interp_vm| interp_vm.env else null,
-                .environment_depth = exec.environment_depth,
-                .class_strict_depth = exec.class_strict_depth,
-                .private_map = if (maybe_vm) |interp_vm| interp_vm.call_state.current_private_map else null,
-                .code_owner = if (maybe_vm) |interp_vm| interp_vm.call_state.current_code_owner else null,
+                .environment = env_info.environment,
+                .environment_depth = target_env_depth,
+                .class_strict_depth = target_class_strict,
+                .private_map = env_info.private_map,
+                .code_owner = env_info.code_owner,
             };
         }
     }
 
+    if (popped_handler) |popped| {
+        if (maybe_vm) |interp_vm| {
+            restoreHandlerEnvironment(interp_vm, null, exec, popped);
+        } else {
+            exec.environment_depth = popped.environment_depth;
+            exec.class_strict_depth = popped.class_strict_depth;
+        }
+    }
     exec.stack.shrinkRetainingCapacity(target.unwind_stack_depth);
     exec.stack.appendAssumeCapacity(Value.fromRawBits(native_frame.operation_value_bits));
     if (target.kind == .finally_)
@@ -9009,13 +9128,24 @@ fn serviceVmDebugStatement(vm: *Interpreter, node: *const ast.Node, chunk: *Chun
     if (!call_frame.environment_is_vm_activation) return vm.serviceDebugStatement(node);
     const parallel_sync = bc.ic_seqlock_enabled.load(.monotonic);
     for (chunk.debug_local_names, 0..) |name, slot| {
-        if (name.len != 0) try call_frame.environment.put(name, frame.readSlot(slot, parallel_sync));
+        if (name.len != 0) {
+            const slot_val = frame.readSlot(slot, parallel_sync);
+            if (vm.isTdz(slot_val)) {
+                if (call_frame.environment.getLocal(name)) |existing| {
+                    if (!vm.isTdz(existing)) continue;
+                }
+            }
+            try call_frame.environment.put(name, slot_val);
+        }
     }
     try vm.serviceDebugStatement(node);
     for (chunk.debug_local_names, 0..) |name, slot| {
         if (name.len != 0) {
             const current = frame.readSlot(slot, parallel_sync);
-            frame.writeSlot(slot, call_frame.environment.getLocal(name) orelse current, parallel_sync);
+            if (vm.isTdz(current)) continue;
+            if (call_frame.environment.getLocal(name)) |updated| {
+                if (!vm.isTdz(updated)) frame.writeSlot(slot, updated, parallel_sync);
+            }
         }
     }
 }
@@ -9315,13 +9445,22 @@ fn executeEnvironmentBinding(
         .store_binding_ref => {
             const plan = chunk.binding_reference_plans.items[inst.a];
             const reference = exec.binding_references[inst.a];
+            const val_root = vm.pushTempRoot(stored) catch |err| {
+                exec.binding_references[inst.a] = .empty;
+                return err;
+            };
+            defer vm.restoreTempRoots(val_root);
             const root = vm.pushTempBindingReferenceRoot(reference) catch |err| {
                 exec.binding_references[inst.a] = .empty;
                 return err;
             };
             defer vm.restoreTempBindingReferenceRoots(root);
             exec.binding_references[inst.a] = .empty;
-            if (reference == .static) try storeStaticBindingFallback(vm, exec.frame, plan.fallback, stored, parallel, chunk.names.items[plan.name_index]) else try vm.storeCapturedBindingReference(vm.tempBindingReferenceRoot(root, reference), chunk.names.items[plan.name_index], stored);
+            const live_stored = vm.tempRoot(val_root, stored);
+            if (reference == .static)
+                try storeStaticBindingFallback(vm, exec.frame, plan.fallback, live_stored, parallel, chunk.names.items[plan.name_index])
+            else
+                try vm.storeCapturedBindingReference(vm.tempBindingReferenceRoot(root, reference), chunk.names.items[plan.name_index], live_stored);
         },
         else => unreachable,
     }
@@ -9428,7 +9567,6 @@ inline fn nextInstruction(
     chunk: *Chunk,
     frame: ?*Frame,
     exec: *Exec,
-    acc: *Value,
     execution_inventory: ?*interp.ExecutionTierInventory,
     vm_dispatches: *u64,
 ) EvalError!?*const bc.Inst {
@@ -9448,7 +9586,7 @@ inline fn nextInstruction(
     // check. Keeping it out of line keeps each inlined copy of this head small.
     if (vm.steps >= vm.step_limit) {
         @branchHint(.unlikely);
-        try serviceStepLimit(vm, exec, acc.*, ip.*);
+        try serviceStepLimit(vm, exec, ip.*);
     }
     // Profiling only: a branch, rather than a counter kept live (and stored)
     // on every dispatch of the unprofiled loop.
@@ -9471,7 +9609,7 @@ noinline fn serviceInstructionStatement(vm: *Interpreter, node: *const ast.Node,
     } else serviceVmStackStatement(vm, node);
 }
 
-noinline fn serviceStepLimit(vm: *Interpreter, exec: *Exec, acc: Value, ip: usize) EvalError!void {
+noinline fn serviceStepLimit(vm: *Interpreter, exec: *Exec, ip: usize) EvalError!void {
     if (vm.steps > vm.step_budget) {
         @branchHint(.cold);
         return vm.throwError("RangeError", "evaluation step budget exceeded");
@@ -9481,12 +9619,9 @@ noinline fn serviceStepLimit(vm: *Interpreter, exec: *Exec, acc: Value, ip: usiz
             return vm.throwError("Error", "worker terminated");
         try vm.serviceVmTraps();
         if (vm.use_thread_gil) if (vm.gil) |g| g.yieldIfContended();
-        // Mid-script GC: flush the live accumulator/ip into `exec` so the
-        // precise tracer (which roots `exec.stack`/`exec.acc`) sees the
-        // current operand state, then run a guarded collection. No-op when
-        // the GC is off (`gc_safepoint_fn == null`).
+        // Mid-script GC: `exec.acc` is kept directly in `exec` so moving GC
+        // roots and updates it in place across every allocation and safepoint.
         if (vm.gc_safepoint_fn != null) {
-            exec.acc = acc;
             exec.ip = ip;
             vm.handoffRuntimeSlotIfContended();
             vm.serviceGcSafepoint();
@@ -9507,7 +9642,6 @@ fn runChunk(
     const stack = &exec.stack;
     const stack_alloc = generatorStackAllocator(vm, gen, exec);
     const handlers_alloc = generatorHandlersAllocator(vm, gen, exec);
-    var acc: Value = exec.acc;
     var ip: usize = exec.ip;
     const code = chunk.code.items;
     const location_execution = chunk.debug_nodes.len != 0;
@@ -9540,7 +9674,7 @@ fn runChunk(
     vm.step_limit = nextStepLimit(vm);
     var inst: *const bc.Inst = undefined;
     while (true) {
-        inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break;
+        inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break;
         // Hot bodies end by dispatching their successor directly
         // (`continue :sw`), giving each its own indirect branch; every other
         // body returns here.
@@ -9548,39 +9682,39 @@ fn runChunk(
             .nop => {},
             .load_const => {
                 try stack.append(stack_alloc, chunk.consts.items[inst.a]);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .load_bigint => try stack.append(stack_alloc, try vm.makeBigIntText(chunk.names.items[inst.a])),
             .load_undefined => {
                 try stack.append(stack_alloc, Value.undef());
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .load_null => {
                 try stack.append(stack_alloc, Value.nul());
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .load_true => {
                 try stack.append(stack_alloc, Value.boolVal(true));
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .load_false => {
                 try stack.append(stack_alloc, Value.boolVal(false));
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .load_import_meta => try stack.append(stack_alloc, try vm.importMetaValue()),
             .pop => {
                 stack.shrinkRetainingCapacity(stack.items.len - 1);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .dup => {
                 try stack.append(stack_alloc, stack.items[stack.items.len - 1]);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .swap => {
@@ -9588,10 +9722,10 @@ fn runChunk(
                 const tmp = stack.items[top];
                 stack.items[top] = stack.items[top - 1];
                 stack.items[top - 1] = tmp;
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
-            .set_acc => acc = stack.pop().?,
+            .set_acc => exec.acc = stack.pop().?,
 
             .load_var => {
                 // `lookupIdent` is `env.get` plus `with`-object resolution (honoring
@@ -9602,14 +9736,14 @@ fn runChunk(
                     if (quickGlobalBindingValue(chunk, ip - 1, vm)) |cached| {
                         try stack.append(stack_alloc, cached);
                         if (builtin.is_test) _ = quick_global_binding_hits.fetchAdd(1, .monotonic);
-                        inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                        inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                         continue :sw inst.op;
                     }
                 }
                 const v = (try vm.resolveBindingValue(name, false)).value;
                 if (!parallel_sync) recordQuickGlobalBinding(chunk, ip - 1, vm, name);
                 try stack.append(stack_alloc, v);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .load_local_mapped => try stack.append(stack_alloc, try executeLocalBinding(vm, frame.?, chunk, inst.*, Value.undef(), parallel_sync)),
@@ -9671,7 +9805,7 @@ fn runChunk(
                     const steps_until_checkpoint = 1024 - (vm.steps & 1023);
                     const steps_until_budget = vm.step_budget - vm.steps;
                     const max_extra_steps = @min(steps_until_checkpoint - 1, steps_until_budget);
-                    if (tryNumericPropertyUpdate(chunk, cf, ip - 1, max_extra_steps)) |quick| {
+                    if (tryNumericPropertyUpdate(vm, chunk, cf, ip - 1, max_extra_steps)) |quick| {
                         if (execution_inventory != null) vm_quick_kernel_hits += 1;
                         vm.steps += quick.extra_steps;
                         ip = quick.next_ip;
@@ -9679,7 +9813,7 @@ fn runChunk(
                     }
                 }
                 try stack.append(stack_alloc, local);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .load_local_lexical => {
@@ -9691,7 +9825,7 @@ fn runChunk(
                 const local = cf.slots[inst.a];
                 if (vm.isTdz(local)) return throwTdzSlot(vm, chunk, inst.a);
                 try stack.append(stack_alloc, local);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .store_local => {
@@ -9701,7 +9835,7 @@ fn runChunk(
                     continue;
                 }
                 cf.slots[inst.a] = stack.items[stack.items.len - 1];
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .store_local_mapped, .store_local_lexical => {
@@ -9709,7 +9843,7 @@ fn runChunk(
             },
             .load_upval, .load_upval_mapped, .load_upval_lexical => {
                 try stack.append(stack_alloc, try loadCapturedBinding(vm, frame, inst.*, parallel_sync));
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .store_upval, .store_upval_mapped, .store_upval_lexical => {
@@ -9718,7 +9852,7 @@ fn runChunk(
 
             .neg, .pos, .not, .typeof_op, .bit_not, .void_op, .to_string => {
                 try stack.append(stack_alloc, try vm.applyUnary(unaryOp(inst.op), stack.pop().?));
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .to_numeric => {
@@ -9756,7 +9890,7 @@ fn runChunk(
                 else
                     try applyUnaryEffect(vm, inst.op, operand);
                 try stack.append(stack_alloc, updated);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .in_op => {
@@ -9812,7 +9946,7 @@ fn runChunk(
                     break :binary try vm.applyBinary(binOp(op), l, r);
                 };
                 try stack.append(stack_alloc, result);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
 
@@ -9830,17 +9964,16 @@ fn runChunk(
                         gen,
                         inst.a,
                         instruction,
-                        acc,
+                        exec.acc,
                         optimizer_delta,
                     );
-                    acc = exec.acc;
                     ip = exec.ip;
                     if (osr_result) |result| {
                         optimizer_delta.observeValue(optimizerProfileKind(result));
                         return result;
                     }
                 }
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .jump_env => {
@@ -9865,10 +9998,9 @@ fn runChunk(
                             gen,
                             inst.a,
                             instruction,
-                            acc,
+                            exec.acc,
                             optimizer_delta,
                         );
-                        acc = exec.acc;
                         ip = exec.ip;
                         if (osr_result) |result| {
                             optimizer_delta.observeValue(optimizerProfileKind(result));
@@ -9876,7 +10008,7 @@ fn runChunk(
                         }
                     }
                 }
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .jump_if_true_peek => {
@@ -9896,10 +10028,9 @@ fn runChunk(
                             gen,
                             inst.a,
                             instruction,
-                            acc,
+                            exec.acc,
                             optimizer_delta,
                         );
-                        acc = exec.acc;
                         ip = exec.ip;
                         if (osr_result) |result| {
                             optimizer_delta.observeValue(optimizerProfileKind(result));
@@ -9925,10 +10056,9 @@ fn runChunk(
                             gen,
                             inst.a,
                             instruction,
-                            acc,
+                            exec.acc,
                             optimizer_delta,
                         );
-                        acc = exec.acc;
                         ip = exec.ip;
                         if (osr_result) |result| {
                             optimizer_delta.observeValue(optimizerProfileKind(result));
@@ -9955,10 +10085,9 @@ fn runChunk(
                             gen,
                             inst.a,
                             instruction,
-                            acc,
+                            exec.acc,
                             optimizer_delta,
                         );
-                        acc = exec.acc;
                         ip = exec.ip;
                         if (osr_result) |result| {
                             optimizer_delta.observeValue(optimizerProfileKind(result));
@@ -9985,10 +10114,9 @@ fn runChunk(
                             gen,
                             inst.a,
                             instruction,
-                            acc,
+                            exec.acc,
                             optimizer_delta,
                         );
-                        acc = exec.acc;
                         ip = exec.ip;
                         if (osr_result) |result| {
                             optimizer_delta.observeValue(optimizerProfileKind(result));
@@ -10053,24 +10181,21 @@ fn runChunk(
                 // stack across allocations/moving GC, popping only after init.
                 const val_idx = stack.items.len - 1;
                 const obj_idx = stack.items.len - 2;
-                const v = stack.items[val_idx];
-                const obj = stack.items[obj_idx];
                 // Object-literal property init is CreateDataPropertyOrThrow — a
                 // direct own data property, NOT [[Set]] (so an own `__proto__`
                 // shorthand/method/computed key does not trip the prototype setter).
-                if (inst.b & bc.literal_function_method != 0) if (Interpreter.funcOf(v)) |f| {
-                    f.home_object = obj.asObj();
-                    gc_mod.barrierFunctionEdge(f, obj.asObj());
+                if (inst.b & bc.literal_function_method != 0) if (Interpreter.funcOf(stack.items[val_idx])) |f| {
+                    f.home_object = stack.items[obj_idx].asObj();
+                    gc_mod.barrierFunctionEdge(f, stack.items[obj_idx].asObj());
                 };
-                const object = obj.asObj();
                 const key = chunk.names.items[inst.a];
-                const base_shape = object.shape orelse vm.root_shape;
+                const base_shape = stack.items[obj_idx].asObj().shape orelse vm.root_shape;
                 const cache = chunk.icAt(ip - 1);
                 if (cache) |ic| if (ic.lookupLiteralTransitionMode(base_shape, parallel_sync)) |transition| {
-                    if (try object.applyLiteralTransition(vm.arena, vm.root_shape, transition.shape, transition.slot, v, parallel_sync)) {
+                    if (try stack.items[obj_idx].asObj().applyLiteralTransition(vm.arena, vm.root_shape, transition.shape, transition.slot, stack.items[val_idx], parallel_sync)) {
                         stack.shrinkRetainingCapacity(val_idx);
                         if (builtin.is_test) _ = quick_literal_transition_hits.fetchAdd(1, .monotonic);
-                        inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                        inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                         continue :sw inst.op;
                     }
                 };
@@ -10081,7 +10206,7 @@ fn runChunk(
                         ic.recordMode(child, child.slot, parallel_sync);
                 };
                 stack.shrinkRetainingCapacity(val_idx);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .init_proto => {
@@ -10130,16 +10255,13 @@ fn runChunk(
             },
             .array_append => {
                 const val_idx = stack.items.len - 1;
-                const arr = stack.items[val_idx - 1];
-                const v = stack.items[val_idx];
-                try arr.asObj().appendElement(vm.arena, v);
+                try stack.items[val_idx - 1].asObj().appendElement(vm.arena, stack.items[val_idx]);
                 stack.shrinkRetainingCapacity(val_idx);
             },
             .array_append_hole => {
                 // An array-literal elision: a slot that reads as absent (skipped by
                 // iteration, `in`, etc.) but counts toward length.
-                const arr = stack.items[stack.items.len - 1].asObj();
-                try arr.appendArrayHole(vm.arena);
+                try stack.items[stack.items.len - 1].asObj().appendArrayHole(vm.arena);
             },
             .get_private_name => {
                 const obj = stack.pop().?;
@@ -10154,67 +10276,69 @@ fn runChunk(
             .get_prop => {
                 const obj = stack.pop().?;
                 try stack.append(stack_alloc, try getPropAtSite(vm, chunk, optimizer_delta, parallel_sync, ip - 1, inst.a, obj));
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .get_index => {
-                const key = stack.pop().?;
-                const obj = stack.pop().?;
+                // Keep [obj, key] rooted on `exec.stack` across every multi-stage
+                // probe so moving GC in an earlier probe cannot stale them.
+                const base = stack.items.len - 2;
+                const obj0 = stack.items[base];
                 // RequireObjectCoercible before ToPropertyKey: `null[k]` is a
                 // TypeError before the key's `toString` runs (matches the tree-walker).
-                if (obj.isNull() or obj.isUndefined())
-                    return interp.throwNotAnObject(vm, obj, vmEvaluationSite(chunk, ip));
-                fast: {
-                    if (obj.isObject()) {
-                        const o = obj.asObj();
+                if (obj0.isNull() or obj0.isUndefined()) {
+                    stack.shrinkRetainingCapacity(base);
+                    return interp.throwNotAnObject(vm, obj0, vmEvaluationSite(chunk, ip));
+                }
+                const result: Value = fast: {
+                    if (stack.items[base].isObject()) {
+                        const o0 = stack.items[base].asObj();
                         // Check dense Array first (dominant case) with one index parse,
                         // before TypedArray or Arguments checks.
-                        if (o.is_array and !o.is_arguments and o.proxyHandler() == null and !o.proxy_revoked) {
-                            if (quickPropertyArrayIndex(key)) |index| {
-                                try vm.checkRestricted(o);
+                        if (o0.is_array and !o0.is_arguments and o0.proxyHandler() == null and !o0.proxy_revoked) {
+                            if (quickPropertyArrayIndex(stack.items[base + 1])) |index| {
+                                try vm.checkRestricted(o0);
+                                const o_dense = stack.items[base].asObj();
                                 const element = if (parallel_sync)
-                                    o.denseElement(index)
-                                else if (o.accessorsMap() != null)
+                                    o_dense.denseElement(index)
+                                else if (o_dense.accessorsMap() != null)
                                     null
-                                else if (o.holesMap() != null)
-                                    o.denseElement(index)
+                                else if (o_dense.holesMap() != null)
+                                    o_dense.denseElement(index)
                                 else blk: {
-                                    const items = o.elementsItems();
+                                    const items = o_dense.elementsItems();
                                     break :blk if (index < items.len) items[index] else null;
                                 };
                                 if (element) |present| {
-                                    try stack.append(stack_alloc, present);
                                     if (builtin.is_test) _ = quick_dense_array_index_hits.fetchAdd(1, .monotonic);
-                                    break :fast;
+                                    break :fast present;
                                 }
-                                if (try quickSparseArrayLoad(vm, obj, key)) |sparse| {
-                                    try stack.append(stack_alloc, sparse);
+                                if (try quickSparseArrayLoad(vm, stack.items[base], stack.items[base + 1])) |sparse| {
                                     if (builtin.is_test) _ = quick_sparse_array_index_hits.fetchAdd(1, .monotonic);
-                                    break :fast;
+                                    break :fast sparse;
                                 }
-                                if (try quickArrayPrototypeIndexLoad(vm, obj, key)) |inherited| {
-                                    try stack.append(stack_alloc, inherited);
+                                if (try quickArrayPrototypeIndexLoad(vm, stack.items[base], stack.items[base + 1])) |inherited| {
                                     if (builtin.is_test) _ = quick_array_prototype_index_hits.fetchAdd(1, .monotonic);
-                                    break :fast;
+                                    break :fast inherited;
                                 }
                             }
-                        } else if (o.typedArray() != null) {
-                            if (try quickTypedArrayLoad(vm, obj, key)) |element| {
-                                try stack.append(stack_alloc, element);
+                        } else if (o0.typedArray() != null) {
+                            if (try quickTypedArrayLoad(vm, stack.items[base], stack.items[base + 1])) |element| {
                                 if (builtin.is_test) _ = quick_typed_array_index_hits.fetchAdd(1, .monotonic);
-                                break :fast;
+                                break :fast element;
                             }
-                        } else if (o.is_arguments) {
-                            if (try quickArgumentsLoad(vm, obj, key)) |element| {
-                                try stack.append(stack_alloc, element);
+                        } else if (o0.is_arguments) {
+                            if (try quickArgumentsLoad(vm, stack.items[base], stack.items[base + 1])) |element| {
                                 if (builtin.is_test) _ = quick_arguments_index_hits.fetchAdd(1, .monotonic);
-                                break :fast;
+                                break :fast element;
                             }
                         }
                     }
-                    try stack.append(stack_alloc, try nativeGetIndex(vm, obj, key));
-                }
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                    break :fast try nativeGetIndex(vm, stack.items[base], stack.items[base + 1]);
+                };
+                stack.shrinkRetainingCapacity(base);
+                try stack.append(stack_alloc, result);
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .super_get => {
@@ -10485,7 +10609,7 @@ fn runChunk(
                     v = try nativeSetPropertyAtSite(vm, null, obj, name, v, vmEvaluationSite(chunk, ip));
                 }
                 try stack.append(stack_alloc, v); // assignment yields the value
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .set_index => {
@@ -10557,7 +10681,7 @@ fn runChunk(
                 }
                 stack.shrinkRetainingCapacity(base);
                 try stack.append(stack_alloc, result);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .super_set_from => {
@@ -10611,15 +10735,49 @@ fn runChunk(
                             }
                             var f_opt: ?*Frame = active_frame;
                             while (f_opt) |cur_frame| : (f_opt = cur_frame.parent) {
-                                if (cur_frame.direct_eval_environment.load(.acquire)) |de_env| {
-                                    if (de_env.hasOwnBinding(name)) {
+                                const eval_envs = [_]?*Environment{
+                                    cur_frame.direct_eval_environment.load(.acquire),
+                                    cur_frame.direct_eval_parameter_environment.load(.acquire),
+                                };
+                                for (eval_envs) |maybe_de| {
+                                    if (maybe_de) |de_env| {
+                                        if (de_env.hasOwnBinding(name)) {
+                                            const saved_env = vm.env;
+                                            const saved_env_root = try vm.pushTempEnvRoot(saved_env);
+                                            defer vm.restoreTempEnvRoots(saved_env_root);
+                                            vm.env = de_env;
+                                            defer vm.env = vm.tempEnvRoot(saved_env_root, saved_env);
+                                            break :blk try vm.deleteIdentifier(name, vm.strict, 1);
+                                        }
+                                    }
+                                }
+                                // Walk intervening `with` and declarative environments
+                                // between this frame and its parent before inspecting
+                                // outer frames' direct-eval records.
+                                const stop_env = if (cur_frame.parent) |parent_frame| parent_frame.closure_environment else null;
+                                var seg_env = cur_frame.closure_environment;
+                                while (seg_env) |env_rec| {
+                                    if (env_rec == stop_env) break;
+                                    const next_env = env_rec.parent;
+                                    if (env_rec.with_obj != null or env_rec.hasOwnBinding(name)) {
                                         const saved_env = vm.env;
                                         const saved_env_root = try vm.pushTempEnvRoot(saved_env);
                                         defer vm.restoreTempEnvRoots(saved_env_root);
-                                        vm.env = de_env;
-                                        defer vm.env = vm.tempEnvRoot(saved_env_root, saved_env);
-                                        break :blk try vm.deleteIdentifier(name, vm.strict, 1);
+                                        const rec_root = try vm.pushTempEnvRoot(env_rec);
+                                        defer vm.restoreTempEnvRoots(rec_root);
+                                        const hit = if (vm.tempEnvRoot(rec_root, env_rec).with_obj) |wo|
+                                            try vm.withHasBinding(wo, name)
+                                        else
+                                            true;
+                                        if (hit) {
+                                            vm.env = vm.tempEnvRoot(rec_root, env_rec);
+                                            defer vm.env = vm.tempEnvRoot(saved_env_root, saved_env);
+                                            break :blk try vm.deleteIdentifier(name, vm.strict, 1);
+                                        }
+                                        seg_env = vm.tempEnvRoot(rec_root, env_rec).parent;
+                                        continue;
                                     }
+                                    seg_env = next_env;
                                 }
                             }
                         }
@@ -10695,10 +10853,9 @@ fn runChunk(
                         const act = try buildActivation(vm, func, func.compiledChunk().?, stack.items[base..], Value.undef(), Value.undef());
                         act.result_base = base - 1;
                         stack.shrinkRetainingCapacity(base - 1);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
-                        return acc; // driver reads pending_activation and ignores this value
+                        return exec.acc; // driver reads pending_activation and ignores this value
                     }
                 }
                 if (!debug_execution) {
@@ -10715,7 +10872,7 @@ fn runChunk(
                                 try callValueWithInlineCallsDisabled(vm, callee, stack.items[base..], Value.undef(), vmCallSite(chunk, ip));
                             stack.shrinkRetainingCapacity(base - 1);
                             try stack.append(stack_alloc, result);
-                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                             continue :sw inst.op;
                         }
                     }
@@ -10723,95 +10880,83 @@ fn runChunk(
                 const result = try callValue(vm, callee, stack.items[base..], Value.undef(), vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(base - 1);
                 try stack.append(stack_alloc, result);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .tail_call => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
-                const callee = stack.items[base - 1];
                 if (vm.driver_active) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, stack.items[base..], Value.undef(), Value.undef());
+                    if (try resolveTailChunkFn(vm, stack.items[base - 1])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[base..], Value.undef(), Value.undef());
                         stack.shrinkRetainingCapacity(base - 1);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                return try callValue(vm, callee, stack.items[base..], Value.undef(), vmCallSite(chunk, ip));
+                return try callValue(vm, stack.items[base - 1], stack.items[base..], Value.undef(), vmCallSite(chunk, ip));
             },
             .tail_call_eval => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
-                const callee = stack.items[base - 1];
-                if (vm.driver_active and !vm.isDirectEvalCallee(callee)) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, stack.items[base..], Value.undef(), Value.undef());
+                if (vm.driver_active and !vm.isDirectEvalCallee(stack.items[base - 1])) {
+                    if (try resolveTailChunkFn(vm, stack.items[base - 1])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[base..], Value.undef(), Value.undef());
                         stack.shrinkRetainingCapacity(base - 1);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                return try callEvalValue(vm, callee, stack.items[base..], vmCallSite(chunk, ip));
+                return try callEvalValue(vm, stack.items[base - 1], stack.items[base..], vmCallSite(chunk, ip));
             },
             .tail_call_eval_with_this => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
-                const this_val = stack.items[base - 1];
-                const callee = stack.items[base - 2];
-                if (vm.driver_active and !vm.isDirectEvalCallee(callee)) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, stack.items[base..], this_val, Value.undef());
+                if (vm.driver_active and !vm.isDirectEvalCallee(stack.items[base - 2])) {
+                    if (try resolveTailChunkFn(vm, stack.items[base - 2])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[base..], stack.items[base - 1], Value.undef());
                         stack.shrinkRetainingCapacity(base - 2);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                return try callEvalValueWithThis(vm, callee, stack.items[base..], this_val, vmCallSite(chunk, ip));
+                return try callEvalValueWithThis(vm, stack.items[base - 2], stack.items[base..], stack.items[base - 1], vmCallSite(chunk, ip));
             },
             .tail_call_eval_activation => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
-                const callee = stack.items[base - 1];
-                if (vm.driver_active and !vm.isDirectEvalCallee(callee)) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, stack.items[base..], Value.undef(), Value.undef());
+                if (vm.driver_active and !vm.isDirectEvalCallee(stack.items[base - 1])) {
+                    if (try resolveTailChunkFn(vm, stack.items[base - 1])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[base..], Value.undef(), Value.undef());
                         stack.shrinkRetainingCapacity(base - 1);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                return try callActivationEvalValue(vm, chunk, frame, exec, inst.b, callee, stack.items[base..], null, vmCallSite(chunk, ip));
+                return try callActivationEvalValue(vm, chunk, frame, exec, inst.b, stack.items[base - 1], stack.items[base..], null, vmCallSite(chunk, ip));
             },
             .tail_call_eval_activation_with_this => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
-                const this_val = stack.items[base - 1];
-                const callee = stack.items[base - 2];
-                if (vm.driver_active and !vm.isDirectEvalCallee(callee)) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, stack.items[base..], this_val, Value.undef());
+                if (vm.driver_active and !vm.isDirectEvalCallee(stack.items[base - 2])) {
+                    if (try resolveTailChunkFn(vm, stack.items[base - 2])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[base..], stack.items[base - 1], Value.undef());
                         stack.shrinkRetainingCapacity(base - 2);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                return try callActivationEvalValue(vm, chunk, frame, exec, inst.b, callee, stack.items[base..], this_val, vmCallSite(chunk, ip));
+                return try callActivationEvalValue(vm, chunk, frame, exec, inst.b, stack.items[base - 2], stack.items[base..], stack.items[base - 1], vmCallSite(chunk, ip));
             },
             .call_eval => {
                 // A bare `eval(args)` call: mark it a DIRECT eval so, if the callee
@@ -10875,17 +11020,16 @@ fn runChunk(
                 // getPropAtSite, which may have triggered moving GC via a getter.
                 const live_method = vm.tempRoot(method_root, method);
                 if (vm.driver_active) {
-                    if (jsChunkFn(live_method)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, stack.items[base..], stack.items[base - 1], Value.undef());
+                    if (try resolveTailChunkFn(vm, live_method)) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[base..], stack.items[base - 1], Value.undef());
                         stack.shrinkRetainingCapacity(base - 1);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                return try callValue(vm, live_method, stack.items[base..], stack.items[base - 1], vmCallSite(chunk, ip));
+                return try callValue(vm, vm.tempRoot(method_root, method), stack.items[base..], stack.items[base - 1], vmCallSite(chunk, ip));
             },
             .new_call => {
                 const argc = inst.a;
@@ -11000,20 +11144,17 @@ fn runChunk(
                 const frame_base = stack.items.len - 2;
                 const args_base = stack.items.len;
                 _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
-                const callee = stack.items[frame_base];
-                const args = stack.items[args_base..];
                 if (vm.driver_active) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, args, Value.undef(), Value.undef());
+                    if (try resolveTailChunkFn(vm, stack.items[frame_base])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[args_base..], Value.undef(), Value.undef());
                         stack.shrinkRetainingCapacity(frame_base);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                const result = try callValue(vm, callee, args, Value.undef(), vmCallSite(chunk, ip));
+                const result = try callValue(vm, stack.items[frame_base], stack.items[args_base..], Value.undef(), vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(frame_base);
                 return result;
             },
@@ -11021,21 +11162,17 @@ fn runChunk(
                 const frame_base = stack.items.len - 3;
                 const args_base = stack.items.len;
                 _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 2]);
-                const callee = stack.items[frame_base];
-                const this_val = stack.items[frame_base + 1];
-                const args = stack.items[args_base..];
                 if (vm.driver_active) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
+                    if (try resolveTailChunkFn(vm, stack.items[frame_base])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[args_base..], stack.items[frame_base + 1], Value.undef());
                         stack.shrinkRetainingCapacity(frame_base);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                const result = try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
+                const result = try callValue(vm, stack.items[frame_base], stack.items[args_base..], stack.items[frame_base + 1], vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(frame_base);
                 return result;
             },
@@ -11043,20 +11180,17 @@ fn runChunk(
                 const frame_base = stack.items.len - 2;
                 const args_base = stack.items.len;
                 _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 1]);
-                const callee = stack.items[frame_base];
-                const args = stack.items[args_base..];
-                if (vm.driver_active and !vm.isDirectEvalCallee(callee)) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, args, Value.undef(), Value.undef());
+                if (vm.driver_active and !vm.isDirectEvalCallee(stack.items[frame_base])) {
+                    if (try resolveTailChunkFn(vm, stack.items[frame_base])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[args_base..], Value.undef(), Value.undef());
                         stack.shrinkRetainingCapacity(frame_base);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                const result = try callActivationEvalValue(vm, chunk, frame, exec, inst.a, callee, args, null, vmCallSite(chunk, ip));
+                const result = try callActivationEvalValue(vm, chunk, frame, exec, inst.a, stack.items[frame_base], stack.items[args_base..], null, vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(frame_base);
                 return result;
             },
@@ -11064,21 +11198,17 @@ fn runChunk(
                 const frame_base = stack.items.len - 3;
                 const args_base = stack.items.len;
                 _ = try pushSpreadArguments(vm, stack, stack_alloc, stack.items[frame_base + 2]);
-                const callee = stack.items[frame_base];
-                const this_val = stack.items[frame_base + 1];
-                const args = stack.items[args_base..];
-                if (vm.driver_active and !vm.isDirectEvalCallee(callee)) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
+                if (vm.driver_active and !vm.isDirectEvalCallee(stack.items[frame_base])) {
+                    if (try resolveTailChunkFn(vm, stack.items[frame_base])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[args_base..], stack.items[frame_base + 1], Value.undef());
                         stack.shrinkRetainingCapacity(frame_base);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                const result = try callActivationEvalValue(vm, chunk, frame, exec, inst.a, callee, args, this_val, vmCallSite(chunk, ip));
+                const result = try callActivationEvalValue(vm, chunk, frame, exec, inst.a, stack.items[frame_base], stack.items[args_base..], stack.items[frame_base + 1], vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(frame_base);
                 return result;
             },
@@ -11152,9 +11282,8 @@ fn runChunk(
                     // Snapshot the resumable state and hand the yielded/awaited
                     // value back to the driver. The next resume pushes the sent
                     // value (this expression's result) and continues at `ip`.
-                    // `stack`/`handlers` already live in `exec` (operated on by
-                    // pointer), so only `acc`/`ip` need writing back here.
-                    exec.acc = acc;
+                    // `stack`/`handlers`/`acc` already live in `exec`, so only
+                    // `ip` needs writing back here.
                     exec.ip = ip;
                     g.suspended = true;
                     g.suspend_kind = if (inst.op == .await_op) .await else .yield;
@@ -11185,7 +11314,7 @@ fn runChunk(
                         _ = quick_array_push_hits.fetchAdd(1, .monotonic);
                     stack.shrinkRetainingCapacity(base - 2);
                     try stack.append(stack_alloc, res);
-                    inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                    inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                     continue :sw inst.op;
                 }
                 // Mirror `.call`: under the heap-activation trampoline, plain JS
@@ -11198,17 +11327,16 @@ fn runChunk(
                             if (try tryRunNativeLeafCall(vm, func, args)) |result| {
                                 stack.shrinkRetainingCapacity(base - 2);
                                 try stack.append(stack_alloc, result);
-                                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                                 continue :sw inst.op;
                             }
                         }
                         const act = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
                         act.result_base = base - 2;
                         stack.shrinkRetainingCapacity(base - 2);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
-                        return acc;
+                        return exec.acc;
                     }
                 }
                 if (!debug_execution) {
@@ -11216,7 +11344,7 @@ fn runChunk(
                         if (try tryRunNativeDirectCall(vm, func, args)) |result| {
                             stack.shrinkRetainingCapacity(base - 2);
                             try stack.append(stack_alloc, result);
-                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                             continue :sw inst.op;
                         }
                         if (!parallel_sync and func.compiledChunk().?.inline_calls_safe and !vm.vm_inline_calls_disabled) {
@@ -11226,7 +11354,7 @@ fn runChunk(
                                 try callValueWithInlineCallsDisabled(vm, callee, args, this_val, vmCallSite(chunk, ip));
                             stack.shrinkRetainingCapacity(base - 2);
                             try stack.append(stack_alloc, result);
-                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                            inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                             continue :sw inst.op;
                         }
                     }
@@ -11234,27 +11362,23 @@ fn runChunk(
                 const res = try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
                 stack.shrinkRetainingCapacity(base - 2);
                 try stack.append(stack_alloc, res);
-                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
             },
             .tail_call_with_this => {
                 const argc = inst.a;
                 const base = stack.items.len - argc;
-                const args = stack.items[base..];
-                const this_val = stack.items[base - 1];
-                const callee = stack.items[base - 2];
                 if (vm.driver_active) {
-                    if (jsChunkFn(callee)) |func| {
-                        const act = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
+                    if (try resolveTailChunkFn(vm, stack.items[base - 2])) |resolved| {
+                        const act = try buildActivation(vm, resolved.function, resolved.chunk.?, stack.items[base..], stack.items[base - 1], Value.undef());
                         stack.shrinkRetainingCapacity(base - 2);
-                        exec.acc = acc;
                         exec.ip = ip;
                         vm.pending_activation = act;
                         vm.pending_tail_call = true;
-                        return acc;
+                        return exec.acc;
                     }
                 }
-                return try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
+                return try callValue(vm, stack.items[base - 2], stack.items[base..], stack.items[base - 1], vmCallSite(chunk, ip));
             },
             .assert_iter_result => {
                 _ = try executeIteratorEffect(vm, inst.op, stack.items[stack.items.len - 1], Value.undef(), Value.undef());
@@ -11514,13 +11638,13 @@ fn runChunk(
             },
 
             .halt => {
-                optimizer_delta.observeValue(optimizerProfileKind(acc));
-                return acc;
+                optimizer_delta.observeValue(optimizerProfileKind(exec.acc));
+                return exec.acc;
             },
         }
     }
-    optimizer_delta.observeValue(optimizerProfileKind(acc));
-    return acc;
+    optimizer_delta.observeValue(optimizerProfileKind(exec.acc));
+    return exec.acc;
 }
 
 // ---------------------------------------------------------------------------
@@ -11689,6 +11813,9 @@ pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, thi
     const obj0 = try gc_mod.allocObj(vm.arena);
     obj0.* = .{};
     vm.setTempRoot(fn_roots + 3, Value.obj(obj0));
+    // Ensure cold state exists on `obj0` BEFORE allocating the GC-managed
+    // `Generator` cell so `setGenerator` cannot allocate while `g` is unrooted.
+    _ = try vm.tempRoot(fn_roots + 3, Value.obj(obj0)).asObj().ensureCold(vm.arena);
     const g = try gc_mod.allocGenerator(vm.arena);
     const f2 = liveFunc(vm, fn_roots, func);
     const live_lex_env = vm.tempEnvRoot(lexical_env_root, lexical_env0);
@@ -11909,6 +12036,8 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     // root-allocation failure must leave the generator resumable and unlocked.
     const s_env = vm.env;
     const s_this = vm.this_value;
+    const s_this_initialized = vm.this_initialized;
+    const s_this_cell = vm.this_cell;
     const s_home = vm.call_state.home_object;
     const s_super = vm.call_state.super_ctor;
     const s_import_meta_slot = vm.call_state.import_meta_slot;
@@ -12008,6 +12137,8 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
 
     vm.env = g.env;
     vm.this_value = g.this_value;
+    vm.this_initialized = true;
+    vm.this_cell = null;
     vm.call_state.home_object = g.home_object;
     vm.call_state.super_ctor = g.super_ctor;
     vm.call_state.import_meta_slot = g.import_meta_slot;
@@ -12018,6 +12149,8 @@ fn genResume(vm: *Interpreter, gen_obj: *value.Object, kind: ResumeKind, val: Va
     defer {
         vm.env = vm.tempEnvRoot(caller_environment_root, s_env);
         vm.this_value = vm.tempRoot(caller_this_root, s_this);
+        vm.this_initialized = s_this_initialized;
+        vm.this_cell = s_this_cell;
         vm.call_state.home_object = if (s_home) |object| vm.tempRoot(caller_home_root, Value.obj(object)).asObj() else null;
         vm.call_state.super_ctor = if (s_super) |object| vm.tempRoot(caller_super_root, Value.obj(object)).asObj() else null;
         vm.call_state.import_meta_slot = s_import_meta_slot;
@@ -12903,11 +13036,12 @@ pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value
     const lexical_env_root = try vm.pushTempEnvRoot(lexical_env0);
     defer vm.restoreTempEnvRoots(lexical_env_root);
 
-    // Allocate and root `obj` BEFORE `allocGenerator` so `g` is never unrooted
-    // across `allocObj`, then emit write barrier `obj -> g`.
+    // Allocate and root `obj` (and ensure its cold state) BEFORE `allocGenerator`
+    // so `g` is never unrooted across `allocObj` or `setGenerator`.
     const obj0 = try gc_mod.allocObj(vm.arena);
     obj0.* = .{};
     vm.setTempRoot(fn_roots + 3, Value.obj(obj0));
+    _ = try vm.tempRoot(fn_roots + 3, Value.obj(obj0)).asObj().ensureCold(vm.arena);
     const g = try gc_mod.allocGenerator(vm.arena);
     const f2 = liveFunc(vm, fn_roots, func);
     const live_lex_env = vm.tempEnvRoot(lexical_env_root, lexical_env0);
@@ -13081,6 +13215,8 @@ fn agResume(vm: *Interpreter, g: *Generator, kind: ResumeKind, val: Value) EvalE
     g.suspended = false;
     vm.env = g.env;
     vm.this_value = g.this_value;
+    vm.this_initialized = true;
+    vm.this_cell = null;
     vm.call_state.home_object = g.home_object;
     vm.call_state.super_ctor = g.super_ctor;
     vm.call_state.import_meta_slot = g.import_meta_slot;
@@ -13261,6 +13397,7 @@ fn agStep(vm: *Interpreter, g: *Generator, init_kind: ResumeKind, init_val: Valu
                         },
                         .next => |req| {
                             cur_kind = req.kind;
+                            cur_val = req.value;
                             vm.setTempRoot(roots, req.value);
                             continue;
                         },
@@ -13386,6 +13523,11 @@ fn agPumpNext(vm: *Interpreter, g: *Generator) EvalError!void {
     else
         req = g.frontRequest();
     g.unlockRequests();
+    errdefer {
+        g.lockRequests();
+        g.pumping = false;
+        g.unlockRequests();
+    }
     if (drain_done)
         try agDrainDone(vm, g)
     else if (req) |r|
@@ -13797,6 +13939,11 @@ fn resolveActivePrivateName(vm: *Interpreter, raw_name: []const u8) EvalError![]
 }
 
 fn evalClassTemplate(vm: *Interpreter, template: *const bc.ClassTemplate, frame: ?*Frame, heritage: ?Interpreter.PreparedClassHeritage, keys: []const Value, name_key: ?Value) EvalError!Value {
+    const heritage_roots = if (heritage) |h|
+        try vm.pushTempRootSlice(&.{ h.constructor, h.prototype })
+    else
+        null;
+    defer if (heritage_roots) |roots| vm.restoreTempRoots(roots);
     // The canonical key may be a movable String. Copy it into temporary storage
     // rather than the execution arena; `buildClass` retains a copy in its own
     // code arena (or once in `ClassDesugaring`) only when it synthesizes a tree.
@@ -13827,8 +13974,12 @@ fn evalClassTemplate(vm: *Interpreter, template: *const bc.ClassTemplate, frame:
         const materialized = try materializeDirectEvalEnvironment(vm, defining_frame, plan);
         materialized.environment.markCaptured();
     }
+    const live_heritage: ?Interpreter.PreparedClassHeritage = if (heritage) |h| .{
+        .constructor = vm.tempRoot(heritage_roots.?, h.constructor),
+        .prototype = vm.tempRoot(heritage_roots.? + 1, h.prototype),
+    } else null;
     const class = template.node.class_expr;
-    return vm.evalClassWithPreparedHeritage(class.name, inferred_name, class.members, class.source, heritage, keys, vm.call_state.current_private_map, &class.desugaring);
+    return vm.evalClassWithPreparedHeritage(class.name, inferred_name, class.members, class.source, live_heritage, keys, vm.call_state.current_private_map, &class.desugaring);
 }
 
 test "computed class names retain their per-evaluation private environment" {
@@ -14449,25 +14600,28 @@ fn makeClosure(vm: *Interpreter, chunk: *const bc.Chunk, tmpl: *bc.FnTemplate, f
     // a fresh scope enclosing the body, so the body can recurse via that name and
     // can't rebind it. `runFunction` installs `func.closure` as `vm.env` for the
     // call, so the body's free-variable lookups resolve the self name here.
-    const closure_env = if (tmpl.self_name.len > 0) blk: {
+    const closure_env0 = if (tmpl.self_name.len > 0) blk: {
         const fenv = try gc_mod.allocEnv(vm.arena);
         vm.initEnvironment(fenv, vm.env, false);
         break :blk fenv;
     } else vm.env;
+    const closure_env_root = try vm.pushTempEnvRoot(closure_env0);
+    defer vm.restoreTempEnvRoots(closure_env_root);
     // A deferred template's body, once some closure of it has compiled it.
     const plain_chunk = template.chunk;
     // The function object and its Function share one cell; the Function is
     // initialized here, before the next allocation can collect.
     const closure = try gc_mod.allocClosure(vm.arena);
     const func = closure.function;
-    const obj = closure.object;
+    const obj0 = closure.object;
+    const live_closure_env0 = vm.tempEnvRoot(closure_env_root, closure_env0);
     func.* = .{
-        .obj = obj,
+        .obj = obj0,
         .params = tmpl.params,
         .body = tmpl.body,
         .is_expr_body = tmpl.is_expr_body,
-        .closure = closure_env,
-        .realm_global = interp.functionRealmGlobal(closure_env, vm.global_object),
+        .closure = live_closure_env0,
+        .realm_global = interp.functionRealmGlobal(live_closure_env0, vm.global_object),
         .name = tmpl.name,
         .definition_location = closureDefinitionLocation(vm, tmpl),
         .source = tmpl.source,
@@ -14506,6 +14660,8 @@ fn makeClosure(vm: *Interpreter, chunk: *const bc.Chunk, tmpl: *bc.FnTemplate, f
         .private_brand_names = if (tmpl.is_arrow) if (activeFunction(vm)) |active| active.private_brand_names else &.{} else &.{},
         .field_init_ctx = tmpl.is_arrow and vm.call_state.in_field_initializer,
     };
+    const obj_root = try vm.pushTempRoot(Value.obj(obj0));
+    defer vm.restoreTempRoots(obj_root);
     vm.recordBytecodeAdmission(admission_reason);
     // The closure can reach `frame` and all its ancestors via the upvalue walk,
     // so their slots may now be touched concurrently — mark the chain escaped so
@@ -14523,14 +14679,17 @@ fn makeClosure(vm: *Interpreter, chunk: *const bc.Chunk, tmpl: *bc.FnTemplate, f
         if (tag) |t| if (vm.env.get(t)) |v| if (v.isObject()) break :blk v.asObj();
         break :blk vm.functionProto();
     };
-    obj.proto = fproto;
-    try obj.setJsFunction(vm.arena, @ptrCast(func));
+    const live_obj1 = vm.tempRoot(obj_root, Value.obj(obj0)).asObj();
+    live_obj1.setProtoAtomic(fproto);
+    if (fproto) |proto_obj| gc_mod.barrierCellFrom(live_obj1, proto_obj);
+    try live_obj1.setJsFunction(vm.arena, @ptrCast(func));
     if (tmpl.name_const) |name|
-        try interp.installFunctionPropsNamed(vm.arena, vm.root_shape, obj, tmpl.params, chunk.consts.items[name])
+        try interp.installFunctionPropsNamed(vm.arena, vm.root_shape, vm.tempRoot(obj_root, Value.obj(obj0)).asObj(), tmpl.params, chunk.consts.items[name])
     else
-        try interp.installFunctionProps(vm.arena, vm.root_shape, obj, tmpl.params, tmpl.name);
-    if (tmpl.self_name.len > 0) try closure_env.putFnName(tmpl.self_name, Value.obj(obj));
-    return Value.obj(obj);
+        try interp.installFunctionProps(vm.arena, vm.root_shape, vm.tempRoot(obj_root, Value.obj(obj0)).asObj(), tmpl.params, tmpl.name);
+    const live_fn_val = vm.tempRoot(obj_root, Value.obj(obj0));
+    if (tmpl.self_name.len > 0) try vm.tempEnvRoot(closure_env_root, closure_env0).putFnName(tmpl.self_name, live_fn_val);
+    return live_fn_val;
 }
 
 pub const ResolvedPlainFunction = struct {
@@ -14845,16 +15004,23 @@ fn constructAtSite(vm: *Interpreter, callee: Value, args: []const Value, site: i
             // chunk shortcut (a plain-function chunk is the only constructible one).
             if (func.is_arrow or func.is_method or func.is_generator or func.is_async)
                 return interp.throwNotAConstructor(vm, callee, site);
-            if (func.compiledChunk()) |fchunk| {
-                const this_val = try vm.newInstance(callee.asObj());
+            // Class constructors (especially derived constructors) must go through
+            // `vm.constructAtSite` so `newTarget.prototype` is not read prematurely
+            // before `super()` and class field/brand semantics run canonically.
+            if (!func.is_class_constructor) if (func.compiledChunk()) |fchunk| {
+                const callee_root = try vm.pushTempRoot(callee);
+                defer vm.restoreTempRoots(callee_root);
+                const this_val = try vm.newInstance(vm.tempRoot(callee_root, callee).asObj());
                 const this_root = try vm.pushTempRoot(this_val);
                 defer vm.restoreTempRoots(this_root);
-                const ret = try runFunction(vm, func, fchunk, args, this_val, callee);
+                const live_callee = vm.tempRoot(callee_root, callee);
+                const live_func = Interpreter.funcOf(live_callee).?;
+                const ret = try runFunction(vm, live_func, fchunk, args, vm.tempRoot(this_root, this_val), live_callee);
                 return if (ret.isObject() and !ret.asObj().is_symbol and !ret.asObj().is_bigint)
                     ret
                 else
                     vm.tempRoot(this_root, this_val);
-            }
+            };
         }
     }
     return vm.constructAtSite(callee, args, site);
@@ -15171,7 +15337,9 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
     // Direct VM entries must enforce the same contract as callFunctionNT.
     if (new_target.isUndefined() and func.is_class_constructor)
         return interp.throwClassConstructorCallError(vm, func);
-    try validateParameterLayout(vm, func, fchunk);
+    const func_root = if (func.obj) |fobj| try vm.pushTempRoot(Value.obj(fobj)) else null;
+    defer if (func_root) |r| vm.restoreTempRoots(r);
+    try validateParameterLayout(vm, liveFuncOpt(vm, func_root, func), fchunk);
     // This may allocate and trigger recovery, so do it while all input values
     // still belong to the caller's established roots. Publication below is then
     // infallible for the lifetime of this provisional activation.
@@ -15185,6 +15353,7 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
         releaseActivation(vm, act);
         return err;
     };
+    const func1 = liveFuncOpt(vm, func_root, func);
     const frame = act.frame.?;
     const slots = frame.slots;
     const pattern_indices = fchunk.destructuring_parameter_indices;
@@ -15194,7 +15363,7 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
         .{ .index = rest_index_u32, .slot = fchunk.parameter_slots[rest_index_u32] }
     else
         null;
-    if (fchunk.parameter_slots.len == func.params.len) {
+    if (fchunk.parameter_slots.len == func1.params.len) {
         const positional_slots = if (rest_layout) |layout| fchunk.parameter_slots[0..layout.index] else fchunk.parameter_slots;
         for (positional_slots, 0..) |slot, argument_index| {
             // Assign every syntactic occurrence from left to right. Duplicate
@@ -15205,7 +15374,7 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
     } else {
         // Hand-authored unit-test chunks predate the explicit layout. Their
         // parameters are unique and retain the historical positional contract.
-        const positional = @min(func.params.len, @min(args.len, slots.len));
+        const positional = @min(func1.params.len, @min(args.len, slots.len));
         @memcpy(slots[0..positional], args[0..positional]);
     }
     // FunctionDeclarationInstantiation creates every lexical binding in its TDZ
@@ -15236,19 +15405,19 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
     act.exec.chunk = fchunk;
     // Ownership, lock and trace metadata belong to the cell's lifetime, not
     // this invocation. Never reinitialize atomics visible to a concurrent marker.
-    frame.parent = if (func.frame) |fp| @ptrCast(@alignCast(fp)) else null;
-    frame.closure_environment = func.closure;
+    frame.parent = if (func1.frame) |fp| @ptrCast(@alignCast(fp)) else null;
+    frame.closure_environment = func1.closure;
     frame.capture_layout = &fchunk.frame_capture_layout;
     vm.replaceExecRoot(&provisional, &act.exec);
     provisional_registered = false;
     errdefer discardActivation(vm, act);
-    if (!func.is_arrow) if (func.obj) |function_object| {
+    if (!func1.is_arrow) if (func1.obj) |function_object| {
         act.legacy_call_frame = .{
             .func_obj = function_object,
             .caller = vm.active_call_frame,
         };
         act.legacy_call_frame_active = true;
-        if (interp.Interpreter.legacyCallerArgumentsAllowed(func)) {
+        if (interp.Interpreter.legacyCallerArgumentsAllowed(func1)) {
             const retained = if (args.len <= act.legacy_inline_arguments.len)
                 act.legacy_inline_arguments[0..args.len]
             else retained: {
@@ -15260,56 +15429,59 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
                 }
                 break :retained act.legacy_argument_storage[0..args.len];
             };
+            const func_after_args = liveFuncOpt(vm, func_root, func);
             @memcpy(retained, args);
             act.legacy_arguments_used = true;
-            act.legacy_call_frame.lazy_func = func;
+            act.legacy_call_frame.lazy_func = func_after_args;
             act.legacy_call_frame.lazy_args = retained;
-            act.legacy_call_frame.lazy_env = func.closure;
+            act.legacy_call_frame.lazy_env = func_after_args.closure;
             act.legacy_call_frame.lazy_vm_frame = frame;
             act.legacy_call_frame.lazy_vm_mapped_parameter_indices = fchunk.mapped_parameter_indices;
         }
         vm.active_call_frame = &act.legacy_call_frame;
     };
-    vm.call_state.current_private_map = func.private_map; // PrepareForOrdinaryCall's lexical [[PrivateEnvironment]]
-    vm.call_state.current_code_owner = func.code_owner;
-    vm.strict = func.is_strict;
-    vm.call_state.home_object = func.home_object;
+    const func2 = liveFuncOpt(vm, func_root, func);
+    vm.call_state.current_private_map = func2.private_map; // PrepareForOrdinaryCall's lexical [[PrivateEnvironment]]
+    vm.call_state.current_code_owner = func2.code_owner;
+    vm.strict = func2.is_strict;
+    vm.call_state.home_object = func2.home_object;
     // GetSuperConstructor observes a class constructor's current [[Prototype]];
     // methods and arrows use their published/lexically captured super target.
-    vm.call_state.super_ctor = if (!func.is_arrow and func.is_class_constructor)
-        (if (func.obj) |object| object.protoAtomic() else func.super_ctor)
+    vm.call_state.super_ctor = if (!func2.is_arrow and func2.is_class_constructor)
+        (if (func2.obj) |object| object.protoAtomic() else func2.super_ctor)
     else
-        func.super_ctor;
+        func2.super_ctor;
     // Free variables (globals, and a named function expression's self name)
     // resolve through `vm.env`; install the closure's defining environment.
-    vm.env = func.closure;
-    if (func.realm_global) |global| vm.global_object = global;
-    vm.new_target = if (func.is_arrow) func.arrow_new_target else new_target;
-    vm.call_state.direct_eval_new_target_allowed = if (func.is_arrow) func.arrow_direct_eval_new_target_allowed else true;
-    vm.call_state.bytecode_execution_mode = func.bytecode_execution_mode;
-    vm.call_state.import_meta_slot = func.import_meta_slot;
-    vm.call_state.import_meta_obj = if (func.import_meta_slot) |slot| slot.load() else null;
-    vm.call_state.cur_module = func.module_referrer;
-    vm.call_state.in_field_initializer = func.is_arrow and func.field_init_ctx;
+    vm.env = func2.closure;
+    if (func2.realm_global) |global| vm.global_object = global;
+    vm.new_target = if (func2.is_arrow) func2.arrow_new_target else new_target;
+    vm.call_state.direct_eval_new_target_allowed = if (func2.is_arrow) func2.arrow_direct_eval_new_target_allowed else true;
+    vm.call_state.bytecode_execution_mode = func2.bytecode_execution_mode;
+    vm.call_state.import_meta_slot = func2.import_meta_slot;
+    vm.call_state.import_meta_obj = if (func2.import_meta_slot) |slot| slot.load() else null;
+    vm.call_state.cur_module = func2.module_referrer;
+    vm.call_state.in_field_initializer = func2.is_arrow and func2.field_init_ctx;
     vm.call_state.in_param_expr = false;
     vm.call_state.in_param_default = false;
-    vm.cur_func_params = func.params;
-    vm.cur_func_args_needed = func.uses_arguments or func.uses_direct_eval;
-    vm.call_state.in_derived_ctor = if (func.is_arrow) func.arrow_in_derived_ctor else func.is_derived_constructor;
-    vm.call_state.in_default_ctor = !func.is_arrow and func.is_default_ctor;
-    vm.active_function = func.obj;
-    vm.call_state.pending_field_inits = if (func.is_derived_constructor or (func.is_arrow and func.arrow_in_derived_ctor)) func.field_inits else &.{};
-    vm.call_state.pending_brand_names = if (func.is_derived_constructor or (func.is_arrow and func.arrow_in_derived_ctor)) func.private_brand_names else &.{};
-    vm.this_value = try bindThisForCall(vm, func, this_val);
+    vm.cur_func_params = func2.params;
+    vm.cur_func_args_needed = func2.uses_arguments or func2.uses_direct_eval;
+    vm.call_state.in_derived_ctor = if (func2.is_arrow) func2.arrow_in_derived_ctor else func2.is_derived_constructor;
+    vm.call_state.in_default_ctor = !func2.is_arrow and func2.is_default_ctor;
+    vm.active_function = func2.obj;
+    vm.call_state.pending_field_inits = if (func2.is_derived_constructor or (func2.is_arrow and func2.arrow_in_derived_ctor)) func2.field_inits else &.{};
+    vm.call_state.pending_brand_names = if (func2.is_derived_constructor or (func2.is_arrow and func2.arrow_in_derived_ctor)) func2.private_brand_names else &.{};
+    vm.this_value = try bindThisForCall(vm, func2, this_val);
+    const func3 = liveFuncOpt(vm, func_root, func);
     var owned_this_cell: ?*interp.ThisCell = null;
     errdefer if (owned_this_cell) |cell| cell.release(gc_mod.temporaryAllocator(vm.arena));
-    if (func.is_arrow) {
-        vm.this_cell = func.this_cell;
-        if (func.this_cell) |cell| {
+    if (func3.is_arrow) {
+        vm.this_cell = func3.this_cell;
+        if (func3.this_cell) |cell| {
             vm.this_value = cell.value();
             vm.this_initialized = cell.isInitialized();
         }
-    } else if (func.is_derived_constructor) {
+    } else if (func3.is_derived_constructor) {
         const managed = gc_mod.allocationsAreManaged();
         const cell_alloc = if (managed) gc_mod.temporaryAllocator(vm.arena) else vm.arena;
         const cell = try cell_alloc.create(interp.ThisCell);
@@ -15324,16 +15496,18 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
     // Base-class instance private methods/accessors are installed before
     // parameter evaluation. Constructors with fields or derived initialization
     // retain their policy barrier; this is the complete remaining base case.
-    if (func.is_class_constructor and !func.is_derived_constructor and vm.this_value.isObject()) {
-        for (func.private_brand_names) |brand| {
-            try vm.addPrivateMethodOrAccessorChecked(vm.this_value.asObj(), func.home_object, brand);
+    if (func3.is_class_constructor and !func3.is_derived_constructor and vm.this_value.isObject()) {
+        for (func3.private_brand_names) |brand| {
+            const cur_f = liveFuncOpt(vm, func_root, func);
+            try vm.addPrivateMethodOrAccessorChecked(vm.this_value.asObj(), cur_f.home_object, brand);
         }
     }
+    const func4 = liveFuncOpt(vm, func_root, func);
     const non_simple_parameters = fchunk.has_non_simple_parameters;
     const mapped_arguments_observable = fchunk.arguments_slot != null or
-        interp.Interpreter.legacyCallerArgumentsAllowed(func);
-    const mapped_layout_valid = if (func.is_arrow or func.is_strict or non_simple_parameters or
-        !mapped_arguments_observable or func.params.len == 0)
+        interp.Interpreter.legacyCallerArgumentsAllowed(func4);
+    const mapped_layout_valid = if (func4.is_arrow or func4.is_strict or non_simple_parameters or
+        !mapped_arguments_observable or func4.params.len == 0)
         fchunk.mapped_parameter_indices.len == 0
     else
         fchunk.mapped_parameter_indices.len == slots.len;
@@ -15344,20 +15518,20 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
         // base-instance initialization and before body evaluation. Strict
         // functions retain an unmapped object; sloppy simple functions publish
         // their exact frame-slot map into object-owned atomic cells.
-        if (func.is_arrow or (!func.uses_arguments and !func.uses_direct_eval) or
+        if (func4.is_arrow or (!func4.uses_arguments and !func4.uses_direct_eval) or
             slot >= slots.len or
             (slot < fchunk.mapped_parameter_indices.len and
                 fchunk.mapped_parameter_indices[slot] != std.math.maxInt(u32)))
         {
             return vm.throwError("InternalError", "invalid bytecode arguments slot");
         }
-        const arguments_value = (if (func.is_strict or non_simple_parameters)
-            vm.createArgumentsObject(func, args, func.closure)
+        const arguments_value = (if (func4.is_strict or non_simple_parameters)
+            vm.createArgumentsObject(func4, args, func4.closure)
         else
-            vm.createFrameArgumentsObject(func, args, slots, fchunk.mapped_parameter_indices)) catch |e| return e;
+            vm.createFrameArgumentsObject(func4, args, slots, fchunk.mapped_parameter_indices)) catch |e| return e;
         slots[slot] = arguments_value;
         if (act.legacy_call_frame_active) act.legacy_call_frame.arguments = arguments_value;
-        if (!func.is_strict and fchunk.mapped_parameter_indices.len != 0) {
+        if (!liveFuncOpt(vm, func_root, func).is_strict and fchunk.mapped_parameter_indices.len != 0) {
             frame.mapped_arguments = arguments_value.asObj();
             frame.mapped_parameter_indices = fchunk.mapped_parameter_indices;
         }
@@ -15395,17 +15569,21 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
     }
     if (vm.debug_statement_hook != null or vm.host_statement_hook != null) {
         const debug_environment = try gc_mod.allocEnv(vm.arena);
-        vm.initEnvironment(debug_environment, func.closure, true);
+        const func5 = liveFuncOpt(vm, func_root, func);
+        vm.initEnvironment(debug_environment, func5.closure, true);
+        // Publish `debug_environment` onto `act.exec` immediately so moving GC
+        // during the `put` loop below roots and relocates it in place.
+        act.exec.debug_environment = debug_environment;
         const parallel_sync = bc.ic_seqlock_enabled.load(.monotonic);
         for (fchunk.debug_local_names, 0..) |name, slot| {
-            if (name.len != 0) try debug_environment.put(name, frame.readSlot(slot, parallel_sync));
+            if (name.len != 0) try act.exec.debug_environment.?.put(name, frame.readSlot(slot, parallel_sync));
         }
-        act.exec.debug_environment = debug_environment;
+        const func6 = liveFuncOpt(vm, func_root, func);
         act.debug_call_frame = .{
-            .function_name = func.name,
-            .environment = debug_environment,
+            .function_name = func6.name,
+            .environment = act.exec.debug_environment.?,
             .this_value = vm.this_value,
-            .strict = func.is_strict,
+            .strict = func6.is_strict,
             .caller = vm.debug_call_frame,
             .environment_is_vm_activation = true,
         };
@@ -15485,23 +15663,41 @@ fn inheritCallerState(dst: *Activation, src: *const Activation) void {
     dst.stack_trace_call_frame.caller = src.stack_trace_call_frame.caller;
 }
 
-fn syncDebugEnvironmentFromFrame(act: *Activation) EvalError!void {
+fn syncDebugEnvironmentFromFrame(vm: *Interpreter, act: *Activation) EvalError!void {
     const environment = act.exec.debug_environment orelse return;
     const parallel_sync = bc.ic_seqlock_enabled.load(.monotonic);
     for (act.chunk.debug_local_names, 0..) |name, slot| {
-        if (name.len != 0) try environment.put(name, act.frame.?.readSlot(slot, parallel_sync));
+        if (name.len != 0) {
+            const slot_val = act.frame.?.readSlot(slot, parallel_sync);
+            if (vm.isTdz(slot_val)) {
+                if (environment.getLocal(name)) |existing| {
+                    if (!vm.isTdz(existing)) continue;
+                }
+            }
+            try environment.put(name, slot_val);
+        }
     }
 }
 
-fn syncFrameFromDebugEnvironment(act: *Activation) void {
+fn syncFrameFromDebugEnvironment(vm: *Interpreter, act: *Activation) void {
     const environment = act.exec.debug_environment orelse return;
     const parallel_sync = bc.ic_seqlock_enabled.load(.monotonic);
     for (act.chunk.debug_local_names, 0..) |name, slot| {
         if (name.len != 0) {
             const current = act.frame.?.readSlot(slot, parallel_sync);
-            act.frame.?.writeSlot(slot, environment.getLocal(name) orelse current, parallel_sync);
+            if (vm.isTdz(current)) continue;
+            if (environment.getLocal(name)) |updated| {
+                if (!vm.isTdz(updated)) act.frame.?.writeSlot(slot, updated, parallel_sync);
+            }
         }
     }
+}
+
+inline fn liveFuncOpt(vm: *Interpreter, root: ?usize, fallback: *Function) *Function {
+    if (root) |r| if (fallback.obj) |fobj| {
+        if (Interpreter.funcOf(vm.tempRoot(r, Value.obj(fobj)))) |live| return live;
+    };
+    return fallback;
 }
 
 /// Execute a shallow ordinary VM call directly, retaining the same activation,
@@ -15544,6 +15740,15 @@ inline fn jsChunkFn(callee: Value) ?*Function {
     const func = jsPlainFunction(callee) orelse return null;
     if (func.compiledChunk() == null) return null;
     return func;
+}
+
+fn resolveTailChunkFn(vm: *Interpreter, callee: Value) EvalError!?ResolvedPlainFunction {
+    const func = jsPlainFunction(callee) orelse return null;
+    if (func.compiledChunk()) |fchunk| return .{ .function = func, .chunk = fchunk };
+    if (func.lazy_template == null) return null;
+    const resolved = try resolvePlainFunction(vm, func);
+    if (resolved.chunk == null) return null;
+    return resolved;
 }
 
 /// Unwind a throw over the activation stack: pop activations that have no
@@ -15634,7 +15839,7 @@ fn runActivationStep(vm: *Interpreter, act: *Activation) EvalError!Value {
     vm.stack_trace_call_frame = &act.stack_trace_call_frame;
     if (act.exec.debug_environment != null) {
         vm.debug_call_frame = &act.debug_call_frame;
-        try syncDebugEnvironmentFromFrame(act);
+        try syncDebugEnvironmentFromFrame(vm, act);
     }
     if (try tryRunNative(vm, &act.exec, act.chunk, act.frame, null)) |native_result| {
         act.optimizer_delta.observeValue(optimizerProfileKind(native_result));
@@ -15679,7 +15884,7 @@ fn runDriver(vm: *Interpreter, initial: *Activation) EvalError!Value {
             cur.optimizer_profile_active = true;
         }
         const outcome = runActivationStep(vm, cur);
-        if (cur.exec.debug_environment != null) syncFrameFromDebugEnvironment(cur);
+        if (cur.exec.debug_environment != null) syncFrameFromDebugEnvironment(vm, cur);
         const rv = outcome catch |e| {
             // As in `execLoop`: finally-only handlers must still run.
             const abrupt = if (activationStackHasHandler(&acts)) vm.catchableOutOfMemory(e) else e;
@@ -15700,6 +15905,11 @@ fn runDriver(vm: *Interpreter, initial: *Activation) EvalError!Value {
                     &callee.legacy_call_frame
                 else
                     callee.saved_active_call_frame;
+                vm.debug_call_frame = if (callee.exec.debug_environment != null)
+                    &callee.debug_call_frame
+                else
+                    callee.saved_debug_call_frame;
+                vm.stack_trace_call_frame = &callee.stack_trace_call_frame;
                 vm.popExecRoot(&current.exec);
                 releaseActivation(vm, current);
                 acts.items[acts.items.len - 1] = callee;

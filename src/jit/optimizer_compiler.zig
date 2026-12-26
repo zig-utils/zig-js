@@ -2771,6 +2771,8 @@ fn ownRecoveryHandlers(allocator: std.mem.Allocator, handlers: []const optimizer
         .catch_ip = handler.catch_ip,
         .finally_ip = handler.finally_ip,
         .stack_depth = std.math.cast(u16, handler.stack_depth) orelse return error.UnsupportedChunk,
+        .environment_depth = std.math.cast(u16, handler.environment_depth) orelse return error.UnsupportedChunk,
+        .class_strict_depth = std.math.cast(u16, handler.class_strict_depth) orelse return error.UnsupportedChunk,
     };
     return owned;
 }

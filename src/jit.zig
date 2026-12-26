@@ -1361,6 +1361,8 @@ pub const RecoveryHandler = struct {
     catch_ip: u32 = none,
     finally_ip: u32 = none,
     stack_depth: u16,
+    environment_depth: u16 = 0,
+    class_strict_depth: u16 = 0,
 
     pub const none = std.math.maxInt(u32);
 };

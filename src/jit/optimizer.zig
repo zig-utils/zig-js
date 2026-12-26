@@ -236,6 +236,8 @@ pub const HandlerState = struct {
     catch_ip: u32,
     finally_ip: u32,
     stack_depth: u32,
+    environment_depth: u32 = 0,
+    class_strict_depth: u32 = 0,
 };
 
 /// Interpreter-owned operation target if the operation raises after its
@@ -1183,11 +1185,17 @@ fn valueKindForBinary(op: bc.Op) ValueKind {
 fn handlerStatesEqual(lhs: []const HandlerState, rhs: []const HandlerState) bool {
     if (lhs.len != rhs.len) return false;
     for (lhs, rhs) |a, b| {
-        if (a.catch_ip != b.catch_ip or a.finally_ip != b.finally_ip or a.stack_depth != b.stack_depth)
+        if (a.catch_ip != b.catch_ip or a.finally_ip != b.finally_ip or a.stack_depth != b.stack_depth or
+            a.environment_depth != b.environment_depth or a.class_strict_depth != b.class_strict_depth)
             return false;
     }
     return true;
 }
+
+const EntryEnvDepth = struct {
+    env_depth: u32 = 0,
+    class_strict_depth: u32 = 0,
+};
 
 fn blockAtIp(blocks: []const Block, ip: u32) ?u32 {
     for (blocks) |block| if (block.start == ip) return block.id;
@@ -1197,20 +1205,26 @@ fn blockAtIp(blocks: []const Block, ip: u32) ?u32 {
 fn propagateEntryState(
     allocator: std.mem.Allocator,
     entry_depths: []?u32,
+    entry_env_depths: []?EntryEnvDepth,
     entry_handlers: []?[]HandlerState,
     queue: *std.ArrayListUnmanaged(u32),
     target: u32,
     depth: u32,
+    env_depth: EntryEnvDepth,
     handlers: []const HandlerState,
 ) BuildError!void {
     if (target >= entry_depths.len) return error.InvalidControlFlow;
     if (entry_depths[target]) |known_depth| {
         if (known_depth != depth) return error.InvalidControlFlow;
+        const known_env = entry_env_depths[target] orelse return error.InvalidControlFlow;
+        if (known_env.env_depth != env_depth.env_depth or known_env.class_strict_depth != env_depth.class_strict_depth)
+            return error.InvalidControlFlow;
         const known_handlers = entry_handlers[target] orelse return error.InvalidControlFlow;
         if (!handlerStatesEqual(known_handlers, handlers)) return error.InvalidControlFlow;
         return;
     }
     entry_depths[target] = depth;
+    entry_env_depths[target] = env_depth;
     entry_handlers[target] = try allocator.dupe(HandlerState, handlers);
     try queue.append(allocator, target);
 }
@@ -1223,6 +1237,9 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
     const entry_depths = try allocator.alloc(?u32, blocks.len);
     defer allocator.free(entry_depths);
     @memset(entry_depths, null);
+    const entry_env_depths = try allocator.alloc(?EntryEnvDepth, blocks.len);
+    defer allocator.free(entry_env_depths);
+    @memset(entry_env_depths, null);
     const entry_handlers = try allocator.alloc(?[]HandlerState, blocks.len);
     @memset(entry_handlers, null);
     defer {
@@ -1230,6 +1247,7 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
         allocator.free(entry_handlers);
     }
     entry_depths[0] = 0;
+    entry_env_depths[0] = .{};
     entry_handlers[0] = try allocator.alloc(HandlerState, 0);
     var queue: std.ArrayListUnmanaged(u32) = .empty;
     defer queue.deinit(allocator);
@@ -1244,11 +1262,32 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
         active_handlers.clearRetainingCapacity();
         try active_handlers.appendSlice(allocator, entry_handlers[block_id].?);
         var depth = entry_depths[block_id] orelse return error.InvalidControlFlow;
+        var env_state = entry_env_depths[block_id] orelse return error.InvalidControlFlow;
         max_stack_depth = @max(max_stack_depth, depth);
         if (entry_exit == block.start) continue;
         for (chunk.code.items[block.start..block.end]) |inst| {
             if (!supports(inst.op)) return error.UnsupportedChunk;
             switch (inst.op) {
+                .enter_block => {
+                    env_state.env_depth = std.math.add(u32, env_state.env_depth, 1) catch return error.InvalidControlFlow;
+                    if (inst.a & bc.block_environment_class != 0)
+                        env_state.class_strict_depth = std.math.add(u32, env_state.class_strict_depth, 1) catch return error.InvalidControlFlow;
+                },
+                .exit_block => {
+                    if (env_state.env_depth == 0) return error.InvalidControlFlow;
+                    env_state.env_depth -= 1;
+                    if (inst.a & bc.block_environment_class != 0) {
+                        if (env_state.class_strict_depth == 0) return error.InvalidControlFlow;
+                        env_state.class_strict_depth -= 1;
+                    }
+                },
+                .enter_with => {
+                    env_state.env_depth = std.math.add(u32, env_state.env_depth, 1) catch return error.InvalidControlFlow;
+                },
+                .exit_with => {
+                    if (env_state.env_depth == 0) return error.InvalidControlFlow;
+                    env_state.env_depth -= 1;
+                },
                 .push_handler => {
                     if (inst.a == std.math.maxInt(u32) and inst.b == std.math.maxInt(u32))
                         return error.InvalidControlFlow;
@@ -1256,6 +1295,8 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
                         .catch_ip = inst.a,
                         .finally_ip = inst.b,
                         .stack_depth = depth,
+                        .environment_depth = env_state.env_depth,
+                        .class_strict_depth = env_state.class_strict_depth,
                     });
                 },
                 .pop_handler => if (active_handlers.pop() == null) return error.InvalidControlFlow,
@@ -1272,10 +1313,12 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
                     try propagateEntryState(
                         allocator,
                         entry_depths,
+                        entry_env_depths,
                         entry_handlers,
                         &queue,
                         target,
                         target_depth,
+                        .{ .env_depth = handler.environment_depth, .class_strict_depth = handler.class_strict_depth },
                         active_handlers.items[0 .. active_handlers.items.len - 1],
                     );
                 },
@@ -1287,7 +1330,7 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
             max_stack_depth = @max(max_stack_depth, depth);
         }
         for (block.successors[0..block.successor_count]) |successor| {
-            try propagateEntryState(allocator, entry_depths, entry_handlers, &queue, successor, depth, active_handlers.items);
+            try propagateEntryState(allocator, entry_depths, entry_env_depths, entry_handlers, &queue, successor, depth, env_state, active_handlers.items);
         }
     }
 
@@ -1369,6 +1412,7 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
         @memcpy(locals, entry[0..local_count]);
         @memcpy(stack[0..entry_depth], entry[local_count..]);
         var depth: usize = entry_depth;
+        var env_state = entry_env_depths[block_id] orelse return error.InvalidControlFlow;
         handlers.clearRetainingCapacity();
         try handlers.appendSlice(allocator, entry_handlers[block_id].?);
         try builder.appendFrameState(.block_entry, @intCast(block_id), block.start, locals, stack[0..depth], handlers.items);
@@ -1832,6 +1876,18 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
                     return error.InvalidControlFlow;
                 try builder.appendFrameState(.effect, @intCast(block_id), @intCast(origin), locals, stack[0..depth], handlers.items);
                 try builder.appendExceptionalTarget(blocks, @intCast(block_id), @intCast(origin), handlers.items);
+                if (inst.op == .enter_block) {
+                    env_state.env_depth = std.math.add(u32, env_state.env_depth, 1) catch return error.InvalidControlFlow;
+                    if (inst.a & bc.block_environment_class != 0)
+                        env_state.class_strict_depth = std.math.add(u32, env_state.class_strict_depth, 1) catch return error.InvalidControlFlow;
+                } else if (inst.op == .exit_block) {
+                    if (env_state.env_depth == 0) return error.InvalidControlFlow;
+                    env_state.env_depth -= 1;
+                    if (inst.a & bc.block_environment_class != 0) {
+                        if (env_state.class_strict_depth == 0) return error.InvalidControlFlow;
+                        env_state.class_strict_depth -= 1;
+                    }
+                }
                 const result = try builder.appendNode(.{
                     .id = undefined,
                     .block = @intCast(block_id),
@@ -2161,6 +2217,8 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
                 .catch_ip = inst.a,
                 .finally_ip = inst.b,
                 .stack_depth = @intCast(depth),
+                .environment_depth = env_state.env_depth,
+                .class_strict_depth = env_state.class_strict_depth,
             }),
             .pop_handler => if (handlers.pop() == null) return error.InvalidControlFlow,
             else => {
@@ -2174,6 +2232,12 @@ fn buildValueGraph(chunk: *const bc.Chunk, blocks: []const Block, allocator: std
                 // environment access, iteration, and other effects execute once.
                 try builder.appendFrameState(kind, @intCast(block_id), @intCast(origin), locals, stack[0..depth], handlers.items);
                 try builder.appendExceptionalTarget(blocks, @intCast(block_id), @intCast(origin), handlers.items);
+                if (inst.op == .enter_with) {
+                    env_state.env_depth = std.math.add(u32, env_state.env_depth, 1) catch return error.InvalidControlFlow;
+                } else if (inst.op == .exit_with) {
+                    if (env_state.env_depth == 0) return error.InvalidControlFlow;
+                    env_state.env_depth -= 1;
+                }
                 depth -= @as(usize, @intCast(effect.removed));
                 // Give every value this operation pushes an explicit opaque
                 // node. Bumping `depth` alone left the slot holding whatever
