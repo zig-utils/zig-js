@@ -16156,11 +16156,8 @@ pub const Interpreter = struct {
         try live_o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
         if (resolved_proto) |p| {
             live_o.setProtoAtomic(self.tempRoot(proto_root, Value.obj(p)).asObj());
-        } else if (self.env.get("RegExp")) |c| {
-            if (c.isObject()) {
-                const default_proto = try self.protoObject(c.asObj());
-                self.tempRoot(o_root, Value.obj(o)).asObj().setProtoAtomic(default_proto);
-            }
+        } else if (try self.realmIntrinsicProto("RegExp")) |default_proto| {
+            self.tempRoot(o_root, Value.obj(o)).asObj().setProtoAtomic(default_proto);
         }
         // Eagerly validate even an unused RegExp. Repeated construction may
         // reuse the immutable program, never the freshly allocated JS object.
@@ -16310,6 +16307,9 @@ pub const Interpreter = struct {
     /// accessors special-case: they return "(?:)" / "" / undefined rather than
     /// throwing).
     fn isRegExpProto(self: *Interpreter, o: *value.Object) bool {
+        if (envIntrinsicObject(rootEnv(self.env), "RegExp")) |c| {
+            if (c.getOwn("prototype")) |p| if (p.isObject()) return p.asObj() == o;
+        }
         if (self.env.get("RegExp")) |c| if (c.isObject()) {
             if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) return p.asObj() == o;
         };
@@ -16542,16 +16542,18 @@ pub const Interpreter = struct {
     /// exec only made the loop quadratic, and the copy dropped the cell's
     /// cached ASCII flag the built-in exec uses for O(1) index conversion (#971).
     fn regexpExecGenericValue(self: *Interpreter, rx: Value, s_value: Value) EvalError!Value {
-        if (!rx.isObject()) return self.throwError("TypeError", "RegExpExec receiver must be an object");
-        const s_root = try self.pushTempRoot(s_value);
-        defer self.restoreTempRoots(s_root);
-        const exec = try self.getProperty(rx, "exec");
+        if (!builtins.isRealObject(rx)) return self.throwError("TypeError", "RegExpExec receiver must be an object");
+        var roots = OperandFrame(2).init(.{ rx, s_value });
+        roots.enter(self);
+        defer roots.leave(self);
+        const exec = try self.getProperty(roots.slot(0).*, "exec");
         if (exec.isCallable()) {
-            const result = try self.callValueWithThis(exec, &.{self.tempRoot(s_root, s_value)}, rx);
-            if (result.isNull() or (result.isObject() and !result.asObj().is_symbol and !result.asObj().is_bigint)) return result;
+            const result = try self.callValueWithThis(exec, &.{roots.slot(1).*}, roots.slot(0).*);
+            if (result.isNull() or builtins.isRealObject(result)) return result;
             return self.throwError("TypeError", "RegExp exec result must be an object or null");
         }
-        if (rx.asObj().behavior.is_regex) return (try self.regexMethod(rx.asObj(), "exec", &.{self.tempRoot(s_root, s_value)})).?;
+        const live_rx = roots.slot(0).*;
+        if (live_rx.asObj().behavior.is_regex) return (try self.regexMethod(live_rx.asObj(), "exec", &.{roots.slot(1).*})).?;
         return self.throwError("TypeError", "RegExp exec property is not callable");
     }
 
@@ -17343,15 +17345,24 @@ pub const Interpreter = struct {
         return .{ lo, hi };
     }
 
-    /// True when `rx` is a plain built-in RegExp whose `exec` is the original
-    /// (not overridden by a subclass). Only then may an internal global loop take
-    /// the fast `regexBuiltinExecWith` path instead of RegExpExec via the property.
+    /// True when `rx` is a plain built-in RegExp whose `exec` resolves
+    /// side-effect-freely to the original `%RegExp.prototype.exec%` (no proxy,
+    /// accessor, host hook, or override along the prototype chain).
     fn regexpHasBuiltinExec(self: *Interpreter, rx: Value) bool {
-        if (!rx.isObject() or !rx.asObj().behavior.is_regex) return false;
-        const exec = self.getProperty(rx, "exec") catch return false;
-        if (!exec.isObject()) return false;
+        if (!builtins.isRealObject(rx) or !rx.asObj().behavior.is_regex) return false;
         const builtin_exec = rootEnv(self.env).get("\x00RegExpBuiltinExec") orelse return false;
-        return builtin_exec.isObject() and exec.asObj() == builtin_exec.asObj();
+        if (!builtin_exec.isObject()) return false;
+        var cur: ?*value.Object = rx.asObj();
+        var hops: usize = 0;
+        while (cur) |o| : (hops += 1) {
+            if (hops > 64) return false;
+            if (o.proxyHandler() != null or o.proxy_revoked or o.hostClassHooks() != null or o.getAccessor("exec") != null)
+                return false;
+            if (o.getOwn("exec")) |exec_val|
+                return exec_val.isObject() and exec_val.asObj() == builtin_exec.asObj();
+            cur = o.protoAtomic();
+        }
+        return false;
     }
 
     /// RegExpBuiltinExec with the per-call O(n) setup hoisted out: `search_input`
@@ -17595,7 +17606,10 @@ pub const Interpreter = struct {
         roots.enter(self);
         defer roots.leave(self);
         roots.slot(0).* = this;
-        const default_ctor = self.env.get("RegExp") orelse return self.throwError("TypeError", "RegExp is not defined");
+        const default_ctor = if (envIntrinsicObject(rootEnv(self.env), "RegExp")) |ic|
+            Value.obj(ic)
+        else
+            (self.env.get("RegExp") orelse return self.throwError("TypeError", "RegExp is not defined"));
         roots.slot(1).* = try self.speciesConstructor(roots.slot(0).*, default_ctor, Interpreter.bad_species_this);
         const flags = try regexpFlagsOf(self, roots.slot(0).*, roots.slot(2));
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
@@ -17947,7 +17961,10 @@ pub const Interpreter = struct {
         defer self.restoreTempRoots(result_root);
         const out = RootedArray{ .interpreter = self, .root = result_root, .array = result };
 
-        const default_ctor = self.env.get("RegExp") orelse Value.undef();
+        const default_ctor = if (envIntrinsicObject(rootEnv(self.env), "RegExp")) |ic|
+            Value.obj(ic)
+        else
+            (self.env.get("RegExp") orelse Value.undef());
         roots.slot(2).* = try self.speciesConstructor(roots.slot(0).*, default_ctor, Interpreter.bad_species_this);
         var flags_root: OperandFrame(1) = .{};
         flags_root.enter(self);
@@ -18431,8 +18448,10 @@ pub const Interpreter = struct {
         if (eq(name, "getMinutes") or eq(name, "getUTCMinutes")) return Value.num(@floatFromInt(@mod(@divFloor(tod, 60000), 60)));
         if (eq(name, "getSeconds") or eq(name, "getUTCSeconds")) return Value.num(@floatFromInt(@mod(@divFloor(tod, 1000), 60)));
         if (eq(name, "getMilliseconds") or eq(name, "getUTCMilliseconds")) return Value.num(@floatFromInt(@mod(tod, 1000)));
-        if (eq(name, "getTimezoneOffset"))
-            return Value.num(-@as(f64, @floatFromInt(dateLocalOffsetNs(t))) / 60_000_000_000.0);
+        if (eq(name, "getTimezoneOffset")) {
+            const off_ns = dateLocalOffsetNs(t);
+            return Value.num(if (off_ns == 0) 0.0 else -@as(f64, @floatFromInt(off_ns)) / 60_000_000_000.0);
+        }
         return null;
     }
 
@@ -22438,25 +22457,31 @@ pub const Interpreter = struct {
     }
 
     fn makeArrayBufferWithInitialization(self: *Interpreter, len: usize, zero_fill: bool) EvalError!*value.Object {
-        const o = (try self.newObject()).asObj();
+        var roots: OperandFrame(1) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.newObject();
         const data = try self.allocArrayBufferBytesWithInitialization(len, zero_fill);
         errdefer self.freeArrayBufferBytes(data, self.gc_side_storage != null);
         const ab = try self.allocArrayBufferData();
         errdefer self.destroyArrayBufferData(ab);
         ab.* = .{ .local_data = data, .gc_owned = self.gc_side_storage != null };
-        try o.setArrayBuffer(self.arena, ab);
-        errdefer o.clearArrayBuffer();
-        if (self.env.get("ArrayBuffer")) |c| {
-            if (c.isObject()) o.setProtoAtomic(try self.protoObject(c.asObj()));
+        try roots.slot(0).*.asObj().setArrayBuffer(self.arena, ab);
+        errdefer roots.slot(0).*.asObj().clearArrayBuffer();
+        if (try self.realmIntrinsicProto("ArrayBuffer")) |proto| {
+            roots.slot(0).*.asObj().setProtoAtomic(proto);
         }
-        return o;
+        return roots.slot(0).*.asObj();
     }
 
     /// Create a fixed-length ArrayBuffer over embedder-owned bytes without
     /// copying. `owner` is context-owned and idempotently releases the backing
     /// from either the GC finalizer or arena-context teardown.
     pub fn makeExternalArrayBuffer(self: *Interpreter, bytes: []u8, owner: *value.ExternalBufferOwner) EvalError!*value.Object {
-        const o = (try self.newObject()).asObj();
+        var roots: OperandFrame(1) = .{};
+        roots.enter(self);
+        defer roots.leave(self);
+        roots.slot(0).* = try self.newObject();
         const ab = try self.allocArrayBufferData();
         errdefer self.destroyArrayBufferData(ab);
         ab.* = .{
@@ -22464,12 +22489,12 @@ pub const Interpreter = struct {
             .gc_owned = self.gc_side_storage != null,
             .external_owner = owner,
         };
-        try o.setArrayBuffer(self.arena, ab);
-        errdefer o.clearArrayBuffer();
-        if (self.env.get("ArrayBuffer")) |c| {
-            if (c.isObject()) o.setProtoAtomic(try self.protoObject(c.asObj()));
+        try roots.slot(0).*.asObj().setArrayBuffer(self.arena, ab);
+        errdefer roots.slot(0).*.asObj().clearArrayBuffer();
+        if (try self.realmIntrinsicProto("ArrayBuffer")) |proto| {
+            roots.slot(0).*.asObj().setProtoAtomic(proto);
         }
-        return o;
+        return roots.slot(0).*.asObj();
     }
 
     /// Rebuild a Blob/File from structured-clone data (called by structured_clone).
@@ -23161,22 +23186,24 @@ pub const Interpreter = struct {
         if (eq(name, "__defineGetter__") or eq(name, "__defineSetter__"))
             return try self.defineLegacyAccessor(o, arg0(args), arg(args, 1), eq(name, "__defineGetter__"));
         if (eq(name, "__lookupGetter__") or eq(name, "__lookupSetter__")) {
+            var roots = OperandFrame(2).init(.{ Value.obj(o), Value.undef() });
+            roots.enter(self);
+            defer roots.leave(self);
             const key = try self.keyOf(arg0(args));
-            const key_v = try self.keyToValue(key);
+            roots.slot(1).* = try self.keyToValue(key);
             const want_get = eq(name, "__lookupGetter__");
-            var cur: Value = recv;
-            while (cur.isObject()) {
-                const desc = try builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ cur, key_v });
+            while (roots.slot(0).*.isObject()) {
+                const desc = try builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ roots.slot(0).*, roots.slot(1).* });
                 if (desc.isObject()) {
                     const d = desc.asObj();
                     if (d.getOwn("get") != null or d.getOwn("set") != null)
                         return (if (want_get) d.getOwn("get") else d.getOwn("set")) orelse Value.undef();
                     return Value.undef();
                 }
-                const c = cur.asObj();
-                cur = if (c.proxyHandler() != null or c.proxy_revoked)
+                const c = roots.slot(0).*.asObj();
+                roots.slot(0).* = if (c.proxyHandler() != null or c.proxy_revoked)
                     try self.proxyGetProto(c)
-                else if (c.protoAtomic()) |p| Value.obj(p) else Value.nul();
+                else if (self.effectiveProto(c)) |p| Value.obj(p) else Value.nul();
             }
             return Value.undef();
         }
@@ -23824,18 +23851,12 @@ pub const Interpreter = struct {
             // ToLength(ToNumber(obj.length)) — `toNumberV` runs valueOf/toString
             // and throws a TypeError for a Symbol/BigInt `length`.
             const lenf = try self.toNumberV(try self.getProperty(Value.obj(o), "length"));
-            // Result-creating methods ArraySpeciesCreate a result of ToLength(len);
-            // ArrayCreate rejects a length above 2^32-1 with a RangeError. Check
-            // the unclamped ToLength, since `toArrayLikeLen` caps at 2^53-1.
-            const real_len: f64 = if (std.math.isNan(lenf) or lenf <= 0) 0 else @min(@trunc(lenf), 9007199254740991.0);
             const species_array = try objectToStringIsArray(self, self.arrayMethodReceiver(callback_roots, operand_roots, receiver).asObj());
-            if (real_len > 4294967295 and arrayCreatesResult(name) and !species_array)
-                return self.throwError("RangeError", "Length exceeded the maximum array length");
             array_like_len = toArrayLikeLen(lenf);
             // A full-length-iterating method on a pathological array-like length
             // would spin a native loop forever — throw RangeError instead of
             // returning null (which previously evaluated silently to undefined).
-            if (!arraySearchReadsLive(name) and array_like_len > (1 << 22) and !(species_array and arrayCreatesResult(name)) and !eq(name, "fill") and !eq(name, "copyWithin") and !eq(name, "reverse") and !eq(name, "unshift") and !eq(name, "slice") and !eq(name, "splice") and !eq(name, "toSpliced") and !eq(name, "with"))
+            if (!arraySearchReadsLive(name) and array_like_len > (1 << 22) and !(species_array and arrayCreatesResult(name)) and !eq(name, "fill") and !eq(name, "copyWithin") and !eq(name, "reverse") and !eq(name, "unshift") and !eq(name, "slice") and !eq(name, "splice") and !eq(name, "toSpliced") and !eq(name, "with") and !eq(name, "filter") and !eq(name, "map") and !eq(name, "flatMap"))
                 return self.throwError("RangeError", "Length exceeded the maximum array length");
         }
         // The optional `thisArg` (2nd argument) bound as `this` inside the
@@ -23953,11 +23974,12 @@ pub const Interpreter = struct {
                 }
             }
             try self.arrIndexDeleteOrThrow(self.tempRoot(roots, receiver).asObj(), ilen - 1);
-            if (self.tempRoot(roots, receiver).asObj().is_array) {
+            const shift_recv = self.tempRoot(roots, receiver).asObj();
+            if (shift_recv.is_array and !shift_recv.is_arguments) {
                 // Set(O, "length", len - 1, true) is the last step, and it is the
                 // one that throws when the array was frozen while the elements
                 // were being read (test262 pins that through a prototype getter).
-                if (!arrayLenWritable(self.tempRoot(roots, receiver).asObj()))
+                if (!arrayLenWritable(shift_recv))
                     return self.throwError("TypeError", "Array length is not writable");
                 if (!try self.setArrayLength(self.tempRoot(roots, receiver).asObj(), ilen - 1))
                     return self.throwError("TypeError", "Unable to delete property.");
@@ -24175,7 +24197,9 @@ pub const Interpreter = struct {
             while (i < end) : (i += 1) {
                 if (try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), i)) {
                     const element = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), i);
-                    try self.arrayResultPush(self.tempRoot(result_root, result), k, element); // CreateDataPropertyOrThrow
+                    const elem_root = try self.pushTempRoot(element);
+                    defer self.restoreTempRoots(elem_root);
+                    try self.arrayResultPush(self.tempRoot(result_root, result), k, self.tempRoot(elem_root, element)); // CreateDataPropertyOrThrow
                 } else if (species.is_intrinsic_array and arrayResultIsPlainDense(self.tempRoot(result_root, result))) {
                     // Only fresh intrinsic %Array% results preserve holes via
                     // dense append+markHole; custom @@species arrays leave holes
@@ -24996,7 +25020,9 @@ pub const Interpreter = struct {
             while (i < del) : (i += 1) {
                 if (try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), start + i)) {
                     const element = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), start + i);
-                    try self.arrayResultPush(self.tempRoot(removed_root, removed), i, element); // CreateDataPropertyOrThrow
+                    const elem_root = try self.pushTempRoot(element);
+                    defer self.restoreTempRoots(elem_root);
+                    try self.arrayResultPush(self.tempRoot(removed_root, removed), i, self.tempRoot(elem_root, element)); // CreateDataPropertyOrThrow
                 } else if (species.is_intrinsic_array and arrayResultIsPlainDense(self.tempRoot(removed_root, removed))) {
                     const dst_obj = self.tempRoot(removed_root, removed).asObj();
                     if (dst_obj.elementsLen() == i) {
@@ -25017,7 +25043,9 @@ pub const Interpreter = struct {
                 while (k < len - del) : (k += 1) {
                     if (try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), k + del)) {
                         const element = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), k + del);
-                        try self.arrIndexSetOrThrow(self.tempRoot(roots, receiver).asObj(), k + item_count, element);
+                        const elem_root = try self.pushTempRoot(element);
+                        defer self.restoreTempRoots(elem_root);
+                        try self.arrIndexSetOrThrow(self.tempRoot(roots, receiver).asObj(), k + item_count, self.tempRoot(elem_root, element));
                     } else {
                         try self.arrIndexDeleteOrThrow(self.tempRoot(roots, receiver).asObj(), k + item_count);
                     }
@@ -25030,7 +25058,9 @@ pub const Interpreter = struct {
                 while (k > start) : (k -= 1) {
                     if (try self.arrIndexPresent(self.tempRoot(roots, receiver).asObj(), k + del - 1)) {
                         const element = try self.arrIndexGet(self.tempRoot(roots, receiver).asObj(), k + del - 1);
-                        try self.arrIndexSetOrThrow(self.tempRoot(roots, receiver).asObj(), k + item_count - 1, element);
+                        const elem_root = try self.pushTempRoot(element);
+                        defer self.restoreTempRoots(elem_root);
+                        try self.arrIndexSetOrThrow(self.tempRoot(roots, receiver).asObj(), k + item_count - 1, self.tempRoot(elem_root, element));
                     } else {
                         try self.arrIndexDeleteOrThrow(self.tempRoot(roots, receiver).asObj(), k + item_count - 1);
                     }
@@ -25445,6 +25475,31 @@ pub const Interpreter = struct {
         roots.slot(3).* = method;
         if (!roots.slot(3).*.isCallable()) return self.throwError("TypeError", "searchValue[Symbol.replace] is not callable");
         return try self.callValueWithThis(roots.slot(3).*, &.{ roots.slot(0).*, roots.slot(2).* }, roots.slot(1).*);
+    }
+
+    fn matchAllProtocolDispatch(self: *Interpreter, receiver: Value, args: []const Value) EvalError!?Value {
+        const search = arg0(args);
+        if (search.isUndefined() or search.isNull()) return null;
+        var roots = OperandFrame(3).init(.{ receiver, search, Value.undef() });
+        roots.enter(self);
+        defer roots.leave(self);
+        if (try self.isRegExp(roots.slot(1).*)) {
+            const flags_v = try self.getProperty(roots.slot(1).*, "flags");
+            if (flags_v.isUndefined() or flags_v.isNull())
+                return self.throwError("TypeError", "String.prototype.matchAll called with a RegExp whose flags is undefined or null");
+            var flags_s_root: OperandFrame(1) = .{};
+            flags_s_root.enter(self);
+            defer flags_s_root.leave(self);
+            const flags_s = try self.toStringWtf8Rooted(flags_v, flags_s_root.slot(0));
+            if (std.mem.indexOfScalar(u8, flags_s, 'g') == null)
+                return self.throwError("TypeError", "String.prototype.matchAll argument must not be a non-global regular expression");
+        }
+        const key = self.wellKnownSymbolKey("matchAll") orelse return null;
+        const method = try self.getProperty(roots.slot(1).*, key);
+        if (method.isUndefined() or method.isNull()) return null;
+        roots.slot(2).* = method;
+        if (!roots.slot(2).*.isCallable()) return self.throwError("TypeError", "regexp[Symbol.matchAll] is not callable");
+        return try self.callValueWithThis(roots.slot(2).*, &.{roots.slot(0).*}, roots.slot(1).*);
     }
 
     fn liveStringCell(s_val_slot: ?*const Value) ?*const StringCell {
@@ -26634,6 +26689,9 @@ pub const Interpreter = struct {
         captures: []const Value,
         groups: Value,
     ) EvalError!void {
+        var groups_root = OperandFrame(1).init(.{groups});
+        groups_root.enter(self);
+        defer groups_root.leave(self);
         var i: usize = 0;
         while (i < template.len) : (i += 1) {
             if (template[i] != '$' or i + 1 >= template.len) {
@@ -26659,7 +26717,7 @@ pub const Interpreter = struct {
                     i += 1;
                 },
                 '<' => {
-                    if (groups.isUndefined()) {
+                    if (groups_root.slot(0).*.isUndefined()) {
                         try self.appendStringByte(buf, allocator, '$');
                         continue;
                     }
@@ -26667,7 +26725,10 @@ pub const Interpreter = struct {
                         try self.appendStringByte(buf, allocator, '$');
                         continue;
                     };
-                    const gv = try self.getProperty(groups, template[i + 2 .. close]);
+                    var key_scratch = self.stringScratch();
+                    defer key_scratch.deinit();
+                    const encoded_name = try value.encodeStringKey(key_scratch.allocator(), template[i + 2 .. close]);
+                    const gv = try self.getProperty(groups_root.slot(0).*, encoded_name);
                     var text_root: OperandFrame(1) = .{};
                     text_root.enter(self);
                     defer text_root.leave(self);
@@ -28673,71 +28734,100 @@ fn promiseRejectStaticFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (isIntrinsicPromiseConstructor(self, this))
         return promiseRejectValue(self, if (args.len > 0) args[0] else Value.undef());
+    var roots = OperandFrame(2).init(.{ if (args.len > 0) args[0] else Value.undef(), Value.undef() });
+    roots.enter(self);
+    defer roots.leave(self);
     const cap = try newPromiseCapability(self, this);
-    _ = try self.callValue(cap.reject, &.{if (args.len > 0) args[0] else Value.undef()});
-    return cap.promise;
+    roots.slot(1).* = cap.promise;
+    _ = try self.callValue(cap.reject, &.{roots.slot(0).*});
+    return roots.slot(1).*;
 }
 
-/// `Object.groupBy(items, callback)` — group `items` into a null-prototype
-/// object keyed by `callback(value, index)` (coerced to a property key), each
-/// bucket an array of the values in iteration order.
+/// `Object.groupBy(items, callback)` — group `items` lazily into a null-prototype
+/// object keyed by `callback(value, index)` (coerced to a property key), closing
+/// the iterator on abrupt completion per ECMA-262 7.3.35 GroupBy.
 fn objectGroupByFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const items = if (args.len > 0) args[0] else Value.undef();
     const cb = if (args.len > 1) args[1] else Value.undef();
+    if (items.isNull() or items.isUndefined())
+        return self.throwError("TypeError", "Object.groupBy requires an iterable object");
     if (!cb.isCallable()) return self.throwError("TypeError", "Object.groupBy requires that the second argument must be a function");
-    var group_slots = [_]Value{ cb, Value.undef() };
-    var group_roots = OperandRoots{ .values = &group_slots, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &group_roots;
-    defer self.gc_operand_roots = group_roots.previous;
-    var elem_buf: Interpreter.RootedArgBuffer = .{};
-    defer elem_buf.deinit(self);
-    const elems = try collectIterableInto(self, &elem_buf, if (args.len > 0) args[0] else Value.undef());
-    group_slots[1] = try self.newObject();
-    group_slots[1].asObj().setProtoAtomic(null); // groupBy result has a null prototype
-    for (0..elems.len) |i| {
-        const el = elems[i];
-        const kv = try self.callValue(group_slots[0], &.{ el, Value.num(@floatFromInt(i)) });
-        const key = try self.keyOf(kv);
-        const obj = group_slots[1].asObj();
-        if (obj.getOwn(key)) |bucket| {
-            try bucket.asObj().appendElement(self.arena, elems[i]);
+    var roots = OperandFrame(7).init(.{ cb, Value.undef(), Value.undef(), Value.undef(), Value.undef(), Value.undef(), Value.undef() });
+    roots.enter(self);
+    defer roots.leave(self);
+    const rec = try self.getIteratorRecord(items);
+    roots.slot(2).* = rec.iterator;
+    roots.slot(3).* = rec.next_method;
+    roots.slot(1).* = try self.newObject();
+    roots.slot(1).*.asObj().setProtoAtomic(null); // groupBy result has a null prototype
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        const next_opt = try self.iterStepM(roots.slot(2).*, roots.slot(3).*);
+        const el = next_opt orelse break;
+        roots.slot(4).* = el;
+        const kv = self.callValue(roots.slot(0).*, &.{ roots.slot(4).*, Value.num(@floatFromInt(k)) }) catch |err| {
+            if (err == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(2).*);
+            return err;
+        };
+        roots.slot(5).* = kv;
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        const key_slice = self.keyOf(roots.slot(5).*) catch |err| {
+            if (err == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(2).*);
+            return err;
+        };
+        const owned_key = try key_scratch.allocator().dupe(u8, key_slice);
+        const obj = roots.slot(1).*.asObj();
+        if (obj.getOwn(owned_key)) |bucket| {
+            try bucket.asObj().appendElement(self.arena, roots.slot(4).*);
         } else {
-            const arr = try self.newArray();
-            try arr.asObj().appendElement(self.arena, elems[i]);
-            try self.setProp(group_slots[1].asObj(), key, arr);
+            roots.slot(6).* = try self.newArray();
+            try roots.slot(6).*.asObj().appendElement(self.arena, roots.slot(4).*);
+            try self.setProp(roots.slot(1).*.asObj(), owned_key, roots.slot(6).*);
         }
     }
-    return group_slots[1];
+    return roots.slot(1).*;
 }
 
 /// `Map.groupBy(items, callback)` — like Object.groupBy but the result is a Map
-/// keyed by the (SameValueZero) callback result, each value an array.
+/// keyed by the (SameValueZero) callback result, closing the iterator on abrupt
+/// completion per ECMA-262 7.3.35 GroupBy.
 fn mapGroupByFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const items = if (args.len > 0) args[0] else Value.undef();
     const cb = if (args.len > 1) args[1] else Value.undef();
+    if (items.isNull() or items.isUndefined())
+        return self.throwError("TypeError", "Map.groupBy requires an iterable object");
     if (!cb.isCallable()) return self.throwError("TypeError", "Map.groupBy requires that the second argument must be a function");
-    var group_slots = [_]Value{ cb, Value.undef(), Value.undef() };
-    var group_roots = OperandRoots{ .values = &group_slots, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &group_roots;
-    defer self.gc_operand_roots = group_roots.previous;
-    var elem_buf: Interpreter.RootedArgBuffer = .{};
-    defer elem_buf.deinit(self);
-    const elems = try collectIterableInto(self, &elem_buf, if (args.len > 0) args[0] else Value.undef());
-    group_slots[1] = try self.makeMap(Value.undef());
-    for (0..elems.len) |i| {
-        group_slots[2] = try self.callValue(group_slots[0], &.{ elems[i], Value.num(@floatFromInt(i)) });
-        if ((try self.mapMethod(group_slots[1].asObj(), "has", &.{group_slots[2]})).?.asBool()) {
-            const bucket = (try self.mapMethod(group_slots[1].asObj(), "get", &.{group_slots[2]})).?;
-            try bucket.asObj().appendElement(self.arena, elems[i]);
+    var roots = OperandFrame(7).init(.{ cb, Value.undef(), Value.undef(), Value.undef(), Value.undef(), Value.undef(), Value.undef() });
+    roots.enter(self);
+    defer roots.leave(self);
+    const rec = try self.getIteratorRecord(items);
+    roots.slot(2).* = rec.iterator;
+    roots.slot(3).* = rec.next_method;
+    roots.slot(1).* = try self.makeMap(Value.undef());
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        const next_opt = try self.iterStepM(roots.slot(2).*, roots.slot(3).*);
+        const el = next_opt orelse break;
+        roots.slot(4).* = el;
+        roots.slot(5).* = self.callValue(roots.slot(0).*, &.{ roots.slot(4).*, Value.num(@floatFromInt(k)) }) catch |err| {
+            if (err == error.Throw) self.iteratorCloseKeepingThrow(roots.slot(2).*);
+            return err;
+        };
+        if ((try self.mapMethod(roots.slot(1).*.asObj(), "has", &.{roots.slot(5).*})).?.asBool()) {
+            const bucket = (try self.mapMethod(roots.slot(1).*.asObj(), "get", &.{roots.slot(5).*})).?;
+            try bucket.asObj().appendElement(self.arena, roots.slot(4).*);
         } else {
-            const arr = try self.newArray();
-            try arr.asObj().appendElement(self.arena, elems[i]);
-            _ = try self.mapMethod(group_slots[1].asObj(), "set", &.{ group_slots[2], arr });
+            roots.slot(6).* = try self.newArray();
+            try roots.slot(6).*.asObj().appendElement(self.arena, roots.slot(4).*);
+            _ = try self.mapMethod(roots.slot(1).*.asObj(), "set", &.{ roots.slot(5).*, roots.slot(6).* });
         }
     }
-    return group_slots[1];
+    return roots.slot(1).*;
 }
 
 /// Collect an iterable's elements into a GC-rooted scratch buffer through the
@@ -32602,7 +32692,8 @@ fn iterHelperNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
             while (k < keys_len and k < result_len) : (k += 1) {
                 const key_val = liveH(helper_roots.slot(0)).func.asObj().elementAt(k) orelse Value.undef();
                 const val = zip_slots[0].asObj().elementAt(k) orelse Value.undef();
-                try self.setProp(zip_slots[1].asObj(), try key_val.asWtf8(key_scratch.allocator()), val);
+                const storage_key = try key_scratch.allocator().dupe(u8, try self.keyOf(key_val));
+                try self.setProp(zip_slots[1].asObj(), storage_key, val);
             }
             return self.iterResultObj(zip_slots[1], false);
         },
@@ -34488,15 +34579,18 @@ fn dispUseFn(comptime is_async: bool) value.NativeFn {
                 return self.throwError("TypeError", "use value must be an object, null, or undefined");
             const key = self.wellKnownSymbolKey(if (is_async) "asyncDispose" else "dispose") orelse return self.throwError("TypeError", "Symbol.dispose unavailable");
             var method = try self.getProperty(roots.slot(1).*, key);
+            var used_sync_fallback = false;
             if (is_async and (method.isUndefined() or method.isNull())) {
-                // async stacks fall back to the sync @@dispose method.
+                // async stacks fall back to the sync @@dispose method, whose
+                // return value is discarded (never awaited) per CreateDisposableResource.
                 const sk = self.wellKnownSymbolKey("dispose") orelse "";
                 method = try self.getProperty(roots.slot(1).*, sk);
+                used_sync_fallback = true;
             }
             if (method.isUndefined() or method.isNull()) return self.throwError("TypeError", "value is not disposable");
             if (!method.isCallable()) return self.throwError("TypeError", "dispose method is not callable");
             roots.slot(2).* = method;
-            try dispPush(self, roots.slot(0).*.asObj(), roots.slot(1).*, roots.slot(2).*, 0);
+            try dispPush(self, roots.slot(0).*.asObj(), roots.slot(1).*, roots.slot(2).*, if (used_sync_fallback) 4 else 0);
             return roots.slot(1).*;
         }
     }.call;
@@ -34554,9 +34648,9 @@ fn dispMoveFn(comptime is_async: bool) value.NativeFn {
             defer roots.leave(self);
             roots.slot(0).* = this;
             const name = if (is_async) "AsyncDisposableStack" else "DisposableStack";
-            if (self.env.get(name)) |c| if (c.isObject()) {
-                roots.slot(1).* = Value.obj(try self.protoObject(c.asObj()));
-            };
+            if (try self.realmIntrinsicProto(name)) |proto| {
+                roots.slot(1).* = Value.obj(proto);
+            }
             roots.slot(2).* = try self.newObject();
             if (roots.slot(1).*.isObject()) roots.slot(2).*.asObj().setProtoAtomic(roots.slot(1).*.asObj());
             roots.slot(3).* = try self.newArray();
@@ -34591,11 +34685,17 @@ fn dispMoveFn(comptime is_async: bool) value.NativeFn {
 fn dispOne(self: *Interpreter, entry: *value.Object, is_async: bool) EvalError!void {
     const v = entry.elementAt(0) orelse return self.throwError("TypeError", "malformed DisposableStack resource");
     const f = entry.elementAt(1) orelse return self.throwError("TypeError", "malformed DisposableStack resource");
-    const kind = (entry.elementAt(2) orelse return self.throwError("TypeError", "malformed DisposableStack resource")).asNum();
-    const r = switch (@as(u8, @intFromFloat(kind))) {
+    const kind = @as(u8, @intFromFloat((entry.elementAt(2) orelse return self.throwError("TypeError", "malformed DisposableStack resource")).asNum()));
+    const r = switch (kind) {
         1 => try self.callValueWithThis(f, &.{v}, Value.undef()), // adopt: onDispose(value)
         2 => try self.callValueWithThis(f, &.{}, Value.undef()), // defer: onDispose()
         3 => return, // async null/undefined sentinel: disposeAsync awaits a tick
+        4 => {
+            // Sync @@dispose fallback inside AsyncDisposableStack: invoke and
+            // discard return value without awaiting it (CreateDisposableResource).
+            _ = try self.callValueWithThis(f, &.{}, v);
+            return;
+        },
         else => try self.callValueWithThis(f, &.{}, v), // use: value[@@dispose]()
     };
     if (is_async) _ = try self.awaitValue(r);
@@ -34904,20 +35004,29 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
     const kind_name = if (want_shared) "SharedArrayBuffer" else "ArrayBuffer";
     if (!this.isObject() or this.asObj().arrayBuffer() == null or this.asObj().arrayBuffer().?.is_shared != want_shared)
         return self.throwError("TypeError", kind_name ++ ".prototype.slice called on an incompatible receiver");
-    var roots: OperandFrame(3) = .{};
+    var roots: OperandFrame(4) = .{};
     roots.enter(self);
     defer roots.leave(self);
     roots.slot(0).* = this;
     roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    roots.slot(3).* = if (Interpreter.envIntrinsicObject(rootEnv(self.env), kind_name)) |ic|
+        Value.obj(ic)
+    else
+        (self.env.get(kind_name) orelse Value.undef());
     const ab0 = roots.slot(0).*.asObj().arrayBuffer().?;
-    if (!want_shared and ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    const blen = ab0.bytes().len;
+    const blen: usize = blk: {
+        const locked = ab0.needsElementLock();
+        if (locked) ab0.lockBuffer();
+        defer if (locked) ab0.unlockBuffer();
+        if (!want_shared and ab0.isDetached()) break :blk std.math.maxInt(usize);
+        break :blk ab0.bytes().len;
+    };
+    if (blen == std.math.maxInt(usize)) return self.throwError("TypeError", "Receiver is detached");
     const start = try relIndex(self, if (args.len > 0) args[0] else Value.undef(), blen, 0);
     const end = try relIndex(self, roots.slot(1).*, blen, @floatFromInt(blen));
     // ArrayBufferSpeciesCreate(O, newLen) receives unclamped max(end - start, 0).
     const new_len = if (end > start) end - start else 0;
-    const default_ctor = self.env.get(kind_name) orelse Value.undef();
-    const ctor = try self.speciesConstructor(roots.slot(0).*, default_ctor, Interpreter.bad_species_generic);
+    const ctor = try self.speciesConstructor(roots.slot(0).*, roots.slot(3).*, Interpreter.bad_species_generic);
     roots.slot(2).* = try self.construct(ctor, &.{Value.num(@floatFromInt(new_len))});
     const new_v = roots.slot(2).*;
     if (!new_v.isObject() or new_v.asObj().arrayBuffer() == null)
@@ -34925,28 +35034,47 @@ fn arrayBufferSliceImpl(self: *Interpreter, this: Value, args: []const Value, co
     const nb = new_v.asObj().arrayBuffer().?;
     if (nb.is_shared != want_shared)
         return self.throwError("TypeError", "ArrayBuffer species constructor returned a buffer of the wrong shared-ness");
-    if (!want_shared and nb.isDetached()) return self.throwError("TypeError", "species constructor returned a detached ArrayBuffer");
     if (!want_shared and nb.immutable) return self.throwError("TypeError", "species constructor returned an immutable ArrayBuffer");
     if (new_v.asObj() == roots.slot(0).*.asObj()) return self.throwError("TypeError", "ArrayBuffer species constructor returned the same buffer");
-    if (nb.bytes().len < new_len) return self.throwError("TypeError", "ArrayBuffer species constructor returned too small a buffer");
     const ab = roots.slot(0).*.asObj().arrayBuffer().?;
-    if (!want_shared and ab.isDetached()) return self.throwError("TypeError", "Receiver is detached");
-    {
-        // Hold the source across the bulk copy: the species constructor above ran
-        // user code and a peer may resize()+free `ab`'s base concurrently, which
-        // would dangle mid-memcpy — a use-after-free (same class as the Atomics /
-        // copyWithin UAF). Re-clamp to the live length under the lock so the copy
-        // can neither read out of bounds nor use a freed base; `nb` is freshly
-        // constructed, so its unfilled tail simply stays zero on a concurrent
-        // shrink. Shared sources never lock (storage never freed on grow).
-        const locked = ab.needsElementLock();
-        if (locked) ab.lockBuffer();
-        defer if (locked) ab.unlockBuffer();
+    const CopyErr = enum { ok, dst_detached, dst_small, src_detached };
+    const status: CopyErr = blk: {
+        // Lock source and destination in canonical address order so a species
+        // constructor that shared `nb` with another thread cannot race `nb.bytes()`.
+        const lock_ab = ab.needsElementLock();
+        const lock_nb = nb.needsElementLock();
+        const ab_first = @intFromPtr(ab) <= @intFromPtr(nb);
+        if (ab_first) {
+            if (lock_ab) ab.lockBuffer();
+            if (lock_nb) nb.lockBuffer();
+        } else {
+            if (lock_nb) nb.lockBuffer();
+            if (lock_ab) ab.lockBuffer();
+        }
+        defer {
+            if (ab_first) {
+                if (lock_nb) nb.unlockBuffer();
+                if (lock_ab) ab.unlockBuffer();
+            } else {
+                if (lock_ab) ab.unlockBuffer();
+                if (lock_nb) nb.unlockBuffer();
+            }
+        }
+        if (!want_shared and nb.isDetached()) break :blk .dst_detached;
+        const dst = nb.bytes();
+        if (dst.len < new_len) break :blk .dst_small;
+        if (!want_shared and ab.isDetached()) break :blk .src_detached;
         const src = ab.bytes();
         const copy_n = @min(new_len, if (start < src.len) src.len - start else 0);
-        if (copy_n > 0) value.copyArrayBufferBytes(nb, nb.bytes(), 0, ab, src, start, copy_n);
-    }
-    return roots.slot(2).*;
+        if (copy_n > 0) value.copyArrayBufferBytes(nb, dst, 0, ab, src, start, copy_n);
+        break :blk .ok;
+    };
+    return switch (status) {
+        .ok => roots.slot(2).*,
+        .dst_detached => self.throwError("TypeError", "species constructor returned a detached ArrayBuffer"),
+        .dst_small => self.throwError("TypeError", "ArrayBuffer species constructor returned too small a buffer"),
+        .src_detached => self.throwError("TypeError", "Receiver is detached"),
+    };
 }
 
 /// Reverse a contiguous little-endian TypedArray byte slice in place by
@@ -47961,6 +48089,8 @@ fn stringProtoMethod(comptime name: []const u8) value.NativeFn {
                 return self.throwError("TypeError", "String.prototype." ++ name ++ " requires that |this| not be null or undefined");
             if (comptime std.mem.eql(u8, name, "replaceAll"))
                 if (try self.replaceAllProtocolDispatch(this, args)) |r| return r;
+            if (comptime std.mem.eql(u8, name, "matchAll"))
+                if (try self.matchAllProtocolDispatch(this, args)) |r| return r;
             if (try self.stringProtocolDispatch(name, this, args)) |r| return r;
             if (comptime std.mem.eql(u8, name, "concat"))
                 return self.stringConcatReceiverValue(this, args, this.isString());
@@ -48525,7 +48655,7 @@ fn regexProtoMethod(comptime name: []const u8) value.NativeFn {
                 return try self.regexpToString(this);
             }
             if (comptime std.mem.eql(u8, name, "test")) {
-                if (!this.isObject())
+                if (!builtins.isRealObject(this))
                     return self.throwError("TypeError", "RegExp.prototype.test requires that |this| be an Object");
                 const str_src = if (args.len > 0) args[0] else Value.undef();
                 // Fast path when `exec` is the built-in (not subclass-overridden):
@@ -48534,10 +48664,11 @@ fn regexProtoMethod(comptime name: []const u8) value.NativeFn {
                 // fast-path guard). Otherwise honor the overridden exec via generic.
                 if (self.regexpHasBuiltinExec(this))
                     return Value.boolVal(try self.regexpTestBuiltin(this.asObj(), str_src));
-                var r_root: OperandFrame(1) = .{};
+                var r_root = OperandFrame(2).init(.{ this, Value.undef() });
                 r_root.enter(self);
                 defer r_root.leave(self);
-                const r = try self.regexpExecGeneric(this, try self.toStringWtf8Rooted(str_src, r_root.slot(0)));
+                const text = try self.toStringWtf8Rooted(str_src, r_root.slot(1));
+                const r = try self.regexpExecGeneric(r_root.slot(0).*, text);
                 return Value.boolVal(!r.isNull());
             }
             if (!this.isObject() or !this.asObj().behavior.is_regex) {
@@ -48564,7 +48695,7 @@ fn regexpSymbolMethod(comptime op: []const u8) value.NativeFn {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             // JavaScriptCore writes these with the `@@name` spelling, and makes
             // `@@matchAll` read differently from the other four.
-            if (!this.isObject()) return self.throwError("TypeError", if (comptime std.mem.eql(u8, op, "matchAll"))
+            if (!builtins.isRealObject(this)) return self.throwError("TypeError", if (comptime std.mem.eql(u8, op, "matchAll"))
                 "RegExp.prototype.@@matchAll requires |this| to be an Object"
             else
                 "RegExp.prototype.@@" ++ op ++ " requires that |this| be an Object");
@@ -48701,7 +48832,10 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
 /// constructor itself as the receiver (so a subclass / cross-realm / arbitrary
 /// receiver throws a TypeError).
 fn regexpLegacyBrandCheck(self: *Interpreter, this: Value) EvalError!void {
-    const ctor = self.env.get("RegExp") orelse return self.throwError("TypeError", "RegExp is not defined");
+    const ctor = if (Interpreter.envIntrinsicObject(rootEnv(self.env), "RegExp")) |ic|
+        Value.obj(ic)
+    else
+        (self.env.get("RegExp") orelse return self.throwError("TypeError", "RegExp is not defined"));
     if (!this.isObject() or !ctor.isObject() or this.asObj() != ctor.asObj())
         return self.throwError("TypeError", "RegExp legacy accessor requires the RegExp constructor as receiver");
 }
