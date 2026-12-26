@@ -78,7 +78,7 @@ fn lockProtocol() void {
 
 const Registration = struct {
     allocator: std.mem.Allocator,
-    symfile: []u8,
+    symfile: []align(8) u8,
     unwind: ?UnwindRegistration,
     entry: CodeEntry,
 };
@@ -588,7 +588,7 @@ fn createDwarfSections(
 fn createMachOObject(
     allocator: std.mem.Allocator,
     artifact: observability.Artifact,
-) observability.PublishError![]u8 {
+) observability.PublishError![]align(8) u8 {
     if (std.mem.indexOfScalar(u8, artifact.symbol_name, 0) != null)
         return error.NativeCodePublicationFailed;
     const macho = std.macho;
@@ -617,7 +617,7 @@ fn createMachOObject(
     const total_size = try addSize(string_offset, string_size);
     _ = try u32Offset(total_size);
 
-    const bytes = try allocator.alloc(u8, total_size);
+    const bytes = try allocator.alignedAlloc(u8, .@"8", total_size);
     errdefer allocator.free(bytes);
     @memset(bytes, 0);
 
@@ -750,7 +750,7 @@ fn createElf64ObjectForArch(
     allocator: std.mem.Allocator,
     arch: std.Target.Cpu.Arch,
     artifact: observability.Artifact,
-) observability.PublishError![]u8 {
+) observability.PublishError![]align(8) u8 {
     if (std.mem.indexOfScalar(u8, artifact.symbol_name, 0) != null)
         return error.NativeCodePublicationFailed;
     const elf = std.elf;
@@ -834,7 +834,7 @@ fn createElf64ObjectForArch(
     const total_size = try addSize(shdr_off, sh_count * @sizeOf(elf.Elf64_Shdr));
     _ = try u32Offset(total_size);
 
-    const bytes = try allocator.alloc(u8, total_size);
+    const bytes = try allocator.alignedAlloc(u8, .@"8", total_size);
     errdefer allocator.free(bytes);
     @memset(bytes, 0);
 

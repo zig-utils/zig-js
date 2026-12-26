@@ -306,7 +306,7 @@ pub const FunctionProfile = struct {
     /// or type profile stability), reopening eligibility up to `permanent_max_tier`
     /// without erasing `.unsupported_feature` caps.
     pub fn noteEvidenceChange(self: *FunctionProfile) void {
-        self.evidence_epoch +|= 1;
+        self.evidence_epoch = if (self.evidence_epoch == std.math.maxInt(u32)) 1 else self.evidence_epoch + 1;
         self.pinned_max_tier = self.permanent_max_tier;
         if (self.permanent_max_tier != .interpreter) {
             self.consecutive_failures = 0;
@@ -337,6 +337,7 @@ pub const SharedFunctionProfile = struct {
     cooldown_until_heat: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     evidence_epoch: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     last_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(0xff),
+    snapshot_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     transition_lock: std.atomic.Mutex = .unlocked,
 
     pub fn init(bytecode_size: u32) SharedFunctionProfile {
@@ -352,24 +353,35 @@ pub const SharedFunctionProfile = struct {
     }
 
     pub fn snapshot(self: *const SharedFunctionProfile) FunctionProfile {
-        const raw_reason = self.last_reason.load(.acquire);
-        return .{
-            .bytecode_size = self.bytecode_size,
-            .current_tier = @enumFromInt(self.current_tier.load(.acquire)),
-            .pinned_max_tier = @enumFromInt(self.pinned_max_tier.load(.acquire)),
-            .permanent_max_tier = @enumFromInt(self.permanent_max_tier.load(.acquire)),
-            .entries = self.entries.load(.monotonic),
-            .backedges = self.backedges.load(.monotonic),
-            .polymorphic_sites = self.polymorphic_sites.load(.monotonic),
-            .deopt_count = self.deopt_count.load(.monotonic),
-            .invalidation_count = self.invalidation_count.load(.monotonic),
-            .reject_count = self.reject_count.load(.monotonic),
-            .consecutive_failures = self.consecutive_failures.load(.monotonic),
-            .backoff_shift = @intCast(@min(self.backoff_shift.load(.monotonic), 31)),
-            .cooldown_until_heat = self.cooldown_until_heat.load(.acquire),
-            .evidence_epoch = self.evidence_epoch.load(.acquire),
-            .last_reason = if (raw_reason == 0xff) null else @enumFromInt(raw_reason),
-        };
+        // Lock-free seqlock retry loop ensures correlated tier/pin/cooldown/epoch
+        // fields are never observed in a torn mid-transition state.
+        while (true) {
+            const seq1 = self.snapshot_seq.load(.acquire);
+            if ((seq1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const raw_reason = self.last_reason.load(.acquire);
+            const prof = FunctionProfile{
+                .bytecode_size = self.bytecode_size,
+                .current_tier = @enumFromInt(self.current_tier.load(.acquire)),
+                .pinned_max_tier = @enumFromInt(self.pinned_max_tier.load(.acquire)),
+                .permanent_max_tier = @enumFromInt(self.permanent_max_tier.load(.acquire)),
+                .entries = self.entries.load(.monotonic),
+                .backedges = self.backedges.load(.monotonic),
+                .polymorphic_sites = self.polymorphic_sites.load(.monotonic),
+                .deopt_count = self.deopt_count.load(.monotonic),
+                .invalidation_count = self.invalidation_count.load(.monotonic),
+                .reject_count = self.reject_count.load(.monotonic),
+                .consecutive_failures = self.consecutive_failures.load(.monotonic),
+                .backoff_shift = @intCast(@min(self.backoff_shift.load(.monotonic), 31)),
+                .cooldown_until_heat = self.cooldown_until_heat.load(.acquire),
+                .evidence_epoch = self.evidence_epoch.load(.acquire),
+                .last_reason = if (raw_reason == 0xff) null else @enumFromInt(raw_reason),
+            };
+            const seq2 = self.snapshot_seq.load(.acquire);
+            if (seq1 == seq2) return prof;
+        }
     }
 
     /// Lock-free hot entry counter increment + tier decision.
@@ -392,6 +404,13 @@ pub const SharedFunctionProfile = struct {
     /// changed since compilation started or if `new_tier` exceeds `pinned_max_tier`.
     /// Serialized under `transition_lock` so concurrent `recordFailure` /
     /// `noteEvidenceChange` calls cannot race or lose permanent tier caps.
+    fn bumpEvidenceEpochLocked(self: *SharedFunctionProfile) u32 {
+        const cur = self.evidence_epoch.load(.monotonic);
+        const next: u32 = if (cur == std.math.maxInt(u32)) 1 else cur + 1;
+        self.evidence_epoch.store(next, .release);
+        return next;
+    }
+
     pub fn tryCommitTierPromotion(self: *SharedFunctionProfile, new_tier: Tier, expected_epoch: u32) bool {
         self.lockTransition();
         defer self.transition_lock.unlock();
@@ -400,10 +419,13 @@ pub const SharedFunctionProfile = struct {
         if (@intFromEnum(new_tier) > @intFromEnum(max_tier)) return false;
         const cur = self.current_tier.load(.acquire);
         if (cur < @intFromEnum(new_tier)) {
+            const seq = self.snapshot_seq.load(.monotonic);
+            self.snapshot_seq.store(seq +% 1, .release);
             self.current_tier.store(@intFromEnum(new_tier), .release);
             self.consecutive_failures.store(0, .release);
             self.backoff_shift.store(0, .release);
             self.cooldown_until_heat.store(0, .release);
+            self.snapshot_seq.store(seq +% 2, .release);
         }
         return true;
     }
@@ -414,12 +436,14 @@ pub const SharedFunctionProfile = struct {
     pub fn recordFailure(self: *SharedFunctionProfile, attempted_tier: Tier, reason: BackoffReason, cfg: Config) Decision {
         self.lockTransition();
         defer self.transition_lock.unlock();
-        if (reason == .transient_deopt or reason == .shape_invalidation or reason == .polymorphic_site or reason == .unsupported_feature) {
-            _ = self.evidence_epoch.fetchAdd(1, .acq_rel);
-        }
-        self.last_reason.store(@intFromEnum(reason), .release);
         var snap = self.snapshot();
         const decision = snap.recordFailure(attempted_tier, reason, cfg);
+        const seq = self.snapshot_seq.load(.monotonic);
+        self.snapshot_seq.store(seq +% 1, .release);
+        if (reason == .transient_deopt or reason == .shape_invalidation or reason == .polymorphic_site or reason == .unsupported_feature) {
+            _ = self.bumpEvidenceEpochLocked();
+        }
+        self.last_reason.store(@intFromEnum(reason), .release);
         self.pinned_max_tier.store(@intFromEnum(snap.pinned_max_tier), .release);
         self.permanent_max_tier.store(@intFromEnum(snap.permanent_max_tier), .release);
         self.current_tier.store(@intFromEnum(snap.current_tier), .release);
@@ -430,6 +454,7 @@ pub const SharedFunctionProfile = struct {
         self.consecutive_failures.store(snap.consecutive_failures, .monotonic);
         self.backoff_shift.store(snap.backoff_shift, .monotonic);
         self.cooldown_until_heat.store(snap.cooldown_until_heat, .release);
+        self.snapshot_seq.store(seq +% 2, .release);
         return decision;
     }
 
@@ -438,7 +463,9 @@ pub const SharedFunctionProfile = struct {
     pub fn noteEvidenceChange(self: *SharedFunctionProfile) u32 {
         self.lockTransition();
         defer self.transition_lock.unlock();
-        const next_epoch = self.evidence_epoch.fetchAdd(1, .acq_rel) +% 1;
+        const seq = self.snapshot_seq.load(.monotonic);
+        self.snapshot_seq.store(seq +% 1, .release);
+        const next_epoch = self.bumpEvidenceEpochLocked();
         const perm = self.permanent_max_tier.load(.acquire);
         self.pinned_max_tier.store(perm, .release);
         if (perm != @intFromEnum(Tier.interpreter)) {
@@ -446,6 +473,7 @@ pub const SharedFunctionProfile = struct {
             self.backoff_shift.store(0, .release);
             self.cooldown_until_heat.store(0, .release);
         }
+        self.snapshot_seq.store(seq +% 2, .release);
         return next_epoch;
     }
 

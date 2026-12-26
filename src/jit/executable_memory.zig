@@ -496,7 +496,12 @@ pub const Memory = struct {
         std.debug.assert(self.state == .executable);
         if (comptime host_profile) |selected| {
             if (comptime selected.backend == .darwin_map_jit) {
-                std.debug.assert(darwin_jit_write_depth == 0);
+                // Enforce W^X in ALL build modes (including ReleaseFast): while
+                // another writable mapping on this thread still holds MAP_JIT
+                // write access, executing JIT pages would fault with SIGBUS.
+                if (darwin_jit_write_depth != 0) {
+                    @panic("executableBytes accessed while Darwin MAP_JIT write protection is disabled");
+                }
             }
         }
         return self.mapping[0..self.used];

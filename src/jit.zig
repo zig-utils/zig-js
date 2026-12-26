@@ -331,6 +331,19 @@ pub const OptimizerTier = struct {
         self.state.store(if (self.unprofitable.load(.acquire)) .rejected else .profiling, .release);
     }
 
+    /// Release a compilation claim only if this tier is still compiling the
+    /// exact claimed generation; prevents a stale failed publication from
+    /// clobbering a newer concurrent thread's `.compiling`/`.ready` state.
+    pub fn invalidateClaim(self: *OptimizerTier, claim: CompilationClaim) void {
+        self.acquirePublicationLock();
+        defer self.publication_lock.unlock();
+        if (self.state.load(.acquire) != .compiling or self.generation.load(.acquire) != claim.generation) return;
+        self.state.store(.invalidating, .release);
+        _ = self.generation.fetchAdd(1, .acq_rel);
+        self.artifact.store(0, .release);
+        self.state.store(if (self.unprofitable.load(.acquire)) .rejected else .profiling, .release);
+    }
+
     /// Account one entry into the published artifact. Once the exit rate
     /// crosses the profitability bound, retire it: later entries stay in
     /// bytecode, and the generation bump makes every call link drop it. The
@@ -1900,6 +1913,26 @@ pub const Owner = struct {
         );
         defer pc_locations.deinit();
 
+        // Reserve artifact ID and registry pointer under `self.lock`, then
+        // create/publish external native observability metadata OUTSIDE `self.lock`
+        // so `gdb_jit`/`perf_jitdump` I/O and global locks never run under the spinlock.
+        const obs_prep = try self.prepareNativeCodeMetadata(allocator);
+        const metadata = if (obs_prep) |prep|
+            try NativeCodeMetadata.create(
+                allocator,
+                prep.artifact_id,
+                compiled.kind,
+                &compiled.memory,
+                compiled.unwind,
+                origin,
+                pc_locations.entries,
+                prep.registry,
+                prep.publisher,
+            )
+        else
+            null;
+        errdefer if (metadata) |value| value.destroy();
+
         self.acquireLock();
         defer self.lock.unlock();
         if (self.invalidating.load(.acquire)) {
@@ -1907,8 +1940,6 @@ pub const Owner = struct {
         }
         try self.codes.ensureUnusedCapacity(allocator, 1);
         try self.tiers.ensureUnusedCapacity(allocator, 1);
-        const metadata = try self.createNativeCodeMetadataLocked(allocator, &compiled, origin, pc_locations.entries);
-        errdefer if (metadata) |value| value.destroy();
         owned.* = compiled;
         owned.native_code_metadata = metadata;
         owned.artifact_generation.store(0, .monotonic);
@@ -1944,7 +1975,7 @@ pub const Owner = struct {
         origin: NativeCodeOrigin,
     ) AdoptError!*CompiledCode {
         var published = false;
-        errdefer if (!published) tier.invalidate();
+        errdefer if (!published) tier.invalidateClaim(claim);
         const allocator = self.allocator orelse return error.OutOfMemory;
         const owned = try allocator.create(CompiledCode);
         errdefer allocator.destroy(owned);
@@ -1956,6 +1987,23 @@ pub const Owner = struct {
         );
         defer pc_locations.deinit();
 
+        const obs_prep = try self.prepareNativeCodeMetadata(allocator);
+        const metadata = if (obs_prep) |prep|
+            try NativeCodeMetadata.create(
+                allocator,
+                prep.artifact_id,
+                compiled.kind,
+                &compiled.memory,
+                compiled.unwind,
+                origin,
+                pc_locations.entries,
+                prep.registry,
+                prep.publisher,
+            )
+        else
+            null;
+        errdefer if (metadata) |value| value.destroy();
+
         self.acquireLock();
         defer self.lock.unlock();
         if (self.invalidating.load(.acquire)) {
@@ -1963,8 +2011,6 @@ pub const Owner = struct {
         }
         try self.codes.ensureUnusedCapacity(allocator, 1);
         try self.optimizer_tiers.ensureUnusedCapacity(allocator, 1);
-        const metadata = try self.createNativeCodeMetadataLocked(allocator, &compiled, origin, pc_locations.entries);
-        errdefer if (metadata) |value| value.destroy();
         owned.* = compiled;
         owned.native_code_metadata = metadata;
         owned.artifact_generation.store(0, .monotonic);
@@ -2005,9 +2051,11 @@ pub const Owner = struct {
     pub fn enterExecution(self: *Owner) ?Execution {
         if (!self.executionPermitted()) return null;
         const epoch = self.currentExecutionEpoch();
-        _ = epoch.active.fetchAdd(1, .acquire);
+        // `.seq_cst` pairs with `reclaimDetachedChunkTiers` link scrubbing +
+        // epoch active checks to prevent StoreLoad UAF reordering.
+        _ = epoch.active.fetchAdd(1, .seq_cst);
         if (!self.executionPermitted() or
-            self.current_execution_epoch.load(.acquire) != @intFromPtr(epoch))
+            self.current_execution_epoch.load(.seq_cst) != @intFromPtr(epoch))
         {
             _ = self.active_reclaimers.fetchAdd(1, .acq_rel);
             defer _ = self.active_reclaimers.fetchSub(1, .acq_rel);
@@ -2233,7 +2281,16 @@ pub const Owner = struct {
     /// closure, activation, and call link.
     pub fn reclaimDetachedChunkTiers(self: *Owner, baseline_tier: *Tier, optimizer_tier: *OptimizerTier) void {
         const allocator = self.allocator orelse return;
+        // Serialize against `clearAfterReadersRetire`, `deinit`, and concurrent
+        // invalidations/publications so epoch retirement cannot race or deadlock.
+        self.beginInvalidation();
+        var invalidation_released = false;
+        defer if (!invalidation_released) self.invalidating.store(false, .release);
+
         var should_reclaim_epochs = false;
+        var deferred_destroy: std.ArrayListUnmanaged(*CompiledCode) = .empty;
+        var deferred_destroy_bytes: usize = 0;
+        var must_drain_before_destroy = false;
         {
             self.acquireLock();
             defer self.lock.unlock();
@@ -2256,21 +2313,90 @@ pub const Owner = struct {
             }
             self.optimizer_tiers.items.len = kept_opt_tiers;
 
+            // Count matching artifacts and pre-reserve `detached` BEFORE mutating
+            // `self.codes` so OOM can never free live code immediately.
+            var match_count: usize = 0;
+            for (self.codes.items) |code| {
+                if (code.baseline_tier == baseline_tier or code.optimizer_tier == optimizer_tier) {
+                    match_count += 1;
+                }
+            }
+
             var detached: std.ArrayListUnmanaged(*CompiledCode) = .empty;
+            const detached_reserved = if (match_count != 0) blk: {
+                detached.ensureTotalCapacity(allocator, match_count) catch break :blk false;
+                break :blk true;
+            } else true;
+
+            if (!detached_reserved) {
+                // OOM reserving `detached`: scrub all matching links/tiers and
+                // drain all active execution epochs OUTSIDE `self.lock`, then
+                // reclaim matching artifacts safely in-place without freeing live code.
+                for (self.codes.items) |code| {
+                    if (code.baseline_tier == baseline_tier or code.optimizer_tier == optimizer_tier) {
+                        _ = code.artifact_generation.fetchAdd(1, .seq_cst);
+                        if (code.native_code_metadata) |metadata| metadata.markRetired();
+                        for (self.codes.items) |survivor| {
+                            const ops = survivor.native_operations orelse continue;
+                            for (ops.call_links) |*link| {
+                                if (link.target_artifact.load(.acquire) == @intFromPtr(code)) {
+                                    _ = link.reset();
+                                }
+                            }
+                        }
+                    }
+                }
+                self.lock.unlock();
+                while (!self.allExecutionEpochsIdle()) std.Thread.yield() catch {};
+                self.acquireLock();
+                var kept_oom: usize = 0;
+                var removed_oom_count: usize = 0;
+                var removed_oom_bytes: usize = 0;
+                for (self.codes.items) |code| {
+                    if (code.baseline_tier == baseline_tier or code.optimizer_tier == optimizer_tier) {
+                        code.baseline_tier = null;
+                        code.optimizer_tier = null;
+                        removed_oom_count += 1;
+                        removed_oom_bytes += code.memory.mapping.len;
+                        code.deinit();
+                        allocator.destroy(code);
+                    } else {
+                        self.codes.items[kept_oom] = code;
+                        kept_oom += 1;
+                    }
+                }
+                self.codes.items.len = kept_oom;
+                if (removed_oom_count != 0) {
+                    _ = self.live_artifacts.fetchSub(removed_oom_count, .monotonic);
+                    _ = self.live_bytes.fetchSub(removed_oom_bytes, .monotonic);
+                    _ = self.reclaimed_artifacts.fetchAdd(removed_oom_count, .monotonic);
+                    _ = self.reclaimed_bytes.fetchAdd(removed_oom_bytes, .monotonic);
+                    self.clearWatchedShapes();
+                    for (self.codes.items) |code| self.watchPublishedShapes(code);
+                }
+                for (self.initial_execution_epoch.codes.items) |code| {
+                    if (code.baseline_tier == baseline_tier) code.baseline_tier = null;
+                    if (code.optimizer_tier == optimizer_tier) code.optimizer_tier = null;
+                }
+                for (self.execution_epochs.items) |epoch| {
+                    for (epoch.codes.items) |code| {
+                        if (code.baseline_tier == baseline_tier) code.baseline_tier = null;
+                        if (code.optimizer_tier == optimizer_tier) code.optimizer_tier = null;
+                    }
+                }
+                return;
+            }
+
             var kept_codes: usize = 0;
             var removed_bytes: usize = 0;
             for (self.codes.items) |code| {
                 if (code.baseline_tier == baseline_tier or code.optimizer_tier == optimizer_tier) {
-                    _ = code.artifact_generation.fetchAdd(1, .acq_rel);
+                    _ = code.artifact_generation.fetchAdd(1, .seq_cst);
                     if (code.native_code_metadata) |metadata| metadata.markRetired();
                     code.baseline_tier = null;
                     code.optimizer_tier = null;
                     removed_bytes += code.memory.mapping.len;
-                    detached.append(allocator, code) catch {
-                        // OOM fallback: wait for quiescence after scrubbing links.
-                        code.deinit();
-                        allocator.destroy(code);
-                    };
+                    detached.appendAssumeCapacity(code);
                 } else {
                     self.codes.items[kept_codes] = code;
                     kept_codes += 1;
@@ -2283,7 +2409,7 @@ pub const Owner = struct {
                 for (self.codes.items) |survivor| {
                     const ops = survivor.native_operations orelse continue;
                     for (ops.call_links) |*link| {
-                        const target = link.target_artifact.load(.acquire);
+                        const target = link.target_artifact.load(.seq_cst);
                         if (target == 0) continue;
                         for (detached.items) |dead| {
                             if (target == @intFromPtr(dead)) {
@@ -2315,12 +2441,12 @@ pub const Owner = struct {
                 self.clearWatchedShapes();
                 for (self.codes.items) |code| self.watchPublishedShapes(code);
 
-                // Check if any execution epoch currently has active readers; if so,
-                // retire detached artifacts through ExecutionEpoch instead of freeing live code (#192).
-                var any_active = self.initial_execution_epoch.active.load(.acquire) != 0;
+                // `.seq_cst` loads pair with `enterExecution`'s `.seq_cst` increment
+                // so no concurrent reader can observe a scrubbed link after we observe active == 0.
+                var any_active = self.initial_execution_epoch.active.load(.seq_cst) != 0;
                 if (!any_active) {
                     for (self.execution_epochs.items) |epoch| {
-                        if (epoch.active.load(.acquire) != 0) {
+                        if (epoch.active.load(.seq_cst) != 0) {
                             any_active = true;
                             break;
                         }
@@ -2335,35 +2461,38 @@ pub const Owner = struct {
                         _ = self.retired_bytes.fetchAdd(removed_bytes, .monotonic);
                         self.retirement_requires_global_quiescence =
                             self.retirement_requires_global_quiescence or kept_codes != 0;
-                        self.current_execution_epoch.store(@intFromPtr(new_epoch), .release);
+                        self.current_execution_epoch.store(@intFromPtr(new_epoch), .seq_cst);
                         should_reclaim_epochs = true;
                     } else |_| {
-                        // OOM creating a fresh epoch: wait until readers drain before freeing.
-                        while (self.initial_execution_epoch.active.load(.acquire) != 0) std.Thread.yield() catch {};
-                        for (self.execution_epochs.items) |epoch| {
-                            while (epoch.active.load(.acquire) != 0) std.Thread.yield() catch {};
-                        }
-                        for (detached.items) |code| {
-                            code.deinit();
-                            allocator.destroy(code);
-                        }
-                        detached.deinit(allocator);
-                        _ = self.reclaimed_artifacts.fetchAdd(removed_count, .monotonic);
-                        _ = self.reclaimed_bytes.fetchAdd(removed_bytes, .monotonic);
+                        // OOM creating a fresh epoch: drop `self.lock` BEFORE waiting
+                        // for active readers to drain so readers cannot deadlock on `self.lock`.
+                        deferred_destroy = detached;
+                        deferred_destroy_bytes = removed_bytes;
+                        must_drain_before_destroy = true;
                     }
                 } else {
-                    for (detached.items) |code| {
-                        code.deinit();
-                        allocator.destroy(code);
-                    }
-                    detached.deinit(allocator);
-                    _ = self.reclaimed_artifacts.fetchAdd(removed_count, .monotonic);
-                    _ = self.reclaimed_bytes.fetchAdd(removed_bytes, .monotonic);
+                    deferred_destroy = detached;
+                    deferred_destroy_bytes = removed_bytes;
                 }
             } else {
                 detached.deinit(allocator);
             }
         }
+        if (must_drain_before_destroy) {
+            while (!self.allExecutionEpochsIdle()) std.Thread.yield() catch {};
+        }
+        if (deferred_destroy.items.len != 0) {
+            const count = deferred_destroy.items.len;
+            for (deferred_destroy.items) |code| {
+                code.deinit();
+                allocator.destroy(code);
+            }
+            deferred_destroy.deinit(allocator);
+            _ = self.reclaimed_artifacts.fetchAdd(count, .monotonic);
+            _ = self.reclaimed_bytes.fetchAdd(deferred_destroy_bytes, .monotonic);
+        }
+        self.invalidating.store(false, .release);
+        invalidation_released = true;
         if (should_reclaim_epochs) self.reclaimRetiredEpochs();
     }
 
@@ -2422,14 +2551,20 @@ pub const Owner = struct {
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
     }
 
-    fn createNativeCodeMetadataLocked(
+    const PreparedNativeMetadata = struct {
+        artifact_id: u64,
+        registry: *native_observability.SignalSafeRegistry,
+        publisher: ?native_observability.Publisher,
+    };
+
+    fn prepareNativeCodeMetadata(
         self: *Owner,
         allocator: std.mem.Allocator,
-        compiled: *const CompiledCode,
-        origin: NativeCodeOrigin,
-        pc_locations: []const native_observability.PcLocation,
-    ) AdoptError!?*NativeCodeMetadata {
+    ) AdoptError!?PreparedNativeMetadata {
         if (!self.native_observability) return null;
+        self.acquireLock();
+        defer self.lock.unlock();
+        if (self.invalidating.load(.acquire)) return error.Invalidated;
         const artifact_id = self.next_native_artifact_id;
         if (artifact_id == std.math.maxInt(u64)) return error.NativeArtifactIdExhausted;
         const signal_safe_registry_address = self.signal_safe_registry.load(.monotonic);
@@ -2441,19 +2576,12 @@ pub const Owner = struct {
             self.signal_safe_registry.store(@intFromPtr(value), .release);
             break :registry value;
         };
-        const metadata = try NativeCodeMetadata.create(
-            allocator,
-            artifact_id,
-            compiled.kind,
-            &compiled.memory,
-            compiled.unwind,
-            origin,
-            pc_locations,
-            signal_safe_registry,
-            self.native_code_publisher,
-        );
         self.next_native_artifact_id = artifact_id + 1;
-        return metadata;
+        return .{
+            .artifact_id = artifact_id,
+            .registry = signal_safe_registry,
+            .publisher = self.native_code_publisher,
+        };
     }
 
     fn currentExecutionEpoch(self: *Owner) *ExecutionEpoch {

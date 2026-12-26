@@ -203,9 +203,11 @@ pub const CompileQueue = struct {
             return .rejected_pressure;
         }
 
-        // Check if an identical or newer-epoch job is already in-flight; cancel
-        // any older superseded in-flight job for the same target (#196).
-        for (self.in_flight_storage) |*slot| {
+        // Check if an identical or newer-epoch job is already in-flight; record
+        // any older superseded in-flight slot so we only cancel it AFTER we know
+        // the incoming request will actually be accepted (not rejected_full).
+        var supersede_inflight: ?usize = null;
+        for (self.in_flight_storage, 0..) |*slot, si| {
             if (!slot.active or slot.canceled) continue;
             if (slot.job.realm_id == req.realm_id and
                 slot.job.function_id == req.function_id and
@@ -215,8 +217,7 @@ pub const CompileQueue = struct {
                     self.deduplicated_total += 1;
                     return .deduplicated;
                 }
-                slot.canceled = true;
-                self.canceled_inflight_total += 1;
+                supersede_inflight = si;
             }
         }
 
@@ -232,6 +233,10 @@ pub const CompileQueue = struct {
                 }
                 if (req.epoch > existing.epoch) {
                     // Newer epoch supersedes prior priority/heat rather than carrying stale maxima (#196).
+                    if (supersede_inflight) |si| {
+                        self.in_flight_storage[si].canceled = true;
+                        self.canceled_inflight_total += 1;
+                    }
                     existing.priority = req.priority;
                     existing.epoch = req.epoch;
                     existing.heat_score = req.heat_score;
@@ -242,6 +247,10 @@ pub const CompileQueue = struct {
                 const upgraded = (@intFromEnum(req.priority) > @intFromEnum(existing.priority)) or
                     (req.heat_score > existing.heat_score);
                 if (upgraded) {
+                    if (supersede_inflight) |si| {
+                        self.in_flight_storage[si].canceled = true;
+                        self.canceled_inflight_total += 1;
+                    }
                     existing.priority = @enumFromInt(@max(@intFromEnum(existing.priority), @intFromEnum(req.priority)));
                     existing.heat_score = @max(existing.heat_score, req.heat_score);
                     existing.bytecode_size = req.bytecode_size;
@@ -265,6 +274,10 @@ pub const CompileQueue = struct {
         };
 
         if (self.pending_len < self.pending_storage.len) {
+            if (supersede_inflight) |si| {
+                self.in_flight_storage[si].canceled = true;
+                self.canceled_inflight_total += 1;
+            }
             self.next_job_id += 1;
             self.pending_storage[self.pending_len] = new_job;
             self.pending_len += 1;
@@ -281,6 +294,10 @@ pub const CompileQueue = struct {
             }
         }
         if (jobRanksHigher(new_job, self.pending_storage[worst_idx])) {
+            if (supersede_inflight) |si| {
+                self.in_flight_storage[si].canceled = true;
+                self.canceled_inflight_total += 1;
+            }
             self.next_job_id += 1;
             self.pending_storage[worst_idx] = new_job;
             self.evicted_total += 1;

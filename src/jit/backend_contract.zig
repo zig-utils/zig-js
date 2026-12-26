@@ -173,10 +173,24 @@ pub const ArtifactEnvelope = struct {
         if (isa == .aarch64 and (self.code.len % 4) != 0) return error.MisalignedCode;
         try self.mitigations.verify(self.abi);
 
-        // Verify CET landing pad when x86 CET IBT is required.
+        // Verify CET / BTI / PAC entry landing pads when required.
         if (self.mitigations.x86_cet_ibt) {
             if (self.code.len < 4 or !std.mem.eql(u8, self.code[0..4], &.{ 0xf3, 0x0f, 0x1e, 0xfa }))
                 return error.UnsupportedMitigation;
+        }
+        if (self.mitigations.aarch64_bti) {
+            if (self.code.len < 4) return error.UnsupportedMitigation;
+            const insn0 = std.mem.readInt(u32, self.code[0..4], .little);
+            // Valid ARMv8.5-BTI landing pads: `bti c`, `bti j`, `bti jc`, `paciasp`, `pacibsp`.
+            const valid_bti = insn0 == 0xd503_245f or insn0 == 0xd503_249f or
+                insn0 == 0xd503_24df or insn0 == 0xd503_233f or insn0 == 0xd503_237f;
+            if (!valid_bti) return error.UnsupportedMitigation;
+        }
+        if (self.mitigations.aarch64_pac) {
+            if (self.code.len < 4) return error.UnsupportedMitigation;
+            const insn0 = std.mem.readInt(u32, self.code[0..4], .little);
+            const valid_pac = insn0 == 0xd503_233f or insn0 == 0xd503_237f;
+            if (!valid_pac) return error.UnsupportedMitigation;
         }
 
         // Verify relocations: ISA match, alignment, bounds, strictly ascending & non-overlapping.
@@ -232,7 +246,8 @@ pub const ArtifactEnvelope = struct {
             },
             .x86_64_frame_pointer => |f| {
                 if (isa != .x86_64) return error.InvalidUnwindPlan;
-                if (f.epilogue_offset < 4 or f.epilogue_offset > self.code.len or self.code.len - f.epilogue_offset != 2)
+                const min_epilogue: u32 = 4 + (if (self.mitigations.x86_cet_ibt) @as(u32, 4) else 0) + @as(u32, f.saved_gpr_count);
+                if (f.epilogue_offset < min_epilogue or f.epilogue_offset > self.code.len or self.code.len - f.epilogue_offset != 2)
                     return error.InvalidUnwindPlan;
                 if (f.saved_gpr_count > 5) return error.InvalidUnwindPlan;
             },
@@ -286,32 +301,42 @@ pub const ArtifactEnvelope = struct {
             lbuf[4] = @intFromBool(loc.bytecode_offset != null);
             std.mem.writeInt(u32, lbuf[5..9], loc.bytecode_offset orelse 0, .little);
             hasher.update(&lbuf);
-            if (loc.inline_frame_index) |inline_idx| {
-                var ibuf: [5]u8 = undefined;
-                ibuf[0] = 1;
-                std.mem.writeInt(u32, ibuf[1..5], inline_idx, .little);
-                hasher.update(&ibuf);
+            var ibuf: [5]u8 = undefined;
+            ibuf[0] = @intFromBool(loc.inline_frame_index != null);
+            std.mem.writeInt(u32, ibuf[1..5], loc.inline_frame_index orelse 0, .little);
+            hasher.update(&ibuf);
+            var srcbuf: [17]u8 = undefined;
+            if (loc.source) |src| {
+                srcbuf[0] = 1;
+                std.mem.writeInt(u64, srcbuf[1..9], src.byte_offset, .little);
+                std.mem.writeInt(u32, srcbuf[9..13], src.line, .little);
+                std.mem.writeInt(u32, srcbuf[13..17], src.column, .little);
+            } else {
+                @memset(&srcbuf, 0);
             }
+            hasher.update(&srcbuf);
         }
 
-        if (self.inline_frames.len > 0) {
-            std.mem.writeInt(u64, &len_buf, self.inline_frames.len, .little);
+        std.mem.writeInt(u64, &len_buf, self.inline_frames.len, .little);
+        hasher.update(&len_buf);
+        for (self.inline_frames) |frame| {
+            var fbuf: [42]u8 = undefined;
+            fbuf[0] = @intFromBool(frame.parent != null);
+            std.mem.writeInt(u32, fbuf[1..5], frame.parent orelse 0, .little);
+            std.mem.writeInt(u64, fbuf[5..13], frame.script_id, .little);
+            fbuf[13] = @intFromBool(frame.bytecode_offset != null);
+            std.mem.writeInt(u32, fbuf[14..18], frame.bytecode_offset orelse 0, .little);
+            std.mem.writeInt(u64, fbuf[18..26], frame.function_identity, .little);
+            std.mem.writeInt(u64, fbuf[26..34], frame.source_byte_offset, .little);
+            std.mem.writeInt(u32, fbuf[34..38], frame.source_line, .little);
+            std.mem.writeInt(u32, fbuf[38..42], frame.source_column, .little);
+            hasher.update(&fbuf);
+            std.mem.writeInt(u64, &len_buf, frame.function_name.len, .little);
             hasher.update(&len_buf);
-            for (self.inline_frames) |frame| {
-                var fbuf: [18]u8 = undefined;
-                fbuf[0] = @intFromBool(frame.parent != null);
-                std.mem.writeInt(u32, fbuf[1..5], frame.parent orelse 0, .little);
-                std.mem.writeInt(u64, fbuf[5..13], frame.script_id, .little);
-                fbuf[13] = @intFromBool(frame.bytecode_offset != null);
-                std.mem.writeInt(u32, fbuf[14..18], frame.bytecode_offset orelse 0, .little);
-                hasher.update(&fbuf);
-                std.mem.writeInt(u64, &len_buf, frame.function_name.len, .little);
-                hasher.update(&len_buf);
-                hasher.update(frame.function_name);
-                std.mem.writeInt(u64, &len_buf, frame.source_url.len, .little);
-                hasher.update(&len_buf);
-                hasher.update(frame.source_url);
-            }
+            hasher.update(frame.function_name);
+            std.mem.writeInt(u64, &len_buf, frame.source_url.len, .little);
+            hasher.update(&len_buf);
+            hasher.update(frame.source_url);
         }
 
         switch (self.unwind) {
@@ -517,6 +542,7 @@ test "backend_contract: windows_aarch64 profile, CFG mitigation, and inline-fram
     try std.testing.expectEqual(Isa.aarch64, TargetAbi.windows_aarch64.isa());
 
     const arm_code = [_]u8{
+        0x5f, 0x24, 0x03, 0xd5, // bti c
         0xfd, 0x7b, 0xbf, 0xa9, // stp x29, x30, [sp, #-16]!
         0xfd, 0x03, 0x00, 0x91, // mov x29, sp
         0x40, 0x05, 0x80, 0xd2, // mov x0, #42
@@ -532,16 +558,16 @@ test "backend_contract: windows_aarch64 profile, CFG mitigation, and inline-fram
         .mitigations = .{ .windows_cfg = true, .aarch64_bti = true },
         .kind = .optimizer,
         .code = &arm_code,
-        .pc_locations = &.{.{ .native_offset = 8, .bytecode_offset = 12, .inline_frame_index = 1 }},
+        .pc_locations = &.{.{ .native_offset = 12, .bytecode_offset = 12, .inline_frame_index = 1 }},
         .inline_frames = &frames,
-        .unwind = .{ .aarch64_frame_pointer = .{ .epilogue_offset = 12 } },
+        .unwind = .{ .aarch64_frame_pointer = .{ .epilogue_offset = 16 } },
     };
     const d_with_inline = try env.deterministicDigest();
 
     // Digest must distinguish artifacts with vs without inline frames.
     var no_inline = env;
     no_inline.inline_frames = &.{};
-    no_inline.pc_locations = &.{.{ .native_offset = 8, .bytecode_offset = 12 }};
+    no_inline.pc_locations = &.{.{ .native_offset = 12, .bytecode_offset = 12 }};
     const d_no_inline = try no_inline.deterministicDigest();
     try std.testing.expect(!std.mem.eql(u8, &d_with_inline, &d_no_inline));
 
@@ -552,7 +578,7 @@ test "backend_contract: windows_aarch64 profile, CFG mitigation, and inline-fram
 
     // Fail closed on OOB inline_frame_index or non-topological parent.
     var bad_ref = env;
-    bad_ref.pc_locations = &.{.{ .native_offset = 8, .inline_frame_index = 2 }};
+    bad_ref.pc_locations = &.{.{ .native_offset = 12, .inline_frame_index = 2 }};
     try std.testing.expectError(error.InvalidInlineFrame, bad_ref.verify());
 
     const bad_frames = [_]observability.InlineFrame{
@@ -560,6 +586,6 @@ test "backend_contract: windows_aarch64 profile, CFG mitigation, and inline-fram
     };
     var bad_cycle = env;
     bad_cycle.inline_frames = &bad_frames;
-    bad_cycle.pc_locations = &.{.{ .native_offset = 8, .inline_frame_index = 0 }};
+    bad_cycle.pc_locations = &.{.{ .native_offset = 12, .inline_frame_index = 0 }};
     try std.testing.expectError(error.InvalidInlineFrame, bad_cycle.verify());
 }

@@ -442,15 +442,18 @@ pub const CodeCache = struct {
         errdefer if (sym_rec) |rec| rec.destroy(self.allocator, self.config.observability);
 
         var total_meta_bytes = metadata_bytes;
-        // Build SymbolRecord before lock, but defer external publisher & registry
-        // registration until admission commits so a rejected insert never
-        // publishes a phantom symbol (#195).
+        // Build SymbolRecord and invoke external publisher OUTSIDE `self.lock`
+        // and BEFORE evicting any live cache victims, so I/O/global locks never
+        // run under the cache spinlock and a publisher failure never evicts live code.
         if (descriptor) |desc| {
             const binding = self.config.observability;
             if (binding.registry != null or binding.publisher != null) {
                 const rec = try SymbolRecord.create(self.allocator, id, kind, memory.executableBytes(), desc);
                 sym_rec = rec;
                 total_meta_bytes +|= rec.owned_bytes;
+                if (binding.publisher) |pub_iface| {
+                    rec.publication = try pub_iface.publish(self.allocator, rec.node.artifact);
+                }
             }
         }
 
@@ -491,6 +494,15 @@ pub const CodeCache = struct {
                 _ = self.evictLocked(hard_live_target, self.config.max_entries - 1, true, false, &destroy_head);
                 _ = self.reclaimRetiredLocked(&destroy_head);
             }
+            // If byte headroom already suffices but `live.items.len >= max_entries`
+            // because live entries are pinned, allow retiring a pinned entry from
+            // the live index so the table cannot wedge on `max_entries`.
+            if ((self.live_code_bytes +| self.retired_code_bytes) +| code_bytes <= self.config.max_code_bytes and
+                self.live.items.len >= self.config.max_entries)
+            {
+                _ = self.evictLocked(self.live_code_bytes, self.config.max_entries - 1, true, true, &destroy_head);
+                _ = self.reclaimRetiredLocked(&destroy_head);
+            }
             if ((self.live_code_bytes +| self.retired_code_bytes) +| code_bytes > self.config.max_code_bytes or
                 self.live.items.len >= self.config.max_entries)
             {
@@ -500,12 +512,9 @@ pub const CodeCache = struct {
             try self.live.ensureUnusedCapacity(self.allocator, 1);
             try self.id_to_index.ensureUnusedCapacity(self.allocator, 1);
 
-            // Admission succeeded: publish observability metadata before installing entry (#195).
+            // Admission is now guaranteed: register in lock-free SignalSafeRegistry.
             if (sym_rec) |rec| {
                 const binding = self.config.observability;
-                if (binding.publisher) |pub_iface| {
-                    rec.publication = try pub_iface.publish(self.allocator, rec.node.artifact);
-                }
                 if (binding.registry) |reg| {
                     reg.register(&rec.node);
                     rec.registered_in_registry = true;

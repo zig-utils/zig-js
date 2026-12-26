@@ -230,6 +230,13 @@ pub const Writer = struct {
             timestamp(self.io),
         );
         self.file.writeStreamingAll(self.io, encoded.items) catch {
+            // Roll back any partially written record so the jitdump stream remains
+            // structurally intact up to the last complete record boundary.
+            if (comptime builtin.os.tag == .linux) {
+                if (std.math.cast(i64, self.bytes_written)) |trunc_len| {
+                    _ = std.os.linux.ftruncate(self.file.handle, trunc_len);
+                }
+            }
             self.failed = true;
             return error.NativeCodePublicationFailed;
         };
@@ -312,9 +319,12 @@ fn appendArtifactRecordsForArch(
         counts.unwinds = 1;
     }
 
-    // Validate pc_locations ordering and count mapped source entries.
+    // Validate pc_locations ordering and count mapped source entries plus
+    // closing sentinel entries for unmapped spans following a mapped span.
     var previous_offset: u32 = 0;
     var debug_entry_count: usize = 0;
+    var sentinel_entry_count: usize = 0;
+    var in_mapped_span = false;
     for (artifact.pc_locations, 0..) |location, index| {
         if (location.native_offset >= artifact.code.len or
             (index != 0 and location.native_offset <= previous_offset))
@@ -324,7 +334,11 @@ fn appendArtifactRecordsForArch(
             if (artifact.source_url.len != 0) {
                 if (source.line == 0) return error.NativeCodePublicationFailed;
                 debug_entry_count += 1;
+                in_mapped_span = true;
             }
+        } else if (in_mapped_span) {
+            sentinel_entry_count += 1;
+            in_mapped_span = false;
         }
     }
 
@@ -333,7 +347,7 @@ fn appendArtifactRecordsForArch(
     // JIT_CODE_LOAD record so JIT_CODE_UNWINDING_INFO applies to the entire
     // function rather than only the first sub-span.
     if (debug_entry_count != 0) {
-        try appendDebugTable(output, allocator, artifact, record_timestamp, debug_entry_count);
+        try appendDebugTable(output, allocator, artifact, record_timestamp, debug_entry_count, sentinel_entry_count);
         counts.debugs = 1;
     }
     try appendLoad(output, allocator, artifact, pid, tid, next_code_index, record_timestamp, 0, artifact.code.len);
@@ -346,15 +360,24 @@ fn appendDebugTable(
     allocator: std.mem.Allocator,
     artifact: observability.Artifact,
     record_timestamp: u64,
-    entry_count: usize,
+    mapped_entry_count: usize,
+    sentinel_entry_count: usize,
 ) observability.PublishError!void {
     const name_size = std.math.add(usize, artifact.source_url.len, 1) catch
         return error.NativeSymbolObjectTooLarge;
-    const per_entry_size = std.math.add(usize, @sizeOf(DebugEntry), name_size) catch
+    const mapped_entry_size = std.math.add(usize, @sizeOf(DebugEntry), name_size) catch
         return error.NativeSymbolObjectTooLarge;
-    const entries_size = std.math.mul(usize, per_entry_size, entry_count) catch
+    const sentinel_entry_size = std.math.add(usize, @sizeOf(DebugEntry), 1) catch
+        return error.NativeSymbolObjectTooLarge;
+    const mapped_bytes = std.math.mul(usize, mapped_entry_size, mapped_entry_count) catch
+        return error.NativeSymbolObjectTooLarge;
+    const sentinel_bytes = std.math.mul(usize, sentinel_entry_size, sentinel_entry_count) catch
+        return error.NativeSymbolObjectTooLarge;
+    const entries_size = std.math.add(usize, mapped_bytes, sentinel_bytes) catch
         return error.NativeSymbolObjectTooLarge;
     const total_size = std.math.add(usize, @sizeOf(DebugInfo), entries_size) catch
+        return error.NativeSymbolObjectTooLarge;
+    const total_entries = std.math.add(usize, mapped_entry_count, sentinel_entry_count) catch
         return error.NativeSymbolObjectTooLarge;
     const record: DebugInfo = .{
         .header = .{
@@ -363,23 +386,37 @@ fn appendDebugTable(
             .timestamp = record_timestamp,
         },
         .code_address = artifact.pc_start,
-        .entry_count = entry_count,
+        .entry_count = total_entries,
     };
     try output.appendSlice(allocator, std.mem.asBytes(&record));
+    var in_mapped_span = false;
     for (artifact.pc_locations) |location| {
-        const source = location.source orelse continue;
         const address = std.math.add(usize, artifact.pc_start, location.native_offset) catch
             return error.NativeCodePublicationFailed;
-        const entry: DebugEntry = .{
-            .code_address = address,
-            .line = std.math.cast(u32, source.line) orelse return error.NativeSymbolObjectTooLarge,
-            // perf's field is a discriminator, not a source column. Columns remain
-            // available through the owned registry rather than being mislabeled.
-            .discriminator = 0,
-        };
-        try output.appendSlice(allocator, std.mem.asBytes(&entry));
-        try output.appendSlice(allocator, artifact.source_url);
-        try output.append(allocator, 0);
+        if (location.source) |source| {
+            const entry: DebugEntry = .{
+                .code_address = address,
+                .line = std.math.cast(u32, source.line) orelse return error.NativeSymbolObjectTooLarge,
+                // perf's field is a discriminator, not a source column. Columns remain
+                // available through the owned registry rather than being mislabeled.
+                .discriminator = 0,
+            };
+            try output.appendSlice(allocator, std.mem.asBytes(&entry));
+            try output.appendSlice(allocator, artifact.source_url);
+            try output.append(allocator, 0);
+            in_mapped_span = true;
+        } else if (in_mapped_span) {
+            // Closing sentinel entry stops perf from attributing trailing
+            // unmapped epilogue/trampoline PCs to the last JS source line.
+            const sentinel: DebugEntry = .{
+                .code_address = address,
+                .line = 0,
+                .discriminator = 0,
+            };
+            try output.appendSlice(allocator, std.mem.asBytes(&sentinel));
+            try output.append(allocator, 0);
+            in_mapped_span = false;
+        }
     }
 }
 
@@ -485,11 +522,16 @@ test "perf jitdump encodes exact source and unmapped spans" {
     const debug: *align(1) const DebugInfo = @ptrCast(&bytes.items[cursor]);
     try std.testing.expectEqual(RecordKind.code_debug_info, debug.header.kind);
     try std.testing.expectEqual(@as(u64, @intFromPtr(&code)), debug.code_address);
-    try std.testing.expectEqual(@as(u64, 1), debug.entry_count);
+    // Entry 0 maps [2..6) to line 23; Entry 1 closes the span at offset 6 with line 0.
+    try std.testing.expectEqual(@as(u64, 2), debug.entry_count);
     const entry: *align(1) const DebugEntry = @ptrCast(&bytes.items[cursor + @sizeOf(DebugInfo)]);
     try std.testing.expectEqual(@as(u64, @intFromPtr(&code) + 2), entry.code_address);
     try std.testing.expectEqual(@as(u32, 23), entry.line);
     try std.testing.expectEqual(@as(u32, 0), entry.discriminator);
+    const sentinel_off = cursor + @sizeOf(DebugInfo) + @sizeOf(DebugEntry) + artifact.source_url.len + 1;
+    const sentinel: *align(1) const DebugEntry = @ptrCast(&bytes.items[sentinel_off]);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&code) + 6), sentinel.code_address);
+    try std.testing.expectEqual(@as(u32, 0), sentinel.line);
     cursor += debug.header.total_size;
 
     const full_load: *align(1) const CodeLoad = @ptrCast(&bytes.items[cursor]);
