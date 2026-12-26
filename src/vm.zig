@@ -16340,6 +16340,10 @@ const light_calls = struct {
     const max_locals = 32;
     const max_nesting = 6;
     const max_tail_calls = 16;
+    /// Longest body of number operations that is not left to the native tiers.
+    /// Reaching native code from here takes an activation, which costs as much
+    /// as interpreting some seventy instructions.
+    const max_number_code = 64;
 
     const Outcome = union(enum) {
         /// Nothing happened; make the ordinary call.
@@ -16467,12 +16471,14 @@ const light_calls = struct {
         if (chunk.light_state == .refused) return false;
         if (vm.jit_owner == null) return true;
         // The native tiers compile what they see called. Turning the gate off
-        // asks for every body to be compiled; otherwise only number-only bodies
-        // and those with loops may be worth it, until both tiers have declined.
+        // asks for every body to be compiled; otherwise only long number-only
+        // bodies and those with loops may be worth it, until both tiers have
+        // declined.
         if (!vm.optimizer_profitability_gate) return false;
-        if (chunk.optimizer_tier.state.load(.monotonic) == .rejected) return chunk.tier.loadCode() == null;
-        if (chunk.light_compilable == null) chunk.light_compilable = jit_compiler.isCandidate(chunk) or hasLoop(chunk);
-        return !chunk.light_compilable.?;
+        if (chunk.light_compilable == null) chunk.light_compilable = hasLoop(chunk) or
+            (chunk.code.items.len > max_number_code and jit_compiler.isCandidate(chunk));
+        if (!chunk.light_compilable.?) return true;
+        return chunk.optimizer_tier.state.load(.monotonic) == .rejected and chunk.tier.loadCode() == null;
     }
 
     fn hasLoop(chunk: *const Chunk) bool {
@@ -27932,6 +27938,26 @@ test "vm: a light call that needs an activation goes on in one" {
             "own,getter,,,,inherited,2,2,9,3,,7,,zero,5",
         result.asStr(),
     );
+}
+
+test "vm: small functions on numbers run lightly although they could be compiled" {
+    const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{ .enable_jit = true });
+    defer ctx.destroy();
+    ctx.jit_profitability_gate = true;
+    const before = light_call_hits.load(.monotonic);
+    const result = try ctx.evaluate(
+        \\(function () {
+        \\  const add = (a, b) => a + b, isWord = c => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c === 95;
+        \\  // Has a loop, which the native tiers take.
+        \\  const power = n => { let p = 1; for (let i = 0; i < n; i++) p = p * 3 % 1009; return p; };
+        \\  let sum = 0, words = 0;
+        \\  for (let i = 0; i < 3000; i++) { sum = add(sum, power(i & 7)); if (isWord(i & 127)) words++; }
+        \\  return sum + ":" + words + ":" + add("a", 1) + add(1.5, true);
+        \\})()
+    );
+    try std.testing.expectEqualStrings("473250:859:a12.5", result.asStr());
+    const light = light_call_hits.load(.monotonic) - before;
+    try std.testing.expect(light > 5900 and light < 6100);
 }
 
 test "vm: light calls suspended inside each other keep every effect and frame" {
