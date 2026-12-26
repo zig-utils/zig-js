@@ -15699,29 +15699,25 @@ export fn JSGlobalObject__clearException(global: JSContextRef) callconv(.c) void
 
 fn privateCPUProfilerSetHooks(group: *CContextGroup, enabled: bool) void {
     const hook: ?interp.ProfileStatementHook = if (enabled) privateCPUProfilerStatementBoundary else null;
-    group.primary.profile_statement_ctx = if (enabled) group else null;
-    group.primary.profile_statement_hook = hook;
-    for (group.contexts.items) |context| {
-        context.profile_statement_ctx = if (enabled) group else null;
-        context.profile_statement_hook = hook;
-        // JavaScript that is running now, and called this, is sampled too.
-        // With parallel mutators only this thread's own execution may change.
-        if (context.gc_cooperative_enabled) continue;
-        context.lockActiveInterpreters();
-        defer context.unlockActiveInterpreters();
-        for (context.active_interpreters.items) |machine| {
-            machine.profile_statement_ctx = if (enabled) group else null;
-            machine.profile_statement_hook = hook;
-        }
-    }
-    if (gc_mod.currentInterpreter()) |machine| for (group.contexts.items) |context| {
-        if (!context.gc_cooperative_enabled) continue;
-        context.lockActiveInterpreters();
-        defer context.unlockActiveInterpreters();
-        if (std.mem.indexOfScalar(*interp.Interpreter, context.active_interpreters.items, machine) == null) continue;
-        machine.profile_statement_ctx = if (enabled) group else null;
+    // `contexts` lists only the realms made after the primary one.
+    privateCPUProfilerSetContextHook(group, group.primary, hook);
+    for (group.contexts.items) |context| if (context != group.primary) privateCPUProfilerSetContextHook(group, context, hook);
+}
+
+fn privateCPUProfilerSetContextHook(group: *CContextGroup, context: *Context, hook: ?interp.ProfileStatementHook) void {
+    const hook_ctx: ?*anyopaque = if (hook != null) group else null;
+    context.profile_statement_ctx = hook_ctx;
+    context.profile_statement_hook = hook;
+    // JavaScript that is running now, and called this, is sampled too. With
+    // parallel mutators only this thread's own execution may change.
+    const own = gc_mod.currentInterpreter();
+    context.lockActiveInterpreters();
+    defer context.unlockActiveInterpreters();
+    for (context.active_interpreters.items) |machine| {
+        if (context.gc_cooperative_enabled and machine != own) continue;
+        machine.profile_statement_ctx = hook_ctx;
         machine.profile_statement_hook = hook;
-    };
+    }
 }
 
 fn privateCPUProfilerStatementBoundary(
@@ -19493,7 +19489,7 @@ fn callUncaughtExceptionHandler(raw: ?*anyopaque, machine: *interp.Interpreter, 
     handler(@ptrCast(c), exception_ref, c.uncaught_exception_user_data);
 }
 
-/// Runs one operation on an EventTarget for the embedder. `extra` is the type, the observer or the event.
+/// Runs one operation on events for the embedder, with two values that stay rooted.
 fn eventTargetOperation(
     ctx: JSContextRef,
     target: JSValueRef,
@@ -19550,6 +19546,16 @@ export fn ZJSEventTargetObserveListeners(ctx: JSContextRef, target: JSValueRef, 
             return Value.undef();
         }
     }.run) != null;
+}
+
+/// zig-js extension: the MessageEvent of a message that arrived. `data` may be undefined, which the constructor turns
+/// into null. `ports` is an array, which becomes frozen, or null for none.
+export fn ZJSMessageEventCreate(ctx: JSContextRef, data: JSValueRef, ports: JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
+    return eventTargetOperation(ctx, data, ports, exception, struct {
+        fn run(machine: *interp.Interpreter, message: Value, transferred: Value) interp.EvalError!Value {
+            return web_events.messageEvent(machine, message, transferred);
+        }
+    }.run);
 }
 
 /// zig-js extension: `target.dispatchEvent(event)` with an event that is trusted. False when a listener canceled it,
@@ -21061,6 +21067,9 @@ fn debuggerInspectorStateForGlobal(context: *Context) ?*CInspectorState {
     }
     const opaque_group = context.c_api_group orelse return null;
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+    if (inspectorState(group.primary)) |state| {
+        if (inspectorHasDebugger(state)) return state;
+    }
     for (group.contexts.items) |realm| {
         const state = inspectorState(realm) orelse continue;
         if (inspectorHasDebugger(state)) return state;
@@ -39203,7 +39212,7 @@ test "an embedder hears of errors that event listeners throw, between the listen
     try std.testing.expectEqual(@as(usize, 2), count);
 }
 
-fn testEventOperation(comptime operation: enum { listeners, observe, dispatch }) *const fn (JSContextRef, JSObjectRef, JSObjectRef, usize, [*c]const JSValueRef, ExceptionRef) callconv(.c) JSValueRef {
+fn testEventOperation(comptime operation: enum { listeners, observe, dispatch, message }) *const fn (JSContextRef, JSObjectRef, JSObjectRef, usize, [*c]const JSValueRef, ExceptionRef) callconv(.c) JSValueRef {
     return &struct {
         fn call(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, count: usize, args: [*c]const JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
             const extra: JSValueRef = if (count > 1) args[1] else null;
@@ -39211,6 +39220,7 @@ fn testEventOperation(comptime operation: enum { listeners, observe, dispatch })
                 .listeners => ZJSEventTargetCopyListeners(ctx, args[0], extra, exception),
                 .observe => JSValueMakeBoolean(ctx, ZJSEventTargetObserveListeners(ctx, args[0], extra, exception)),
                 .dispatch => JSValueMakeBoolean(ctx, ZJSEventTargetDispatchTrusted(ctx, args[0], extra, exception)),
+                .message => ZJSMessageEventCreate(ctx, args[0], extra, exception),
             };
         }
     }.call;
@@ -39219,14 +39229,14 @@ fn testEventOperation(comptime operation: enum { listeners, observe, dispatch })
 test "an embedder lists and observes the listeners of a target, and dispatches trusted events" {
     const context = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.ContextCreateFailed;
     defer JSGlobalContextRelease(context);
-    inline for (.{ .{ "listeners", testEventOperation(.listeners) }, .{ "observe", testEventOperation(.observe) }, .{ "dispatch", testEventOperation(.dispatch) } }) |entry| {
+    inline for (.{ .{ "listeners", testEventOperation(.listeners) }, .{ "observe", testEventOperation(.observe) }, .{ "dispatch", testEventOperation(.dispatch) }, .{ "message", testEventOperation(.message) } }) |entry| {
         const name = JSStringCreateWithUTF8CString(entry[0]) orelse return error.StringCreateFailed;
         defer JSStringRelease(name);
         const function = JSObjectMakeFunctionWithCallback(context, name, entry[1]) orelse return error.FunctionInitFailed;
         JSObjectSetProperty(context, JSContextGetGlobalObject(context), name, @ptrCast(function), 0, null);
     }
     var buffer: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("x1+,x2+,y1+,x1-,true,2,true,true,true,false,x0-,0,false,0,1,TypeError,TypeError,TypeError,true", try testEvaluateText(context,
+    try std.testing.expectEqualStrings("x1+,x2+,y1+,x1-,true,2,true,true,true,false,x0-,0,false,0,1,TypeError,TypeError,TypeError,true,message,true,true,0,true,3,true", try testEvaluateText(context,
         \\var log = [], target = new EventTarget(), a = e => log.push(e.isTrusted), b = { handleEvent(e) { e.preventDefault(); } };
         \\observe(target, function (type, count, added) { if (this === target) log.push(type + count + (added ? "+" : "-")); });
         \\target.addEventListener("x", a); target.addEventListener("x", a); target.addEventListener("x", b, { once: true, capture: true }); target.addEventListener("y", a);
@@ -39237,7 +39247,8 @@ test "an embedder lists and observes the listeners of a target, and dispatches t
         \\target.removeEventListener("x", a); log.push(listeners(target, "x").length, event.isTrusted);
         \\observe(target); target.addEventListener("z", a, { signal: controller.signal }); controller.abort(); log.push(listeners(target, "z").length, listeners(target, "y").length);
         \\for (var f of [() => listeners({}, "x"), () => observe(target, 1), () => dispatch(target, {})]) try { f(); log.push("no error"); } catch (e) { log.push(e.name); }
-        \\addEventListener("g", a); log.push(listeners(globalThis, "g")[0] === a); log.join();
+        \\addEventListener("g", a); log.push(listeners(globalThis, "g")[0] === a);
+        \\var empty = message(undefined), full = message(3, [1]); log.push(empty.type, empty instanceof MessageEvent, empty.data === undefined, empty.ports.length, empty.source === null, full.data, Object.isFrozen(full.ports)); log.join();
     , null, &buffer));
 }
 

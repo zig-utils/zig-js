@@ -287,6 +287,16 @@ fn setMessage(self: *Interpreter, event: *value.Object, message: *const [5]Value
     try set(self, event, "\x00Eports", try builtins.objectFreeze(self, Value.undef(), &.{ports}));
 }
 
+/// For the embedder: the event of a message that arrived. Unlike with the constructor, `data` stays undefined if it is.
+/// `ports` is an array that becomes frozen, or undefined.
+pub fn messageEvent(self: *Interpreter, data: Value, ports: Value) EvalError!Value {
+    const scope = Scope.enter(self);
+    defer scope.leave();
+    const event = try makeEvent(scope, .MessageEvent, Value.staticStr("message"), .{});
+    try setMessage(self, event, &.{ data, Value.staticStr(""), Value.staticStr(""), ports, Value.nul() });
+    return Value.obj(event);
+}
+
 /// MessagePort is the embedder's class, so an instance is known by its prototype.
 fn isMessagePort(self: *Interpreter, v: Value) EvalError!bool {
     if (!webidl.isObject(v)) return false;
