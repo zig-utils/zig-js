@@ -110,10 +110,13 @@ pub fn formDataAppendNativeBlob(
     filename: []const u8,
     source: ?Value,
 ) EvalError!void {
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const scalar_filename = try interp.wtf8ToUtf8Bytes(scratch.allocator(), filename);
     const file = if (source) |blob|
-        try interp.blobCloneAsFile(self, blob.asObj(), filename)
+        try interp.blobCloneAsFile(self, blob.asObj(), scalar_filename)
     else
-        try interp.blobMakeNativeFile(self, raw_blob, filename);
+        try interp.blobMakeNativeFile(self, raw_blob, scalar_filename);
     file.private_data = raw_blob;
     file.private_data_tag = .form_data_native_blob;
     return append(self, form, name, .{ .file = Value.obj(file) });
