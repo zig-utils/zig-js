@@ -1,14 +1,16 @@
 //! Script code cache: the parsed tree of a script, stored in a file named by a
-//! digest of the script's exact source, so a later evaluation of the same
-//! source (the next launch of an app evaluating the same bundle) builds its
-//! tree from the file instead of lexing and parsing the text again.
+//! digest of the script's exact source and the identity of the engine's binary,
+//! so a later evaluation of the same source (the next launch of an app
+//! evaluating the same bundle) builds its tree from the file instead of lexing
+//! and parsing the text again.
 //!
 //! An entry is reused only when every part of its identity matches:
 //!   - the format version and a fingerprint of the tree's type layout, so an
 //!     engine whose AST changed shape never reads an older layout;
 //!   - the identity (path, size, mtime, inode) of the running executable, so
 //!     any rebuilt binary, whose parser may produce different trees for the
-//!     same text, starts from a cold cache;
+//!     same text, starts from a cold cache. It is part of the file's name too:
+//!     several binaries keep their entries side by side;
 //!   - the source's length and its text, compared byte for byte (the file's
 //!     name comes from a fast digest, which alone would prove nothing);
 //!   - a checksum over the payload, against torn or corrupted files.
@@ -35,6 +37,9 @@
 //!
 //! Only parse results are cached. The tree is serialized right after parsing,
 //! before execution: evaluation may later bake one-time values into the tree.
+//! A script whose entry was written runs from the entry, first run or not, and
+//! the parser's whole tree is freed; when nothing was written it runs from that
+//! tree (`Context.evaluateSource`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -46,7 +51,7 @@ const Node = ast.Node;
 const StatementLocation = parser_mod.StatementLocation;
 
 /// Raise when the encoding changes without a change to the AST types.
-pub const format_version: u32 = 2;
+pub const format_version: u32 = 3;
 
 /// Scripts shorter than this parse faster than a cache file is opened.
 pub const min_source_len: usize = 32 * 1024;
@@ -142,7 +147,7 @@ pub const Script = struct {
             .program = program,
             .statement_locations = parser.statement_locations.items,
             .strict = parser.strict,
-        }, 0)) orelse return error.TooDeep;
+        }, 0, "")) orelse return error.TooDeep;
         defer self.gpa.free(payload);
         if (payload.len != self.payload.len) return error.Corrupt;
         self.payload = try self.arena.dupe(u8, payload);
@@ -218,6 +223,10 @@ const Header = extern struct {
     /// The source's text follows the header, and the payload follows it.
     payload_len: u64,
     payload_checksum: u64,
+    /// The path of the binary that wrote the entry comes last. Only `pruneDirectory`
+    /// reads it, to tell whether that binary is still there; nothing covers it
+    /// against damage, which at worst removes an entry early.
+    path_len: u64,
 };
 
 /// Names an entry. Two scripts with one digest would take turns replacing each
@@ -231,10 +240,58 @@ pub fn digestSource(source: []const u8) Digest {
     return digest;
 }
 
-/// `<dir>/<digest in hex>.zjsast`.
-fn entryPath(buf: []u8, dir: []const u8, digest: *const Digest) ?[]const u8 {
+const digest_digits = 2 * @sizeOf(Digest);
+const identity_digits = 2 * @sizeOf(u64);
+
+/// An entry's modification time is the time of its last use, to this many
+/// nanoseconds: a start writes it at most once a day per entry.
+const use_granularity_ns: i96 = std.time.ns_per_day;
+
+/// The entries this process has read. A last use is only known to the day, and
+/// a day's work can fill the cache, so pruning keeps these to the end: they
+/// include the embedder's own scripts, which every process reads at its start.
+/// When the list is full the first entries stay in it.
+const UsedEntries = struct {
+    /// The first eight bytes of their digests; zero is free.
+    keys: [64]std.atomic.Value(u64) = @splat(.init(0)),
+
+    fn keyOf(digest: *const Digest) u64 {
+        return std.mem.readInt(u64, digest[0..8], .big);
+    }
+
+    fn add(self: *UsedEntries, key: u64) void {
+        if (key == 0) return;
+        for (&self.keys) |*slot| {
+            const taken = slot.load(.monotonic);
+            if (taken == key) return;
+            if (taken != 0) continue;
+            const winner = slot.cmpxchgStrong(0, key, .monotonic, .monotonic) orelse return;
+            if (winner == key) return;
+        }
+    }
+
+    fn has(self: *const UsedEntries, key: u64) bool {
+        if (key == 0) return false;
+        for (&self.keys) |*slot| if (slot.load(.monotonic) == key) return true;
+        return false;
+    }
+};
+var used_entries: UsedEntries = .{};
+
+/// `<dir>/<digest>-<executable's identity>.zjsast`, both in hex. Without the
+/// identity, two binaries running the same scripts would replace each other's
+/// entries at every start.
+fn entryPath(buf: []u8, dir: []const u8, digest: *const Digest, executable: u64) ?[]const u8 {
+    if (executable == 0) return null;
     const hex = std.fmt.bytesToHex(digest.*, .lower);
-    return std.fmt.bufPrint(buf, "{s}/{s}" ++ extension, .{ dir, &hex }) catch null;
+    return std.fmt.bufPrint(buf, "{s}/{s}-{x:0>16}" ++ extension, .{ dir, &hex, executable }) catch null;
+}
+
+/// The identity in an entry's file name; null for a name of another form, as
+/// engines before format 3 gave.
+fn nameExecutable(name: []const u8) ?u64 {
+    if (name.len != digest_digits + 1 + identity_digits + extension.len or name[digest_digits] != '-') return null;
+    return std.fmt.parseInt(u64, name[digest_digits + 1 ..][0..identity_digits], 16) catch null;
 }
 
 // ---- identity ---------------------------------------------------------------
@@ -318,8 +375,17 @@ pub fn executableIdentity(io: std.Io) u64 {
     if (known != 0) return known;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = std.process.executablePath(io, &path_buf) catch return 0;
-    const path = path_buf[0..len];
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
+    const identity = identityOf(io, path_buf[0..len]) catch return 0;
+    executable_identity.store(identity, .release);
+    return identity;
+}
+
+/// The identity of the binary at `path` now. `Gone` when there is none.
+fn identityOf(io: std.Io, path: []const u8) error{ Gone, Unknown }!u64 {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => error.Gone,
+        else => error.Unknown,
+    };
     var hasher = std.hash.Wyhash.init(0x6578_6563_7574_6162);
     hasher.update(path);
     hasher.update(std.mem.asBytes(&stat.size));
@@ -327,9 +393,7 @@ pub fn executableIdentity(io: std.Io) u64 {
     hasher.update(std.mem.asBytes(&mtime));
     const inode: u64 = @intCast(stat.inode);
     hasher.update(std.mem.asBytes(&inode));
-    const identity = hasher.final() | 1;
-    executable_identity.store(identity, .release);
-    return identity;
+    return hasher.final() | 1;
 }
 
 // ---- encoding ---------------------------------------------------------------
@@ -540,9 +604,11 @@ const Encoder = struct {
 pub fn encode(gpa: std.mem.Allocator, io: std.Io, source: []const u8, digest: *const Digest, parsed: Parsed) error{OutOfMemory}!?[]u8 {
     const executable = executableIdentity(io);
     if (executable == 0) return null;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0 .. std.process.executablePath(io, &path_buf) catch return null];
     const prefix = @sizeOf(Header) + source.len;
-    const entry = (try encodePayload(gpa, source, parsed, prefix)) orelse return null;
-    const payload = entry[prefix..];
+    const entry = (try encodePayload(gpa, source, parsed, prefix, path)) orelse return null;
+    const payload = entry[prefix .. entry.len - path.len];
     const header = Header{
         .magic = magic,
         .format_version = format_version,
@@ -553,31 +619,37 @@ pub fn encode(gpa: std.mem.Allocator, io: std.Io, source: []const u8, digest: *c
         .source_digest = digest.*,
         .payload_len = payload.len,
         .payload_checksum = std.hash.Wyhash.hash(type_fingerprint, payload),
+        .path_len = path.len,
     };
     @memcpy(entry[0..@sizeOf(Header)], std.mem.asBytes(&header));
     @memcpy(entry[@sizeOf(Header)..][0..source.len], source);
     return entry;
 }
 
-/// The payload for `parsed`, after `prefix` bytes left to the caller. The same
-/// source gives the same payload: `Script.rebuildPayload` depends on it.
-fn encodePayload(gpa: std.mem.Allocator, source: []const u8, parsed: Parsed, prefix: usize) error{OutOfMemory}!?[]u8 {
+/// The payload for `parsed`, after `prefix` bytes left to the caller and before
+/// `tail`. The same source gives the same payload: `Script.rebuildPayload`
+/// depends on it.
+fn encodePayload(gpa: std.mem.Allocator, source: []const u8, parsed: Parsed, prefix: usize, tail: []const u8) error{OutOfMemory}!?[]u8 {
     var encoder = Encoder{ .gpa = gpa, .source = source, .stack_floor = stack_scan.nestingStackFloor() };
     defer encoder.deinit();
-    encodeParts(&encoder, parsed, prefix) catch |err| switch (err) {
+    encodeParts(&encoder, parsed, prefix, tail) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep, error.Shared => return null,
     };
     return try encoder.out.toOwnedSlice(gpa);
 }
 
-fn encodeParts(encoder: *Encoder, parsed: Parsed, prefix: usize) EncodeError!void {
+fn encodeParts(encoder: *Encoder, parsed: Parsed, prefix: usize, tail: []const u8) EncodeError!void {
+    // A payload takes about a fifth more bytes than its text. Growing to that
+    // step by step would hold two copies of a large one at every step.
+    try encoder.out.ensureTotalCapacityPrecise(encoder.gpa, prefix +| tail.len +| encoder.source.len +| encoder.source.len / 4 +| 64);
     try encoder.out.appendNTimes(encoder.gpa, 0, prefix);
     // A location whose node the parser dropped names nothing that can run.
     try encoder.locations.ensureTotalCapacity(encoder.gpa, std.math.cast(u32, parsed.statement_locations.len) orelse return error.TooDeep);
     for (parsed.statement_locations) |entry| encoder.locations.putAssumeCapacity(@intFromPtr(entry.node), entry);
     try encoder.value(bool, parsed.strict);
     try encoder.pointer(Node, parsed.program);
+    try encoder.out.appendSlice(encoder.gpa, tail);
 }
 
 // ---- decoding ---------------------------------------------------------------
@@ -875,11 +947,12 @@ pub fn decodeWithPolicy(
         executable == 0 or header.executable != executable or
         header.source_len != source.len or !std.mem.eql(u8, &header.source_digest, digest) or
         source.len > entry.len - @sizeOf(Header) or
-        header.payload_len != entry.len - @sizeOf(Header) - source.len)
+        header.path_len > entry.len - @sizeOf(Header) - source.len or
+        header.payload_len != entry.len - @sizeOf(Header) - source.len - header.path_len)
         return null;
     const text = entry[@sizeOf(Header)..][0..source.len];
     if (!std.mem.eql(u8, text, source)) return null;
-    const payload = entry[@sizeOf(Header) + source.len ..];
+    const payload = entry[@sizeOf(Header) + source.len ..][0..@intCast(header.payload_len)];
     if (std.hash.Wyhash.hash(type_fingerprint, payload) != header.payload_checksum) return null;
     const script = try arena.create(Script);
     script.* = .{ .arena = arena, .gpa = gpa, .source = text, .payload = payload, .objects_left = policy.max_objects };
@@ -906,7 +979,7 @@ fn decodeParts(decoder: *Decoder) DecodeError!Parsed {
 /// form some twenty times smaller than the tree, for code that a process keeps
 /// but mostly never calls. Null for a tree the encoding cannot describe.
 pub fn condense(gpa: std.mem.Allocator, source: []const u8, parsed: Parsed) error{OutOfMemory}!?[]u8 {
-    const entry = (try encodePayload(gpa, source, parsed, source.len)) orelse return null;
+    const entry = (try encodePayload(gpa, source, parsed, source.len, "")) orelse return null;
     @memcpy(entry[0..source.len], source);
     return entry;
 }
@@ -964,7 +1037,17 @@ pub const Entry = struct {
         const size = std.math.cast(usize, stat.size) orelse return null;
         if (stat.kind != .file or size == 0 or size > max_bytes) return null;
         const bytes = std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return null;
+        noteUse(io, file, stat);
         return .{ .bytes = bytes };
+    }
+
+    /// Without the right to write, or with two processes here at once, the time
+    /// is an old one or either's; both only affect what is evicted first. A time
+    /// in the future is corrected, or its entry would outlive all others.
+    fn noteUse(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat) void {
+        const age = std.Io.Timestamp.now(io, .real).nanoseconds -| stat.mtime.nanoseconds;
+        if (age < use_granularity_ns and age > -use_granularity_ns) return;
+        file.setTimestamps(io, .{ .modify_timestamp = .now }) catch {};
     }
 
     pub fn close(self: Entry, gpa: std.mem.Allocator) void {
@@ -989,18 +1072,42 @@ pub fn loadWithPolicy(
     policy: CachePolicy,
 ) error{OutOfMemory}!?Loaded {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = entryPath(&path_buf, dir, digest) orelse return null;
+    const path = entryPath(&path_buf, dir, digest, executableIdentity(io)) orelse return null;
     const entry = (try Entry.open(gpa, io, path, policy.max_entry_bytes)) orelse return null;
     errdefer entry.close(gpa);
-    if (try decodeWithPolicy(arena, gpa, io, source, digest, entry.bytes, policy)) |parsed|
+    if (try decodeWithPolicy(arena, gpa, io, source, digest, entry.bytes, policy)) |parsed| {
+        used_entries.add(UsedEntries.keyOf(digest));
         return .{ .parsed = parsed, .entry = entry };
+    }
     entry.close(gpa);
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
     return null;
 }
 
-/// Evict oldest-mtime `.zjsast` files and clean up orphan `.tmp` files in `dir`
-/// until total entry count and aggregate bytes fit within `policy` (#480 / #492 / #1246).
+/// Whether the binary that wrote the entry `name` has been removed or replaced
+/// since, so that nothing can use the entry again. False in doubt.
+fn binaryIsGone(io: std.Io, handle: std.Io.Dir, name: []const u8, executable: u64) bool {
+    const file = handle.openFile(io, name, .{}) catch return false;
+    defer file.close(io);
+    var header: Header = undefined;
+    if ((file.readPositionalAll(io, std.mem.asBytes(&header), 0) catch return false) != @sizeOf(Header)) return false;
+    if (!std.mem.eql(u8, &header.magic, &magic) or header.format_version != format_version) return false;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (header.executable != executable or header.path_len == 0 or header.path_len > path_buf.len) return false;
+    const path = path_buf[0..@intCast(header.path_len)];
+    const offset = @sizeOf(Header) +| header.source_len +| header.payload_len;
+    const stat = file.stat(io) catch return false;
+    if (stat.size != offset +| header.path_len) return false;
+    if ((file.readPositionalAll(io, path, offset) catch return false) != path.len) return false;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
+    const identity = identityOf(io, path) catch |err| return err == error.Gone;
+    return identity != executable;
+}
+
+/// Remove `.zjsast` files from `dir` until their number and size fit `policy`
+/// (#480 / #492 / #1246), and `.tmp` files left behind by a writer that died.
+/// Entries of binaries that are gone go first, as each upgrade leaves some;
+/// those this process uses go last; the order within each is that of last use.
 pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, policy: CachePolicy) error{OutOfMemory}!PruneReport {
     var report = PruneReport{};
     var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return report;
@@ -1010,6 +1117,8 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
         name: []u8,
         size: u64,
         mtime_ns: i128,
+        gone: bool = false,
+        used: bool = false,
     };
     var entries: std.ArrayListUnmanaged(File) = .empty;
     defer {
@@ -1059,9 +1168,30 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
     const over_bytes = policy.max_total_bytes != 0 and report.bytes_before > policy.max_total_bytes;
     if (!over_count and !over_bytes) return report;
 
-    // Sort oldest mtime first (tie-broken lexicographically by filename for determinism).
+    // One look per binary, and only now that something has to go.
+    const own = executableIdentity(io);
+    var binaries: std.AutoHashMapUnmanaged(u64, bool) = .empty;
+    defer binaries.deinit(gpa);
+    for (entries.items) |*entry| {
+        const executable = nameExecutable(entry.name) orelse {
+            entry.gone = true;
+            continue;
+        };
+        if (executable == own) {
+            const key = std.fmt.parseInt(u64, entry.name[0..16], 16) catch 0;
+            entry.used = used_entries.has(key);
+            continue;
+        }
+        const known = try binaries.getOrPut(gpa, executable);
+        if (!known.found_existing) known.value_ptr.* = binaryIsGone(io, handle, entry.name, executable);
+        entry.gone = known.value_ptr.*;
+    }
+
+    // Tie-broken by filename for determinism.
     const Sort = struct {
         fn lessThan(_: void, a: File, b: File) bool {
+            if (a.gone != b.gone) return a.gone;
+            if (a.used != b.used) return b.used;
             if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
             return std.mem.order(u8, a.name, b.name) == .lt;
         }
@@ -1080,10 +1210,10 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
     return report;
 }
 
-/// Store the tree for `source` in `dir`. Best effort: any failure leaves no
-/// entry behind.
-pub fn store(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, source: []const u8, digest: *const Digest, parsed: Parsed) void {
-    storeWithPolicy(gpa, io, dir, source, digest, parsed, default_policy);
+/// Store the tree for `source` in `dir`, and tell whether that succeeded: a
+/// failure of any kind leaves no entry behind.
+pub fn store(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, source: []const u8, digest: *const Digest, parsed: Parsed) bool {
+    return storeWithPolicy(gpa, io, dir, source, digest, parsed, default_policy);
 }
 
 pub fn storeWithPolicy(
@@ -1094,29 +1224,30 @@ pub fn storeWithPolicy(
     digest: *const Digest,
     parsed: Parsed,
     policy: CachePolicy,
-) void {
-    const encoded = (encode(gpa, io, source, digest, parsed) catch return) orelse return;
+) bool {
+    const encoded = (encode(gpa, io, source, digest, parsed) catch return false) orelse return false;
     defer gpa.free(encoded);
-    if (encoded.len > policy.max_entry_bytes) return;
+    if (encoded.len > policy.max_entry_bytes) return false;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = entryPath(&path_buf, dir, digest) orelse return;
+    const path = entryPath(&path_buf, dir, digest, executableIdentity(io)) orelse return false;
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
     var temp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const temp = std.fmt.bufPrint(&temp_buf, "{s}.{s}.tmp", .{ path, &std.fmt.bytesToHex(nonce, .lower) }) catch return;
+    const temp = std.fmt.bufPrint(&temp_buf, "{s}.{s}.tmp", .{ path, &std.fmt.bytesToHex(nonce, .lower) }) catch return false;
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, dir) catch {};
     cwd.writeFile(io, .{ .sub_path = temp, .data = encoded }) catch {
         cwd.deleteFile(io, temp) catch {};
-        return;
+        return false;
     };
     cwd.rename(temp, cwd, path, io) catch {
         cwd.deleteFile(io, temp) catch {};
-        return;
+        return false;
     };
     if (policy.max_entries != 0 or policy.max_total_bytes != 0) {
         _ = pruneDirectory(gpa, io, dir, policy) catch {};
     }
+    return true;
 }
 
 // ---- Tests ------------------------------------------------------------------
@@ -1167,7 +1298,8 @@ test "script_cache: deterministic round-trip, header/checksum/reserved checks, a
     // Payload bit-flip fails Wyhash checksum!
     const flipped = try alloc.dupe(u8, bytes1);
     defer alloc.free(flipped);
-    flipped[flipped.len - 1] ^= 0x01;
+    @memcpy(std.mem.asBytes(&hdr), flipped[0..@sizeOf(Header)]);
+    flipped[flipped.len - @as(usize, @intCast(hdr.path_len)) - 1] ^= 0x01;
     try std.testing.expect((try decode(dec_arena.allocator(), alloc, io, source, &digest, flipped)) == null);
 
     // Tight max_entry_bytes / max_objects policy fails closed!
@@ -1211,6 +1343,7 @@ fn testSignedEntry(alloc: std.mem.Allocator, io: std.Io, source: []const u8, dig
         .source_digest = digest.*,
         .payload_len = payload.len,
         .payload_checksum = std.hash.Wyhash.hash(type_fingerprint, payload),
+        .path_len = 0,
     };
     return std.mem.concat(alloc, u8, &.{ std.mem.asBytes(&header), source, payload });
 }
@@ -1232,6 +1365,16 @@ const TestEntry = struct {
             .strict = parser.strict,
         })) orelse return error.TestUnexpectedResult;
         return .{ .source = source, .digest = digest, .bytes = bytes };
+    }
+
+    fn header(self: TestEntry) Header {
+        var result: Header = undefined;
+        @memcpy(std.mem.asBytes(&result), self.bytes[0..@sizeOf(Header)]);
+        return result;
+    }
+
+    fn payload(self: TestEntry) []const u8 {
+        return self.bytes[@sizeOf(Header) + self.source.len ..][0..@intCast(self.header().payload_len)];
     }
 };
 
@@ -1314,7 +1457,7 @@ test "script_cache: a payload that stops decoding after its checksum is rebuilt 
     script.payload = damaged;
     try script.readAll();
     try std.testing.expect(script.payload.ptr != damaged.ptr);
-    try std.testing.expectEqualSlices(u8, entry.bytes[@sizeOf(Header) + entry.source.len ..], script.payload);
+    try std.testing.expectEqualSlices(u8, entry.payload(), script.payload);
 }
 
 test "script_cache: no single damaged byte with a matching checksum escapes the structural checks" {
@@ -1322,7 +1465,7 @@ test "script_cache: no single damaged byte with a matching checksum escapes the 
     const io = @import("engine_io.zig").get();
     const entry = try TestEntry.init(alloc, io, test_nested_source);
     defer alloc.free(entry.bytes);
-    const payload = try alloc.dupe(u8, entry.bytes[@sizeOf(Header) + entry.source.len ..]);
+    const payload = try alloc.dupe(u8, entry.payload());
     defer alloc.free(payload);
     for (payload) |*byte| {
         const original = byte.*;
@@ -1341,7 +1484,7 @@ test "script_cache: no single damaged byte with a matching checksum escapes the 
     }
 }
 
-test "script_cache: bounded CachePolicy evicts oldest entries and removes orphan .tmp files (#480 / #492 / #1246)" {
+test "script_cache: bounded CachePolicy evicts the least recently used entries and removes orphan .tmp files (#480 / #492 / #1246)" {
     const alloc = std.testing.allocator;
     const engine_io = @import("engine_io.zig");
     const io = engine_io.get();
@@ -1378,11 +1521,11 @@ test "script_cache: bounded CachePolicy evicts oldest entries and removes orphan
         const d = digestSource(src);
         var p = try parser_mod.Parser.init(parse_arena.allocator(), src);
         const prog = try p.parseProgram();
-        storeWithPolicy(alloc, io, dir, src, &d, .{
+        try std.testing.expect(storeWithPolicy(alloc, io, dir, src, &d, .{
             .program = prog,
             .statement_locations = p.statement_locations.items,
             .strict = p.strict,
-        }, policy);
+        }, policy));
     }
 
     const report = try pruneDirectory(alloc, io, dir, policy);
@@ -1394,4 +1537,217 @@ test "script_cache: bounded CachePolicy evicts oldest entries and removes orphan
     try std.testing.expectEqual(@as(usize, 0), byte_report.entries_after);
     try std.testing.expectEqual(@as(usize, 2), byte_report.evicted_entries);
     try std.testing.expectEqual(@as(usize, 1), byte_report.removed_tmp_files);
+}
+
+/// A cache directory of its own for one test.
+const TestDirectory = struct {
+    buffer: [128]u8 = undefined,
+    len: usize = 0,
+
+    fn create(self: *TestDirectory, io: std.Io) !void {
+        var nonce: [8]u8 = undefined;
+        io.random(&nonce);
+        self.len = (try std.fmt.bufPrint(&self.buffer, "/tmp/zig_js_scache_{s}", .{&std.fmt.bytesToHex(nonce, .lower)})).len;
+        try std.Io.Dir.cwd().createDirPath(io, self.path());
+    }
+
+    fn remove(self: *TestDirectory, io: std.Io) void {
+        std.Io.Dir.cwd().deleteTree(io, self.path()) catch {};
+    }
+
+    fn path(self: *const TestDirectory) []const u8 {
+        return self.buffer[0..self.len];
+    }
+
+    /// Write an entry for `source` as the binary at `binary` with identity
+    /// `executable` would, last used `age_ns` ago.
+    fn put(self: *const TestDirectory, alloc: std.mem.Allocator, io: std.Io, source: []const u8, binary: []const u8, executable: u64, age_ns: i96) !void {
+        const entry = try TestEntry.init(alloc, io, source);
+        defer alloc.free(entry.bytes);
+        var header = entry.header();
+        header.executable = executable;
+        header.path_len = binary.len;
+        const bytes = try std.mem.concat(alloc, u8, &.{ std.mem.asBytes(&header), source, entry.payload(), binary });
+        defer alloc.free(bytes);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const name = entryPath(&buf, self.path(), &entry.digest, executable).?;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = bytes });
+        try self.age(io, source, executable, age_ns);
+    }
+
+    fn age(self: *const TestDirectory, io: std.Io, source: []const u8, executable: u64, age_ns: i96) !void {
+        const digest = digestSource(source);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const file = try std.Io.Dir.cwd().openFile(io, entryPath(&buf, self.path(), &digest, executable).?, .{ .mode = .read_write });
+        defer file.close(io);
+        const now = std.Io.Timestamp.now(io, .real).nanoseconds;
+        try file.setTimestamps(io, .{
+            .modify_timestamp = .{ .new = .{ .nanoseconds = now - age_ns } },
+        });
+    }
+
+    /// How long ago the entry was last used, or null without one.
+    fn ageOf(self: *const TestDirectory, io: std.Io, source: []const u8, executable: u64) ?i96 {
+        const digest = digestSource(source);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const stat = std.Io.Dir.cwd().statFile(io, entryPath(&buf, self.path(), &digest, executable).?, .{}) catch return null;
+        return std.Io.Timestamp.now(io, .real).nanoseconds - stat.mtime.nanoseconds;
+    }
+
+    fn has(self: *const TestDirectory, io: std.Io, source: []const u8, executable: u64) bool {
+        return self.ageOf(io, source, executable) != null;
+    }
+};
+
+test "script_cache: binaries keep their entries apart, and those of a binary that is gone go first" {
+    const alloc = std.testing.allocator;
+    const io = @import("engine_io.zig").get();
+    const day = std.time.ns_per_day;
+    var dir: TestDirectory = .{};
+    try dir.create(io);
+    defer dir.remove(io);
+
+    const own = executableIdentity(io);
+    var own_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const own_path = own_buf[0..try std.process.executablePath(io, &own_buf)];
+    var other_buf: [256]u8 = undefined;
+    const other_path = try std.fmt.bufPrint(&other_buf, "{s}/other-binary", .{dir.path()});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other_path, .data = "one build" });
+    const other = try identityOf(io, other_path);
+    const removed: u64 = 0x1234_5678_9abc_def1;
+
+    const shared = "const shared = 1; shared;";
+    const second = "const second = 2; second;";
+    try dir.put(alloc, io, shared, own_path, own, 3 * day);
+    try dir.put(alloc, io, shared, other_path, other, 2 * day);
+    try dir.put(alloc, io, shared, "/nonexistent/zig-js/binary", removed, 1 * day);
+    try dir.put(alloc, io, second, "/nonexistent/zig-js/binary", removed, 0);
+    // What an engine before format 3 left.
+    var old_buf: [256]u8 = undefined;
+    const old_name = try std.fmt.bufPrint(&old_buf, "{s}/00112233445566778899aabbccddeeff" ++ extension, .{dir.path()});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = old_name, .data = "an entry of format 2" });
+
+    // The entry of this binary is this binary's.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const digest = digestSource(shared);
+    const loaded = (try load(arena.allocator(), alloc, io, dir.path(), shared, &digest)) orelse return error.TestUnexpectedResult;
+    loaded.entry.close(alloc);
+
+    // Nothing goes while there is room, whoever wrote it.
+    var report = try pruneDirectory(alloc, io, dir.path(), .{ .max_entries = 5 });
+    try std.testing.expectEqual(@as(usize, 0), report.evicted_entries);
+    // The newest entries are those of the removed binary, and they go first.
+    report = try pruneDirectory(alloc, io, dir.path(), .{ .max_entries = 2 });
+    try std.testing.expectEqual(@as(usize, 3), report.evicted_entries);
+    try std.testing.expect(dir.has(io, shared, own) and dir.has(io, shared, other));
+    try std.testing.expect(!dir.has(io, shared, removed) and !dir.has(io, second, removed));
+
+    // A binary replaced by another build is gone too.
+    try dir.age(io, shared, own, 3 * day);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other_path, .data = "another build at the same place" });
+    report = try pruneDirectory(alloc, io, dir.path(), .{ .max_entries = 1 });
+    try std.testing.expect(dir.has(io, shared, own) and !dir.has(io, shared, other));
+}
+
+test "script_cache: a read keeps an entry's time of last use to the day" {
+    if (!Entry.maps) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = @import("engine_io.zig").get();
+    const day = std.time.ns_per_day;
+    const hour = std.time.ns_per_hour;
+    var dir: TestDirectory = .{};
+    try dir.create(io);
+    defer dir.remove(io);
+    const own = executableIdentity(io);
+
+    const source = "const used = 1; used;";
+    const digest = digestSource(source);
+    try dir.put(alloc, io, source, "", own, 0);
+    const Case = struct { age: i96, least: i96, most: i96 };
+    for ([_]Case{
+        // Recent: not written again.
+        .{ .age = 20 * hour, .least = 19 * hour, .most = 21 * hour },
+        .{ .age = 25 * hour, .least = -hour, .most = hour },
+        .{ .age = 300 * day, .least = -hour, .most = hour },
+        // A clock that was ahead.
+        .{ .age = -300 * day, .least = -hour, .most = hour },
+    }) |case| {
+        try dir.age(io, source, own, case.age);
+        for (0..2) |_| {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const loaded = (try load(arena.allocator(), alloc, io, dir.path(), source, &digest)) orelse return error.TestUnexpectedResult;
+            loaded.entry.close(alloc);
+        }
+        const age = dir.ageOf(io, source, own).?;
+        try std.testing.expect(age >= case.least and age <= case.most);
+    }
+
+    // Nothing in a read-only folder keeps an old entry from being used.
+    try dir.age(io, source, own, 300 * day);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.setFilePermissions(io, entryPath(&buf, dir.path(), &digest, own).?, .fromMode(0o444), .{});
+    try cwd.setFilePermissions(io, dir.path(), .fromMode(0o555), .{});
+    defer cwd.setFilePermissions(io, dir.path(), .fromMode(0o755), .{}) catch {};
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const loaded = (try load(arena.allocator(), alloc, io, dir.path(), source, &digest)) orelse return error.TestUnexpectedResult;
+    loaded.entry.close(alloc);
+}
+
+test "script_cache: a runtime script's entry survives many other scripts" {
+    const alloc = std.testing.allocator;
+    const io = @import("engine_io.zig").get();
+    const hour = std.time.ns_per_hour;
+    var dir: TestDirectory = .{};
+    try dir.create(io);
+    defer dir.remove(io);
+    const own = executableIdentity(io);
+    // What other tests read must not take the places.
+    used_entries = .{};
+    defer used_entries = .{};
+    const policy = CachePolicy{ .max_entries = 8 };
+
+    const runtime = "const runtime = 'read at every start'; runtime;";
+    const idle = "const idle = 'not read by this process'; idle;";
+    const digest = digestSource(runtime);
+    try dir.put(alloc, io, runtime, "", own, 20 * hour);
+    try dir.put(alloc, io, idle, "", own, 10 * hour);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    {
+        const loaded = (try loadWithPolicy(arena.allocator(), alloc, io, dir.path(), runtime, &digest, policy)) orelse return error.TestUnexpectedResult;
+        loaded.entry.close(alloc);
+    }
+    for (0..40) |index| {
+        const source = try std.fmt.allocPrint(arena.allocator(), "const other = {d}; other;", .{index});
+        var parser = try parser_mod.Parser.init(arena.allocator(), source);
+        defer parser.deinit();
+        const program = try parser.parseProgram();
+        try std.testing.expect(storeWithPolicy(alloc, io, dir.path(), source, &digestSource(source), .{
+            .program = program,
+            .statement_locations = parser.statement_locations.items,
+            .strict = parser.strict,
+        }, policy));
+    }
+    try std.testing.expect(dir.has(io, runtime, own));
+    try std.testing.expect(!dir.has(io, idle, own));
+    const report = try pruneDirectory(alloc, io, dir.path(), policy);
+    try std.testing.expectEqual(@as(usize, 8), report.entries_after);
+    // The limits hold for it as well.
+    _ = try pruneDirectory(alloc, io, dir.path(), .{ .max_total_bytes = 1 });
+    try std.testing.expect(!dir.has(io, runtime, own));
+}
+
+test "script_cache: the list of used entries keeps the first ones" {
+    var used: UsedEntries = .{};
+    for (1..200) |key| {
+        used.add(key);
+        used.add(1);
+    }
+    try std.testing.expect(!used.has(0));
+    for (1..200) |key| try std.testing.expectEqual(key <= used.keys.len, used.has(key));
 }
