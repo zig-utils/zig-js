@@ -22387,38 +22387,45 @@ fn runAllocationHeavyWitness(comptime witness: fn (std.mem.Allocator) anyerror!v
     try std.testing.expectEqual(@as(usize, 0), checked.deinit());
 }
 
+// A test for each tier: together they take most of an hour under ThreadSanitizer.
 test "captured frames: mapped canonical strings survive heap recovery" {
-    try runAllocationHeavyWitness(canonicalStringsSurviveHeapRecovery);
+    try runAllocationHeavyWitness(canonicalStringsSurviveHeapRecovery(false).run);
 }
 
-fn canonicalStringsSurviveHeapRecovery(allocator: std.mem.Allocator) anyerror!void {
-    for ([_]bool{ false, true }) |jit_enabled| {
-        const ctx = try Context.createWith(allocator, .{
-            .enable_gc = true,
-            .enable_jit = jit_enabled,
-            .heap_limit_bytes = 64 * 1024 * 1024,
-        });
-        defer ctx.destroy();
-        const frame = try ctx.evaluateProtected(@embedFile("fixtures/array-map-canonical-pressure.js"));
-        defer std.debug.assert(ctx.unprotectValue(frame));
-        for (0..5001) |index| {
-            const result = ctx.callProtected(frame, null, &.{}) catch |err| {
-                std.debug.print("canonical frame: jit={any}, callback={d}, collections={d}\n", .{
-                    jit_enabled, index, ctx.runtimeHeapAccounting().collections,
-                });
-                if (ctx.exception) |exception| {
-                    if (exception.isObject()) {
-                        if (exception.asObj().getOwn("message")) |message|
-                            if (message.isString()) std.debug.print("canonical frame exception: {s}\n", .{message.asStr()});
+test "captured frames: mapped canonical strings survive heap recovery in native code" {
+    try runAllocationHeavyWitness(canonicalStringsSurviveHeapRecovery(true).run);
+}
+
+fn canonicalStringsSurviveHeapRecovery(comptime jit_enabled: bool) type {
+    return struct {
+        fn run(allocator: std.mem.Allocator) anyerror!void {
+            const ctx = try Context.createWith(allocator, .{
+                .enable_gc = true,
+                .enable_jit = jit_enabled,
+                .heap_limit_bytes = 64 * 1024 * 1024,
+            });
+            defer ctx.destroy();
+            const frame = try ctx.evaluateProtected(@embedFile("fixtures/array-map-canonical-pressure.js"));
+            defer std.debug.assert(ctx.unprotectValue(frame));
+            for (0..5001) |index| {
+                const result = ctx.callProtected(frame, null, &.{}) catch |err| {
+                    std.debug.print("canonical frame: jit={any}, callback={d}, collections={d}\n", .{
+                        jit_enabled, index, ctx.runtimeHeapAccounting().collections,
+                    });
+                    if (ctx.exception) |exception| {
+                        if (exception.isObject()) {
+                            if (exception.asObj().getOwn("message")) |message|
+                                if (message.isString()) std.debug.print("canonical frame exception: {s}\n", .{message.asStr()});
+                        }
                     }
-                }
-                return err;
-            };
-            defer std.debug.assert(ctx.unprotectValue(result));
-            try std.testing.expectEqual(@as(f64, @floatFromInt(index)), result.get().asNum());
+                    return err;
+                };
+                defer std.debug.assert(ctx.unprotectValue(result));
+                try std.testing.expectEqual(@as(f64, @floatFromInt(index)), result.get().asNum());
+            }
+            try std.testing.expect(ctx.runtimeHeapAccounting().collections > 0);
         }
-        try std.testing.expect(ctx.runtimeHeapAccounting().collections > 0);
-    }
+    };
 }
 
 test "captured frames: eval-only closure retains its live binding view" {
@@ -28465,6 +28472,8 @@ test "Context preserves retry pressure after fail-closed mark-work OOM" {
         \\globalThis.markWorkRoot = { child: { tag: 73 } };
         \\0
     );
+    // The allocator may change only while no old object is known to refer to a young one.
+    ctx.collectGarbage();
     const old_aux = h.aux;
     h.mark_stack.clearAndFree(old_aux);
     h.weak_slots.clearAndFree(old_aux);
