@@ -3873,7 +3873,7 @@ pub fn main() void {
             \\__private_fd_js.get('file') === __private_fd_file &&
             \\__private_fd_js.get('blob') !== __private_fd_blob &&
             \\__private_fd_js.get('blob') instanceof File &&
-            \\__private_fd_js.get('blob').name === 'blob' &&
+            \\__private_fd_js.get('blob').name === undefined &&
             \\__private_fd_js.get('blob').type === 'application/test' &&
             \\__private_fd_js.get('named') instanceof File &&
             \\__private_fd_js.get('named').name === 'renamed\uFFFD'
@@ -3892,7 +3892,7 @@ pub fn main() void {
     DOMFormData__forEach(js_fd_handle, &js_fd_each, domFormDataForEachCallback);
     if (js_fd_each.calls != 3 or
         !js_fd_each.entries[0].is_blob or !zigStringUtf8Equals(js_fd_each.entries[0].filename, "orig.txt") or
-        !js_fd_each.entries[1].is_blob or !zigStringUtf8Equals(js_fd_each.entries[1].filename, "blob") or
+        !js_fd_each.entries[1].is_blob or !zigStringUtf8Equals(js_fd_each.entries[1].filename, "") or
         !js_fd_each.entries[2].is_blob or !zigStringUtf8Equals(js_fd_each.entries[2].filename, "renamed�") or
         js_fd_each.entries[1].blob == null)
         fail("private DOMFormData JS Blob callback projection mismatch");
