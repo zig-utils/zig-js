@@ -11,6 +11,7 @@ holds a `SKILL.md` whose frontmatter `description` decides when it is offered.
 | [`wasm-conformance`](wasm-conformance/SKILL.md) | WebAssembly spec corpora, feature gates, inventories, the ten-profile matrix. |
 | [`embedding-abi`](embedding-abi/SKILL.md) | Public C API, Objective-C bridge, revision-pinned private ABI profiles, audits and JSC diffs. |
 | [`benchmark-evidence`](benchmark-evidence/SKILL.md) | Benchmarks, profiles, and publishing performance claims through the marker-delimited scorecard. |
+| [`unit-tests-and-worktrees`](unit-tests-and-worktrees/SKILL.md) | Sharded `test-parallel` runs, 18 GB memory/swap bounds, VM vs interpreter coverage gaps, `ReleaseSafe` corpus timing, worktree isolation. |
 | [`docs-accuracy`](docs-accuracy/SKILL.md) | Editing `README.md` / `docs/` without inventing status; generated regions; the refresh checklist. |
 
 General repository rules — toolchain, layout, build costs, commit conventions —
