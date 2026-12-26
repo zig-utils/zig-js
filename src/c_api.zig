@@ -14888,7 +14888,7 @@ export fn URL__pathFromFileURL(input: ?*const PrivateBunString) callconv(.c) Pri
     const arena = arena_state.allocator();
     const input_bytes = privateBunStringWTF8Alloc(arena, string) catch return PrivateBunString.dead();
     const parts = (interp.urlParse(arena, input_bytes, null) catch return PrivateBunString.dead()) orelse return PrivateBunString.dead();
-    if (!std.mem.eql(u8, parts.scheme, "file")) return PrivateBunString.dead();
+    if (parts.scheme.len == 0) return PrivateBunString.dead();
     const decoded = interp.urlPercentDecode(arena, parts.path) catch return PrivateBunString.dead();
     return privateUrlOwnedString(decoded);
 }

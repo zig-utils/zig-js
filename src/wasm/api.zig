@@ -1051,6 +1051,7 @@ fn makeMemoryBuffer(self: *Interpreter, store: *context.Context, mem: *exec.Memo
         data.shared_fixed_byte_length = mem.bytes().len;
         data.max_byte_length = null;
         data.is_wasm_memory = true;
+        buffer.setExtensible(false);
         return buffer;
     }
     const bytes = mem.bytes();
@@ -1089,6 +1090,7 @@ fn memoryGrowPrepare(raw: *anyopaque, mem: *exec.MemoryInst) ?*anyopaque {
             data.shared_fixed_byte_length = mem.bytes().len;
             data.max_byte_length = null;
             data.is_wasm_memory = true;
+            buffer.setExtensible(false);
             break :blk buffer;
         }
         const eo = owner.store.createExternalBufferOwner(null, null, null) catch {
