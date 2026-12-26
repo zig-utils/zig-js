@@ -33,6 +33,7 @@ const regex_mod = @import("regex");
 const ast = @import("ast.zig");
 const gc_mod = @import("gc.zig");
 const value = @import("value.zig");
+const web_events = @import("web_events.zig");
 const ContextMod = @import("context.zig");
 const agent = @import("agent.zig");
 const interp = @import("interpreter.zig");
@@ -19489,6 +19490,76 @@ fn callUncaughtExceptionHandler(raw: ?*anyopaque, machine: *interp.Interpreter, 
     try protectCallbackRef(c, exception_ref);
     defer unprotectCallbackRef(c, exception_ref);
     handler(@ptrCast(c), exception_ref, c.uncaught_exception_user_data);
+}
+
+/// Runs one operation on an EventTarget for the embedder. `extra` is the type, the observer or the event.
+fn eventTargetOperation(
+    ctx: JSContextRef,
+    target: JSValueRef,
+    extra: JSValueRef,
+    exception: ExceptionRef,
+    comptime operation: fn (*interp.Interpreter, Value, Value) interp.EvalError!Value,
+) JSValueRef {
+    const c = ctxFrom(ctx) orelse return null;
+    const target_value = valueArgFrom(c, target, exception) orelse return null;
+    const extra_value = if (extra == null) Value.undef() else valueArgFrom(c, extra, exception) orelse return null;
+    const gc_saved = gc_mod.setActiveContext(c);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(c.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = c.interpreter();
+    c.pushActiveInterpreter(&machine) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer c.popActiveInterpreter(&machine);
+    const async_scope = machine.enterAsyncContextScope();
+    defer async_scope.leave();
+    const roots = machine.pushTempRootSlice(&.{ target_value, extra_value }) catch {
+        setException(c, exception, "OutOfMemory");
+        return null;
+    };
+    defer machine.restoreTempRoots(roots);
+    const result = operation(&machine, target_value, extra_value) catch |err| {
+        if (err == error.Throw) {
+            if (exception != null) exception[0] = box(c, machine.exception);
+        } else setException(c, exception, @errorName(err));
+        return null;
+    };
+    return boxResult(c, exception, result);
+}
+
+/// zig-js extension: an array of the callbacks that listen to `target` for `event_type`, in the order they were added.
+export fn ZJSEventTargetCopyListeners(ctx: JSContextRef, target: JSValueRef, event_type: JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
+    return eventTargetOperation(ctx, target, event_type, exception, struct {
+        fn run(machine: *interp.Interpreter, on: Value, name: Value) interp.EvalError!Value {
+            const text = try machine.pushTempRoot(try machine.toStringValue(name));
+            defer machine.restoreTempRoots(text);
+            return web_events.listenersOf(machine, on, machine.tempRoot(text, name));
+        }
+    }.run);
+}
+
+/// zig-js extension: `observer(type, count, added)` runs, with the target as `this`, whenever `target` gains or loses
+/// a listener. A null `observer` takes it away.
+export fn ZJSEventTargetObserveListeners(ctx: JSContextRef, target: JSValueRef, observer: JSValueRef, exception: ExceptionRef) callconv(.c) bool {
+    return eventTargetOperation(ctx, target, observer, exception, struct {
+        fn run(machine: *interp.Interpreter, on: Value, function: Value) interp.EvalError!Value {
+            try web_events.observeListeners(machine, on, function);
+            return Value.undef();
+        }
+    }.run) != null;
+}
+
+/// zig-js extension: `target.dispatchEvent(event)` with an event that is trusted. False when a listener canceled it,
+/// or with `exception` set.
+export fn ZJSEventTargetDispatchTrusted(ctx: JSContextRef, target: JSValueRef, event: JSValueRef, exception: ExceptionRef) callconv(.c) bool {
+    const result = eventTargetOperation(ctx, target, event, exception, struct {
+        fn run(machine: *interp.Interpreter, on: Value, given: Value) interp.EvalError!Value {
+            return Value.boolVal(try web_events.dispatchTrusted(machine, on, given));
+        }
+    }.run) orelse return false;
+    return JSValueToBoolean(ctx, result);
 }
 
 /// zig-js extension: what the realm's `Date` takes for the current time, in
@@ -39140,6 +39211,44 @@ test "an embedder hears of errors that event listeners throw, between the listen
     run.expected = "second,third,true";
     try run.run(context);
     try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+fn testEventOperation(comptime operation: enum { listeners, observe, dispatch }) *const fn (JSContextRef, JSObjectRef, JSObjectRef, usize, [*c]const JSValueRef, ExceptionRef) callconv(.c) JSValueRef {
+    return &struct {
+        fn call(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, count: usize, args: [*c]const JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
+            const extra: JSValueRef = if (count > 1) args[1] else null;
+            return switch (operation) {
+                .listeners => ZJSEventTargetCopyListeners(ctx, args[0], extra, exception),
+                .observe => JSValueMakeBoolean(ctx, ZJSEventTargetObserveListeners(ctx, args[0], extra, exception)),
+                .dispatch => JSValueMakeBoolean(ctx, ZJSEventTargetDispatchTrusted(ctx, args[0], extra, exception)),
+            };
+        }
+    }.call;
+}
+
+test "an embedder lists and observes the listeners of a target, and dispatches trusted events" {
+    const context = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(context);
+    inline for (.{ .{ "listeners", testEventOperation(.listeners) }, .{ "observe", testEventOperation(.observe) }, .{ "dispatch", testEventOperation(.dispatch) } }) |entry| {
+        const name = JSStringCreateWithUTF8CString(entry[0]) orelse return error.StringCreateFailed;
+        defer JSStringRelease(name);
+        const function = JSObjectMakeFunctionWithCallback(context, name, entry[1]) orelse return error.FunctionInitFailed;
+        JSObjectSetProperty(context, JSContextGetGlobalObject(context), name, @ptrCast(function), 0, null);
+    }
+    var buffer: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings("x1+,x2+,y1+,x1-,true,2,true,true,true,false,x0-,0,false,0,1,TypeError,TypeError,TypeError,true", try testEvaluateText(context,
+        \\var log = [], target = new EventTarget(), a = e => log.push(e.isTrusted), b = { handleEvent(e) { e.preventDefault(); } };
+        \\observe(target, function (type, count, added) { if (this === target) log.push(type + count + (added ? "+" : "-")); });
+        \\target.addEventListener("x", a); target.addEventListener("x", a); target.addEventListener("x", b, { once: true, capture: true }); target.addEventListener("y", a);
+        \\var before = listeners(target, "x"), canceled = dispatch(target, new Event("x", { cancelable: true }));
+        \\log.push(before.length, before[0] === a, before[1] === b, !canceled);
+        \\var event = new Event("x"); target.removeEventListener("y", a, true); target.dispatchEvent(event);
+        \\var controller = new AbortController();
+        \\target.removeEventListener("x", a); log.push(listeners(target, "x").length, event.isTrusted);
+        \\observe(target); target.addEventListener("z", a, { signal: controller.signal }); controller.abort(); log.push(listeners(target, "z").length, listeners(target, "y").length);
+        \\for (var f of [() => listeners({}, "x"), () => observe(target, 1), () => dispatch(target, {})]) try { f(); log.push("no error"); } catch (e) { log.push(e.name); }
+        \\addEventListener("g", a); log.push(listeners(globalThis, "g")[0] === a); log.join();
+    , null, &buffer));
 }
 
 test "contexts of the C API have no globals of an engine shell" {

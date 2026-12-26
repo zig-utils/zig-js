@@ -169,6 +169,17 @@ JS_EXPORT void ZJSContextSetStackFrameMapper(JSContextRef ctx, ZJSStackFrameMapp
 typedef void (*ZJSUncaughtExceptionHandler)(JSContextRef ctx, JSValueRef exception, void* userData);
 JS_EXPORT void ZJSContextSetUncaughtExceptionHandler(JSContextRef ctx, ZJSUncaughtExceptionHandler handler, void* userData);
 
+/* For classes of the embedder that extend EventTarget, and for node:events: an
+ * array of the callbacks that listen to `target` for `type`, in the order they
+ * were added. */
+JS_EXPORT JSValueRef ZJSEventTargetCopyListeners(JSContextRef ctx, JSValueRef target, JSValueRef type, JSValueRef* exception);
+/* `observer(type, count, added)` is called, with the target as `this`, whenever
+ * `target` gains or loses a listener. NULL takes the observer away. */
+JS_EXPORT bool ZJSEventTargetObserveListeners(JSContextRef ctx, JSValueRef target, JSValueRef observer, JSValueRef* exception);
+/* `target.dispatchEvent(event)`, but the event is trusted, as those of the
+ * platform are. False when a listener canceled it, or with `exception` set. */
+JS_EXPORT bool ZJSEventTargetDispatchTrusted(JSContextRef ctx, JSValueRef target, JSValueRef event, JSValueRef* exception);
+
 /* What the realm's Date takes for the current time, in milliseconds since the
  * epoch, for hosts that mock it. NaN goes back to the system clock. */
 JS_EXPORT void ZJSContextSetDateNow(JSContextRef ctx, double milliseconds);

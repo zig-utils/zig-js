@@ -22,7 +22,9 @@ the timer. Handles are stable objects with `ref()`, `unref()`, `hasRef()`, and
 `EventTarget`, `AbortController` and `AbortSignal` (`web_events.zig`). What a
 listener throws goes to the handler that the embedder sets with
 `ZJSContextSetUncaughtExceptionHandler` (`include/zig-js/Extensions.h`), and
-then the next listener runs.
+then the next listener runs. Classes of the embedder that extend `EventTarget`
+list and observe listeners and dispatch trusted events with the
+`ZJSEventTarget…` functions of the same header.
 
 ## URLs
 
