@@ -11463,6 +11463,85 @@ pub const Context = struct {
         return self.evaluateSource(source, this_value, true);
     }
 
+    const ScriptCacheKey = struct { dir: []const u8, digest: *const script_cache.Digest };
+
+    /// An arena for a tree that may not be needed for long, which can become
+    /// part of the Context's.
+    const AsideArena = struct {
+        resource: ContextArena.Resource,
+        arena: std.heap.ArenaAllocator,
+
+        fn release(resource: *ContextArena.Resource) void {
+            const self: *AsideArena = @fieldParentPtr("resource", resource);
+            self.arena.deinit();
+        }
+    };
+
+    /// Parse a global Script and publish its statements to the debugger. With
+    /// `cache_key`, store the tree and return the one of the new entry, whose
+    /// function bodies are unread: that frees the parser's, which is many times
+    /// the size of the text, before the script runs. When nothing could be
+    /// stored the parser's tree is returned.
+    fn parseScript(self: *Context, source: []const u8, source_is_retained: bool, cache_key: ?ScriptCacheKey) RunError!script_cache.Parsed {
+        // A bounded realm keeps its tree in its own arena, which draws on the
+        // limit in small steps.
+        const aside: ?*AsideArena = if (cache_key != null and self.arena_state.storage == .unbounded) aside: {
+            const aside = try self.arena().create(AsideArena);
+            aside.* = .{ .resource = .{ .release = AsideArena.release }, .arena = .init(self.gpa) };
+            break :aside aside;
+        } else null;
+        var aside_is_owned = false;
+        defer if (aside) |tree| if (!aside_is_owned) tree.arena.deinit();
+        const a = if (aside) |tree| tree.arena.allocator() else self.arena();
+
+        const owned_source = if (source_is_retained) source else try a.dupe(u8, source);
+        var lex_diagnostic: ?parser_mod.SourceLocation = null;
+        var parser = Parser.initForScript(a, self.gpa, owned_source, &lex_diagnostic) catch |err| {
+            try self.recordEvaluationDiagnostic(null, lex_diagnostic orelse parser_mod.sourceLocationAt(owned_source, 0), err);
+            return err;
+        };
+        defer parser.deinit();
+        parser.useRealmHashKeys(self.root_shape);
+        const program = parser.parseProgram() catch |err| {
+            try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
+            return err;
+        };
+        // Global (Script) code has no `super` binding, so a top-level SuperCall or
+        // SuperProperty — including inside a top-level arrow — is an early
+        // SyntaxError. (Direct/indirect `eval` runs its own context-aware scan
+        // via the interpreter, so this entry is genuine global code only.) The
+        // scan descends into arrows but stops at nested functions/classes/methods.
+        if (program.* == .program) parser.scanEvalContext(program.program, true, true) catch |err| {
+            // The debugger lists a script that fails here.
+            if (aside) |tree| self.arena_state.own(&tree.resource);
+            aside_is_owned = true;
+            _ = try self.registerEvaluationDebugLocations(owned_source, parser.statement_locations.items);
+            try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
+            return err;
+        };
+        const fresh: script_cache.Parsed = .{
+            .program = program,
+            .statement_locations = parser.statement_locations.items,
+            .strict = parser.strict,
+        };
+        // The tokens are dead now that the tree is checked. Drop them before
+        // the encoder allocates and the script runs.
+        parser.deinit();
+        // Stored before execution, which may bake values into the tree.
+        if (cache_key) |key| {
+            const io = agent.engineIo();
+            if (script_cache.store(self.gpa, io, key.dir, owned_source, key.digest, fresh) and aside != null) {
+                // Another process may have removed the entry again.
+                if (script_cache.load(self.arena(), self.gpa, io, key.dir, owned_source, key.digest) catch null) |loaded|
+                    return try self.adoptCachedScript(loaded);
+            }
+        }
+        if (aside) |tree| self.arena_state.own(&tree.resource);
+        aside_is_owned = true;
+        _ = try self.registerEvaluationDebugLocations(owned_source, fresh.statement_locations);
+        return fresh;
+    }
+
     fn evaluateSource(self: *Context, source: []const u8, this_value: Value, source_is_retained: bool) RunError!value.Value {
         // A native callback in serialized mode already owns the non-recursive
         // GIL. Borrow that ownership; only release a lock this entry acquired.
@@ -11500,42 +11579,7 @@ pub const Context = struct {
         else
             null;
         if (cached != null) self.script_cache_hits += 1;
-        // An entry holds the text its tree refers to.
-        const owned_source = if (cached) |hit| hit.script.?.source else if (source_is_retained) source else try a.dupe(u8, source);
-        const parsed: script_cache.Parsed = cached orelse parse: {
-            var lex_diagnostic: ?parser_mod.SourceLocation = null;
-            var parser = Parser.initForScript(a, self.gpa, owned_source, &lex_diagnostic) catch |err| {
-                try self.recordEvaluationDiagnostic(null, lex_diagnostic orelse parser_mod.sourceLocationAt(owned_source, 0), err);
-                return err;
-            };
-            defer parser.deinit();
-            parser.useRealmHashKeys(self.root_shape);
-            const program = parser.parseProgram() catch |err| {
-                try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
-                return err;
-            };
-            _ = try self.registerEvaluationDebugLocations(owned_source, parser.statement_locations.items);
-            // Global (Script) code has no `super` binding, so a top-level SuperCall or
-            // SuperProperty — including inside a top-level arrow — is an early
-            // SyntaxError. (Direct/indirect `eval` runs its own context-aware scan
-            // via the interpreter, so this entry is genuine global code only.) The
-            // scan descends into arrows but stops at nested functions/classes/methods.
-            if (program.* == .program) parser.scanEvalContext(program.program, true, true) catch |err| {
-                try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
-                return err;
-            };
-            const fresh: script_cache.Parsed = .{
-                .program = program,
-                .statement_locations = parser.statement_locations.items,
-                .strict = parser.strict,
-            };
-            // The tokens are dead now that the tree is checked. Drop them before
-            // the encoder allocates and the script runs.
-            parser.deinit();
-            // Stored before execution, which may bake values into the tree.
-            if (cache_dir) |dir| script_cache.store(self.gpa, agent.engineIo(), dir, owned_source, &source_digest, fresh);
-            break :parse fresh;
-        };
+        const parsed = cached orelse try self.parseScript(source, source_is_retained, if (cache_dir) |dir| .{ .dir = dir, .digest = &source_digest } else null);
         const prog = parsed.program;
         var machine = self.interpreter();
         // A synchronous host callback can re-enter this realm through
@@ -11607,7 +11651,7 @@ pub const Context = struct {
                 break :admission machine.eval(prog);
             }
             if (self.bytecode_execution_mode != .required) {
-                if (scriptTreeWalkPolicy(owned_source)) |reason| {
+                if (scriptTreeWalkPolicy(source)) |reason| {
                     self.bytecode_admission_inventory.record(reason);
                     machine.recordExecutionTier(.tree_walker_entries);
                     break :admission machine.eval(prog);
@@ -33205,9 +33249,9 @@ test "script cache reuses a parsed tree across contexts and replaces a damaged e
     try std.testing.expectEqual(@as(u64, 1), ctx.script_cache_hits);
 }
 
-/// Evaluates one script as an uncached parse, as the parse that writes its
-/// cache entry, and as a tree from that entry whose function bodies are read
-/// when first used.
+/// Evaluates one script as an uncached parse, from the cache entry the same
+/// evaluation writes, and from that entry in a later Context. The bodies of an
+/// entry's functions are read when first used.
 const ScriptCacheComparison = struct {
     dir_buffer: [128]u8 = undefined,
     tmp: std.testing.TmpDir,
@@ -33259,7 +33303,7 @@ const ScriptCacheComparison = struct {
             } else wanted = try allocator.dupe(u8, text);
             try std.testing.expectEqual(hits orelse 0, ctx.script_cache_hits);
             // A function nobody called is still unread.
-            if (hits == 1 and options.bytecode_execution_mode == .automatic) {
+            if (hits != null and options.bytecode_execution_mode == .automatic) {
                 const uncalled: *interp.Function = @ptrCast(@alignCast(ctx.global_object.getOwn("pad0").?.asObj().jsFunction().?));
                 try std.testing.expect(uncalled.body.unread() != null);
             }
@@ -33520,6 +33564,118 @@ test "script cache: errors inside unread bodies report the positions of a fresh 
     try std.testing.expect(cached.debug_statement_locations.count() < fresh.debug_statement_locations.count());
     try cached.readCachedScriptBodies();
     try std.testing.expectEqual(fresh.debug_statement_locations.count(), cached.debug_statement_locations.count());
+}
+
+test "script cache: a script runs alike from its tree, from the entry it wrote and from an older one" {
+    const allocator = std.testing.allocator;
+    const io = agent.engineIo();
+    var comparison = ScriptCacheComparison.init();
+    defer comparison.tmp.cleanup();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    try ScriptCacheComparison.pad(&source,
+        \\function  named ( first, second = 2 )  { /* kept */ return named;  }
+        \\function make() { return function inner() { return [inner, arguments.callee, make]; }; }
+        \\function deep(callback) { var padding = "statements before the call"; return callback(); }
+        \\function hidden() { return new Error("made in a function read late").stack; }
+        \\class Kept { method() { debugger; return this.constructor === Kept; } }
+        \\var one = make(), two = make();
+        \\var identity = [named() === named, named.prototype.constructor === named, one !== two,
+        \\  one()[0] === one, one()[1] === one, two()[2] === make, new Kept().method(),
+        \\  new Kept().method === Kept.prototype.method].join();
+        \\var thrown; try { deep(() => { throw new Error("thrown"); }); } catch (error) { thrown = error.stack; }
+        \\[identity, thrown, deep(hidden), named.toString(), String(Kept), String(one), named.length, named.name].join("\n");
+    );
+
+    // A file where the folder should be, and a folder without write permission.
+    try comparison.tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    try comparison.tmp.dir.createDirPath(io, "read-only");
+    try comparison.tmp.dir.setFilePermissions(io, "read-only", .fromMode(0o555), .{});
+    defer comparison.tmp.dir.setFilePermissions(io, "read-only", .fromMode(0o755), .{}) catch {};
+
+    const Run = struct { dir: ?[]const u8 = null, hits: u64 = 0, unread: ?bool = false, registered: bool = false };
+    var expected: [2]?[]u8 = .{ null, null };
+    defer for (expected) |known| if (known) |text| allocator.free(text);
+    for ([_]Run{
+        .{},
+        .{ .dir = "file/scripts" },
+        // The superuser can write there.
+        .{ .dir = "read-only/scripts", .unread = null },
+        .{ .dir = "scripts", .unread = true },
+        .{ .dir = "scripts", .unread = true, .hits = 1 },
+        .{ .registered = true },
+        .{ .dir = "file/scripts", .registered = true },
+        .{ .dir = "more", .unread = true, .registered = true },
+        .{ .dir = "more", .unread = true, .hits = 1, .registered = true },
+    }) |run| {
+        errdefer std.debug.print("folder {?s}, hits {d}, registered {}\n", .{ run.dir, run.hits, run.registered });
+        const ctx = try Context.create(allocator);
+        defer ctx.destroy();
+        const Notified = struct {
+            fn script(raw: *anyopaque, _: Context.DebugScript) bool {
+                @as(*usize, @ptrCast(@alignCast(raw))).* += 1;
+                return true;
+            }
+        };
+        var notified: usize = 0;
+        ctx.debug_script_notify_ctx = &notified;
+        ctx.debug_script_notify_hook = Notified.script;
+        var dir_buf: [128]u8 = undefined;
+        if (run.dir) |dir| try ctx.setScriptCacheDirectory(try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/{s}", .{ &comparison.tmp.sub_path, dir }));
+
+        const result = if (run.registered) registered: {
+            const script = try ctx.registerDebugScript(source.items, "app.js", 5);
+            ctx.debug_script_id = script.id;
+            defer ctx.debug_script_id = 0;
+            break :registered try ctx.evaluateRegisteredSource(script.source, Value.undef());
+        } else try ctx.evaluate(source.items);
+        try std.testing.expectEqual(run.hits, ctx.script_cache_hits);
+        if (run.unread) |unread| {
+            const uncalled: *interp.Function = @ptrCast(@alignCast(ctx.global_object.getOwn("pad0").?.asObj().jsFunction().?));
+            try std.testing.expectEqual(unread, uncalled.body.unread() != null);
+        }
+
+        // What the script saw, and what a debugger lists once it asks.
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        defer text.deinit(allocator);
+        try text.appendSlice(allocator, result.asStr());
+        try ctx.readCachedScriptBodies();
+        try std.testing.expectEqual(@as(usize, 1), notified);
+        for (ctx.debug_scripts.items) |script| {
+            try std.testing.expectEqualStrings(source.items, script.source);
+            try text.print(allocator, "\nscript {d} '{s}' {d}", .{ script.id, script.url, script.start_line });
+        }
+        var lines: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (lines.items) |line| allocator.free(line);
+            lines.deinit(allocator);
+        }
+        var statements = ctx.debug_statement_locations.valueIterator();
+        while (statements.next()) |statement| {
+            const line = try std.fmt.allocPrint(allocator, "\n{d:0>6} {d}:{d} script {d} '{s}' {}", .{
+                statement.location.byte_offset, statement.location.line, statement.location.column,
+                statement.script_id,            statement.source_url,    statement.debugger_statement,
+            });
+            errdefer allocator.free(line);
+            try lines.append(allocator, line);
+        }
+        std.mem.sort([]u8, lines.items, {}, struct {
+            fn lessThan(_: void, left: []u8, right: []u8) bool {
+                return std.mem.order(u8, left, right) == .lt;
+            }
+        }.lessThan);
+        for (lines.items) |line| try text.appendSlice(allocator, line);
+
+        const known = &expected[@intFromBool(run.registered)];
+        if (known.*) |wanted| {
+            try std.testing.expectEqualStrings(wanted, text.items);
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, text.items, "true,true,true,true,true,true,true,true\n"));
+            try std.testing.expect(std.mem.indexOf(u8, text.items, "function  named ( first, second = 2 )  { /* kept */ return named;  }") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text.items, " true") != null);
+            known.* = try allocator.dupe(u8, text.items);
+        }
+    }
 }
 
 test "script cache: an early error in a nested function is reported every time and never cached" {

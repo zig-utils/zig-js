@@ -37,6 +37,9 @@
 //!
 //! Only parse results are cached. The tree is serialized right after parsing,
 //! before execution: evaluation may later bake one-time values into the tree.
+//! A script whose entry was written runs from the entry, first run or not, and
+//! the parser's whole tree is freed; when nothing was written it runs from that
+//! tree (`Context.evaluateSource`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1207,10 +1210,10 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
     return report;
 }
 
-/// Store the tree for `source` in `dir`. Best effort: any failure leaves no
-/// entry behind.
-pub fn store(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, source: []const u8, digest: *const Digest, parsed: Parsed) void {
-    storeWithPolicy(gpa, io, dir, source, digest, parsed, default_policy);
+/// Store the tree for `source` in `dir`, and tell whether that succeeded: a
+/// failure of any kind leaves no entry behind.
+pub fn store(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, source: []const u8, digest: *const Digest, parsed: Parsed) bool {
+    return storeWithPolicy(gpa, io, dir, source, digest, parsed, default_policy);
 }
 
 pub fn storeWithPolicy(
@@ -1221,29 +1224,30 @@ pub fn storeWithPolicy(
     digest: *const Digest,
     parsed: Parsed,
     policy: CachePolicy,
-) void {
-    const encoded = (encode(gpa, io, source, digest, parsed) catch return) orelse return;
+) bool {
+    const encoded = (encode(gpa, io, source, digest, parsed) catch return false) orelse return false;
     defer gpa.free(encoded);
-    if (encoded.len > policy.max_entry_bytes) return;
+    if (encoded.len > policy.max_entry_bytes) return false;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = entryPath(&path_buf, dir, digest, executableIdentity(io)) orelse return;
+    const path = entryPath(&path_buf, dir, digest, executableIdentity(io)) orelse return false;
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
     var temp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const temp = std.fmt.bufPrint(&temp_buf, "{s}.{s}.tmp", .{ path, &std.fmt.bytesToHex(nonce, .lower) }) catch return;
+    const temp = std.fmt.bufPrint(&temp_buf, "{s}.{s}.tmp", .{ path, &std.fmt.bytesToHex(nonce, .lower) }) catch return false;
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, dir) catch {};
     cwd.writeFile(io, .{ .sub_path = temp, .data = encoded }) catch {
         cwd.deleteFile(io, temp) catch {};
-        return;
+        return false;
     };
     cwd.rename(temp, cwd, path, io) catch {
         cwd.deleteFile(io, temp) catch {};
-        return;
+        return false;
     };
     if (policy.max_entries != 0 or policy.max_total_bytes != 0) {
         _ = pruneDirectory(gpa, io, dir, policy) catch {};
     }
+    return true;
 }
 
 // ---- Tests ------------------------------------------------------------------
@@ -1517,11 +1521,11 @@ test "script_cache: bounded CachePolicy evicts the least recently used entries a
         const d = digestSource(src);
         var p = try parser_mod.Parser.init(parse_arena.allocator(), src);
         const prog = try p.parseProgram();
-        storeWithPolicy(alloc, io, dir, src, &d, .{
+        try std.testing.expect(storeWithPolicy(alloc, io, dir, src, &d, .{
             .program = prog,
             .statement_locations = p.statement_locations.items,
             .strict = p.strict,
-        }, policy);
+        }, policy));
     }
 
     const report = try pruneDirectory(alloc, io, dir, policy);
@@ -1723,11 +1727,11 @@ test "script_cache: a runtime script's entry survives many other scripts" {
         var parser = try parser_mod.Parser.init(arena.allocator(), source);
         defer parser.deinit();
         const program = try parser.parseProgram();
-        storeWithPolicy(alloc, io, dir.path(), source, &digestSource(source), .{
+        try std.testing.expect(storeWithPolicy(alloc, io, dir.path(), source, &digestSource(source), .{
             .program = program,
             .statement_locations = parser.statement_locations.items,
             .strict = parser.strict,
-        }, policy);
+        }, policy));
     }
     try std.testing.expect(dir.has(io, runtime, own));
     try std.testing.expect(!dir.has(io, idle, own));
