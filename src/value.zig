@@ -784,8 +784,12 @@ pub fn taRead(ta: *const TypedArrayData, i: usize) Value {
     // A resizable buffer may have shrunk below the view's cached length; reading
     // out of bounds returns 0 rather than a panic.
     if (off + ta.kind.byteSize() > bytes.len) return Value.num(0);
-    const raw = taOrdinaryReadRaw(buf, bytes, off, ta.kind);
-    const n: f64 = switch (ta.kind) {
+    return Value.num(taNumberFromRaw(ta.kind, taOrdinaryReadRaw(buf, bytes, off, ta.kind)));
+}
+
+/// The Number that an element's little-endian bytes stand for.
+inline fn taNumberFromRaw(kind: TAKind, raw: u64) f64 {
+    return switch (kind) {
         .i8 => @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(raw))))),
         .u8, .u8c => @floatFromInt(@as(u8, @truncate(raw))),
         .i16 => @floatFromInt(@as(i16, @bitCast(@as(u16, @truncate(raw))))),
@@ -800,7 +804,6 @@ pub fn taRead(ta: *const TypedArrayData, i: usize) Value {
         .i64 => @floatFromInt(@as(i64, @bitCast(raw))),
         .u64 => @floatFromInt(raw),
     };
-    return Value.num(n);
 }
 
 /// Read a BigInt typed-array element `i` as an `i128` (the raw 64-bit value,
@@ -881,7 +884,12 @@ pub fn taWrite(ta: *const TypedArrayData, i: usize, num: f64) void {
     const bytes = buf.bytes();
     const off = ta.byte_offset + i * ta.kind.byteSize();
     if (off + ta.kind.byteSize() > bytes.len) return; // shrunk resizable buffer
-    const raw: u64 = switch (ta.kind) {
+    taOrdinaryWriteRaw(buf, bytes, off, ta.kind, taRawFromNumber(ta.kind, num));
+}
+
+/// The little-endian bytes of the element that `num` converts to.
+inline fn taRawFromNumber(kind: TAKind, num: f64) u64 {
+    return switch (kind) {
         .i8 => @as(u8, @bitCast(taToInt(i8, num))),
         .u8 => taToInt(u8, num),
         .u8c => blk: {
@@ -911,7 +919,36 @@ pub fn taWrite(ta: *const TypedArrayData, i: usize, num: f64) void {
         .i64 => @as(u64, @bitCast(taToInt(i64, num))),
         .u64 => taToInt(u64, num),
     };
-    taOrdinaryWriteRaw(buf, bytes, off, ta.kind, raw);
+}
+
+/// Read element `index` if that takes no coordination and yields a Number, or
+/// null for the general path (which also tells an index that is out of range).
+/// Runs no user code and allocates nothing.
+pub inline fn taReadPlain(ta: *const TypedArrayData, index: usize) ?Value {
+    if (ta.kind.isBigInt()) return null;
+    const p = ta.plainElement(index, false) orelse return null;
+    const raw: u64 = switch (ta.kind.byteSize()) {
+        1 => p[0],
+        2 => std.mem.readInt(u16, p[0..2], .little),
+        4 => std.mem.readInt(u32, p[0..4], .little),
+        else => std.mem.readInt(u64, p[0..8], .little),
+    };
+    return Value.num(taNumberFromRaw(ta.kind, raw));
+}
+
+/// Store a Number in element `index` if that takes no coordination; false
+/// sends the caller to the general path. Runs no user code.
+pub inline fn taWritePlain(ta: *const TypedArrayData, index: usize, num: f64) bool {
+    if (ta.kind.isBigInt()) return false;
+    const p = ta.plainElement(index, true) orelse return false;
+    const raw = taRawFromNumber(ta.kind, num);
+    switch (ta.kind.byteSize()) {
+        1 => p[0] = @truncate(raw),
+        2 => std.mem.writeInt(u16, p[0..2], @truncate(raw), .little),
+        4 => std.mem.writeInt(u32, p[0..4], @truncate(raw), .little),
+        else => std.mem.writeInt(u64, p[0..8], raw, .little),
+    }
+    return true;
 }
 
 // ---- Atomic element access (the `Atomics.*` fast paths) -------------------
@@ -1097,6 +1134,21 @@ pub const TypedArrayData = struct {
         if (self.track_length) return avail / esz;
         if (self.length > avail / esz) return null;
         return self.length;
+    }
+
+    /// The address of element `index` of a fixed-length view on a buffer that
+    /// only this thread uses, or null: for a shared or detached buffer, one
+    /// whose bytes a native handle holds, a view that follows its buffer's
+    /// size or no longer fits in it, and an index that is out of range.
+    pub inline fn plainElement(self: *const TypedArrayData, index: usize, write: bool) ?[*]u8 {
+        const buf = self.buffer.arrayBuffer() orelse return null;
+        if (self.track_length or buf.shared != null or buf.isDetached() or (write and buf.immutable)) return null;
+        if (@constCast(&buf.native_handle).load(.acquire) != null) return null;
+        if (Object.element_locks_enabled.load(.monotonic)) return null;
+        const bytes = buf.local_data;
+        const size = self.kind.byteSize();
+        if (self.byte_offset > bytes.len or self.length > (bytes.len - self.byte_offset) / size or index >= self.length) return null;
+        return bytes.ptr + self.byte_offset + index * size;
     }
 };
 

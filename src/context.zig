@@ -27656,6 +27656,49 @@ test "JIT profitability gate keeps object-heavy chunks in bytecode and tiers num
         numeric_chunk.optimizer_tier.loadArtifact(jit.CompiledCode) != null);
 }
 
+test "hot loops over typed arrays give the bytecode's results and stay in native code" {
+    const source =
+        \\function fill(a, b, n) {
+        \\  var s = 0;
+        \\  for (var i = 0; i < n; i++) { var j = i & 63; b[j] = a[j] + i; s = (s + b[(j * 7) & 63]) | 0; }
+        \\  return s;
+        \\}
+        \\function sum(a, n) { var s = 0; for (var i = 0; i < n; i++) s = s + a[i & 7]; return s; }
+        \\var out = [];
+        \\var kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
+        \\for (var k = 0; k < kinds.length; k++) {
+        \\  var a = new kinds[k](64), b = new kinds[k](64);
+        \\  for (var i = 0; i < 64; i++) a[i] = i * 37.5 - 900;
+        \\  out.push(fill(a, b, 5000), b[63], b[64], b[-1], b[-0], b[1.5]);
+        \\}
+        \\// A read past the end is undefined, so the sum is NaN; the view of a
+        \\// buffer that shrinks or is transferred ends there too.
+        \\var f = new Float64Array(8); for (var i = 0; i < 8; i++) f[i] = i / 4;
+        \\out.push(sum(f, 4000), sum(new Float64Array(7), 4000));
+        \\var rab = new ArrayBuffer(64, { maxByteLength: 128 });
+        \\var fixed = new Float64Array(rab, 0, 8), tracking = new Float64Array(rab);
+        \\fixed[7] = 3; out.push(sum(fixed, 4000), sum(tracking, 4000));
+        \\rab.resize(32); out.push(sum(fixed, 4000), sum(tracking, 4000), fixed[0], tracking[3]);
+        \\rab.transfer(); out.push(sum(fixed, 4000), tracking[0]);
+        \\var big = new BigInt64Array(8); big[1] = 5n; out.push(typeof big[1], String(big[1]));
+        \\out.map(String).join(' ')
+    ;
+    var answers: [2][]const u8 = undefined;
+    var contexts: [2]*Context = undefined;
+    for (&contexts, &answers, [_]bool{ false, true }) |*slot, *answer, enable_jit| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = enable_jit });
+        slot.* = ctx;
+        errdefer ctx.destroy();
+        ctx.jit_profitability_gate = true;
+        answer.* = (try ctx.evaluate(source)).asStr();
+    }
+    defer for (contexts) |ctx| ctx.destroy();
+    try std.testing.expectEqualStrings(answers[0], answers[1]);
+    if (!jit.supported or builtin.cpu.arch != .aarch64) return;
+    const chunk = try testFunctionChunk(contexts[1], "sum");
+    try std.testing.expect(!chunk.optimizer_tier.isUnprofitable());
+}
+
 test "Context native observability captures published function identity" {
     if (!jit.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
 

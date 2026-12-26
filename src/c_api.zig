@@ -15702,7 +15702,24 @@ fn privateCPUProfilerSetHooks(group: *CContextGroup, enabled: bool) void {
     for (group.contexts.items) |context| {
         context.profile_statement_ctx = if (enabled) group else null;
         context.profile_statement_hook = hook;
+        // JavaScript that is running now, and called this, is sampled too.
+        // With parallel mutators only this thread's own execution may change.
+        if (context.gc_cooperative_enabled) continue;
+        context.lockActiveInterpreters();
+        defer context.unlockActiveInterpreters();
+        for (context.active_interpreters.items) |machine| {
+            machine.profile_statement_ctx = if (enabled) group else null;
+            machine.profile_statement_hook = hook;
+        }
     }
+    if (gc_mod.currentInterpreter()) |machine| for (group.contexts.items) |context| {
+        if (!context.gc_cooperative_enabled) continue;
+        context.lockActiveInterpreters();
+        defer context.unlockActiveInterpreters();
+        if (std.mem.indexOfScalar(*interp.Interpreter, context.active_interpreters.items, machine) == null) continue;
+        machine.profile_statement_ctx = if (enabled) group else null;
+        machine.profile_statement_hook = hook;
+    };
 }
 
 fn privateCPUProfilerStatementBoundary(
@@ -28007,6 +28024,40 @@ test "C-API: a context's CPU profile names the functions that ran" {
     try std.testing.expect(std.mem.indexOf(u8, json, "busyProfiledWork") != null);
     // Stopped: a second stop has nothing to give.
     try std.testing.expect(ZJSContextStopCPUProfile(ctx) == null);
+}
+
+fn testStartCPUProfile(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+    return JSValueMakeBoolean(ctx, ZJSContextStartCPUProfile(ctx, 50));
+}
+
+fn testStopCPUProfile(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+    const profile = ZJSContextStopCPUProfile(ctx) orelse return JSValueMakeNull(ctx);
+    defer JSStringRelease(profile);
+    return JSValueMakeString(ctx, profile);
+}
+
+test "C-API: a CPU profile covers the script that starts and stops it" {
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    inline for (.{ .{ "startProfile", testStartCPUProfile }, .{ "stopProfile", testStopCPUProfile } }) |entry| {
+        const name = JSStringCreateWithUTF8CString(entry[0]) orelse return error.StringInitFailed;
+        defer JSStringRelease(name);
+        const function = JSObjectMakeFunctionWithCallback(ctx, name, entry[1]) orelse return error.FunctionInitFailed;
+        JSObjectSetProperty(ctx, JSContextGetGlobalObject(ctx), name, @ptrCast(function), 0, null);
+    }
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("true,false,true,null", try testEvaluateText(ctx,
+        \\function before() { let total = 0; for (let i = 0; i < 50000; i++) total += i % 7; return total }
+        \\function during() { let total = 0; for (let i = 0; i < 400000; i++) total += i % 7; return total }
+        \\(function outer() {
+        \\  before();
+        \\  startProfile();
+        \\  during();
+        \\  const names = JSON.parse(stopProfile()).nodes.map(node => node.callFrame.functionName);
+        \\  before();
+        \\  return [names.includes('during'), names.includes('before'), names.includes('outer'), String(stopProfile())].join();
+        \\})()
+    , null, &buffer));
 }
 
 fn testCollectFromNative(
