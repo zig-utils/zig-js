@@ -33286,8 +33286,8 @@ const ScriptCacheComparison = struct {
             const ctx = try Context.createWithTestingOptions(allocator, options);
             defer ctx.destroy();
             if (hits != null) {
-                if (ctx.gil) |gil| gil.acquire();
-                defer if (ctx.gil) |gil| gil.release();
+                if (ctx.gil) |gil| if (!ctx.parallel_js) gil.acquire();
+                defer if (ctx.gil) |gil| if (!ctx.parallel_js) gil.release();
                 try ctx.setScriptCacheDirectory(self.directory());
             }
             const text: []const u8 = if (ctx.evaluate(source.items)) |result|
