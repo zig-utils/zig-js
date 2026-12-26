@@ -623,9 +623,10 @@ fn compileX86_64(
     try asm_.load64(.rdx, arrArgMem("capacity"));
     try asm_.aluReg64(.cmp, .rax, .rdx);
     try br_oob.append(allocator, try asm_.jccPlaceholder(.a));
-    // Guard `capacity` against `start << 3` overflow.
-    try asm_.movImm64(.r11, std.math.maxInt(u64) >> 3);
-    try asm_.aluReg64(.cmp, .rdx, .r11);
+    // Guard `capacity` against `start << 3` overflow without clobbering
+    // `r11` (which holds `arr_arg_base`).
+    try asm_.movImm64(.rcx, std.math.maxInt(u64) >> 3);
+    try asm_.aluReg64(.cmp, .rdx, .rcx);
     try br_oob.append(allocator, try asm_.jccPlaceholder(.a));
 
     try asm_.load64(.rcx, arrArgMem("end"));

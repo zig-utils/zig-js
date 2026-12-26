@@ -1420,15 +1420,7 @@ fn getProperty(context: JSContextRef, object: EncodedValue, name: [*:0]const u8)
     defer JSStringRelease(property);
     var exception: JSValueRef = null;
     const result = JSObjectGetProperty(context, object.cellPointer(), property, &exception);
-    if (result == null or exception != null) {
-        std.debug.print("Home private value shims: property read failed (name={s}, object_bits=0x{x}, has_result={}, has_exc={})\n", .{
-            std.mem.span(name),
-            @as(u64, @bitCast(@intFromEnum(object))),
-            result != null,
-            exception != null,
-        });
-        std.process.exit(1);
-    }
+    if (result == null or exception != null) fail("property read failed");
     return EncodedValue.fromRef(result);
 }
 

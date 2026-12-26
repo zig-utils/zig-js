@@ -8806,8 +8806,14 @@ pub const Context = struct {
 
     fn invokeHostValue(self: *Context, machine: *interp.Interpreter, call: HostCall) HostError!Value {
         self.clearEvaluationDiagnostic();
-        try machine.pollAbortSignalTimeouts();
-        try machine.pollTimers();
+        machine.pollAbortSignalTimeouts() catch |err| {
+            if (err == error.Throw) self.setException(machine.exception);
+            return err;
+        };
+        machine.pollTimers() catch |err| {
+            if (err == error.Throw) self.setException(machine.exception);
+            return err;
+        };
         const arguments = try self.gpa.alloc(Value, call.arguments.len);
         defer self.gpa.free(arguments);
         for (call.arguments, arguments) |handle, *argument| argument.* = (try self.hostRecord(handle)).value;
@@ -11479,8 +11485,14 @@ pub const Context = struct {
         // A later host entry is a timer checkpoint. Poll before executing the
         // new script so elapsed unrefed timeouts are already observable to it.
         if (is_host_entry) {
-            try machine.pollAbortSignalTimeouts();
-            try machine.pollTimers();
+            machine.pollAbortSignalTimeouts() catch |err| {
+                if (err == error.Throw) self.setException(machine.exception);
+                return err;
+            };
+            machine.pollTimers() catch |err| {
+                if (err == error.Throw) self.setException(machine.exception);
+                return err;
+            };
         }
         // Top-level strictness from the program's directive prologue (the parser
         // leaves `strict` set if it saw a leading `"use strict"`).
@@ -11826,8 +11838,14 @@ pub const Context = struct {
         defer async_scope.leave();
         const completion_root = try machine.pushTempRoot(Value.undef());
         defer machine.restoreTempRoots(completion_root);
-        try machine.pollAbortSignalTimeouts();
-        try machine.pollTimers();
+        machine.pollAbortSignalTimeouts() catch |err| {
+            if (err == error.Throw) self.setException(machine.exception);
+            return err;
+        };
+        machine.pollTimers() catch |err| {
+            if (err == error.Throw) self.setException(machine.exception);
+            return err;
+        };
         machine.strict = true;
         // Expose the graph to runtime dynamic `import()`.
         const previous_host = self.mod_host;
@@ -11962,8 +11980,14 @@ pub const Context = struct {
         defer if (is_host_entry) self.clearKeptObjects();
         const async_scope = machine.enterAsyncContextScope();
         defer async_scope.leave();
-        try machine.pollAbortSignalTimeouts();
-        try machine.pollTimers();
+        machine.pollAbortSignalTimeouts() catch |err| {
+            if (err == error.Throw) self.setException(machine.exception);
+            return err;
+        };
+        machine.pollTimers() catch |err| {
+            if (err == error.Throw) self.setException(machine.exception);
+            return err;
+        };
         machine.strict = true;
 
         var path: []const u8 = "";
