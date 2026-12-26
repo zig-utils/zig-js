@@ -26229,6 +26229,35 @@ test "structuredClone: identity, cycles, types, SAB sharing, transfer" {
     );
 }
 
+test "structuredClone reads and refuses a transfer list as Bun" {
+    const ctx = try Context.create(std.testing.allocator);
+    defer ctx.destroy();
+    const result = try ctx.evaluate(
+        \\const seen = (transfer, value = 1) => {
+        \\  const log = [];
+        \\  const list = !Array.isArray(transfer) ? transfer : { [Symbol.iterator]: () => ({
+        \\    next() { log.push("n"); return { done: transfer.length === 0, value: transfer.shift() }; },
+        \\    return() { log.push("r"); return {}; },
+        \\  }) };
+        \\  try { structuredClone(value, { transfer: list }); log.push("ok"); } catch (e) { log.push(e.name, e.message); }
+        \\  return log.join();
+        \\};
+        \\const twice = new ArrayBuffer(4), once = new ArrayBuffer(4), late = new ArrayBuffer(4);
+        \\[
+        \\  seen([1, 2]), seen([{}, 1]), seen([{}, {}]), seen([twice, twice, {}]), seen(null), seen("ab"), seen({}),
+        \\  seen(new Set([once])), once.byteLength, twice.byteLength,
+        \\  seen([late], { get x() { structuredClone(1, { transfer: [late] }); return 1; } }),
+        \\].join("|");
+    );
+    const iterable = "TypeError,Optional options.transfer argument must be an iterable|";
+    try std.testing.expectEqualStrings(
+        "n,TypeError,Type error|n,n,TypeError,Type error|n,n,n,DataCloneError,The object can not be cloned.|" ++
+            "n,n,n,n,DataCloneError,Transfer list contains duplicate ArrayBuffer|" ++ iterable ++ iterable ++ iterable ++
+            "ok|0|4|n,n,DataCloneError,ArrayBuffer in transfer list was detached during serialization",
+        result.asStr(),
+    );
+}
+
 test "structuredClone preserves canonical string fields" {
     const ctx = try Context.create(std.testing.allocator);
     defer ctx.destroy();

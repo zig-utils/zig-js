@@ -45612,26 +45612,49 @@ fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool 
     return true;
 }
 
-/// The `transfer` of structuredClone, checked one by one as it is read.
+/// The `transfer` of structuredClone, a `sequence<object>`.
 const TransferList = struct {
     tmp: std.mem.Allocator,
     /// An array with the objects: it keeps `buffers` alive.
     listed: *const Value,
-    buffers: std.ArrayListUnmanaged(*value.ArrayBufferData) = .empty,
+    /// Null for an object that is no ArrayBuffer.
+    buffers: std.ArrayListUnmanaged(?*value.ArrayBufferData) = .empty,
 
-    fn refuse(self: *Interpreter) EvalError {
-        return self.throwDOMException("DataCloneError", "The object can not be cloned.");
+    fn refuse(self: *Interpreter, message: []const u8) EvalError {
+        return self.throwDOMException("DataCloneError", message);
     }
 
-    fn add(list: *TransferList, self: *Interpreter, entry: Value) EvalError!void {
-        if (!entry.isObject()) return refuse(self);
-        const buffer = entry.asObj().arrayBuffer() orelse return refuse(self);
-        if (buffer.is_shared or buffer.immutable or buffer.isDetached()) return refuse(self);
-        if (buffer.is_wasm_memory) return self.throwError("TypeError", "Cannot transfer a WebAssembly.Memory");
-        for (list.buffers.items) |known| if (known == buffer)
-            return self.throwDOMException("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
-        try list.listed.asObj().appendInternalElement(self.arena, entry);
-        try list.buffers.append(list.tmp, buffer);
+    /// As in Bun, the iterator isn't closed when it gives something else than
+    /// an object.
+    fn read(list: *TransferList, self: *Interpreter, iterable: Value) EvalError!void {
+        const method = if (webidl.isObject(iterable)) try webidl.iteratorMethod(self, iterable) else Value.undef();
+        if (!method.isCallable())
+            return webidl.throwNodeError(self, "TypeError", "ERR_INVALID_ARG_TYPE", "Optional options.transfer argument must be an iterable");
+        var frame: OperandFrame(3) = .{};
+        frame.enter(self);
+        defer frame.leave(self);
+        frame.slot(0).* = try self.callValueWithThis(method, &.{}, iterable);
+        if (!webidl.isObject(frame.slot(0).*)) return self.throwError("TypeError", "Type error");
+        frame.slot(1).* = try self.getProperty(frame.slot(0).*, "next");
+        while (true) {
+            const step = try self.iterStepM(frame.slot(0).*, frame.slot(1).*);
+            if (step.done) return;
+            if (!webidl.isObject(step.value)) return self.throwError("TypeError", "Type error");
+            frame.slot(2).* = step.value;
+            try list.listed.asObj().appendInternalElement(self.arena, frame.slot(2).*);
+            try list.buffers.append(list.tmp, frame.slot(2).*.asObj().arrayBuffer());
+        }
+    }
+
+    /// The whole list is read before any of it is looked at.
+    fn check(list: *const TransferList, self: *Interpreter) EvalError!void {
+        for (list.buffers.items, 0..) |entry, index| {
+            const buffer = entry orelse return refuse(self, "The object can not be cloned.");
+            if (buffer.is_shared or buffer.immutable or buffer.isDetached()) return refuse(self, "The object can not be cloned.");
+            if (buffer.is_wasm_memory) return self.throwError("TypeError", "Cannot transfer a WebAssembly.Memory");
+            for (list.buffers.items[0..index]) |known| if (known == buffer)
+                return refuse(self, "Transfer list contains duplicate ArrayBuffer");
+        }
     }
 };
 
@@ -45655,26 +45678,23 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     var transfer = TransferList{ .tmp = operation_allocator, .listed = frame.slot(0) };
     const options = if (args.len > 1) self.tempRoot(argument_roots + 1, args[1]) else Value.undef();
     if (!options.isUndefined() and !options.isNull()) {
-        if (!options.isObject()) return self.throwError("TypeError", "Type error");
-        const tv = try self.getProperty(options, "transfer");
-        if (!tv.isUndefined() and !tv.isNull()) {
-            const method = if (tv.isObject()) try webidl.iteratorMethod(self, tv) else Value.undef();
-            if (!method.isCallable()) return self.throwError("TypeError", "Type error");
-            try webidl.iterate(self, tv, method, &transfer, TransferList.add);
-        }
+        if (!webidl.isObject(options)) return self.throwError("TypeError", "Type error");
+        const given = try self.getProperty(options, "transfer");
+        if (!given.isUndefined()) try transfer.read(self, given);
+        try transfer.check(self);
     }
     const bytes = try structured_clone.serialize(self, operation_allocator, if (args.len > 0) self.tempRoot(argument_roots, args[0]) else Value.undef());
     defer structured_clone.releaseSerialized(bytes);
     // Re-validate transferred buffers after serialize in case a user getter
     // detached a buffer mid-serialization (#254).
     for (transfer.buffers.items) |buffer|
-        if (buffer.isDetached()) return TransferList.refuse(self);
+        if (buffer.?.isDetached()) return TransferList.refuse(self, "ArrayBuffer in transfer list was detached during serialization");
     // Deserialize BEFORE detaching so OOM/error during deserialize leaves
     // source buffers intact (#254).
     const cloned = try structured_clone.deserialize(self, bytes);
     const cloned_slot = try self.pushTempRoot(cloned);
     for (transfer.buffers.items) |buffer|
-        if (!detachArrayBufferLocked(self, buffer)) return TransferList.refuse(self);
+        if (!detachArrayBufferLocked(self, buffer.?)) return TransferList.refuse(self, "The object can not be cloned.");
     return self.tempRoot(cloned_slot, cloned);
 }
 
@@ -61253,23 +61273,22 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const bytes = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, frame.slot(5).*, frame.slot(1))));
-    var status: u16 = 200;
+    var status: i64 = 200;
     var status_text: []const u8 = "";
     if (args.len > 1 and frame.slot(0).*.isObject()) {
         const sv = try self.getProperty(frame.slot(0).*, "status");
-        if (!sv.isUndefined()) status = try parseFetchStatusCode(self, sv);
+        // Bun doesn't take it modulo 65536, and allows a body for each status.
+        if (!sv.isUndefined()) status = std.math.lossyCast(i64, try self.toNumberV(sv));
         const stv = try self.getProperty(frame.slot(0).*, "statusText");
         if (!stv.isUndefined()) status_text = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, stv, frame.slot(2)));
         frame.slot(3).* = try self.getProperty(frame.slot(0).*, "headers");
     }
-    if (status < 200 or status > 599)
-        return self.throwError("RangeError", "Failed to execute 'json' on 'Response': The status provided is outside the range [200, 599].");
-    if (status == 204 or status == 205 or status == 304)
-        return self.throwError("TypeError", "Response with null body status cannot have body");
+    if (status != 101 and (status < 200 or status > 599))
+        return self.throwErrorFmt("RangeError", "The status provided ({d}) must be 101 or in the range of [200, 599]", .{status});
     frame.slot(4).* = Value.obj(try fetchMakeHeaders(self, frame.slot(3).*, .response));
     if (!try fetchHeadersHasName(frame.slot(4).*.asObj(), "content-type"))
         try fetchHeadersAppendBytes(self, frame.slot(4).*, "content-type", "application/json");
-    return Value.obj(try responseMake(self, status, status_text, frame.slot(4).*.asObj(), .{ .bytes = bytes, .ctype = "application/json" }, "default", "", false));
+    return Value.obj(try responseMake(self, @intCast(status), status_text, frame.slot(4).*.asObj(), .{ .bytes = bytes, .ctype = "application/json" }, "default", "", false));
 }
 fn responseRedirectStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
