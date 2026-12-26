@@ -8697,7 +8697,7 @@ fn tryRunNativeDirectCallMode(vm: *Interpreter, func: *Function, args: []const V
     // rather than a frame — anything created inside a generator or async body
     // — that is the only place its captured bindings live. Without this, the
     // 8th call of `function () { return i; }` yielded from a generator resolved
-    // `i` against the CALLER's scope and threw "Can't find variable: i".
+    // `i` against the CALLER's scope and threw "i is not defined".
     // Strictness travels with the function for the same reason (an
     // unresolvable `store_var`). `this`, `arguments` and upvalues are excluded
     // from leaf chunks by construction, so nothing else from the activation is
