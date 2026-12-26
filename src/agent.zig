@@ -91,6 +91,10 @@ pub fn start(src: []const u8, run: RunFn) error{OutOfMemory}!void {
     a.* = .{ .src = try alloc.dupe(u8, src) };
     errdefer alloc.free(a.src);
     group.mutex.lockUncancelable(io);
+    if (group.stopping.load(.acquire)) {
+        group.mutex.unlock(io);
+        return error.OutOfMemory;
+    }
     group_used.store(true, .release);
     group.agents.append(alloc, a) catch {
         group.mutex.unlock(io);
@@ -101,7 +105,7 @@ pub fn start(src: []const u8, run: RunFn) error{OutOfMemory}!void {
     // observe 0 live agents and prematurely abandon Atomics.waitAsync promises
     // while the OS thread is still starting up.
     _ = live_agents.fetchAdd(1, .acq_rel);
-    a.thread = runtime_threads.spawnCancelable(
+    const spawned = runtime_threads.spawnCancelable(
         .test262_agent,
         .{},
         &a.start_cancellation,
@@ -120,6 +124,13 @@ pub fn start(src: []const u8, run: RunFn) error{OutOfMemory}!void {
         signalAsyncHarvesters(io);
         return error.OutOfMemory;
     };
+    // Publish `a.thread` under `group.mutex` so `reset()` observes the handle
+    // without a data race or prematurely freeing `a` (#277).
+    group.mutex.lockUncancelable(io);
+    a.thread = spawned;
+    const cancel_now = group.stopping.load(.acquire);
+    group.mutex.unlock(io);
+    if (cancel_now) _ = a.start_cancellation.cancel();
 }
 
 fn agentMain(a: *Agent, run: RunFn) void {
@@ -263,21 +274,46 @@ pub fn reset() void {
     group.cond.broadcast(io);
     group.mutex.unlock(io);
     wakeAllWaiters();
-    for (group.agents.items) |a| {
-        if (a.thread != null) _ = a.start_cancellation.cancel();
-    }
-    for (group.agents.items) |a| {
-        if (a.thread) |t| {
-            var blocking = runtime_threads.beginBlocking();
-            defer blocking.end();
-            t.join();
+
+    // Drain agents under `group.mutex` in a loop so any concurrent `start()`
+    // that appended right before `stopping` was set finishes publishing
+    // `a.thread` before we join and free (#277).
+    while (true) {
+        var batch: std.ArrayListUnmanaged(*Agent) = .empty;
+        defer batch.deinit(alloc);
+        group.mutex.lockUncancelable(io);
+        var wait_pending_spawn = false;
+        var i: usize = 0;
+        while (i < group.agents.items.len) {
+            const a = group.agents.items[i];
+            if (a.thread != null or a.done) {
+                batch.append(alloc, a) catch break;
+                _ = group.agents.swapRemove(i);
+            } else {
+                wait_pending_spawn = true;
+                i += 1;
+            }
+        }
+        group.mutex.unlock(io);
+        for (batch.items) |a| {
+            if (a.thread != null) _ = a.start_cancellation.cancel();
+        }
+        for (batch.items) |a| {
+            if (a.thread) |t| {
+                var blocking = runtime_threads.beginBlocking();
+                defer blocking.end();
+                t.join();
+            }
+            alloc.free(a.src);
+            alloc.destroy(a);
+        }
+        if (batch.items.len == 0 and !wait_pending_spawn) break;
+        if (wait_pending_spawn) {
+            std.Thread.yield() catch {};
         }
     }
+
     group.mutex.lockUncancelable(io);
-    for (group.agents.items) |a| {
-        alloc.free(a.src);
-        alloc.destroy(a);
-    }
     group.agents.clearAndFree(alloc);
     for (group.reports.items[group.reports_head..]) |r| alloc.free(r);
     group.reports.clearAndFree(alloc);
@@ -820,6 +856,12 @@ pub fn waitInterruptible(storage: *SharedBufferStorage, offset: usize, comptime 
         shard.mutex.unlock(io);
         return .timed_out;
     }
+    // ECMA-262 25.4.12 DoWait: timeout == 0 immediately returns "timed-out"
+    // after verifying `*p == expected`, without enqueuing a waiter ticket (#275).
+    if (timeout_ns) |ns| if (ns == 0) {
+        shard.mutex.unlock(io);
+        return .timed_out;
+    };
     const list = listForWithAllocator(shard, key, alloc, true) orelse {
         shard.mutex.unlock(io);
         return .timed_out;
@@ -914,6 +956,7 @@ pub fn notify(storage: *SharedBufferStorage, offset: usize, count: usize) usize 
     // return 0 without acquiring `shard.mutex`.
     if (shard.entering_waiters.load(.seq_cst) == 0 and shard.active_lists.load(.seq_cst) == 0) return 0;
     const io = engineIo();
+    const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
     var n: usize = 0;
     var any_async = false;
     {
@@ -923,7 +966,10 @@ pub fn notify(storage: *SharedBufferStorage, offset: usize, count: usize) usize 
         var write: usize = 0;
         for (list.tickets.items, 0..) |t, read| {
             var keep = true;
-            if (n < count and !t.woken) {
+            // Skip already-expired async tickets so they neither consume `count`
+            // nor resolve `"ok"` instead of `"timed-out"` (#276).
+            const expired_async = t.is_async and t.deadline_ns != null and t.deadline_ns.? <= now;
+            if (n < count and !t.woken and !expired_async) {
                 t.woken = true;
                 if (t.is_async) {
                     any_async = true;

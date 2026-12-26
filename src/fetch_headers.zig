@@ -327,6 +327,13 @@ fn containsForbiddenMethodValue(value: []const u8) bool {
     return false;
 }
 
+fn isMethodOverrideHeader(name: []const u8) bool {
+    inline for (.{ "x-http-method", "x-http-method-override", "x-method-override" }) |override| {
+        if (std.ascii.eqlIgnoreCase(name, override)) return true;
+    }
+    return false;
+}
+
 pub fn forbiddenRequestHeader(name: []const u8, value: []const u8) bool {
     inline for (.{
         "accept-charset",
@@ -353,9 +360,7 @@ pub fn forbiddenRequestHeader(name: []const u8, value: []const u8) bool {
     }) |forbidden| if (std.ascii.eqlIgnoreCase(name, forbidden)) return true;
     if ((name.len >= 6 and std.ascii.startsWithIgnoreCase(name, "proxy-")) or
         (name.len >= 4 and std.ascii.startsWithIgnoreCase(name, "sec-"))) return true;
-    inline for (.{ "x-http-method", "x-http-method-override", "x-method-override" }) |override| {
-        if (std.ascii.eqlIgnoreCase(name, override)) return containsForbiddenMethodValue(value);
-    }
+    if (isMethodOverrideHeader(name)) return containsForbiddenMethodValue(value);
     return false;
 }
 
@@ -667,6 +672,7 @@ pub const Record = struct {
         self.known_present_mask = 0;
         self.live_count = 0;
         self.uncommon_count = 0;
+        self.uncommon_count_approx.store(0, .monotonic);
     }
 
     fn lowerAlloc(self: *Record, name: []const u8) Error![]u8 {
@@ -759,6 +765,18 @@ pub const Record = struct {
         self.lock();
         defer self.mutex.unlock();
         if (!try self.validateGuardLocked(name, value)) return;
+        // Validate forbidden method-override headers against the combined
+        // existing + ", " + incoming value so split quoted chunks cannot
+        // smuggle an unquoted TRACE/CONNECT/TRACK token (#290).
+        if (self.guard == .request and isMethodOverrideHeader(name)) {
+            const existing_idx = if (known_index) |ki| self.findKnownLocked(ki) else self.findUncommonLocked(name);
+            if (existing_idx) |index| {
+                const stored = self.entries.items[index].value;
+                const combined = std.mem.concat(self.allocator, u8, &.{ stored, ", ", value }) catch return error.OutOfMemory;
+                defer self.allocator.free(combined);
+                if (containsForbiddenMethodValue(combined)) return;
+            }
+        }
         if (self.guard == .request_no_cors) {
             const existing_idx = if (known_index) |ki| self.findKnownLocked(ki) else self.findUncommonLocked(name);
             const previous = if (existing_idx) |index| self.entries.items[index].value else null;

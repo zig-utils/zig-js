@@ -10516,7 +10516,7 @@ pub const Context = struct {
             const result = self.compactGarbageAtMovingSafepoint(machine);
             if (result.status != .unsupported) return;
         }
-        if (!stack_scan.supported) return;
+        if (!stack_scan.supported or (!precise_roots and !stack_scan.active())) return;
         if (h.parallel and self.gc_cooperative_enabled) {
             self.serviceCooperativeYoungGc(h, machine);
             return;

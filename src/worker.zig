@@ -1133,7 +1133,13 @@ fn workerStartCanceled(w: *Worker) void {
     finishWorkerStart(w);
 }
 
+const stack_scan = @import("stack_scan.zig");
+
 fn workerMain(w: *Worker) void {
+    // Register native stack bounds for the entire worker lifecycle including
+    // the `onmessage` delivery loop so mid-script GC scans stack roots (#280).
+    const ss_saved = stack_scan.enter(@frameAddress());
+    defer stack_scan.leave(ss_saved);
     defer finishWorkerStart(w);
     if (w.stop.load(.acquire)) return;
     const ctx = Context.createWith(alloc, w.context_options) catch {
@@ -1188,21 +1194,23 @@ fn workerMain(w: *Worker) void {
             continue;
         };
         {
+            defer ctx.collectQuiescentGarbage();
             defer ctx.popActiveInterpreter(&machine);
             const root_mark = machine.gc_temp_roots.items.len;
             defer machine.restoreTempRoots(root_mark);
             const data = structured_clone.deserialize(&machine, bytes) catch continue;
             const data_root = machine.pushTempRoot(data) catch continue;
             const handler = machine.getProperty(Value.obj(ctx.global_object), "onmessage") catch continue;
-            if (!handler.isObject()) continue;
+            if (!handler.isCallable()) continue;
             const handler_root = machine.pushTempRoot(handler) catch continue;
             const event = machine.newObject() catch continue;
             const event_root = machine.pushTempRoot(event) catch continue;
-            machine.setProp(
-                machine.tempRoot(event_root, event).asObj(),
-                "data",
-                machine.tempRoot(data_root, data),
-            ) catch continue;
+            const live_event = machine.tempRoot(event_root, event).asObj();
+            const live_data = machine.tempRoot(data_root, data);
+            // Install own `event.data` directly without invoking inherited
+            // `Object.prototype.data` setters (#282).
+            live_event.setOwn(ctx.arena(), ctx.root_shape, "data", live_data) catch continue;
+            gc_mod.barrierValueFrom(live_event, live_data);
             _ = machine.callValueWithThis(
                 machine.tempRoot(handler_root, handler),
                 &.{machine.tempRoot(event_root, event)},
@@ -1210,7 +1218,6 @@ fn workerMain(w: *Worker) void {
             ) catch {};
             machine.drainAgentCheckpoint() catch return;
         }
-        ctx.collectQuiescentGarbage();
     }
 }
 
@@ -1218,12 +1225,23 @@ fn workerMain(w: *Worker) void {
 /// reaches its Worker through the function object's `private_data`.
 fn installWorkerGlobals(ctx: *Context, w: *Worker) !void {
     const a = ctx.arena();
+    const fn_proto: ?*value.Object = if (ctx.env.get("Function")) |fc|
+        if (fc.isObject())
+            if (fc.asObj().getOwn("prototype")) |fp|
+                if (fp.isObject()) fp.asObj() else null
+            else
+                null
+        else
+            null
+    else
+        null;
     inline for (.{
-        .{ "postMessage", workerPostMessageFn },
-        .{ "close", workerCloseFn },
+        .{ "postMessage", workerPostMessageFn, @as(usize, 1) },
+        .{ "close", workerCloseFn, @as(usize, 0) },
     }) |entry| {
         const o = try gc_mod.allocObj(a);
-        o.* = .{ .native = entry[1], .private_data = w };
+        o.* = .{ .native = entry[1], .private_data = w, .proto = fn_proto };
+        try interp.installNativeProps(a, ctx.root_shape, o, entry[0], entry[2]);
         try ctx.env.put(entry[0], Value.obj(o));
         try ctx.global_object.setOwn(a, ctx.root_shape, entry[0], Value.obj(o));
         try ctx.global_object.setAttr(a, entry[0], .{ .writable = true, .enumerable = false, .configurable = true });
