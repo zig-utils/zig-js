@@ -9,7 +9,8 @@
 //! A target has `\x00etl`, the array of its listeners. Each listener is an
 //! object: `\x00Lt` type, `\x00Lc` callback, `\x00Lf` `ListenerFlags`, `\x00Lo`
 //! the target, and `\x00Ls` the signal that removes it. That signal has the
-//! listener in `\x00ASrm`.
+//! listener in `\x00ASrm`. A target may have `\x00etw`, a function of the
+//! embedder that hears of each listener that comes or goes.
 //!
 //! A signal made of others has them in `\x00ASsrc`. Each of those has the
 //! signal's holder in `\x00ASdeps`. A holder refers to its signal weakly, and
@@ -556,6 +557,7 @@ fn addListener(self: *Interpreter, target: *value.Object, event_type: Value, cal
         try observationChanged(self, options.signal.asObj());
     }
     if (target.behavior.is_abort_signal) try observationChanged(self, target);
+    try listenersChanged(self, target, event_type, true);
 }
 
 /// The listener for the same type, callback and phase.
@@ -585,6 +587,70 @@ fn removeListener(self: *Interpreter, listener: *value.Object) EvalError!void {
         try observationChanged(self, signal.asObj());
     }
     if (target.behavior.is_abort_signal) try observationChanged(self, target);
+    try listenersChanged(self, target, listener.getOwn("\x00Lt").?, false);
+}
+
+fn countListeners(self: *Interpreter, target: *value.Object, event_type: Value) EvalError!usize {
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const listeners = try elements(tmp, target, "\x00etl");
+    defer tmp.free(listeners);
+    var count: usize = 0;
+    for (listeners) |entry| {
+        if (try sameString(self, entry.asObj().getOwn("\x00Lt").?, event_type)) count += 1;
+    }
+    return count;
+}
+
+/// Tell the target's observer, if it has one: (type, how many there are now, whether one was added).
+fn listenersChanged(self: *Interpreter, target: *value.Object, event_type: Value, added: bool) EvalError!void {
+    const observer = target.getOwn("\x00etw") orelse return;
+    if (!observer.isCallable()) return;
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = observer;
+    frame.slot(1).* = Value.obj(target);
+    frame.slot(2).* = event_type;
+    const count: f64 = @floatFromInt(try countListeners(self, target, event_type));
+    _ = try self.callValueWithThis(frame.slot(0).*, &.{ frame.slot(2).*, Value.num(count), Value.boolVal(added) }, frame.slot(1).*);
+}
+
+fn requireTarget(self: *Interpreter, target: Value) EvalError!*value.Object {
+    if (target.isObject()) if (targetOf(self, target)) |found| return found;
+    return webidl.throwNodeError(self, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"target\" argument must be an instance of EventTarget");
+}
+
+/// For the embedder: the callbacks that listen to `target` for `event_type`, in the order they were added.
+pub fn listenersOf(self: *Interpreter, target: Value, event_type: Value) EvalError!Value {
+    const found = try requireTarget(self, target);
+    const scope = Scope.enter(self);
+    defer scope.leave();
+    const result = (try scope.keep(try self.newArray())).asObj();
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const listeners = try elements(tmp, found, "\x00etl");
+    defer tmp.free(listeners);
+    const roots = try self.pushTempRootSlice(listeners);
+    defer self.restoreTempRoots(roots);
+    for (listeners) |entry| {
+        const listener = entry.asObj();
+        if (try sameString(self, listener.getOwn("\x00Lt").?, event_type)) try result.appendElement(self.arena, listener.getOwn("\x00Lc").?);
+    }
+    return Value.obj(result);
+}
+
+/// For the embedder: call `observer` whenever `target` gains or loses a listener. `undefined` takes it away.
+pub fn observeListeners(self: *Interpreter, target: Value, observer: Value) EvalError!void {
+    const found = try requireTarget(self, target);
+    if (!observer.isCallable() and !observer.isUndefined()) return webidl.throwTypeError(self);
+    try set(self, found, "\x00etw", observer);
+}
+
+/// For the embedder: `dispatchEvent` with an event that then says `isTrusted`.
+pub fn dispatchTrusted(self: *Interpreter, target: Value, given: Value) EvalError!bool {
+    const found = try requireTarget(self, target);
+    const event = Interface.Event.of(given) orelse
+        return webidl.throwNodeError(self, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"event\" argument must be an instance of Event");
+    return dispatchAs(self, found, event, true);
 }
 
 fn listenerOperation(comptime name: enum { addEventListener, removeEventListener }) value.NativeFn {
@@ -652,16 +718,25 @@ fn dispatchEventFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!
     try webidl.requireArguments(self, args, 1);
     const event = Interface.Event.of(args[0]) orelse
         return webidl.throwNodeError(self, "TypeError", "ERR_INVALID_ARG_TYPE", "Argument 1 ('event') to EventTarget.dispatchEvent must be an instance of Event");
+    return Value.boolVal(try dispatchAs(self, target, event, false));
+}
+
+/// False when a listener canceled the event.
+fn dispatchAs(self: *Interpreter, target: *value.Object, event: *value.Object, trusted: bool) EvalError!bool {
     var flags = eventFlags(event);
     if (flags.dispatching) {
         var scratch = self.stringScratch();
         defer scratch.deinit();
         return webidl.throwNodeErrorFmt(self, "Error", "ERR_EVENT_RECURSION", "The event \"{s}\" is already being dispatched", .{try event.getOwn("\x00Et").?.asWtf8(scratch.allocator())});
     }
-    flags.trusted = false;
+    flags.trusted = trusted;
     try setEventFlags(self, event, flags);
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(event);
     try dispatch(self, target, event);
-    return Value.boolVal(!eventFlags(event).canceled);
+    return !eventFlags(frame.slot(0).asObj()).canceled;
 }
 
 /// Tell the listeners of `target`. What one throws is reported, and the next is called.
@@ -847,6 +922,9 @@ fn runAbortSteps(self: *Interpreter, signal: *value.Object, reason: Value) EvalE
     const tmp = gc_mod.temporaryAllocator(self.arena);
     const listeners = try elements(tmp, signal, "\x00ASrm");
     defer tmp.free(listeners);
+    // An observer may run a script that removes the others.
+    const roots = try self.pushTempRootSlice(listeners);
+    defer self.restoreTempRoots(roots);
     for (listeners) |listener| try removeListener(self, listener.asObj());
     if (!try hasAbortListener(self, signal)) return;
     const scope = Scope.enter(self);
