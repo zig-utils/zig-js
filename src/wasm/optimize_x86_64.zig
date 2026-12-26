@@ -3062,20 +3062,26 @@ const Compiler = struct {
             .global_get => {
                 const gidx = instr.imm.idx;
                 const gvt = globalValType(self.mod, gidx).?;
-                try self.asm_.load64(temp_gpr, ctxMem("globals"));
-                try self.asm_.load64(temp_gpr, Mem.baseDisp(temp_gpr, @intCast(@as(i64, gidx) * 8)));
-                const mem = Mem.baseDisp(temp_gpr, 0);
+                // Allocate destination register BEFORE loading `ctx.globals[gidx]`
+                // into `temp_gpr` (`r11`), since `allocXmm`/`allocGpr` may spill or
+                // materialize deferred flags via `temp_gpr`.
                 if (gvt == .v128) {
                     const dst = try self.allocXmm();
-                    try self.asm_.loadDqu(dst, mem);
+                    try self.asm_.load64(temp_gpr, ctxMem("globals"));
+                    try self.asm_.load64(temp_gpr, Mem.baseDisp(temp_gpr, @intCast(@as(i64, gidx) * 8)));
+                    try self.asm_.loadDqu(dst, Mem.baseDisp(temp_gpr, 0));
                     try self.vstack.append(self.allocator, .{ .v128_xmm = dst });
                 } else if (gvt == .f32 or gvt == .f64) {
                     const dst = try self.allocXmm();
-                    if (gvt == .f64) try self.asm_.loadSd(dst, mem) else try self.asm_.loadSs(dst, mem);
+                    try self.asm_.load64(temp_gpr, ctxMem("globals"));
+                    try self.asm_.load64(temp_gpr, Mem.baseDisp(temp_gpr, @intCast(@as(i64, gidx) * 8)));
+                    if (gvt == .f64) try self.asm_.loadSd(dst, Mem.baseDisp(temp_gpr, 0)) else try self.asm_.loadSs(dst, Mem.baseDisp(temp_gpr, 0));
                     try self.vstack.append(self.allocator, .{ .fpr = .{ .reg = dst, .is_f64 = gvt == .f64 } });
                 } else {
                     const dst = try self.allocGpr();
-                    try self.asm_.load64(dst, mem);
+                    try self.asm_.load64(temp_gpr, ctxMem("globals"));
+                    try self.asm_.load64(temp_gpr, Mem.baseDisp(temp_gpr, @intCast(@as(i64, gidx) * 8)));
+                    try self.asm_.load64(dst, Mem.baseDisp(temp_gpr, 0));
                     try self.vstack.append(self.allocator, .{ .gpr = dst });
                 }
             },
@@ -5063,6 +5069,8 @@ pub fn compileFunction(
 ) OptError!CompiledFunc {
     const host_abi = backend_contract.TargetAbi.host() orelse return error.UnsupportedTarget;
     if (host_abi.isa() != .x86_64) return error.UnsupportedTarget;
+    if (def_idx < mod.code.len and !baseline.hostSupportsX86Func(&mod.code[def_idx]))
+        return error.UnsupportedTarget;
 
     var cc = try compileCode(allocator, mod, mem0_usable, def_idx, has_calls, host_abi, .{});
     defer cc.deinit();

@@ -1221,8 +1221,12 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
 
         // ---- Relaxed SIMD ops (#1186) ------------------------------------
         .i8x16_relaxed_swizzle => {
-            try c.popV128(.xmm1);
-            try c.popV128(.xmm0);
+            try c.popV128(.xmm1); // idx
+            try c.popV128(.xmm0); // tbl
+            // Unsigned saturating add of 0x70 preserves low 4 bits for 0..15 with
+            // bit 7 clear (selecting tbl[idx]) and sets bit 7 for all 16..255 (zeroing).
+            try emitSplatByteImm(c, .xmm2, 0x70);
+            try c.asm_.paddusb(.xmm1, .xmm2);
             try c.asm_.pshufb(.xmm0, .xmm1);
             try c.pushV128(.xmm0);
         },
@@ -1282,28 +1286,29 @@ pub fn compileSimd(c: anytype, instr: types.Instr) !void {
             try c.pushV128(.xmm1);
         },
         .f32x4_relaxed_min => {
+            // Match interpreter & AArch64 pmin order: (b < a) ? b : a == minps(b, a).
             try c.popV128(.xmm1);
             try c.popV128(.xmm0);
-            try c.asm_.minps(.xmm0, .xmm1);
-            try c.pushV128(.xmm0);
+            try c.asm_.minps(.xmm1, .xmm0);
+            try c.pushV128(.xmm1);
         },
         .f32x4_relaxed_max => {
             try c.popV128(.xmm1);
             try c.popV128(.xmm0);
-            try c.asm_.maxps(.xmm0, .xmm1);
-            try c.pushV128(.xmm0);
+            try c.asm_.maxps(.xmm1, .xmm0);
+            try c.pushV128(.xmm1);
         },
         .f64x2_relaxed_min => {
             try c.popV128(.xmm1);
             try c.popV128(.xmm0);
-            try c.asm_.minpd(.xmm0, .xmm1);
-            try c.pushV128(.xmm0);
+            try c.asm_.minpd(.xmm1, .xmm0);
+            try c.pushV128(.xmm1);
         },
         .f64x2_relaxed_max => {
             try c.popV128(.xmm1);
             try c.popV128(.xmm0);
-            try c.asm_.maxpd(.xmm0, .xmm1);
-            try c.pushV128(.xmm0);
+            try c.asm_.maxpd(.xmm1, .xmm0);
+            try c.pushV128(.xmm1);
         },
         .i16x8_relaxed_q15mulr_s => {
             try c.popV128(.xmm1);

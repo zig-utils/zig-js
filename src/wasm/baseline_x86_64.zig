@@ -2461,6 +2461,8 @@ pub fn compileFunction(
 ) CompileError!CompiledFunc {
     const host_abi = backend_contract.TargetAbi.host() orelse return error.UnsupportedTarget;
     if (host_abi.isa() != .x86_64 or !executable_memory.supported) return error.UnsupportedTarget;
+    if (def_idx < mod.code.len and !baseline.hostSupportsX86Func(&mod.code[def_idx]))
+        return error.UnsupportedTarget;
 
     var compiled = try compileCode(allocator, mod, mem0_usable, def_idx, has_calls, host_abi, .{});
     defer compiled.deinit();

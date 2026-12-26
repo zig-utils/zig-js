@@ -66,6 +66,7 @@ const fields_per_func: usize = 11;
 pub const CompileOptions = struct {
     target_abi: backend_contract.TargetAbi,
     cpu_features: u64 = 0,
+    mitigations: backend_contract.MitigationPolicy = .{},
     enable_optimize: bool = true,
     limits: artifact_format.ResourceLimits = .{},
 };
@@ -424,47 +425,11 @@ fn moduleMem0Usable(mod: *const types.Module) bool {
 }
 
 fn funcRequiredX86Features(body: *const types.FuncBody) u64 {
-    var mask: u64 = 0;
-    for (body.instrs) |instr| {
-        switch (instr.op) {
-            .i32_popcnt, .i64_popcnt => mask |= CpuFeature.x86_64_popcnt,
-            .f32_ceil, .f32_floor, .f32_trunc, .f32_nearest, .f64_ceil, .f64_floor, .f64_trunc, .f64_nearest => mask |= CpuFeature.x86_64_sse4_1,
-            .simd => mask |= CpuFeature.x86_64_ssse3 | CpuFeature.x86_64_sse4_1 | CpuFeature.x86_64_sse4_2,
-            else => {},
-        }
-    }
-    return mask;
+    return baseline.funcRequiredX86Features(body);
 }
 
 fn funcNeedsV128(mod: *const types.Module, fty: types.FuncType, body: *const types.FuncBody) bool {
-    for (fty.params) |vt| if (vt == .v128) return true;
-    for (fty.results) |vt| if (vt == .v128) return true;
-    for (body.locals) |vt| if (vt == .v128) return true;
-    for (body.instrs) |instr| {
-        switch (instr.op) {
-            .simd => return true,
-            .typed_select => if (instr.imm.type == .v128) return true,
-            .global_get, .global_set => {
-                if (instr.imm.idx < mod.totalGlobals() and mod.globalType(instr.imm.idx).val == .v128)
-                    return true;
-            },
-            .call, .return_call => {
-                if (instr.imm.idx < mod.totalFuncs()) {
-                    const callee_ty = mod.funcType(instr.imm.idx);
-                    for (callee_ty.params) |vt| if (vt == .v128) return true;
-                    for (callee_ty.results) |vt| if (vt == .v128) return true;
-                }
-            },
-            .call_indirect, .return_call_indirect => {
-                if (mod.funcTypeAt(instr.imm.call_indirect.type_index)) |callee_ty| {
-                    for (callee_ty.params) |vt| if (vt == .v128) return true;
-                    for (callee_ty.results) |vt| if (vt == .v128) return true;
-                }
-            },
-            else => {},
-        }
-    }
-    return false;
+    return baseline.funcNeedsV128(mod, fty, body);
 }
 
 fn funcHasCalls(body: *const types.FuncBody) bool {
@@ -538,6 +503,11 @@ pub fn compileModule(
                 };
             }
         } else {
+            // Respect explicit target `opts.cpu_features` by skipping functions
+            // whose required x86-64 ISA extensions exceed `opts.cpu_features`.
+            const fn_req_x86 = funcRequiredX86Features(&mod.code[def_idx]);
+            if ((fn_req_x86 & ~opts.cpu_features) != 0) continue;
+
             if (opts.enable_optimize) {
                 const x64_opt: ?optimize_x86_64.CompiledCode = optimize_x86_64.compileCode(
                     allocator,
@@ -546,7 +516,7 @@ pub fn compileModule(
                     def_idx,
                     has_calls,
                     opts.target_abi,
-                    .{},
+                    opts.mitigations,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => null,
@@ -575,7 +545,7 @@ pub fn compileModule(
                     def_idx,
                     has_calls,
                     opts.target_abi,
-                    .{},
+                    opts.mitigations,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => null,
@@ -608,6 +578,7 @@ pub fn compileModule(
             // Fail-closed contract verification on every function before packaging.
             const env = backend_contract.ArtifactEnvelope{
                 .abi = opts.target_abi,
+                .mitigations = opts.mitigations,
                 .kind = if (cc.used_optimizer) .wasm_optimizer else .wasm_baseline,
                 .code = cc.code,
                 .unwind = cc.unwind,

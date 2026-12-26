@@ -5595,16 +5595,18 @@ fn executeAtomic(s: *State, inst: *Instance, instr: types.Instr) ExecError!void 
 // default to-nearest-even rounding mode), with a sign fix for zero results
 // (nearest(-0.5) is -0.0, not +0.0).
 fn nearestF32(x: f32) f32 {
+    if (std.math.isNan(x)) return x + x; // quiet sNaN identically to hardware roundss/frintn
     const ax = @abs(x);
-    if (!(ax < 8388608.0)) return x; // NaN, Inf, or already integral
+    if (!(ax < 8388608.0)) return x; // Inf or already integral
     const m = std.math.copysign(@as(f32, 8388608.0), x);
     const r = (x + m) - m;
     return if (r == 0) std.math.copysign(@as(f32, 0.0), x) else r;
 }
 
 fn nearestF64(x: f64) f64 {
+    if (std.math.isNan(x)) return x + x; // quiet sNaN identically to hardware roundsd/frintn
     const ax = @abs(x);
-    if (!(ax < 4503599627370496.0)) return x; // NaN, Inf, or already integral
+    if (!(ax < 4503599627370496.0)) return x; // Inf or already integral
     const m = std.math.copysign(@as(f64, 4503599627370496.0), x);
     const r = (x + m) - m;
     return if (r == 0) std.math.copysign(@as(f64, 0.0), x) else r;
@@ -6496,28 +6498,31 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             .f32_neg => topNumericPtr(s).* ^= 0x8000_0000,
             .f32_ceil => {
                 const top = topNumericPtr(s);
-                const v: f32 = @ceil(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
-                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+                const x: f32 = @bitCast(@as(u32, @truncate(top.*)));
+                const v: f32 = if (std.math.isNan(x)) x + x else @ceil(x);
+                top.* = @as(u32, @bitCast(v));
             },
             .f32_floor => {
                 const top = topNumericPtr(s);
-                const v: f32 = @floor(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
-                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+                const x: f32 = @bitCast(@as(u32, @truncate(top.*)));
+                const v: f32 = if (std.math.isNan(x)) x + x else @floor(x);
+                top.* = @as(u32, @bitCast(v));
             },
             .f32_trunc => {
                 const top = topNumericPtr(s);
-                const v: f32 = @trunc(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
-                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+                const x: f32 = @bitCast(@as(u32, @truncate(top.*)));
+                const v: f32 = if (std.math.isNan(x)) x + x else @trunc(x);
+                top.* = @as(u32, @bitCast(v));
             },
             .f32_nearest => {
                 const top = topNumericPtr(s);
                 const v: f32 = nearestF32(@bitCast(@as(u32, @truncate(top.*))));
-                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+                top.* = @as(u32, @bitCast(v));
             },
             .f32_sqrt => {
                 const top = topNumericPtr(s);
                 const v: f32 = @sqrt(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
-                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+                top.* = @as(u32, @bitCast(v));
             },
             .f32_add, .f32_sub, .f32_mul, .f32_div, .f32_min, .f32_max => {
                 const b: f32 = @bitCast(@as(u32, @truncate(popNumeric(s))));
@@ -6532,7 +6537,14 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     .f32_max => fmaxF32(a, b),
                     else => unreachable,
                 };
-                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+                if ((instr.op == .f32_min or instr.op == .f32_max) and std.math.isNan(v)) {
+                    top.* = if (comptime @import("builtin").cpu.arch == .aarch64)
+                        @as(u32, @bitCast(a + b))
+                    else
+                        0x7FC0_0000;
+                } else {
+                    top.* = @as(u32, @bitCast(v));
+                }
             },
             .f32_copysign => {
                 const b = popNumeric(s);
@@ -6543,28 +6555,31 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             .f64_neg => topNumericPtr(s).* ^= 0x8000_0000_0000_0000,
             .f64_ceil => {
                 const top = topNumericPtr(s);
-                const v: f64 = @ceil(@as(f64, @bitCast(top.*)));
-                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+                const x: f64 = @bitCast(top.*);
+                const v: f64 = if (std.math.isNan(x)) x + x else @ceil(x);
+                top.* = @bitCast(v);
             },
             .f64_floor => {
                 const top = topNumericPtr(s);
-                const v: f64 = @floor(@as(f64, @bitCast(top.*)));
-                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+                const x: f64 = @bitCast(top.*);
+                const v: f64 = if (std.math.isNan(x)) x + x else @floor(x);
+                top.* = @bitCast(v);
             },
             .f64_trunc => {
                 const top = topNumericPtr(s);
-                const v: f64 = @trunc(@as(f64, @bitCast(top.*)));
-                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+                const x: f64 = @bitCast(top.*);
+                const v: f64 = if (std.math.isNan(x)) x + x else @trunc(x);
+                top.* = @bitCast(v);
             },
             .f64_nearest => {
                 const top = topNumericPtr(s);
                 const v: f64 = nearestF64(@bitCast(top.*));
-                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+                top.* = @bitCast(v);
             },
             .f64_sqrt => {
                 const top = topNumericPtr(s);
                 const v: f64 = @sqrt(@as(f64, @bitCast(top.*)));
-                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+                top.* = @bitCast(v);
             },
             .f64_add, .f64_sub, .f64_mul, .f64_div, .f64_min, .f64_max => {
                 const b: f64 = @bitCast(popNumeric(s));
@@ -6579,7 +6594,14 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     .f64_max => fmaxF64(a, b),
                     else => unreachable,
                 };
-                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+                if ((instr.op == .f64_min or instr.op == .f64_max) and std.math.isNan(v)) {
+                    top.* = if (comptime @import("builtin").cpu.arch == .aarch64)
+                        @bitCast(a + b)
+                    else
+                        0x7FF8_0000_0000_0000;
+                } else {
+                    top.* = @bitCast(v);
+                }
             },
             .f64_copysign => {
                 const b = popNumeric(s);
@@ -6653,7 +6675,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             .f32_demote_f64 => {
                 const top = topNumericPtr(s);
                 const v: f32 = @floatCast(@as(f64, @bitCast(top.*)));
-                top.* = if (std.math.isNan(v)) 0x7FC0_0000 else @as(u32, @bitCast(v));
+                top.* = @as(u32, @bitCast(v));
             },
             .f64_convert_i32_s => {
                 const top = topNumericPtr(s);
@@ -6678,7 +6700,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             .f64_promote_f32 => {
                 const top = topNumericPtr(s);
                 const v: f64 = @floatCast(@as(f32, @bitCast(@as(u32, @truncate(top.*)))));
-                top.* = if (std.math.isNan(v)) 0x7FF8_0000_0000_0000 else @bitCast(v);
+                top.* = @bitCast(v);
             },
             .i32_reinterpret_f32 => {
                 const top = topNumericPtr(s);

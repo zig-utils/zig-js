@@ -550,16 +550,39 @@ fn emitBinaryV128(c: anytype, op: simd.Op) !void {
             try c.asm_.cmppd(temp_xmm, lhs, 2);
             try c.asm_.movdqa(lhs, temp_xmm);
         },
-        .f32x4_relaxed_min => try c.asm_.minps(lhs, rhs),
-        .f32x4_relaxed_max => try c.asm_.maxps(lhs, rhs),
-        .f64x2_relaxed_min => try c.asm_.minpd(lhs, rhs),
-        .f64x2_relaxed_max => try c.asm_.maxpd(lhs, rhs),
+        .f32x4_relaxed_min => {
+            // Match interpreter & AArch64 pmin order: (b < a) ? b : a == minps(b, a).
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.minps(temp_xmm, lhs);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .f32x4_relaxed_max => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.maxps(temp_xmm, lhs);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .f64x2_relaxed_min => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.minpd(temp_xmm, lhs);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
+        .f64x2_relaxed_max => {
+            try c.asm_.movdqa(temp_xmm, rhs);
+            try c.asm_.maxpd(temp_xmm, lhs);
+            try c.asm_.movdqa(lhs, temp_xmm);
+        },
         // Narrowing & relaxed swizzle
         .i8x16_narrow_i16x8_s => try c.asm_.packsswb(lhs, rhs),
         .i8x16_narrow_i16x8_u => try c.asm_.packuswb(lhs, rhs),
         .i16x8_narrow_i32x4_s => try c.asm_.packssdw(lhs, rhs),
         .i16x8_narrow_i32x4_u => try c.asm_.packusdw(lhs, rhs),
-        .i8x16_relaxed_swizzle => try c.asm_.pshufb(lhs, rhs),
+        .i8x16_relaxed_swizzle => {
+            // Unsigned saturating add of 0x70 preserves low 4 bits for 0..15 with
+            // bit 7 clear (selecting lhs[idx]) and sets bit 7 for all 16..255 (zeroing).
+            try emitLoadV128Imm(c.asm_, temp_xmm, 0x7070_7070_7070_7070_7070_7070_7070_7070);
+            try c.asm_.paddusb(temp_xmm, rhs);
+            try c.asm_.pshufb(lhs, temp_xmm);
+        },
         else => unreachable,
     }
     if (rhs_r.owned) c.releaseXmm(rhs);

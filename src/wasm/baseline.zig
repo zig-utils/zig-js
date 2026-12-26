@@ -31,11 +31,95 @@ pub fn funcBodyHasCalls(body: *const types.FuncBody) bool {
     return false;
 }
 
-fn funcNeedsV128(fty: types.FuncType, body: *const types.FuncBody) bool {
+pub const x86_feat_ssse3: u64 = 1 << 2;
+pub const x86_feat_sse4_1: u64 = 1 << 3;
+pub const x86_feat_sse4_2: u64 = 1 << 4;
+pub const x86_feat_popcnt: u64 = 1 << 5;
+
+var cached_host_x86_features: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
+
+/// Cached runtime CPUID feature mask for live x86-64 JIT execution.
+pub fn hostX86CpuFeatures() u64 {
+    if (comptime builtin.cpu.arch != .x86_64) return 0;
+    const cached = cached_host_x86_features.load(.acquire);
+    if (cached != std.math.maxInt(u64)) return cached;
+    var mask: u64 = 0;
+    var ecx: u32 = 0;
+    asm volatile ("cpuid"
+        : [ecx] "={ecx}" (ecx),
+        : [eax] "{eax}" (@as(u32, 1)),
+        : .{ .eax = true, .ebx = true, .edx = true });
+    if ((ecx & (@as(u32, 1) << 9)) != 0) mask |= x86_feat_ssse3;
+    if ((ecx & (@as(u32, 1) << 19)) != 0) mask |= x86_feat_sse4_1;
+    if ((ecx & (@as(u32, 1) << 20)) != 0) mask |= x86_feat_sse4_2;
+    if ((ecx & (@as(u32, 1) << 23)) != 0) mask |= x86_feat_popcnt;
+    cached_host_x86_features.store(mask, .release);
+    return mask;
+}
+
+pub fn funcRequiredX86Features(body: *const types.FuncBody) u64 {
+    var mask: u64 = 0;
+    for (body.instrs) |instr| {
+        switch (instr.op) {
+            .i32_popcnt, .i64_popcnt => mask |= x86_feat_popcnt,
+            .f32_ceil, .f32_floor, .f32_trunc, .f32_nearest, .f64_ceil, .f64_floor, .f64_trunc, .f64_nearest => mask |= x86_feat_sse4_1,
+            .simd => mask |= x86_feat_ssse3 | x86_feat_sse4_1 | x86_feat_sse4_2,
+            else => {},
+        }
+    }
+    return mask;
+}
+
+pub fn hostSupportsX86Func(body: *const types.FuncBody) bool {
+    if (comptime builtin.cpu.arch != .x86_64) return true;
+    const req = funcRequiredX86Features(body);
+    return (req & ~hostX86CpuFeatures()) == 0;
+}
+
+/// Unified v128 frame-stride detector shared across JIT, AOT, and precompiled
+/// batch verification so 8-byte-stride compilation can never run on a v128 function.
+pub fn funcNeedsV128(mod: *const types.Module, fty: types.FuncType, body: *const types.FuncBody) bool {
     for (fty.params) |vt| if (vt == .v128) return true;
     for (fty.results) |vt| if (vt == .v128) return true;
     for (body.locals) |vt| if (vt == .v128) return true;
-    for (body.instrs) |instr| if (instr.op == .simd) return true;
+    for (body.instrs) |instr| {
+        switch (instr.op) {
+            .simd => return true,
+            .typed_select => if (instr.imm.type == .v128) return true,
+            .block, .loop, .if_ => switch (instr.imm.block_type) {
+                .val_type => |vt| if (vt == .v128) return true,
+                .type_index => |ti| if (mod.funcTypeAt(ti)) |bt| {
+                    for (bt.params) |vt| if (vt == .v128) return true;
+                    for (bt.results) |vt| if (vt == .v128) return true;
+                },
+                .empty => {},
+            },
+            .global_get, .global_set => {
+                if (instr.imm.idx < mod.totalGlobals() and mod.globalType(instr.imm.idx).val == .v128)
+                    return true;
+            },
+            .call, .return_call => {
+                if (instr.imm.idx < mod.totalFuncs()) {
+                    const callee_ty = mod.funcType(instr.imm.idx);
+                    for (callee_ty.params) |vt| if (vt == .v128) return true;
+                    for (callee_ty.results) |vt| if (vt == .v128) return true;
+                }
+            },
+            .call_indirect, .return_call_indirect => {
+                if (mod.funcTypeAt(instr.imm.call_indirect.type_index)) |callee_ty| {
+                    for (callee_ty.params) |vt| if (vt == .v128) return true;
+                    for (callee_ty.results) |vt| if (vt == .v128) return true;
+                }
+            },
+            .call_ref, .return_call_ref => {
+                if (mod.funcTypeAt(instr.imm.idx)) |callee_ty| {
+                    for (callee_ty.params) |vt| if (vt == .v128) return true;
+                    for (callee_ty.results) |vt| if (vt == .v128) return true;
+                }
+            },
+            else => {},
+        }
+    }
     return false;
 }
 
@@ -473,7 +557,7 @@ pub const Store = struct {
             cc.total_locals != expected_locals or cc.frame_slots < min_slots or cc.frame_slots > max_slots)
             return error.UnsupportedTarget;
         if (!cc.has_calls and funcBodyHasCalls(body)) return error.UnsupportedTarget;
-        if (!cc.has_v128 and funcNeedsV128(fty, body)) return error.UnsupportedTarget;
+        if (!cc.has_v128 and funcNeedsV128(mod, fty, body)) return error.UnsupportedTarget;
 
         const host_abi = backend_contract.TargetAbi.host() orelse return error.UnsupportedTarget;
         const env = backend_contract.ArtifactEnvelope{
@@ -527,7 +611,7 @@ pub const Store = struct {
 
         self.acquireLock();
         switch (self.slots[def_idx]) {
-            .compiled => {
+            .compiled, .compiling => {
                 self.unlock();
                 freeObservabilityRecord(self.gpa, obs_record);
                 compiled.memory.deinit();
@@ -612,10 +696,10 @@ pub const Store = struct {
             const max_slots: u32 = if (e.has_v128) @intCast(max_frame_slots_v128) else @intCast(max_frame_slots);
             if (e.frame_slots < min_slots or e.frame_slots > max_slots) return error.UnsupportedTarget;
             if (!e.has_calls and funcBodyHasCalls(body)) return error.UnsupportedTarget;
-            if (!e.has_v128 and funcNeedsV128(fty, body)) return error.UnsupportedTarget;
+            if (!e.has_v128 and funcNeedsV128(mod, fty, body)) return error.UnsupportedTarget;
 
             switch (self.slots[e.def_idx]) {
-                .compiled => continue,
+                .compiled, .compiling => continue,
                 else => {
                     pending_bytes = std.math.add(usize, pending_bytes, e.code_slice.len) catch return error.CodeBudgetExceeded;
                     pending_count += 1;
@@ -660,7 +744,7 @@ pub const Store = struct {
         var installed_bytes: usize = 0;
         for (entries) |e| {
             switch (self.slots[e.def_idx]) {
-                .compiled => continue,
+                .compiled, .compiling => continue,
                 else => {},
             }
             const entry_fn: EntryFn = @ptrCast(@alignCast(e.code_slice.ptr));
@@ -1127,7 +1211,7 @@ pub const Store = struct {
                             break :compile_blk null;
                         }
                         self.acquireLock();
-                        self.slots[def_idx] = .uncompiled;
+                        if (self.slots[def_idx] == .compiling) self.slots[def_idx] = .uncompiled;
                         self.unlock();
                         return error.OutOfMemory;
                     },
@@ -1149,7 +1233,7 @@ pub const Store = struct {
                         break :compile_blk null;
                     }
                     self.acquireLock();
-                    self.slots[def_idx] = .uncompiled;
+                    if (self.slots[def_idx] == .compiling) self.slots[def_idx] = .uncompiled;
                     self.unlock();
                     return error.OutOfMemory;
                 }
@@ -1173,10 +1257,12 @@ pub const Store = struct {
         var compiled = compiled_opt orelse {
             self.acquireLock();
             defer self.unlock();
-            if (rejected_reason) |reason| {
-                self.recordRejectionLocked(def_idx, reason);
-            } else {
-                self.slots[def_idx] = .uncompiled;
+            if (self.slots[def_idx] == .compiling) {
+                if (rejected_reason) |reason| {
+                    self.recordRejectionLocked(def_idx, reason);
+                } else {
+                    self.slots[def_idx] = .uncompiled;
+                }
             }
             return null;
         };
@@ -1184,7 +1270,7 @@ pub const Store = struct {
         const obs_record = prepareObservabilityRecord(self.gpa, mod, def_idx, artifact_id, &compiled, publisher) catch |err| {
             compiled.memory.deinit();
             self.acquireLock();
-            self.slots[def_idx] = .uncompiled;
+            if (self.slots[def_idx] == .compiling) self.slots[def_idx] = .uncompiled;
             self.unlock();
             return err;
         };
@@ -1192,6 +1278,16 @@ pub const Store = struct {
         var published_snap: CompiledEntry = undefined;
         {
             self.acquireLock();
+            if (self.slots[def_idx] != .compiling) {
+                const existing: ?CompiledEntry = switch (self.slots[def_idx]) {
+                    .compiled => |*c| CompiledEntry.fromCompiled(c),
+                    else => null,
+                };
+                self.unlock();
+                freeObservabilityRecord(self.gpa, obs_record);
+                compiled.memory.deinit();
+                return existing;
+            }
             if (self.stats.code_bytes + fn_code_bytes > self.max_code_bytes) {
                 self.recordRejectionLocked(def_idx, .code_budget_exceeded);
                 self.unlock();
@@ -3502,69 +3598,17 @@ pub fn compileAArch64CodeWithLse(
     use_lse: bool,
 ) CompileError!CompiledCode {
     const fty = mod.funcTypeAt(mod.funcs[def_idx]) orelse return error.NonNumericSignature;
-    var has_v128 = false;
     for (fty.params) |p| {
         if (!isNumericValType(p)) return error.NonNumericSignature;
-        if (p == .v128) has_v128 = true;
     }
     for (fty.results) |r| {
         if (!isNumericValType(r)) return error.NonNumericSignature;
-        if (r == .v128) has_v128 = true;
     }
     const body = &mod.code[def_idx];
     for (body.locals) |l| {
         if (!isNumericValType(l)) return error.NonNumericLocal;
-        if (l == .v128) has_v128 = true;
     }
-    if (!has_v128) {
-        for (body.instrs) |instr| {
-            switch (instr.op) {
-                .simd => {
-                    has_v128 = true;
-                    break;
-                },
-                .global_get, .global_set => {
-                    if (globalValType(mod, instr.imm.idx) == .v128) {
-                        has_v128 = true;
-                        break;
-                    }
-                },
-                .typed_select => {
-                    if (instr.imm.type == .v128) {
-                        has_v128 = true;
-                        break;
-                    }
-                },
-                .call, .return_call => {
-                    if (funcTypeAtIndex(mod, instr.imm.idx)) |cty| {
-                        for (cty.params) |p| if (p == .v128) {
-                            has_v128 = true;
-                            break;
-                        };
-                        for (cty.results) |r| if (r == .v128) {
-                            has_v128 = true;
-                            break;
-                        };
-                        if (has_v128) break;
-                    }
-                },
-                .call_indirect, .return_call_indirect => {
-                    if (mod.funcTypeAt(instr.imm.call_indirect.type_index)) |cty| {
-                        for (cty.params) |p| if (p == .v128) {
-                            has_v128 = true;
-                            break;
-                        };
-                        for (cty.results) |r| if (r == .v128) {
-                            has_v128 = true;
-                            break;
-                        };
-                        if (has_v128) break;
-                    }
-                },
-                else => {},
-            }
-        }
-    }
+    const has_v128 = funcNeedsV128(mod, fty, body);
 
     const param_count: u32 = @intCast(fty.params.len);
     const result_count: u32 = @intCast(fty.results.len);
