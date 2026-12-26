@@ -10266,7 +10266,9 @@ pub const Interpreter = struct {
             try mintUniqueAtomicSerial(u64, serial)
         else
             try mintUniqueLocalSerial(u64, &self.private_name_serial_local);
-        return std.fmt.allocPrint(alloc, "{s}\x00{d}", .{ name, id });
+        // Leading NUL keeps rewritten private storage keys disjoint from
+        // ordinary user string keys (which encodeStringKey escapes with \x00\x00).
+        return std.fmt.allocPrint(alloc, "\x00{s}\x00{d}", .{ name, id });
     }
 
     fn remapPrivateName(map: *const PrivateNameMap, name: []const u8) []const u8 {
@@ -11019,7 +11021,7 @@ pub const Interpreter = struct {
             // names only the per-evaluation wrappers.
             value_node.* = .{ .field_init_value = .{
                 .expression = raw_value,
-                .name = if (value.isPrivateKey(m.key)) std.mem.sliceTo(m.key, 0) else m.key,
+                .name = value.privateDisplayName(m.key),
             } };
             if (!stable_desugaring) field_value_nodes[i] = value_node;
             const stmt = try code_alloc.create(Node);
@@ -11218,22 +11220,23 @@ pub const Interpreter = struct {
             class_val = self.tempRoot(class_root, class_val);
             class_obj = class_val.asObj();
             proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
-            const encoded_key_owned = kv == null and m.key.len > 0 and m.key[0] == 0;
+            const encoded_key_owned = kv == null and !m.is_private and !value.isPrivateKey(m.key) and m.key.len > 0 and m.key[0] == 0;
             var key_scratch = self.stringScratch();
             defer key_scratch.deinit();
             const key = if (kv) |k|
                 try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), k))
+            else if (m.is_private or value.isPrivateKey(m.key))
+                m.key
             else
                 try value.encodeStringKey(table_allocator, m.key);
             defer if (encoded_key_owned) table_allocator.free(key);
             // The name an anonymous field/method initializer takes from this key.
-            // A private name (`#x`) was rewritten to the `#x\x00<serial>` storage
-            // key, but its function name is the source form `#x` (the part before
-            // the NUL marker).
+            // A private name (`#x`) was rewritten to the `\x00#x\x00<serial>` storage
+            // key, but its function name is the source form `#x`.
             const temp_display: TempKeyDisplayName = if (kv) |k|
                 try self.keyDisplayNameInto(table_allocator, k)
             else if (value.isPrivateKey(m.key))
-                .{ .bytes = std.mem.sliceTo(m.key, 0), .owned = false }
+                .{ .bytes = value.privateDisplayName(m.key), .owned = false }
             else
                 .{ .bytes = m.key, .owned = false };
             defer if (temp_display.owned) table_allocator.free(temp_display.bytes);
@@ -11936,9 +11939,11 @@ pub const Interpreter = struct {
                 return throwNotAnObject(self, call_slots[0], .{ .source = m.source });
             var key_scratch = self.stringScratch();
             defer key_scratch.deinit();
-            const key_is_dynamic = kv != null or (m.property.len > 0 and m.property[0] == 0);
+            const key_is_dynamic = kv != null or (!value.isPrivateKey(m.property) and m.property.len > 0 and m.property[0] == 0);
             const key = if (kv) |k|
                 try key_scratch.allocator().dupe(u8, try self.keyOfIn(key_scratch.allocator(), k))
+            else if (value.isPrivateKey(m.property))
+                m.property
             else
                 try value.encodeStringKey(key_scratch.allocator(), m.property);
             if (optional) {
@@ -13868,6 +13873,7 @@ pub const Interpreter = struct {
 
     fn memberKey(self: *Interpreter, static: []const u8, computed: ?*Node) EvalError![]const u8 {
         if (computed) |ce| return self.keyOf(try self.eval(ce));
+        if (value.isPrivateKey(static)) return static;
         return value.encodeStringKey(self.arena, static);
     }
 

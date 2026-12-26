@@ -152,8 +152,8 @@ inline fn markValueOpt(v: anytype, val: ?Value) void {
     if (val) |x| markValue(v, x);
 }
 
-inline fn markWeakObject(v: anytype, slot: *?*Object) void {
-    v.markWeak(@ptrCast(slot));
+inline fn markWeakObject(v: anytype, slot: *std.atomic.Value(?*anyopaque)) void {
+    v.markWeakAtomic(slot);
 }
 
 inline fn markManaged(v: anytype, cell: anytype) void {
@@ -1156,11 +1156,11 @@ pub fn pruneDeadWeakEntries(o: *Object, heap: anytype) bool {
 pub fn relocateObjectWeakState(o: *Object, v: anytype) void {
     const cold = o.coldState() orelse return;
     if (cold.hasRare(.weak_ref))
-        gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.weak_ref.target);
+        gc_relocation.rewriteAtomicPointerSlot(v, &cold.rare.weak_ref.target);
     if (o.is_weak and (o.is_map or o.is_set)) {
         // The authoritative index is keyed by relocation-stable cell identity,
         // so only the weak entry pointer/value edges need rewriting.
-        if (cold.collection_state) |collection| {
+        if (cold.collection_state.load(.acquire)) |collection| {
             for (collection.weak_entries.items) |*entry| {
                 gc_relocation.rewriteOptionalSlot(v, anyopaque, &entry.key);
                 gc_relocation.rewriteValueSlot(v, &entry.value);
@@ -1491,6 +1491,7 @@ test "constructor prototype realms trace only managed native environments" {
             return false;
         }
         pub fn markWeak(_: *@This(), _: *?*anyopaque) void {}
+        pub fn markWeakAtomic(_: *@This(), _: *std.atomic.Value(?*anyopaque)) void {}
         pub fn mark(self: *@This(), maybe: anytype) void {
             const cell = switch (@typeInfo(@TypeOf(maybe))) {
                 .optional => maybe orelse return,
@@ -1782,9 +1783,8 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
     }
     if (flags.collection_state) {
         const cold = o.coldState().?;
-        if (cold.collection_state) |collection| {
+        if (cold.collection_state.swap(null, .acq_rel)) |collection| {
             a.destroy(collection);
-            cold.collection_state = null;
         }
         released += 1;
     }
@@ -4624,7 +4624,7 @@ fn StalePointerVisitor(comptime PlanPointer: type) type {
 fn verifyObjectWeakRelocation(o: *Object, v: anytype) void {
     const cold = o.coldState() orelse return;
     if (o.is_weak and (o.is_map or o.is_set)) {
-        if (cold.collection_state) |collection| {
+        if (cold.collection_state.load(.acquire)) |collection| {
             std.debug.assert(collection.weak_index.count() == collection.weak_entries.items.len);
             for (collection.weak_entries.items) |entry| {
                 v.mark(entry.key);
@@ -6575,7 +6575,7 @@ test "gc pruneDeadWeakEntries removes dead weak keys with unordered tail removal
 
     var cold = value.ObjectColdState{};
     var collection = value.ObjectCollectionState{};
-    cold.collection_state = &collection;
+    cold.collection_state.store(&collection, .release);
     var storage = value.ObjectStorageState{ .owner_allocator = a };
     storage.cold.store(&cold, .monotonic);
     var o = Object{ .is_weak = true, .is_map = true, .storage = .init(&storage) };

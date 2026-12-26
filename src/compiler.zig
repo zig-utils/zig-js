@@ -5812,6 +5812,7 @@ pub const Compiler = struct {
     /// active per-evaluation PrivateEnvironment at execution time.
     fn addMemberName(self: *Compiler, name: []const u8) CompileError!u32 {
         if (isUnresolvedPrivateName(name)) return error.Unsupported;
+        if (value_mod.isPrivateKey(name)) return self.chunk.addName(name);
         return self.chunk.addName(try value_mod.encodeStringKey(self.arena, name));
     }
 

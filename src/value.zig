@@ -297,6 +297,9 @@ pub const NativeArrayBufferHandle = struct {
     external_refs: std.atomic.Value(usize) = .init(1),
     wrapper_released: std.atomic.Value(bool) = .init(false),
     tracking_released: std.atomic.Value(bool) = .init(false),
+    /// Set once `snapshotBytes()` has exposed a raw slice so subsequent
+    /// `.owned` resizes retire the previous slab until `destroy()` (#173).
+    snapshot_exposed: std.atomic.Value(bool) = .init(false),
     lock: std.atomic.Mutex = .unlocked,
     storage: Storage,
     /// Previous owned backing slabs retained after growth when concurrent
@@ -432,6 +435,7 @@ pub const NativeArrayBufferHandle = struct {
     pub fn snapshotBytes(self: *NativeArrayBufferHandle) []u8 {
         self.lockHandle();
         defer self.lock.unlock();
+        self.snapshot_exposed.store(true, .release);
         return switch (self.storage) {
             .owned => |owned| owned.buf[0..owned.len],
             .external => |entry| if (entry.lease.bytes) |ptr| @as([*]u8, @ptrCast(ptr))[0..entry.len] else &.{},
@@ -460,7 +464,7 @@ pub const NativeArrayBufferHandle = struct {
                     return;
                 }
                 const new_cap = @min(max, @max(new_len, owned.buf.len *| 2));
-                const retain_old = owned.buf.len > 0 and (Object.element_locks_enabled.load(.acquire) or self.external_refs.load(.acquire) > 0);
+                const retain_old = owned.buf.len > 0 and (Object.element_locks_enabled.load(.acquire) or self.external_refs.load(.acquire) > 0 or self.snapshot_exposed.load(.acquire));
                 if (retain_old) try self.retired_owned.ensureUnusedCapacity(global_allocator, 1);
                 const fresh = try global_allocator.alignedAlloc(u8, .@"8", new_cap);
                 @memcpy(fresh[0..owned.len], owned.buf[0..owned.len]);
@@ -472,6 +476,12 @@ pub const NativeArrayBufferHandle = struct {
                 } else {
                     global_allocator.free(old);
                 }
+            },
+            .shared => |storage| {
+                storage.grow(new_len) catch |err| switch (err) {
+                    error.NotGrowable => return error.NotResizable,
+                    error.OutOfRange => return error.OutOfRange,
+                };
             },
             else => return error.NotResizable,
         }
@@ -699,10 +709,11 @@ fn taOrdinaryReadRaw(buf: *const ArrayBufferData, bytes_: []u8, offset: usize, k
     // ECMAScript IsNoTearConfiguration requires unordered integer TypedArray
     // elements (other than the one-byte clamped distinction) to be read as one
     // no-tear event. Float and BigInt unordered reads may tear byte-by-byte.
+    // Guard `@alignCast` against unaligned external buffers (#172).
     return switch (kind) {
         .i8, .u8, .u8c => @atomicLoad(u8, @as(*u8, @ptrCast(p)), .monotonic),
-        .i16, .u16 => @atomicLoad(u16, @as(*u16, @ptrCast(@alignCast(p))), .monotonic),
-        .i32, .u32 => @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(p))), .monotonic),
+        .i16, .u16 => if (isElemAligned(p, 2)) @atomicLoad(u16, @as(*u16, @ptrCast(@alignCast(p))), .monotonic) else buf.readUnordered(bytes_, offset, 2, .little),
+        .i32, .u32 => if (isElemAligned(p, 4)) @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(p))), .monotonic) else buf.readUnordered(bytes_, offset, 4, .little),
         else => buf.readUnordered(bytes_, offset, kind.byteSize(), .little),
     };
 }
@@ -721,8 +732,8 @@ fn taOrdinaryWriteRaw(buf: *const ArrayBufferData, bytes_: []u8, offset: usize, 
     const p = bytes_.ptr + offset;
     switch (kind) {
         .i8, .u8, .u8c => @atomicStore(u8, @as(*u8, @ptrCast(p)), @truncate(raw), .monotonic),
-        .i16, .u16 => @atomicStore(u16, @as(*u16, @ptrCast(@alignCast(p))), @truncate(raw), .monotonic),
-        .i32, .u32 => @atomicStore(u32, @as(*u32, @ptrCast(@alignCast(p))), @truncate(raw), .monotonic),
+        .i16, .u16 => if (isElemAligned(p, 2)) @atomicStore(u16, @as(*u16, @ptrCast(@alignCast(p))), @truncate(raw), .monotonic) else buf.writeUnordered(bytes_, offset, 2, .little, raw),
+        .i32, .u32 => if (isElemAligned(p, 4)) @atomicStore(u32, @as(*u32, @ptrCast(@alignCast(p))), @truncate(raw), .monotonic) else buf.writeUnordered(bytes_, offset, 4, .little, raw),
         else => buf.writeUnordered(bytes_, offset, kind.byteSize(), .little, raw),
     }
 }
@@ -978,6 +989,47 @@ pub fn taNumToRaw(kind: TAKind, num: f64) u64 {
     };
 }
 
+inline fn isElemAligned(p: [*]const u8, size: usize) bool {
+    return (@intFromPtr(p) & (size - 1)) == 0;
+}
+
+fn readUnalignedLittle(p: [*]const u8, size: usize) u64 {
+    return switch (size) {
+        1 => p[0],
+        2 => std.mem.readInt(u16, p[0..2], .little),
+        4 => std.mem.readInt(u32, p[0..4], .little),
+        else => std.mem.readInt(u64, p[0..8], .little),
+    };
+}
+
+fn writeUnalignedLittle(p: [*]u8, size: usize, raw: u64) void {
+    switch (size) {
+        1 => p[0] = @truncate(raw),
+        2 => std.mem.writeInt(u16, p[0..2], @truncate(raw), .little),
+        4 => std.mem.writeInt(u32, p[0..4], @truncate(raw), .little),
+        else => std.mem.writeInt(u64, p[0..8], raw, .little),
+    }
+}
+
+fn applyUnalignedRmw(comptime op: std.builtin.AtomicRmwOp, old: u64, raw: u64, size: usize) u64 {
+    const mask: u64 = switch (size) {
+        1 => 0xff,
+        2 => 0xffff,
+        4 => 0xffff_ffff,
+        else => std.math.maxInt(u64),
+    };
+    const next: u64 = switch (op) {
+        .Add => old +% raw,
+        .Sub => old -% raw,
+        .And => old & raw,
+        .Or => old | raw,
+        .Xor => old ^ raw,
+        .Xchg => raw,
+        else => unreachable,
+    };
+    return next & mask;
+}
+
 pub fn taAtomicLoadRaw(ta: *const TypedArrayData, i: usize) u64 {
     const buf = ta.buffer.arrayBuffer().?;
     const locked = atomicNeedsLock(buf);
@@ -986,7 +1038,14 @@ pub fn taAtomicLoadRaw(ta: *const TypedArrayData, i: usize) u64 {
         if (locked) buf.unlockBuffer();
     }
     const p = taElemPtr(ta, i) orelse return 0;
-    return switch (ta.kind.byteSize()) {
+    const sz = ta.kind.byteSize();
+    if (!isElemAligned(p, sz)) {
+        if (!locked) buf.lockBuffer();
+        defer if (!locked) buf.unlockBuffer();
+        const lp = taElemPtr(ta, i) orelse return 0;
+        return readUnalignedLittle(lp, sz);
+    }
+    return switch (sz) {
         1 => @atomicLoad(u8, elemAs(u8, p), .seq_cst),
         2 => @atomicLoad(u16, elemAs(u16, p), .seq_cst),
         4 => @atomicLoad(u32, elemAs(u32, p), .seq_cst),
@@ -1002,7 +1061,15 @@ pub fn taAtomicStoreRaw(ta: *const TypedArrayData, i: usize, raw: u64) void {
         if (locked) buf.unlockBuffer();
     }
     const p = taElemPtr(ta, i) orelse return;
-    switch (ta.kind.byteSize()) {
+    const sz = ta.kind.byteSize();
+    if (!isElemAligned(p, sz)) {
+        if (!locked) buf.lockBuffer();
+        defer if (!locked) buf.unlockBuffer();
+        const lp = taElemPtr(ta, i) orelse return;
+        writeUnalignedLittle(lp, sz, raw);
+        return;
+    }
+    switch (sz) {
         1 => @atomicStore(u8, elemAs(u8, p), @truncate(raw), .seq_cst),
         2 => @atomicStore(u16, elemAs(u16, p), @truncate(raw), .seq_cst),
         4 => @atomicStore(u32, elemAs(u32, p), @truncate(raw), .seq_cst),
@@ -1020,7 +1087,16 @@ pub fn taAtomicRmwRaw(comptime op: std.builtin.AtomicRmwOp, ta: *const TypedArra
         if (locked) buf.unlockBuffer();
     }
     const p = taElemPtr(ta, i) orelse return 0;
-    return switch (ta.kind.byteSize()) {
+    const sz = ta.kind.byteSize();
+    if (!isElemAligned(p, sz)) {
+        if (!locked) buf.lockBuffer();
+        defer if (!locked) buf.unlockBuffer();
+        const lp = taElemPtr(ta, i) orelse return 0;
+        const old = readUnalignedLittle(lp, sz);
+        writeUnalignedLittle(lp, sz, applyUnalignedRmw(op, old, raw, sz));
+        return old;
+    }
+    return switch (sz) {
         1 => @atomicRmw(u8, elemAs(u8, p), op, @truncate(raw), .seq_cst),
         2 => @atomicRmw(u16, elemAs(u16, p), op, @truncate(raw), .seq_cst),
         4 => @atomicRmw(u32, elemAs(u32, p), op, @truncate(raw), .seq_cst),
@@ -1038,7 +1114,22 @@ pub fn taAtomicCasRaw(ta: *const TypedArrayData, i: usize, expected: u64, replac
         if (locked) buf.unlockBuffer();
     }
     const p = taElemPtr(ta, i) orelse return 0;
-    switch (ta.kind.byteSize()) {
+    const sz = ta.kind.byteSize();
+    if (!isElemAligned(p, sz)) {
+        if (!locked) buf.lockBuffer();
+        defer if (!locked) buf.unlockBuffer();
+        const lp = taElemPtr(ta, i) orelse return 0;
+        const mask: u64 = switch (sz) {
+            1 => 0xff,
+            2 => 0xffff,
+            4 => 0xffff_ffff,
+            else => std.math.maxInt(u64),
+        };
+        const old = readUnalignedLittle(lp, sz);
+        if (old == (expected & mask)) writeUnalignedLittle(lp, sz, replacement);
+        return old;
+    }
+    switch (sz) {
         1 => {
             const e: u8 = @truncate(expected);
             return @cmpxchgStrong(u8, elemAs(u8, p), e, @truncate(replacement), .seq_cst, .seq_cst) orelse e;
@@ -2581,7 +2672,7 @@ pub const ObjectRareState = union(ObjectRareTag) {
     },
     date: struct {},
     module_ns: struct { ptr: ?*anyopaque = null },
-    weak_ref: struct { target: ?*Object = null },
+    weak_ref: struct { target: std.atomic.Value(?*anyopaque) = .init(null) },
     host_callback: struct {
         callback: ?HostCallback = null,
         context: ?*anyopaque = null,
@@ -2806,7 +2897,7 @@ pub const ObjectColdState = struct {
     /// arguments index removes only the object's [[ParameterMap]] edge.
     arg_map_values: []std.atomic.Value(u64) = &.{},
     arg_map_severed: []std.atomic.Value(bool) = &.{},
-    collection_state: ?*ObjectCollectionState = null,
+    collection_state: std.atomic.Value(?*ObjectCollectionState) = .init(null),
     finalization_callback: Value = Value.undef(),
     /// FinalizationRegistry is uncommon, so keep its 24-byte list header behind
     /// the backing flag instead of charging every cold object for it.
@@ -3459,29 +3550,42 @@ pub const Object = struct {
     /// guard every map and list inside the state.
     pub fn ensureCollectionState(self: *Object, fallback: std.mem.Allocator) std.mem.Allocator.Error!*ObjectCollectionState {
         const cold = try self.ensureCold(fallback);
+        if (cold.collection_state.load(.acquire)) |state| return state;
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
-        if (cold.collection_state) |state| return state;
+        if (cold.collection_state.load(.monotonic)) |state| return state;
         const backing = self.backingForTrackedLocked(fallback, "collection_state");
         const state = backing.allocator.create(ObjectCollectionState) catch |err| {
             if (backing.activated) self.deactivateBackingLocked("collection_state");
             return err;
         };
         state.* = .{};
-        cold.collection_state = state;
+        cold.collection_state.store(state, .release);
         return state;
     }
 
     fn ensureHashedCollectionState(self: *Object, fallback: std.mem.Allocator, hash_seed: u64, comptime backing_field: []const u8) std.mem.Allocator.Error!*ObjectCollectionState {
-        const state = try self.ensureCollectionState(fallback);
-        // Activate the relevant index backing before publication. Hot
-        // insertions can then use the immutable allocator without reacquiring
-        // backing_lock for each container.
-        _ = try self.ensureBackingFor(fallback, backing_field);
-        if (!state.coll_hash_seeded) {
-            state.coll_hash_seed = hash_seed;
-            state.coll_hash_seeded = true;
+        const cold = try self.ensureCold(fallback);
+        const backing_locked = self.lockBacking();
+        defer self.unlockBacking(backing_locked);
+        _ = self.backingForTrackedLocked(fallback, backing_field);
+        if (cold.collection_state.load(.monotonic)) |existing| {
+            if (!existing.coll_hash_seeded) {
+                existing.coll_hash_seed = hash_seed;
+                existing.coll_hash_seeded = true;
+            }
+            return existing;
         }
+        const backing = self.backingForTrackedLocked(fallback, "collection_state");
+        const state = backing.allocator.create(ObjectCollectionState) catch |err| {
+            if (backing.activated) self.deactivateBackingLocked("collection_state");
+            return err;
+        };
+        state.* = .{
+            .coll_hash_seed = hash_seed,
+            .coll_hash_seeded = true,
+        };
+        cold.collection_state.store(state, .release);
         return state;
     }
 
@@ -3504,7 +3608,7 @@ pub const Object = struct {
 
     pub inline fn collectionState(self: *const Object) ?*ObjectCollectionState {
         const cold = self.coldState() orelse return null;
-        return cold.collection_state;
+        return cold.collection_state.load(.acquire);
     }
 
     pub inline fn cApiObjectOwner(self: *const Object) ?*CApiObjectOwner {
@@ -3546,7 +3650,7 @@ pub const Object = struct {
     /// `property_lock`; null is the shape-chain-only common case.
     pub inline fn keyOrder(self: *const Object) ?*std.ArrayListUnmanaged(KeyOrderEntry) {
         const cold = self.coldState() orelse return null;
-        return cold.key_order.load(.monotonic);
+        return cold.key_order.load(.acquire);
     }
 
     const accessor_writer_bit: u32 = 1 << 31;
@@ -3742,7 +3846,7 @@ pub const Object = struct {
             std.debug.assert(order == null);
             return;
         };
-        cold.key_order.store(order, .monotonic);
+        cold.key_order.store(order, .release);
     }
 
     fn ensureRare(
@@ -3818,7 +3922,7 @@ pub const Object = struct {
         boxed_primitive: ?Value,
         async_context_callback: ?Value,
         async_context: ?Value,
-        weak_ref_target_slot: ?*?*Object,
+        weak_ref_target_slot: ?*std.atomic.Value(?*anyopaque),
         js_function: ?*anyopaque,
         bound_function: ?*anyopaque,
         promise_data: ?*anyopaque,
@@ -3884,9 +3988,15 @@ pub const Object = struct {
                     .gc_trace = if (gc_state) |trace| trace.trace else null,
                 };
             },
-            .wasm_memory => .{
-                .buffer_obj = cold.rare.wasm_memory.buffer_obj,
-                .owner_obj = cold.rare.wasm_memory.owner_obj,
+            .wasm_memory => memory: {
+                const state = cold.rare.wasm_memory;
+                const gc_state = state.gc_state;
+                break :memory .{
+                    .buffer_obj = state.buffer_obj,
+                    .owner_obj = state.owner_obj,
+                    .gc_trace_context = if (gc_state) |trace| trace.context else null,
+                    .gc_trace = if (gc_state) |trace| trace.trace orelse trace.verify else null,
+                };
             },
             .wasm_table => table: {
                 const state = cold.rare.wasm_table;
@@ -4071,21 +4181,18 @@ pub const Object = struct {
     pub inline fn weakRefTarget(self: *const Object) ?*Object {
         const cold = self.coldState() orelse return null;
         if (!cold.hasRare(.weak_ref)) return null;
-        return cold.rare.weak_ref.target;
+        const raw = cold.rare.weak_ref.target.load(.acquire) orelse return null;
+        return @ptrCast(@alignCast(raw));
     }
 
     pub fn setWeakRefTarget(self: *Object, fallback: std.mem.Allocator, target: *Object) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .weak_ref, .{ .target = target });
+        const state = try self.ensureRare(fallback, .weak_ref, .{ .target = .init(@ptrCast(target)) });
         // Old-generation WeakRef must be remembered for minor GC pruning (#141).
         gc_runtime.barrierWeak(@ptrCast(self));
-        if (state.target != target) {
-            const backing_locked = self.lockBacking();
-            defer self.unlockBacking(backing_locked);
-            state.target = target;
-        }
+        state.target.store(@ptrCast(target), .release);
     }
 
-    pub inline fn weakRefTargetSlot(self: *Object) *?*Object {
+    pub inline fn weakRefTargetSlot(self: *Object) *std.atomic.Value(?*anyopaque) {
         return &self.coldState().?.rare.weak_ref.target;
     }
 
@@ -4387,6 +4494,7 @@ pub const Object = struct {
             old.setDetached(true);
             old.unlockBuffer();
         }
+        gcBarrier(self, Value.obj(fresh));
         state.buffer_obj = fresh;
         return true;
     }
@@ -4411,6 +4519,9 @@ pub const Object = struct {
     }
 
     pub fn replaceWasmTableRefs(self: *Object, refs: []const std.atomic.Value(u64)) void {
+        for (refs) |*ref| {
+            gcBarrier(self, .{ .bits = ref.load(.acquire) });
+        }
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
         self.coldState().?.rare.wasm_table.refs = refs;
@@ -6017,7 +6128,7 @@ pub const Object = struct {
     /// Caller holds `elements_lock` at a world-stopped weak finish.
     pub fn maybeCompactWeakEntriesAfterPrune(self: *Object) void {
         const state = self.collectionState() orelse return;
-        const alloc = self.backingAllocatorIfActive() orelse return;
+        const alloc = self.activeBackingAllocator("weak_entries") orelse return;
         compactWeakEntriesWithAllocatorUnlocked(state, alloc, 2);
     }
 
@@ -6565,6 +6676,9 @@ pub const Object = struct {
             alloc.destroy(ko);
         }
         for (names) |name| try appendOwnedKeyOrder(ko, alloc, name, false);
+        // Publish replacement with release ordering BEFORE freeing the previous
+        // list so concurrent readers never observe freed memory (#169).
+        cold.key_order.store(ko, .release);
         if (old_key_order) |ord| {
             if (old_uses_backing) {
                 const a = old_backing_allocator.?;
@@ -6573,7 +6687,6 @@ pub const Object = struct {
                 a.destroy(ord);
             }
         }
-        cold.key_order.store(ko, .monotonic);
     }
 
     /// Whether dense array index `i` is a hole (absent).
@@ -7129,8 +7242,11 @@ pub const Object = struct {
         const hash_context = try self.candidateNameHashContext();
         const owned_name = try owner.allocator.dupe(u8, name);
         errdefer owner.allocator.free(owned_name);
+        // Reserve capacity BEFORE firing `gcBarrier` so an OOM-triggered GC
+        // during map growth cannot promote `self` after the barrier ran (#143).
+        try owner.custom_accessor_cells.ensureUnusedCapacity(owner.allocator, 1, hash_context);
         gcBarrier(self, Value.obj(candidate));
-        try owner.custom_accessor_cells.put(owner.allocator, owned_name, candidate, hash_context);
+        owner.custom_accessor_cells.putAssumeCapacity(owned_name, candidate, hash_context);
         self.publishNameHashContext(hash_context);
         return candidate;
     }
@@ -7177,7 +7293,14 @@ pub const Object = struct {
             alloc.destroy(accessors);
         };
         var inserted = false;
-        const value_ptr = accessors.getPtr(self.installedNameHashContext(), name) orelse entry: {
+        const value_ptr = if (accessors.getPtr(self.installedNameHashContext(), name)) |existing_ptr| blk: {
+            if (cold.key_order_pending_conversions > 0) {
+                if (self.keyOrder()) |order| {
+                    if (!keyOrderNeedsAdd(order, name)) cold.key_order_pending_conversions -= 1;
+                }
+            }
+            break :blk existing_ptr;
+        } else entry: {
             // Prepare every fallible creation-order write before publishing the
             // accessor entry. A failed multi-store insertion therefore leaves
             // neither semantic metadata nor the Object's shared hash context.
@@ -7292,7 +7415,7 @@ pub const Object = struct {
                 ko.items[index] = .{ .key = n, .deleted = false, .owned = false };
             }
             std.debug.assert(index == 0);
-            cold.key_order.store(ko, .monotonic);
+            cold.key_order.store(ko, .release);
             return;
         };
         var seed: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -7311,7 +7434,7 @@ pub const Object = struct {
         }
         std.mem.reverse([]const u8, seed.items); // newest-first → insertion order
         for (seed.items) |n| try appendBorrowedKeyOrder(ko, alloc, n, false);
-        cold.key_order.store(ko, .monotonic);
+        cold.key_order.store(ko, .release);
     }
 
     /// Read an own named property, or null if absent. No allocation.
@@ -7716,6 +7839,16 @@ pub const Object = struct {
             .present => |slot| {
                 gcBarrier(self, v);
                 self.slotsItems()[slot] = v;
+                if (self.coldState()) |cold_state| {
+                    if (cold_state.key_order_pending_conversions > 0) {
+                        if (self.keyOrder()) |order| {
+                            if (!keyOrderNeedsAdd(order, name)) {
+                                cold_state.key_order_pending_conversions -= 1;
+                                self.maybeCompactKeyOrderUnlocked(arena);
+                            }
+                        }
+                    }
+                }
                 return;
             },
             .transition => |planned| planned,
@@ -8275,16 +8408,19 @@ pub fn canonicalIndex(k: []const u8) ?u32 {
     return @intCast(n);
 }
 
-/// A class private member (`#x`). Stored under its `#`-prefixed name but hidden
-/// from all reflection (Object.keys/getOwnPropertyNames/for-in/JSON) and never
-/// enumerable — observable only through `obj.#x` inside the defining class.
+/// A class private member (`#x`). Stored under `"\x00#name\x00<serial>"`,
+/// disjoint from all user string keys (leading `\x00` is escaped to `\x00\x00`
+/// by `encodeStringKey`), symbols (`\x00s<digits>`), and engine internal slots
+/// (`\x00<alpha|_>...`), and hidden from all reflection (#170).
 pub fn isPrivateKey(k: []const u8) bool {
-    // A genuine private name is rewritten to `#name\x00<serial>` (see
-    // nextPrivateStorageKey): the embedded NUL — impossible in a source-level
-    // property key — distinguishes it from an ordinary public property whose key
-    // merely starts with '#' (e.g. a computed `["#m"]`), which must NOT be treated
-    // as private. This predicate is for *runtime* storage keys (post-rewrite).
-    return k.len > 0 and k[0] == '#' and std.mem.indexOfScalar(u8, k, 0) != null;
+    return k.len >= 3 and k[0] == 0 and k[1] == '#' and std.mem.indexOfScalarPos(u8, k, 2, 0) != null;
+}
+
+/// Recover the source-level display name (`"#x"`) from a rewritten private
+/// storage key (`"\x00#x\x00<serial>"`), or return `k` unchanged.
+pub fn privateDisplayName(k: []const u8) []const u8 {
+    if (isPrivateKey(k)) return std.mem.sliceTo(k[1..], 0);
+    return k;
 }
 
 /// A *source-level* private name (`#x`), before the per-class rewrite assigns it
@@ -8677,7 +8813,9 @@ pub fn bigIntToNumber(o: *Object) f64 {
 }
 
 pub fn bigIntToString(o: *Object, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
-    if (o.bigIntText()) |s| return s;
+    // Duplicate into `arena` so callers never hold a slice backed by a
+    // GC-finalizable Object sidecar (#168).
+    if (o.bigIntText()) |s| return arena.dupe(u8, s);
     return std.fmt.allocPrint(arena, "{d}", .{o.bigIntValue()});
 }
 
@@ -8708,9 +8846,9 @@ fn objectToStringWithVisited(o: *Object, arena: std.mem.Allocator, visited: *std
     if (o.boxedPrimitive()) |p| return p.toString(arena);
     if (o.behavior.is_error) {
         const name = if (o.getOwn("name")) |v|
-            (if (v.isString()) try v.asWtf8(arena) else o.errorName())
+            (if (v.isString()) try v.asWtf8(arena) else try arena.dupe(u8, o.errorName()))
         else
-            o.errorName();
+            try arena.dupe(u8, o.errorName());
         const msg = if (o.getOwn("message")) |v|
             (if (v.isString()) try v.asWtf8(arena) else "")
         else
@@ -9076,7 +9214,7 @@ fn bigIntEqualsF64(big_obj: *const Object, num: f64) bool {
 /// `0x`/`0o`/`0b` prefixes, optional `+`/`-` decimal signs, rejects numeric
 /// separators `_`, and supports arbitrary-precision `bigIntText()`.
 fn stringToBigIntEquals(big_obj: *const Object, cell: *const StringCell) bool {
-    const trimmed = trimStringNumberWhitespace(cell.bytes, cell.isLatin1());
+    const trimmed = trimStringNumberWhitespace(cell.bytes, strcell.isFlatLatin1(cell.hashState()));
     if (trimmed.len == 0) {
         return big_obj.bigIntText() == null and big_obj.bigIntValue() == 0;
     }
@@ -9096,35 +9234,72 @@ fn stringToBigIntEquals(big_obj: *const Object, cell: *const StringCell) bool {
         }
         if (big_obj.bigIntText()) |text| {
             if (text.len > 0 and text[0] == '-') return false;
-            // Convert non-decimal digits to canonical base-10 string in base-10^9 limbs
-            // only if the value can plausibly match `text.len`.
-            var limbs: [256]u32 = @splat(0);
-            var limb_len: usize = 1;
+            // Convert non-decimal digits to canonical base-10 string in base-10^9 limbs;
+            // fall back to heap buffers if the stack fast path overflows (#167).
             const base: u64 = 1_000_000_000;
+            var stack_limbs: [256]u32 = @splat(0);
+            var limb_len: usize = 1;
+            var heap_limbs: std.ArrayListUnmanaged(u32) = .empty;
+            const heap_alloc = NativeArrayBufferHandle.global_allocator;
+            defer heap_limbs.deinit(heap_alloc);
+            var use_heap = false;
             for (digits) |c| {
                 var carry: u64 = std.fmt.charToDigit(c, radix) catch return false;
-                for (0..limb_len) |idx| {
-                    const v = @as(u64, limbs[idx]) * radix + carry;
-                    limbs[idx] = @intCast(v % base);
-                    carry = v / base;
-                }
-                if (carry != 0) {
-                    if (limb_len >= limbs.len) return false;
-                    limbs[limb_len] = @intCast(carry);
-                    limb_len += 1;
+                if (!use_heap) {
+                    for (0..limb_len) |idx| {
+                        const v = @as(u64, stack_limbs[idx]) * radix + carry;
+                        stack_limbs[idx] = @intCast(v % base);
+                        carry = v / base;
+                    }
+                    if (carry != 0) {
+                        if (limb_len < stack_limbs.len) {
+                            stack_limbs[limb_len] = @intCast(carry);
+                            limb_len += 1;
+                        } else {
+                            heap_limbs.ensureTotalCapacity(heap_alloc, limb_len + 16) catch return false;
+                            heap_limbs.appendSliceAssumeCapacity(stack_limbs[0..limb_len]);
+                            heap_limbs.appendAssumeCapacity(@intCast(carry));
+                            use_heap = true;
+                        }
+                    }
+                } else {
+                    for (heap_limbs.items) |*limb| {
+                        const v = @as(u64, limb.*) * radix + carry;
+                        limb.* = @intCast(v % base);
+                        carry = v / base;
+                    }
+                    if (carry != 0) {
+                        heap_limbs.append(heap_alloc, @intCast(carry)) catch return false;
+                    }
                 }
             }
-            var dec_buf: [2400]u8 = undefined;
-            var pos: usize = 0;
-            const head = std.fmt.bufPrint(dec_buf[pos..], "{d}", .{limbs[limb_len - 1]}) catch return false;
-            pos += head.len;
-            var li = limb_len - 1;
+            const active_limbs: []const u32 = if (use_heap) heap_limbs.items else stack_limbs[0..limb_len];
+            if (!use_heap and active_limbs.len * 9 + 16 <= 2400) {
+                var dec_buf: [2400]u8 = undefined;
+                var pos: usize = 0;
+                const head = std.fmt.bufPrint(dec_buf[pos..], "{d}", .{active_limbs[active_limbs.len - 1]}) catch return false;
+                pos += head.len;
+                var li = active_limbs.len - 1;
+                while (li > 0) {
+                    li -= 1;
+                    const part = std.fmt.bufPrint(dec_buf[pos..], "{d:0>9}", .{active_limbs[li]}) catch return false;
+                    pos += part.len;
+                }
+                return std.mem.eql(u8, dec_buf[0..pos], text);
+            }
+            var dec_list: std.ArrayListUnmanaged(u8) = .empty;
+            defer dec_list.deinit(heap_alloc);
+            dec_list.ensureTotalCapacity(heap_alloc, active_limbs.len * 9 + 16) catch return false;
+            var tmp_part: [16]u8 = undefined;
+            const head = std.fmt.bufPrint(&tmp_part, "{d}", .{active_limbs[active_limbs.len - 1]}) catch return false;
+            dec_list.appendSlice(heap_alloc, head) catch return false;
+            var li = active_limbs.len - 1;
             while (li > 0) {
                 li -= 1;
-                const part = std.fmt.bufPrint(dec_buf[pos..], "{d:0>9}", .{limbs[li]}) catch return false;
-                pos += part.len;
+                const part = std.fmt.bufPrint(&tmp_part, "{d:0>9}", .{active_limbs[li]}) catch return false;
+                dec_list.appendSlice(heap_alloc, part) catch return false;
             }
-            return std.mem.eql(u8, dec_buf[0..pos], text);
+            return std.mem.eql(u8, dec_list.items, text);
         }
         const big = big_obj.bigIntValue();
         if (big < 0) return false;
@@ -10748,7 +10923,7 @@ test "weak collection shrink failure retains the exact authoritative index" {
         .coll_hash_seed = 0x523,
         .coll_hash_seeded = true,
     };
-    var cold = ObjectColdState{ .collection_state = &collection };
+    var cold = ObjectColdState{ .collection_state = .init(&collection) };
     var storage = ObjectStorageState{ .owner_allocator = a };
     storage.cold.store(&cold, .release);
     o.storage.store(&storage, .release);
@@ -10844,7 +11019,7 @@ test "weak collection explicit delete reclaims high-water backing with 4x hyster
         .coll_hash_seed = 0x1270,
         .coll_hash_seeded = true,
     };
-    var cold = ObjectColdState{ .collection_state = &collection };
+    var cold = ObjectColdState{ .collection_state = .init(&collection) };
     var storage = ObjectStorageState{
         .owner_allocator = a,
         .backing_allocator = a,
@@ -10909,7 +11084,7 @@ test "weak collection concurrent set, get, and compacting delete are TSan-clean 
         .coll_hash_seed = 0x7a51,
         .coll_hash_seeded = true,
     };
-    var cold = ObjectColdState{ .collection_state = &collection };
+    var cold = ObjectColdState{ .collection_state = .init(&collection) };
     var storage = ObjectStorageState{
         .owner_allocator = a,
         .backing_allocator = a,
