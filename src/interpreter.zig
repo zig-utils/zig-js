@@ -14260,6 +14260,116 @@ pub const Interpreter = struct {
         return Value.num(@floatFromInt(new_len));
     }
 
+    /// The `String.prototype` built-ins `tryFastStringMethod` answers.
+    const FastStringMethod = enum { charCodeAt, charAt, startsWith, slice, indexOf, substring, includes, endsWith, codePointAt };
+
+    fn fastStringMethodOf(native: value.NativeFn) ?FastStringMethod {
+        inline for (comptime std.enums.values(FastStringMethod)) |method|
+            if (native == stringProtoMethod(@tagName(method))) return method;
+        return null;
+    }
+
+    /// ToIntegerOrInfinity of an argument whose conversion runs no code.
+    inline fn primitivePosition(args: []const Value, index: usize, default: f64) ?f64 {
+        const v = if (index < args.len) args[index] else return default;
+        if (v.isNumber()) {
+            const number = v.asNum();
+            return if (std.math.isNan(number)) 0 else @trunc(number);
+        }
+        return if (v.isUndefined()) default else null;
+    }
+
+    inline fn clampPrimitivePosition(position: f64, len: usize) usize {
+        if (!(position > 0)) return 0;
+        return if (position >= @as(f64, @floatFromInt(len))) len else @intFromFloat(position);
+    }
+
+    inline fn clampRelativePosition(position: f64, len: usize) usize {
+        return clampPrimitivePosition(if (position < 0) position + @as(f64, @floatFromInt(len)) else position, len);
+    }
+
+    /// Answer a call of a `String.prototype` built-in on a primitive String with
+    /// Number, String or absent arguments, without the frame of a native call.
+    /// Nothing a program can observe differs: `callee` is the function the
+    /// property lookup found, so a replaced method never gets here, and no
+    /// conversion of these arguments runs code or throws. Null leaves the call to
+    /// the ordinary path. `this` and `args` must be rooted by the caller.
+    pub fn tryFastStringMethod(self: *Interpreter, callee: Value, this: Value, args: []const Value) EvalError!?Value {
+        if (!this.isString() or !callee.isObject()) return null;
+        const callee_object = callee.asObj();
+        const method = fastStringMethodOf(callee_object.native orelse return null) orelse return null;
+        // The unrestricted case only: a restricted function rejects the call.
+        if (callee_object.proxy_revoked or callee_object.restrictionOwner() != 0) return null;
+        const cell = this.asStringCell();
+        const bytes = cell.bytes;
+        const fixed_width = cell.isAscii() or this.strIsFlatLatin1();
+        switch (method) {
+            .charCodeAt, .charAt, .codePointAt => {
+                const position = primitivePosition(args, 0, 0) orelse return null;
+                const unit: ?strcell.Utf16CodeUnit = unit: {
+                    if (!(position >= 0 and position < @as(f64, @floatFromInt(cell.utf16Len())))) break :unit null;
+                    const index: usize = @intFromFloat(position);
+                    if (fixed_width) break :unit if (index < bytes.len) .{ .unit = bytes[index] } else null;
+                    break :unit try cell.codeUnitAt(self.stringIndexAllocator(cell), index);
+                };
+                return switch (method) {
+                    .charCodeAt => Value.num(if (unit) |found| @floatFromInt(found.unit) else std.math.nan(f64)),
+                    .charAt => if (unit) |found| try self.stringValueFromCodeUnit(found.unit) else Value.str(""),
+                    // `astral` is the scalar of a pair read from its first half.
+                    .codePointAt => if (unit) |found|
+                        // A lone high surrogate may precede a separately stored low one.
+                        if (found.astral) |scalar| Value.num(@floatFromInt(scalar)) else if (found.unit >= 0xD800 and found.unit <= 0xDBFF) null else Value.num(@floatFromInt(found.unit))
+                    else
+                        Value.undef(),
+                    else => unreachable,
+                };
+            },
+            .slice, .substring => {
+                const len = cell.utf16Len();
+                const length: f64 = @floatFromInt(len);
+                const first = primitivePosition(args, 0, 0) orelse return null;
+                const second = primitivePosition(args, 1, length) orelse return null;
+                var start = if (method == .slice) clampRelativePosition(first, len) else clampPrimitivePosition(first, len);
+                var end = if (method == .slice) clampRelativePosition(second, len) else clampPrimitivePosition(second, len);
+                if (start > end) {
+                    if (method == .slice) return Value.str("");
+                    std.mem.swap(usize, &start, &end);
+                }
+                if (start == end) return Value.str("");
+                if (start == 0 and end == len) return this;
+                return try self.stringSliceValue(bytes, start, end, fixed_width, cell);
+            },
+            .startsWith, .endsWith, .indexOf, .includes => {
+                if (args.len == 0 or !args[0].isString()) return null;
+                const needle_cell = args[0].asStringCell();
+                const needle_ascii = needle_cell.isAscii();
+                // One byte is one code unit in both strings, so searching bytes
+                // searches code units; other pairs take the general path.
+                if (!fixed_width or !needle_ascii) {
+                    if (method != .startsWith or (needle_cell.isLatin1() and !needle_ascii)) return null;
+                }
+                const len = cell.utf16Len();
+                const position = primitivePosition(args, 1, if (method == .endsWith) @floatFromInt(len) else 0) orelse return null;
+                const from = clampPrimitivePosition(position, len);
+                const needle = needle_cell.bytes;
+                switch (method) {
+                    .startsWith => {
+                        if (needle_cell.utf16Len() > len - from) return Value.boolVal(false);
+                        if (fixed_width) return Value.boolVal(needle_ascii and std.mem.startsWith(u8, bytes[from..], needle));
+                        return Value.boolVal(self.stringCodeUnitsEqualAt(bytes, needle, from, false, false, cell));
+                    },
+                    .endsWith => return Value.boolVal(std.mem.endsWith(u8, bytes[0..from], needle)),
+                    .indexOf, .includes => {
+                        const found = std.mem.indexOfPos(u8, bytes, from, needle);
+                        if (method == .includes) return Value.boolVal(found != null);
+                        return Value.num(if (found) |index| @floatFromInt(index) else -1);
+                    },
+                    else => unreachable,
+                }
+            },
+        }
+    }
+
     fn arrayProtoMayAffectIndexedHas(self: *Interpreter, o: *value.Object) bool {
         var cur = self.effectiveProto(o);
         while (cur) |c| {

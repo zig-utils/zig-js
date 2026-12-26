@@ -1077,6 +1077,31 @@ inline fn quickNumberBinary(op: bc.Op, lhs: Value, rhs: Value) ?Value {
     };
 }
 
+inline fn isEqualityOp(op: bc.Op) bool {
+    return switch (op) {
+        .eq, .neq, .eq_strict, .neq_strict => true,
+        else => false,
+    };
+}
+
+/// Equality of two Strings, or strict equality with undefined, null or a
+/// Boolean, which are equal exactly when their words are.
+inline fn quickPrimitiveEquality(comptime op: bc.Op, lhs: Value, rhs: Value) ?bool {
+    const equal = equal: {
+        if (lhs.isString() and rhs.isString()) break :equal lhs.asStringCell().eql(rhs.asStringCell());
+        if (comptime op == .eq or op == .neq) return null;
+        if (rhs.isUndefined() or rhs.isNull() or rhs.isBoolean()) break :equal lhs.rawBits() == rhs.rawBits();
+        return null;
+    };
+    return if (op == .eq or op == .eq_strict) equal else !equal;
+}
+
+/// Boolean conversion with the Boolean itself, the usual operand of a branch,
+/// decided without a call.
+inline fn quickToBoolean(operand: Value) bool {
+    return if (operand.isBoolean()) operand.asBool() else operand.toBoolean();
+}
+
 /// Cold adaptive-state paths stay out of the stable Number dispatch body. A
 /// generic site still retains the ordinary inline Number operation, while an
 /// observing site publishes only after the complete canonical operation is
@@ -1277,6 +1302,8 @@ var quick_array_prototype_index_hits: std.atomic.Value(u64) = .init(0);
 var quick_typed_array_index_hits: std.atomic.Value(u64) = .init(0);
 var quick_typed_array_store_hits: std.atomic.Value(u64) = .init(0);
 var quick_arguments_index_hits: std.atomic.Value(u64) = .init(0);
+var quick_string_index_hits: std.atomic.Value(u64) = .init(0);
+var quick_string_method_hits: std.atomic.Value(u64) = .init(0);
 var quick_arguments_store_hits: std.atomic.Value(u64) = .init(0);
 var quick_array_length_hits: std.atomic.Value(u64) = .init(0);
 var quick_array_prototype_data_hits: std.atomic.Value(u64) = .init(0);
@@ -1651,6 +1678,10 @@ pub inline fn getPropAtSite(
                 }
             }
             // An own miss needs the full [[Get]] prototype walk.
+        } else if (obj.isString() and std.mem.eql(u8, name, "length")) {
+            // An own property no prototype can override.
+            result = stringLengthValue(obj);
+            break :fast;
         } else if (!parallel_sync and obj.isString()) {
             if (chunk.icAt(instruction)) |ic| if (quickStringNamedGet(vm, ic, name)) |inherited| {
                 result = inherited;
@@ -1705,6 +1736,17 @@ fn quickArrayPrototypeData(
     };
     if (slot >= prototype.slotsItems().len) return null;
     return prototype.slotsItems()[slot];
+}
+
+inline fn stringLengthValue(string: Value) Value {
+    return Value.num(@floatFromInt(string.asStringCell().utf16Len()));
+}
+
+/// `text[i]` on a primitive String. An index inside the string is an own
+/// property no prototype can override; anything else is left to [[Get]].
+inline fn quickStringIndexLoad(vm: *Interpreter, receiver: Value, key: Value) EvalError!?Value {
+    if (!receiver.isString()) return null;
+    return vm.stringIndexValueOf(receiver, quickArrayIndex(key) orelse return null);
 }
 
 inline fn quickArrayIndex(key: Value) ?usize {
@@ -3087,6 +3129,7 @@ fn nativeGetIndexAtSite(vm: *Interpreter, object: Value, key: Value, site: inter
         return interp.throwNotAnObject(vm, object, site);
     // An element needs no property key: making one allocates a string.
     if (try quickTypedArrayLoad(vm, object, key)) |element| return element;
+    if (try quickStringIndexLoad(vm, object, key)) |unit| return unit;
     const object_root = try vm.pushTempRoot(object);
     defer vm.restoreTempRoots(object_root);
     const property = try propKey(vm, key);
@@ -9806,7 +9849,13 @@ fn runChunk(
                 _ = try storeCapturedBinding(vm, frame, inst.*, stack.items[stack.items.len - 1], parallel_sync);
             },
 
-            .neg, .pos, .not, .typeof_op, .bit_not, .void_op, .to_string => {
+            .not => {
+                const top = &stack.items[stack.items.len - 1];
+                top.* = Value.boolVal(!quickToBoolean(top.*));
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
+            },
+            .neg, .pos, .typeof_op, .bit_not, .void_op, .to_string => {
                 try stack.append(stack_alloc, try vm.applyUnary(unaryOp(inst.op), stack.pop().?));
                 inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
                 continue :sw inst.op;
@@ -9888,6 +9937,8 @@ fn runChunk(
                             }
                             break :binary try vm.applyBinary(binOp(op), l, r);
                         }
+                        if (comptime isEqualityOp(op)) if (mode == .generic) if (quickPrimitiveEquality(op, l, r)) |answer|
+                            break :binary Value.boolVal(answer);
                         break :binary try runUnquickenedBinary(vm, chunk, quick, mode, instruction, op, l, r);
                     }
 
@@ -9939,7 +9990,7 @@ fn runChunk(
                 ip = inst.a;
             },
             .jump_if_false => {
-                const taken = !stack.pop().?.toBoolean();
+                const taken = !quickToBoolean(stack.pop().?);
                 optimizer_delta.observeBranch(taken);
                 if (taken) {
                     const instruction = ip - 1;
@@ -9970,7 +10021,7 @@ fn runChunk(
                 continue :sw inst.op;
             },
             .jump_if_true_peek => {
-                const taken = stack.items[stack.items.len - 1].toBoolean();
+                const taken = quickToBoolean(stack.items[stack.items.len - 1]);
                 optimizer_delta.observeBranch(taken);
                 if (taken) {
                     const instruction = ip - 1;
@@ -9997,9 +10048,11 @@ fn runChunk(
                         }
                     }
                 }
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .jump_if_false_peek => {
-                const taken = !stack.items[stack.items.len - 1].toBoolean();
+                const taken = !quickToBoolean(stack.items[stack.items.len - 1]);
                 optimizer_delta.observeBranch(taken);
                 if (taken) {
                     const instruction = ip - 1;
@@ -10026,6 +10079,8 @@ fn runChunk(
                         }
                     }
                 }
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .jump_if_nullish_peek => {
                 const v = stack.items[stack.items.len - 1];
@@ -10056,6 +10111,8 @@ fn runChunk(
                         }
                     }
                 }
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
             .jump_if_not_nullish_peek => {
                 const v = stack.items[stack.items.len - 1];
@@ -10086,6 +10143,8 @@ fn runChunk(
                         }
                     }
                 }
+                inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                continue :sw inst.op;
             },
 
             .load_this => {
@@ -10301,6 +10360,10 @@ fn runChunk(
                                 break :fast;
                             }
                         }
+                    } else if (try quickStringIndexLoad(vm, obj, key)) |unit| {
+                        try stack.append(stack_alloc, unit);
+                        if (builtin.is_test) _ = quick_string_index_hits.fetchAdd(1, .monotonic);
+                        break :fast;
                     }
                     try stack.append(stack_alloc, try nativeGetIndex(vm, obj, key));
                 }
@@ -11282,6 +11345,13 @@ fn runChunk(
                     inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
                     continue :sw inst.op;
                 }
+                if (try vm.tryFastStringMethod(callee, this_val, args)) |res| {
+                    if (builtin.is_test) _ = quick_string_method_hits.fetchAdd(1, .monotonic);
+                    stack.shrinkRetainingCapacity(base - 2);
+                    try stack.append(stack_alloc, res);
+                    inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, &acc, execution_inventory, &vm_dispatches)) orelse break :sw;
+                    continue :sw inst.op;
+                }
                 // Mirror `.call`: under the heap-activation trampoline, plain JS
                 // method calls push a heap activation (or run a non-recursing
                 // native leaf that ignores `this`) instead of recursing on the
@@ -11348,6 +11418,7 @@ fn runChunk(
                         return acc;
                     }
                 }
+                if (try vm.tryFastStringMethod(callee, this_val, args)) |res| return res;
                 return try callValue(vm, callee, args, this_val, vmCallSite(chunk, ip));
             },
             .assert_iter_result => {
@@ -26427,6 +26498,144 @@ test "vm: inherited indexed creation runs across no-GIL workers" {
     )).asNum());
     try std.testing.expect(quick_dense_array_create_hits.load(.monotonic) >= dense + 64);
     try std.testing.expect(quick_sparse_array_create_hits.load(.monotonic) >= sparse + 64);
+}
+
+/// A program that compares every direct String operation of the VM with the
+/// built-in reached through a String object, which only the general path serves.
+const string_walk_program =
+    \\const long = "0123456789abcdef".repeat(12);
+    \\const texts = [
+    \\  "", "a", "abcabc", "caf\u00e9 \u00ff\u0080", "\u0100x\u4e2d", "\ud83d\ude00", "\ud83d", "\ude00\ud83d", "a\ud83d\ude00b",
+    \\  long + "\u00e9" + long, long + "\u2014" + long, long.slice(0, 63) + "\ud83d\ude00" + long, long + "\ud83d" + long + "\ude00"
+    \\];
+    \\const positions = [undefined, NaN, -Infinity, Infinity, -300, -1, -0.5, -0, 0, 0.9, 1, 2, 3, 62, 63, 64, 65, 127, 191, 192, 193, 194, 1e10, 4294967296];
+    \\const needles = ["", "a", "bc", "\u00e9", "\u2014", "\ud83d\ude00", "\ud83d", "\ude00", "f0123456789abcdef"];
+    \\const proto = String.prototype;
+    \\const failures = [];
+    \\function check(what, got, wanted) {
+    \\  if (!Object.is(got, wanted) || (typeof got === "string" && (got === "") !== (got.length === 0))) failures.push(what);
+    \\}
+    \\for (let t = 0; t < texts.length; t++) {
+    \\  const text = texts[t], object = Object(text);
+    \\  check("length " + t, text.length, object.length);
+    \\  for (let i = 0; i < text.length; i++) check("index " + t + " " + i, text[i], object[i]);
+    \\  check("no argument " + t, text.charCodeAt(), proto.charCodeAt.call(object));
+    \\  for (const p of positions) {
+    \\    const at = " " + t + " " + String(p);
+    \\    check("index" + at, text[p], object[p]);
+    \\    check("charCodeAt" + at, text.charCodeAt(p), proto.charCodeAt.call(object, p));
+    \\    check("charAt" + at, text.charAt(p), proto.charAt.call(object, p));
+    \\    check("codePointAt" + at, text.codePointAt(p), proto.codePointAt.call(object, p));
+    \\    check("slice" + at, text.slice(p), proto.slice.call(object, p));
+    \\    check("substring" + at, text.substring(p), proto.substring.call(object, p));
+    \\    for (const q of positions) {
+    \\      check("slice" + at + " " + q, text.slice(p, q), proto.slice.call(object, p, q));
+    \\      check("substring" + at + " " + q, text.substring(p, q), proto.substring.call(object, p, q));
+    \\    }
+    \\    for (const needle of needles) {
+    \\      check("startsWith" + at + needle, text.startsWith(needle, p), proto.startsWith.call(object, needle, p));
+    \\      check("endsWith" + at + needle, text.endsWith(needle, p), proto.endsWith.call(object, needle, p));
+    \\      check("indexOf" + at + needle, text.indexOf(needle, p), proto.indexOf.call(object, needle, p));
+    \\      check("includes" + at + needle, text.includes(needle, p), proto.includes.call(object, needle, p));
+    \\    }
+    \\  }
+    \\  for (const needle of needles) for (const other of texts)
+    \\    check("equal " + t, text + needle === other, [text + needle].includes(other));
+    \\}
+    \\failures.slice(0, 5).join("; ")
+;
+
+test "vm: direct String reads agree with the general String methods" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const old_parallel = bc.ic_seqlock_enabled.load(.monotonic);
+    defer bc.ic_seqlock_enabled.store(old_parallel, .monotonic);
+    for ([_]bool{ false, true }) |parallel| {
+        bc.ic_seqlock_enabled.store(parallel, .monotonic);
+        const indexes = quick_string_index_hits.load(.monotonic);
+        const methods = quick_string_method_hits.load(.monotonic);
+        try std.testing.expectEqualStrings("", (try vmRun(arena.allocator(), string_walk_program)).asStr());
+        try std.testing.expect(quick_string_index_hits.load(.monotonic) > indexes + 1000);
+        try std.testing.expect(quick_string_method_hits.load(.monotonic) > methods + 10_000);
+    }
+}
+
+test "vm: direct String reads keep their results alive across collections" {
+    const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .required,
+    });
+    defer ctx.destroy();
+    try std.testing.expectEqualStrings("", (try ctx.evaluate(string_walk_program)).asStr());
+}
+
+test "vm: direct String reads leave replaced methods and conversions to the program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try vmRun(arena.allocator(),
+        \\const log = [];
+        \\function walk(text) { let sum = ""; for (let i = 0; i < 3; i++) sum += text.charAt(i); return sum; }
+        \\log.push(walk("abc"));
+        \\const original = String.prototype.charAt;
+        \\String.prototype.charAt = function (i) { return "<" + original.call(this, i) + ">"; };
+        \\log.push(walk("abc"));
+        \\Object.defineProperty(String.prototype, "charAt", { configurable: true, get() { log.push("get"); return original; } });
+        \\log.push(walk("abc"));
+        \\delete String.prototype.charAt;
+        \\try { walk("abc"); } catch (error) { log.push(error instanceof TypeError); }
+        \\String.prototype.charAt = original;
+        \\// An index past the end is an ordinary property of the prototype.
+        \\String.prototype[5] = "inherited";
+        \\log.push("abc"[5], "abcdef"[5], "abc"[4], "abc"["1"], "abc"[-1]);
+        \\delete String.prototype[5];
+        \\// Conversions run in order, once.
+        \\const position = { valueOf() { log.push("position"); return 1; } };
+        \\const needle = { toString() { log.push("needle"); return "b"; } };
+        \\log.push("abc".charCodeAt(position), "abc".indexOf(needle, position), "abc".startsWith(needle, position));
+        \\log.push("a1".indexOf(1), "undefined".indexOf(), "abc".charCodeAt("1"), "abc".slice(null, true));
+        \\// A regular expression is refused, one that denies being one is text.
+        \\try { "abc".startsWith(/b/); } catch (error) { log.push(error instanceof TypeError); }
+        \\const denies = /b/; denies[Symbol.match] = false;
+        \\log.push("a/b/".endsWith(denies), "a/b/".includes(denies));
+        \\try { "abc".charAt(Symbol()); } catch (error) { log.push(error instanceof TypeError); }
+        \\// The receiver decides too: these built-ins convert any other.
+        \\log.push(original.call(123, 1), String.prototype.indexOf.call([1, 2], ","));
+        \\try { original.call(null, 1); } catch (error) { log.push(error instanceof TypeError); }
+        \\log.join()
+    );
+    try std.testing.expectEqualStrings(
+        "abc,<a><b><c>,get,get,get,abc,true,inherited,f,,b,,position,needle,position,needle,position,98,1,true," ++
+            "1,0,98,a,true,true,true,true,2,1,true",
+        result.asStr(),
+    );
+}
+
+test "vm: equality and branches decide primitives as the general operators do" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try vmRun(arena.allocator(),
+        \\const values = [undefined, null, true, false, 0, -0, 1, NaN, "", "0", "1", "a", "true", "abcdefghi", "\u00e9", "\u0100", 0n, 1n, {}, [], [1], Symbol.iterator];
+        \\values.push("abcd" + "efghi", String.fromCharCode(233), String.fromCharCode(256));
+        \\const failures = [];
+        \\// SameValueZero differs from === for NaN only.
+        \\const strict = (a, b) => a === a && b === b && [a].includes(b);
+        \\const truthy = value => [value].filter(Boolean).length === 1;
+        \\for (let round = 0; round < 3; round++) for (let i = 0; i < values.length; i++) {
+        \\  const a = values[i];
+        \\  if ((a ? 1 : 0) !== (truthy(a) ? 1 : 0) || !a !== !truthy(a)) failures.push("truth " + i);
+        \\  if (!Object.is(a && 1, truthy(a) ? 1 : a) || !Object.is(a || 1, truthy(a) ? a : 1)) failures.push("short circuit " + i);
+        \\  if (!Object.is(a ?? 7, i < 2 ? 7 : a)) failures.push("nullish " + i);
+        \\  for (let j = 0; j < values.length; j++) {
+        \\    const b = values[j];
+        \\    if ((a === b) !== strict(a, b) || (a !== b) === strict(a, b)) failures.push("strict " + i + " " + j);
+        \\    if (typeof a === typeof b && ((a == b) !== strict(a, b) || (a != b) === strict(a, b))) failures.push("loose " + i + " " + j);
+        \\  }
+        \\}
+        \\failures.push("0" == 0, "" == 0, null == undefined, null == 0, "1" == 1n, true == "1", [1] == "1");
+        \\failures.join()
+    );
+    try std.testing.expectEqualStrings("true,true,true,false,true,true,true", result.asStr());
 }
 
 test "vm: quickens guarded dense array creation" {
