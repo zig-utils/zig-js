@@ -36916,13 +36916,21 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         live_ab.unlockBuffer();
         return self.throwError("TypeError", "Receiver is detached");
     }
-    // Reserve the entry under the same lock that fills it: another thread
-    // that resizes this buffer would take a place reserved before.
-    if (retire_old) live_ab.retired_local_data.ensureUnusedCapacity(self.gc_side_storage.?, 1) catch |err| {
-        live_ab.unlockBuffer();
-        return err;
-    };
     const old_data = live_ab.local_data;
+    if (retire_old and old_data.len > 0) {
+        // Reserve capacity under the SAME `lockBuffer()` critical section as
+        // `appendAssumeCapacity` so concurrent resizers cannot consume the spare
+        // slot between locks, while blocking allocation-failure GC recovery so
+        // `driveParallelCollection` cannot deadlock against peers spinning on
+        // `live_ab.lockBuffer()`.
+        gc_runtime.enterAllocationRecoveryBlocked();
+        const cap_ok = live_ab.retired_local_data.ensureUnusedCapacity(self.gc_side_storage.?, 1);
+        gc_runtime.leaveAllocationRecoveryBlocked();
+        cap_ok catch |err| {
+            live_ab.unlockBuffer();
+            return err;
+        };
+    }
     const copy_len = @min(nl, old_data.len);
     @memcpy(fresh[0..copy_len], old_data[0..copy_len]);
     live_ab.swapLocalData(fresh); // seqlock: bytes() readers retry across the swap
@@ -44418,7 +44426,9 @@ fn detachArrayBufferLocked(self: *Interpreter, ab: *value.ArrayBufferData) bool 
             if (self.realm_lock != null) {
                 ab.swapLocalData(&.{});
                 if (self.gc_side_storage) |gpa| {
+                    gc_runtime.enterAllocationRecoveryBlocked();
                     ab.retired_local_data.append(gpa, old) catch {};
+                    gc_runtime.leaveAllocationRecoveryBlocked();
                 }
             } else {
                 ab.local_data = &.{};
