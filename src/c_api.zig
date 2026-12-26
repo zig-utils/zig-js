@@ -12015,8 +12015,8 @@ fn privateDispatchProcessCodeEvent(global: JSContextRef, event: []const u8, code
     if (once) {
         const process_value = machine.env.get("process") orelse return;
         if (!process_value.isObject()) return;
-        if ((process_value.asObj().getOwn("#processExitDispatched\x00runtime") orelse Value.boolVal(false)).toBoolean()) return;
-        process_value.asObj().setOwn(machine.arena, machine.root_shape, "#processExitDispatched\x00runtime", Value.boolVal(true)) catch return;
+        if ((process_value.asObj().getOwn("\x00#processExitDispatched\x00runtime") orelse Value.boolVal(false)).toBoolean()) return;
+        process_value.asObj().setOwn(machine.arena, machine.root_shape, "\x00#processExitDispatched\x00runtime", Value.boolVal(true)) catch return;
         process_value.asObj().setOwn(machine.arena, machine.root_shape, "_exiting", Value.boolVal(true)) catch return;
     }
     const emitted = interp.emitProcessEvent(&machine, event, &.{Value.num(@floatFromInt(code))}) catch |err| {

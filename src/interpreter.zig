@@ -1414,7 +1414,7 @@ pub const RealmIntrinsics = struct {
         "Intl.DateTimeFormat",  "Intl.Collator",          "Intl.PluralRules",         "Intl.RelativeTimeFormat", "Intl.ListFormat",          "Intl.DisplayNames",       "Intl.Segmenter",
         "Intl.DurationFormat",  "Temporal.Duration",      "Temporal.PlainDate",       "Temporal.PlainTime",      "Temporal.PlainDateTime",   "Temporal.PlainYearMonth", "Temporal.PlainMonthDay",
         "Temporal.Instant",     "Temporal.ZonedDateTime", "WebAssembly.Module",       "WebAssembly.Instance",    "WebAssembly.Memory",       "WebAssembly.Table",       "WebAssembly.Global",
-        "WebAssembly.Tag",      "WebAssembly.Exception",  "WebAssembly.CompileError", "WebAssembly.LinkError",   "WebAssembly.RuntimeError", "\x00GenProto",            "\x00AsyncGenProto",
+        "WebAssembly.Tag",      "WebAssembly.Exception",  "WebAssembly.CompileError", "WebAssembly.LinkError",   "WebAssembly.RuntimeError", "Headers",                "\x00GenProto",            "\x00AsyncGenProto",
         "\x00GenFuncProto",     "\x00AsyncFuncProto",     "\x00AsyncGenFuncProto",    "\x00T.Duration",          "\x00T.PlainDate",          "\x00T.PlainTime",         "\x00T.PlainDateTime",
         "\x00T.PlainYearMonth", "\x00T.PlainMonthDay",    "\x00T.Instant",            "\x00T.ZonedDateTime",
     };
@@ -5594,22 +5594,22 @@ pub const Interpreter = struct {
         const vs = self.env.varScope();
         if (vs.parent == null) {
             if (self.global_object) |g| {
-                // ECMA-262 CreateGlobalVarBinding(N, D): if `globalThis` already
-                // has an own property (data or accessor) named `N`, do NOT
-                // overwrite it or alter its attributes.
+                // Annex B B.3.3.1/B.3.3.2: assign the block-level function value
+                // to the outer var binding. An existing own property keeps its
+                // attributes; a newly created property uses `defineOwnDataProp`
+                // (never invoking an inherited setter) with `eval_decl_deletable`.
                 const existed = objectHasOwn(g, name);
-                if (!existed and g.isExtensible()) {
+                if (existed) {
+                    try vs.put(name, v);
+                    try self.setProp(g, name, v);
+                } else if (g.isExtensible()) {
                     try vs.put(name, v);
                     try self.defineOwnDataProp(g, name, v, .{ .writable = true, .enumerable = true, .configurable = self.eval_decl_deletable });
-                } else if (existed) {
-                    if (!vs.hasOwnBinding(name)) {
-                        if (g.getOwn(name)) |existing| try vs.put(name, existing);
-                    }
                 }
                 return;
             }
         }
-        if (!vs.hasOwnBinding(name)) try vs.put(name, v);
+        try vs.put(name, v);
     }
 
     /// The TDZ sentinel as a Value.
@@ -14750,6 +14750,7 @@ pub const Interpreter = struct {
                         };
                         if (handled) {
                             self.current_microtask = null;
+                            self.clearKeptObjects();
                             self.serviceRequestedGcCheckpoint();
                             continue;
                         }
@@ -14760,10 +14761,12 @@ pub const Interpreter = struct {
                     self.unlockJobQueue(queue);
                     self.current_microtask = null;
                     self.current_microtask_batch = &.{};
+                    self.clearKeptObjects();
                     return err;
                 };
                 if (!publication.slot.active) reservations -= 1;
                 self.current_microtask = null;
+                self.clearKeptObjects();
                 self.serviceRequestedGcCheckpoint();
             }
             self.lockJobQueue(queue);
@@ -36173,15 +36176,20 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
                 if (cur_ta.kind.isBigInt()) {
                     const bv = try self.toBigIntValueImpl(v, false);
                     const post_ta = set_roots.slot(0).*.asObj().typedArray().?;
-                    const live_len = post_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
                     if (post_ta.buffer.arrayBuffer().?.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
-                    if (offset + k < live_len) value.taWriteBig(post_ta, offset + k, @as(i128, value.bigIntLow64(bv.asObj())));
+                    // ECMA-262 23.2.3.24.1 step 15.d: once in the loop, writes
+                    // go through IntegerIndexedElementSet, which silently skips
+                    // if a source getter detached or shrank the target out of bounds.
+                    if (post_ta.currentLength()) |live_len| {
+                        if (offset + k < live_len) value.taWriteBig(post_ta, offset + k, @as(i128, value.bigIntLow64(bv.asObj())));
+                    }
                 } else {
                     const num = try self.toNumberV(v);
                     const post_ta = set_roots.slot(0).*.asObj().typedArray().?;
-                    const live_len = post_ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
                     if (post_ta.buffer.arrayBuffer().?.immutable) return self.throwError("TypeError", "Cannot modify an immutable ArrayBuffer");
-                    if (offset + k < live_len) value.taWrite(post_ta, offset + k, num);
+                    if (post_ta.currentLength()) |live_len| {
+                        if (offset + k < live_len) value.taWrite(post_ta, offset + k, num);
+                    }
                 }
             }
         }
@@ -60852,13 +60860,13 @@ fn urlCanParseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
 // precise-GC roots and every realm gets an isolated emitter. Listener records
 // contain the normalized event key, callback, and once flag.
 fn processIsProcess(v: Value) bool {
-    return v.isObject() and evBool(v.asObj(), "#processBrand\x00runtime");
+    return v.isObject() and evBool(v.asObj(), "\x00#processBrand\x00runtime");
 }
 
 fn processListeners(self: *Interpreter, process_obj: *value.Object) EvalError!*value.Object {
-    if (process_obj.getOwn("#processListeners\x00runtime")) |v| if (v.isObject()) return v.asObj();
+    if (process_obj.getOwn("\x00#processListeners\x00runtime")) |v| if (v.isObject()) return v.asObj();
     const listeners = (try self.newArray()).asObj();
-    try process_obj.setOwn(self.arena, self.root_shape, "#processListeners\x00runtime", Value.obj(listeners));
+    try process_obj.setOwn(self.arena, self.root_shape, "\x00#processListeners\x00runtime", Value.obj(listeners));
     return listeners;
 }
 
@@ -60871,10 +60879,10 @@ fn processEventKey(self: *Interpreter, event: Value) EvalError!Value {
 fn processListenerMatches(rec: Value, event_key: Value, listener: ?Value) bool {
     if (!rec.isObject()) return false;
     const ro = rec.asObj();
-    const rk = ro.getOwn("#processEvent\x00runtime") orelse return false;
+    const rk = ro.getOwn("\x00#processEvent\x00runtime") orelse return false;
     if (!value.strictEquals(rk, event_key)) return false;
     if (listener) |wanted| {
-        const callback = ro.getOwn("#processCallback\x00runtime") orelse return false;
+        const callback = ro.getOwn("\x00#processCallback\x00runtime") orelse return false;
         return value.strictEquals(callback, wanted);
     }
     return true;
@@ -60890,7 +60898,7 @@ fn processRemoveRecord(self: *Interpreter, process_obj: *value.Object, record: *
         if (rec.isObject() and rec.asObj() == record) continue;
         try fresh.appendElement(self.arena, rec);
     }
-    try process_obj.setOwn(self.arena, self.root_shape, "#processListeners\x00runtime", Value.obj(fresh));
+    try process_obj.setOwn(self.arena, self.root_shape, "\x00#processListeners\x00runtime", Value.obj(fresh));
 }
 
 fn processAddListener(self: *Interpreter, this: Value, args: []const Value, once: bool) value.HostError!Value {
@@ -60907,9 +60915,9 @@ fn processAddListener(self: *Interpreter, this: Value, args: []const Value, once
     const record = try gc_mod.allocObj(self.arena);
     record.* = .{};
     frame.slot(3).* = Value.obj(record);
-    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "#processEvent\x00runtime", frame.slot(2).*);
-    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "#processCallback\x00runtime", frame.slot(1).*);
-    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "#processOnce\x00runtime", Value.boolVal(once));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00#processEvent\x00runtime", frame.slot(2).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00#processCallback\x00runtime", frame.slot(1).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00#processOnce\x00runtime", Value.boolVal(once));
     const listeners = try processListeners(self, frame.slot(0).*.asObj());
     try listeners.appendElement(self.arena, frame.slot(3).*);
     return frame.slot(0).*;
@@ -60956,7 +60964,7 @@ fn processRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) va
         frame.slot(3).* = try self.newArray();
         for (snapshot, 0..) |rec, index| if (index != drop)
             try frame.slot(3).*.asObj().appendElement(self.arena, self.tempRoot(snap_mark + index, rec));
-        try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "#processListeners\x00runtime", frame.slot(3).*);
+        try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00#processListeners\x00runtime", frame.slot(3).*);
     }
     return frame.slot(0).*;
 }
@@ -61012,8 +61020,8 @@ fn processEmitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
         emitted = true;
         const ro = rec.asObj();
         const cur_this = self.tempRoot(this_root, this);
-        if (evBool(ro, "#processOnce\x00runtime")) try processRemoveRecord(self, cur_this.asObj(), ro);
-        const callback = self.tempRoot(snap_root + idx, rec).asObj().getOwn("#processCallback\x00runtime") orelse continue;
+        if (evBool(ro, "\x00#processOnce\x00runtime")) try processRemoveRecord(self, cur_this.asObj(), ro);
+        const callback = self.tempRoot(snap_root + idx, rec).asObj().getOwn("\x00#processCallback\x00runtime") orelse continue;
         for (payload_slice, 0..) |fallback, pi| {
             call_args[pi] = self.tempRoot(payload_root + pi, fallback);
         }
@@ -61042,7 +61050,7 @@ fn processWarningJobFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const job = self.active_native orelse return Value.undef();
-    const warning = job.getOwn("#processWarning\x00runtime") orelse return Value.undef();
+    const warning = job.getOwn("\x00#processWarning\x00runtime") orelse return Value.undef();
     const process_obj = self.env.get("process") orelse return Value.undef();
     return processEmitFn(self, process_obj, &.{ Value.str("warning"), warning });
 }
@@ -61066,7 +61074,7 @@ fn processNextTickFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
 pub fn enqueueProcessWarning(self: *Interpreter, warning: Value) EvalError!void {
     const job = try gc_mod.allocObj(self.arena);
     job.* = .{ .native = processWarningJobFn };
-    try job.setOwn(self.arena, self.root_shape, "#processWarning\x00runtime", warning);
+    try job.setOwn(self.arena, self.root_shape, "\x00#processWarning\x00runtime", warning);
     try promise.enqueueNextTick(self, Value.obj(job), &.{});
 }
 
@@ -61117,7 +61125,7 @@ pub fn handleProcessUncaughtException(self: *Interpreter, thrown: *Value, is_rej
 pub fn processCaptureCallback(self: *Interpreter) ?Value {
     const process_obj = self.env.get("process") orelse return null;
     if (!processIsProcess(process_obj)) return null;
-    const callback = process_obj.asObj().getOwn("#processCapture\x00runtime") orelse return null;
+    const callback = process_obj.asObj().getOwn("\x00#processCapture\x00runtime") orelse return null;
     if (!callback.isObject() or !callback.asObj().isCallableObject()) return null;
     return callback;
 }
@@ -61128,7 +61136,7 @@ fn processSetCaptureCallbackFn(ctx: *anyopaque, this: Value, args: []const Value
     const callback = arg(args, 0);
     if (!callback.isNull() and (!callback.isObject() or !callback.asObj().isCallableObject()))
         return self.throwError("TypeError", "The \"fn\" argument must be a function or null");
-    try this.asObj().setOwn(self.arena, self.root_shape, "#processCapture\x00runtime", callback);
+    try this.asObj().setOwn(self.arena, self.root_shape, "\x00#processCapture\x00runtime", callback);
     return Value.undef();
 }
 
@@ -61136,7 +61144,7 @@ fn processHasCaptureCallbackFn(ctx: *anyopaque, this: Value, args: []const Value
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!processIsProcess(this)) return self.throwError("TypeError", "process EventEmitter method called on an incompatible receiver");
-    const callback = this.asObj().getOwn("#processCapture\x00runtime") orelse Value.nul();
+    const callback = this.asObj().getOwn("\x00#processCapture\x00runtime") orelse Value.nul();
     return Value.boolVal(callback.isObject() and callback.asObj().isCallableObject());
 }
 
@@ -61144,8 +61152,8 @@ fn installProcess(env: *Environment, rs: *Shape, object_proto: *value.Object) Ev
     const a = env.arena;
     const process_obj = try gc_mod.allocObj(a);
     process_obj.* = .{ .proto = object_proto };
-    try process_obj.setOwn(a, rs, "#processBrand\x00runtime", Value.boolVal(true));
-    try process_obj.setOwn(a, rs, "#processCapture\x00runtime", Value.nul());
+    try process_obj.setOwn(a, rs, "\x00#processBrand\x00runtime", Value.boolVal(true));
+    try process_obj.setOwn(a, rs, "\x00#processCapture\x00runtime", Value.nul());
 
     try setNative(a, rs, process_obj, "on", 2, processOnFn);
     try setNative(a, rs, process_obj, "once", 2, processOnceFn);

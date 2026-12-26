@@ -8752,9 +8752,16 @@ pub const Context = struct {
         self.collectRequestedGarbage();
         var machine = self.interpreter();
         // Each host invocation owns its temporary roots until deregistration.
+        const is_host_entry = if (gc_mod.currentInterpreter()) |caller|
+            caller.gc_realm_context != @as(*anyopaque, @ptrCast(self))
+        else
+            true;
         machine.gc_root_allocator = self.gpa;
         try self.pushActiveInterpreter(&machine);
         defer self.popActiveInterpreter(&machine);
+        // ECMA-262 9.9 ClearKeptObjects at host job completion, even when a
+        // separate host/Wasm interpreter frame remains registered on this Context.
+        defer if (is_host_entry) self.clearKeptObjects();
         const async_scope = machine.enterAsyncContextScope();
         defer async_scope.leave();
         // interpreter() owns the installed loader hooks. Keep the host script
@@ -10959,7 +10966,16 @@ pub const Context = struct {
         self.realmLock();
         defer self.realmUnlock();
         try self.kept_objects.append(self.gpa, target);
-        gc_mod.barrierValue(target);
+        // `kept_objects` is a Context root (always traced during minor and major
+        // cycles), not an old heap cell. Shade only when a concurrent mark is
+        // active; a generational remembered-target barrier would keep a young
+        // target alive across subsequent minor GCs even after ClearKeptObjects.
+        if (target.isObject()) {
+            gc_mod.barrierMarkOnly(@ptrCast(target.asObj()));
+        } else if (target.isString()) {
+            const cell = target.asStringCell();
+            if (cell.isGcManaged()) gc_mod.barrierMarkOnly(@constCast(cell));
+        }
     }
 
     fn clearKeptObjectsHost(raw_ctx: *anyopaque) void {
@@ -11444,6 +11460,9 @@ pub const Context = struct {
         machine.this_value = this_value;
         try self.pushActiveInterpreter(&machine);
         defer self.popActiveInterpreter(&machine);
+        // ECMA-262 9.9 ClearKeptObjects at host job completion, even when a
+        // separate host/Wasm interpreter frame remains registered on this Context.
+        defer if (is_host_entry) self.clearKeptObjects();
         defer if (entry_parent) |caller| {
             caller.steps = machine.steps;
             caller.step_limit = 0;
@@ -11793,9 +11812,16 @@ pub const Context = struct {
         self.collectRequestedGarbage();
         const root = try self.loadModule(entry_path, entry_source, host, &self.module_registry);
         try self.linkModule(root);
+        const is_host_entry = if (gc_mod.currentInterpreter()) |caller|
+            caller.gc_realm_context != @as(*anyopaque, @ptrCast(self))
+        else
+            true;
         var machine = self.interpreter();
         try self.pushActiveInterpreter(&machine);
         defer self.popActiveInterpreter(&machine);
+        // ECMA-262 9.9 ClearKeptObjects at host job completion, even when a
+        // separate host/Wasm interpreter frame remains registered on this Context.
+        defer if (is_host_entry) self.clearKeptObjects();
         const async_scope = machine.enterAsyncContextScope();
         defer async_scope.leave();
         const completion_root = try machine.pushTempRoot(Value.undef());
@@ -11924,9 +11950,16 @@ pub const Context = struct {
         self.installPrivateModuleLoader();
         self.setException(null);
 
+        const is_host_entry = if (gc_mod.currentInterpreter()) |caller|
+            caller.gc_realm_context != @as(*anyopaque, @ptrCast(self))
+        else
+            true;
         var machine = self.interpreter();
         try self.pushActiveInterpreter(&machine);
         defer self.popActiveInterpreter(&machine);
+        // ECMA-262 9.9 ClearKeptObjects at host job completion, even when a
+        // separate host/Wasm interpreter frame remains registered on this Context.
+        defer if (is_host_entry) self.clearKeptObjects();
         const async_scope = machine.enterAsyncContextScope();
         defer async_scope.leave();
         try machine.pollAbortSignalTimeouts();
