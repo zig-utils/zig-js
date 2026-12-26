@@ -296,8 +296,8 @@ fn lengthGet(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value 
 const Iterator = webidl.PairIterator("FormData", struct {
     pub const is = formDataIsInstance;
 
-    pub fn pair(_: *Interpreter, _: *value.Object, target: *value.Object, index: usize, out: *[2]Value) EvalError!bool {
-        const entry = entriesOf(Value.obj(target)).elementAt(index) orelse return false;
+    pub fn pair(_: *Interpreter, _: *value.Object, target: *value.Object, index: *const usize, out: *[2]Value) EvalError!bool {
+        const entry = entriesOf(Value.obj(target)).elementAt(index.*) orelse return false;
         out.* = .{ entry.asObj().elementAt(0).?, entry.asObj().elementAt(1).? };
         return true;
     }

@@ -56,6 +56,8 @@ fn convertText(self: *Interpreter, tmp: std.mem.Allocator, v: Value) EvalError!T
 }
 
 pub fn headersStringValue(self: *Interpreter, bytes: []const u8) EvalError!Value {
+    if (bytes.len == 0) return Value.str("");
+    if (bytes.len == 1 and bytes[0] < 0x80) return Value.strCell(strcell.latin1UnitCell(bytes[0]));
     for (bytes) |byte| if (byte >= 0x80) {
         var scratch = self.stringScratch();
         defer scratch.deinit();
@@ -277,35 +279,68 @@ fn toJsonFn(ctx: *anyopaque, this: Value, args: []const Value) HostError!Value {
     return Value.obj(object);
 }
 
+/// The names that `fetch_headers` knows, in lower case, and the characters of
+/// ASCII: walking a Headers makes no String for either.
+const known_names: [256]?*const strcell.StringCell = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var names: [256]?*const strcell.StringCell = @splat(null);
+    for (0..256) |index| if (fetch_headers.knownName(index)) |name| {
+        var lower: [name.len]u8 = undefined;
+        for (&lower, name) |*to, from| to.* = std.ascii.toLower(from);
+        const final = lower;
+        names[index] = strcell.staticCell(&final);
+    };
+    break :blk names;
+};
+
+fn lowerNameValue(self: *Interpreter, name: []const u8) EvalError!Value {
+    if (fetch_headers.knownNameIndex(name)) |index| return Value.strCell(known_names[index].?);
+    return headersStringValue(self, name);
+}
+
 const Iterator = webidl.PairIterator("Headers", struct {
     /// The sorted names and values, one after the other, and the revision they are of.
     const entries_slot = "\x00Ientries";
     const revision_slot = "\x00Irevision";
+    const removals_slot = "\x00Iremovals";
 
     pub fn is(v: Value) bool {
         return fetchHeadersRecord(v) != null;
     }
 
-    pub fn pair(self: *Interpreter, iterator: *value.Object, target: *value.Object, index: usize, out: *[2]Value) EvalError!bool {
+    pub fn pair(self: *Interpreter, iterator: *value.Object, target: *value.Object, index: *usize, out: *[2]Value) EvalError!bool {
         const record = fetchHeadersRecord(Value.obj(target)).?;
-        const revision: f64 = @floatFromInt(record.getRevision());
-        if (index == 0 or iterator.getOwn(revision_slot).?.asNum() != revision) {
+        const changes = record.changes();
+        const revision: f64 = @floatFromInt(changes.revision);
+        const removals: f64 = @floatFromInt(changes.native_removals);
+        if (iterator.getOwn(entries_slot) == null or iterator.getOwn(revision_slot).?.asNum() != revision) {
             const scope = webidl.Scope.enter(self);
             defer scope.leave();
             var scratch = self.stringScratch();
             defer scratch.deinit();
             const snapshot = record.snapshot(scratch.allocator(), .lower) catch return error.OutOfMemory;
+            // Scripts did not ask for what `removeKnown` took out, so that leaves the iterator on the name it stood on.
+            if (iterator.getOwn(entries_slot)) |before| {
+                const removed = removals - iterator.getOwn(removals_slot).?.asNum();
+                if (removed > 0 and removed == revision - iterator.getOwn(revision_slot).?.asNum()) {
+                    for (0..index.*) |passed| {
+                        const name = before.asObj().elementAt(passed * 2) orelse break;
+                        if (!(record.has(try name.asWtf8(scratch.allocator())) catch true)) index.* -= 1;
+                    }
+                }
+            }
             const entries = try scope.keep(try self.newArray());
             for (snapshot.rows) |row| {
-                try entries.asObj().appendElement(self.arena, try headersStringValue(self, row.name));
+                try entries.asObj().appendElement(self.arena, try lowerNameValue(self, row.name));
                 try entries.asObj().appendElement(self.arena, try headersStringValue(self, row.value));
             }
             try iterator.setOwn(self.arena, self.root_shape, entries_slot, entries);
             try iterator.setOwn(self.arena, self.root_shape, revision_slot, Value.num(revision));
+            try iterator.setOwn(self.arena, self.root_shape, removals_slot, Value.num(removals));
         }
         const entries = iterator.getOwn(entries_slot).?.asObj();
-        out[0] = entries.elementAt(index * 2) orelse return false;
-        out[1] = entries.elementAt(index * 2 + 1).?;
+        out[0] = entries.elementAt(index.* * 2) orelse return false;
+        out[1] = entries.elementAt(index.* * 2 + 1).?;
         return true;
     }
 });

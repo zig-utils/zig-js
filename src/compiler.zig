@@ -9280,6 +9280,15 @@ test "compiler TDZ hazards follow what can run before each initialization" {
         .{ .source = "function f(x){ let v = 0; switch (x) { case 0: let v = 1; } v; }", .hazardous = true },
         .{ .source = "function f(){ function g(){ return v; } { function g(){ return 1; } } g(); let v = 1; }", .hazardous = true },
         .{ .source = "function f(o){ let v = 1; with (o) { v; let v = 2; } }", .hazardous = true },
+        .{ .source = "function f(){ { let v = 1; } { [1].map(() => v); let v = 2; } }", .hazardous = true },
+        .{ .source = "function f(){ { let v = 1; } { g(); let v = 2; function g(){ return v; } } }", .hazardous = true },
+        .{ .source = "function f(x){ { let v = 1; } switch (x) { case 0: let v = 2; break; case 1: v; } }", .hazardous = true },
+        .{ .source = "function f(x){ { let v = 1; } switch (x) { case v: let v = 2; } }", .hazardous = true },
+        .{ .source = "function f(){ let v = 1; for (let v = v; ; ) v; }", .hazardous = true },
+        .{ .source = "function f(){ { let v = 1; } for (let g = () => v, v = g(); ; ) v; }", .hazardous = true },
+        .{ .source = "function f(){ let v = {}; for (let v in v) v; }", .hazardous = true },
+        .{ .source = "function f(){ { let v = 1; } { let v = 2; eval('v'); } }", .hazardous = true },
+        .{ .source = "function f(){ { let v = 1; } { const g = () => eval('v'); let v = 2; } }", .hazardous = true },
     };
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
