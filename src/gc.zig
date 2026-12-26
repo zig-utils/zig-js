@@ -5297,7 +5297,7 @@ pub const Binding = struct {
                     if (ab.retired_local_data.items.len > 0 or ab.retired_local_data.capacity > 0) {
                         for (ab.retired_local_data.items) |retired| {
                             if (retired.len > 0) {
-                                ctx.gpa.rawFree(retired, .@"8", @returnAddress());
+                                value.bufferAllocator(ctx.gpa, retired.len).rawFree(retired, .@"8", @returnAddress());
                                 _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, retired.len, .monotonic);
                             }
                         }
