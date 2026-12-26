@@ -3366,7 +3366,11 @@ fn mutexStaticLockIfAvailableFn(ctx_ptr: *anyopaque, this: Value, args: []const 
     defer self.restoreTempRoots(root_mark);
     const timeout_ns = try timeoutMillisToNs(try self.toNumberV(timeout_v));
     const live_token = self.tempRoot(root_mark, token_v);
-    try validateUnlockTokenBeforeAcquire(self, live_token);
+    // Validate the UnlockToken brand before acquiring (non-UnlockToken throws
+    // TypeError without locking), while deferring the already-locked check
+    // until acquisition succeeds so contended calls still return `null`.
+    if (!live_token.isUndefined() and recOf(UnlockTokenRecord, live_token) == null)
+        return self.throwError("TypeError", "Atomics.Mutex expected an UnlockToken");
     switch (try acquireLock(self, rec, timeout_ns, "Atomics.Mutex.lockIfAvailable cannot acquire the mutex")) {
         .acquired => return unlockTokenCreate(self, self.tempRoot(root_mark, token_v), rec, unlockTokenProtoFor(self)) catch |err| {
             lockReleaseIfHeldByCurrent(self, rec);
