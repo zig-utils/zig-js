@@ -24,8 +24,8 @@ const runtime_threads = @import("runtime_threads.zig");
 const jit = @import("jit.zig");
 const jsthread = @import("jsthread.zig");
 const parser_mod = @import("parser.zig");
-const iana_zones = @import("iana_zones.zig");
 const iana_offsets = @import("iana_offsets.zig");
+const iana_zones = @import("iana_zones.zig");
 const dn_data = @import("intl_displaynames_data.zig");
 const units_data = @import("intl_units_data.zig");
 const weekdata = @import("intl_weekdata.zig");
@@ -44,7 +44,9 @@ const numbering_systems = @import("numbering_systems.zig");
 const cldr_locale = @import("cldr_locale.zig");
 const cldr_collation = @import("cldr_collation.zig");
 const cldr_plurals = @import("cldr_plurals.zig");
-const cldr_timedata = @import("cldr_timedata.zig");
+const intl_dates = @import("intl_dates.zig");
+const intl_lists = @import("intl_lists.zig");
+const cldr_dates = @import("cldr_dates.zig");
 const cldr_tzalias = @import("cldr_tzalias.zig");
 const wasm_api = @import("wasm/api.zig");
 const fetch_headers = @import("fetch_headers.zig");
@@ -4377,6 +4379,8 @@ pub const Interpreter = struct {
     /// and results are owned elsewhere. Standalone interpreters fall back to
     /// their arena lifetime.
     scratch_allocator: ?std.mem.Allocator = null,
+    /// What Date strings last called the time in the default zone (`dateZoneLabel`).
+    date_zone_name: struct { zone: []const u8 = "", saving: bool = false, name: ?[]const u8 = null } = .{},
     env: *Environment,
     /// Context-owned registry for immutable native code. Null in standalone
     /// interpreter helpers and agent realms, which remain bytecode-only.
@@ -18403,6 +18407,35 @@ pub const Interpreter = struct {
         return timeZoneOffsetAtEpoch(tz.name, epoch_ns, tz.offset_ns);
     }
 
+    /// What Date.prototype.toString calls the time that the zone keeps at `epoch_ns`: its name, or else its offset without daylight saving.
+    fn dateZoneLabel(self: *Interpreter, zone: []const u8, epoch_ns: i128, offset_ns: i64, buffer: *[16]u8) EvalError![]const u8 {
+        if (comptime !engine_options.enable_intl) return if (std.mem.eql(u8, zone, "UTC")) "Coordinated Universal Time" else zone;
+        const offset = zoneOffsetAt(zone, @intCast(@divFloor(epoch_ns, 1_000_000_000))) orelse
+            iana_offsets.Offset{ .total = @intCast(@divTrunc(offset_ns, 1_000_000_000)), .saving = 0 };
+        const saving = offset.saving != 0;
+        const known = &self.date_zone_name;
+        if (known.zone.len == 0 or known.saving != saving or !std.mem.eql(u8, known.zone, zone)) {
+            const english = (try cldr_dates.locale("en")).?;
+            const id = try cldr_dates.zoneId(zone);
+            const name = try intl_dates.zoneTimeName(english, zone, saving, @intFromFloat(self.dateNowMilliseconds()));
+            // Only the table's own spelling of the zone outlives this call.
+            known.* = .{ .zone = if (id) |found| try found.text() else "", .saving = saving, .name = name };
+        }
+        if (known.name) |name| return name;
+        // Like ICU, by what the zone keeps nowadays, not at `epoch_ns`.
+        const now: i64 = @intFromFloat(@divFloor(self.dateNowMilliseconds(), 1000));
+        var seconds: i32 = offset.total - offset.saving;
+        if (zoneOffsetAt(zone, now)) |present| {
+            seconds = present.total - present.saving;
+            if (saving) for ([_]i64{ now, now + 182 * std.time.s_per_day }) |t| if (zoneOffsetAt(zone, t)) |o| if (o.saving != 0) {
+                seconds += o.saving;
+                break;
+            };
+        }
+        const minutes = @divTrunc(seconds, 60);
+        return std.fmt.bufPrint(buffer, "GMT{c}{d:0>2}:{d:0>2}", .{ @as(u8, if (minutes < 0) '-' else '+'), @abs(minutes) / 60, @abs(minutes) % 60 }) catch unreachable;
+    }
+
     fn dateLocalTime(t: f64) f64 {
         return t + @as(f64, @floatFromInt(dateLocalOffsetNs(t))) / 1_000_000.0;
     }
@@ -18496,9 +18529,9 @@ pub const Interpreter = struct {
             const defaults: DtfDefaults = if (eq(name, "toLocaleDateString")) .date else if (eq(name, "toLocaleTimeString")) .time else .all;
             const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
             defer self.restoreTempRoots(locs.root);
-            const loc = localeListFirstOr(locs.object(), "en");
             var dtf_scratch = self.stringScratch();
             defer dtf_scratch.deinit();
+            const loc = try intlResolveLocale(dtf_scratch.allocator(), locs.object(), "DateTimeFormat");
             const r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), if (args.len > 1) args[1] else Value.undef(), required, defaults);
             const dtf = try self.newObject();
             const dtf_root = try self.pushTempRoot(dtf);
@@ -18625,7 +18658,8 @@ pub const Interpreter = struct {
             const c = dateDecompose(t + @as(f64, @floatFromInt(offset_ns)) / 1_000_000.0);
             const offset_minutes: i64 = @divTrunc(offset_ns, 60_000_000_000);
             const offset_abs: u64 = @intCast(if (offset_minutes < 0) -offset_minutes else offset_minutes);
-            const zone_label = if (std.mem.eql(u8, tz.name, "UTC")) "Coordinated Universal Time" else tz.name;
+            var label_buffer: [16]u8 = undefined;
+            const zone_label = if (eq(name, "toDateString")) "" else try self.dateZoneLabel(tz.name, epoch_ns, offset_ns, &label_buffer);
             var year_buffer: [32]u8 = undefined;
             const year = writeDateYear(c.y, &year_buffer);
             const allocator = self.dateStringResultAllocator();
@@ -18663,7 +18697,7 @@ pub const Interpreter = struct {
         if (eq(name, "getSeconds") or eq(name, "getUTCSeconds")) return Value.num(@floatFromInt(@mod(@divFloor(tod, 1000), 60)));
         if (eq(name, "getMilliseconds") or eq(name, "getUTCMilliseconds")) return Value.num(@floatFromInt(@mod(tod, 1000)));
         if (eq(name, "getTimezoneOffset"))
-            return Value.num(-@as(f64, @floatFromInt(dateLocalOffsetNs(t))) / 60_000_000_000.0);
+            return Value.num(@floatFromInt(-@divTrunc(dateLocalOffsetNs(t), std.time.ns_per_min)));
         return null;
     }
 
@@ -25403,7 +25437,9 @@ pub const Interpreter = struct {
             }
             const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
             defer self.restoreTempRoots(locs.root);
-            const loc = localeListFirstOr(locs.object(), "en");
+            var loc_scratch = self.stringScratch();
+            defer loc_scratch.deinit();
+            const loc = try intlResolveLocale(loc_scratch.allocator(), locs.object(), "NumberFormat");
             const ro = Value.obj(try nfProcessOptions(self, if (args.len > 1) args[1] else Value.undef()));
             const ro_root = try self.pushTempRoot(ro);
             defer self.restoreTempRoots(ro_root);
@@ -31760,12 +31796,12 @@ fn bigIntToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) val
     roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
     defer self.restoreTempRoots(locs.root);
-    const loc = localeListFirstOr(locs.object(), "en");
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const loc = try intlResolveLocale(scratch.allocator(), locs.object(), "NumberFormat");
     const ro = Value.obj(try nfProcessOptions(self, roots.slot(1).*));
     const ro_root = try self.pushTempRoot(ro);
     defer self.restoreTempRoots(ro_root);
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     const data = try nfResolvedData(self, scratch.allocator(), loc, self.tempRoot(ro_root, ro).asObj());
     var output = NfOutput{ .mode = .text, .scratch = scratch.allocator(), .text_allocator = out_alloc };
@@ -37800,14 +37836,21 @@ fn rootedLocaleList(self: *Interpreter, locales: Value) EvalError!RootedLocaleLi
     return .{ .interpreter = self, .root = try self.pushTempRoot(list), .list = list };
 }
 
-fn localeListFirstSupportedOr(locs: *const value.Object, fallback: []const u8) []const u8 {
-    const n = locs.elementsLen();
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const v = locs.elementAt(i) orelse continue;
-        if (v.isString() and intlLocaleSupported(v.asStr())) return v.asStr();
+/// The locale that a service has for the first supported one of the requested,
+/// with that one's `-u-` keywords, or else for the default locale.
+fn intlResolveLocale(allocator: std.mem.Allocator, locs: *const value.Object, comptime service: []const u8) EvalError![]const u8 {
+    const find = if (comptime std.mem.eql(u8, service, "Collator")) cldr_dates.collationLocale else cldr_dates.locale;
+    for (0..locs.elementsLen()) |i| {
+        const requested = locs.elementAt(i) orelse continue;
+        if (!requested.isString()) continue;
+        const found = try find(requested.asStr()) orelse continue;
+        // Only these services have keywords.
+        const has_keywords = comptime (std.mem.eql(u8, service, "DateTimeFormat") or std.mem.eql(u8, service, "NumberFormat") or
+            std.mem.eql(u8, service, "RelativeTimeFormat") or std.mem.eql(u8, service, "DurationFormat") or std.mem.eql(u8, service, "Collator"));
+        const keywords = std.mem.indexOf(u8, requested.asStr(), "-u-") orelse return found.tag;
+        return if (has_keywords) std.mem.concat(allocator, u8, &.{ found.tag, requested.asStr()[keywords..] }) else found.tag;
     }
-    return fallback;
+    return "en-US";
 }
 
 fn localeListFirstDisplayNamesOr(locs: *const value.Object, fallback: []const u8) []const u8 {
@@ -37820,11 +37863,8 @@ fn localeListFirstDisplayNamesOr(locs: *const value.Object, fallback: []const u8
     return fallback;
 }
 
-fn intlLocaleSupported(tag: []const u8) bool {
-    const end = std.mem.indexOfScalar(u8, tag, '-') orelse tag.len;
-    const lang = tag[0..end];
-    if (std.mem.eql(u8, lang, "zxx") or std.mem.eql(u8, lang, "mul") or std.mem.eql(u8, lang, "mis")) return false;
-    return cldr_locale.likely(lang) != null;
+fn intlLocaleSupported(tag: []const u8) EvalError!bool {
+    return try cldr_dates.locale(tag) != null;
 }
 
 fn intlGetCanonicalLocalesFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -37847,27 +37887,24 @@ fn intlSupportedValuesOfFn(ctx: *anyopaque, this: Value, args: []const Value) va
     }
     // Each list must be sorted ascending by code point and contain no
     // duplicates (the source tables are kept sorted to satisfy this).
+    if (std.mem.eql(u8, key, "timeZone")) {
+        var id: ?cldr_dates.ZoneId = .{ .index = 0 };
+        while (id) |zone| : (id = zone.next()) {
+            if (zone.isListed()) try out.append(try Value.strAlloc(self.arena, try zone.text()));
+        }
+        return out.value();
+    }
     const items: []const []const u8 = if (std.mem.eql(u8, key, "calendar"))
         &dtf_available_calendars
     else if (std.mem.eql(u8, key, "numberingSystem"))
         &numbering_systems.names
-    else if (std.mem.eql(u8, key, "timeZone"))
-        &iana_zones.ids
     else if (std.mem.eql(u8, key, "collation"))
         &.{ "emoji", "eor", "phonebk" }
     else if (std.mem.eql(u8, key, "unit"))
         &sanctioned_units
     else
         return self.throwError("RangeError", "Unknown key for Intl.supportedValuesOf");
-    // supportedValuesOf("timeZone") returns only PRIMARY (canonical) identifiers:
-    // an alias like `Etc/GMT`/`Etc/UTC`/`GMT` (all canonicalized to `UTC`) is
-    // omitted so the list has no two entries that would compare equal — a
-    // duplicate primary would break callers that assume distinct canonical zones.
-    const tz = std.mem.eql(u8, key, "timeZone");
-    for (items) |s| {
-        if (tz and !std.mem.eql(u8, canonicalTimeZoneName(s), s)) continue;
-        try out.append(try Value.strAlloc(self.arena, s));
-    }
+    for (items) |s| try out.append(try Value.strAlloc(self.arena, s));
     return out.value();
 }
 
@@ -38632,159 +38669,44 @@ fn dtfCanonOffsetTimeZoneIn(self: *Interpreter, alloc: std.mem.Allocator, s: []c
     return try std.fmt.allocPrint(alloc, "{c}{d:0>2}:{d:0>2}", .{ sign, hh, mm });
 }
 
-fn dtfCanonNamedTimeZoneIn(self: *Interpreter, alloc: std.mem.Allocator, s: []const u8) EvalError!?[]const u8 {
-    for (s) |c| if (c >= 0x80 or !(std.ascii.isAlphanumeric(c) or c == '/' or c == '_' or c == '-' or c == '+')) {
-        return self.throwErrorFmt("RangeError", "invalid time zone: {s}", .{s});
-    };
-    const fixed = [_][]const u8{
-        "CET",        "CST6CDT",   "Cuba",          "EET",           "EST",        "EST5EDT",
-        "Egypt",      "Eire",      "GB",            "GB-Eire",       "GMT",        "GMT+0",
-        "GMT-0",      "GMT0",      "Greenwich",     "HST",           "Hongkong",   "Iceland",
-        "Iran",       "Israel",    "Jamaica",       "Japan",         "Kwajalein",  "Libya",
-        "MET",        "MST",       "MST7MDT",       "NZ",            "NZ-CHAT",    "Navajo",
-        "PRC",        "PST8PDT",   "Poland",        "Portugal",      "ROC",        "ROK",
-        "Singapore",  "Turkey",    "UCT",           "UTC",           "Universal",  "W-SU",
-        "WET",        "Zulu",      "Etc/UTC",       "Etc/UCT",       "Etc/GMT",    "Etc/GMT+0",
-        "Etc/GMT-0",  "Etc/GMT0",  "Etc/Greenwich", "Etc/Universal", "Etc/Zulu",   "Etc/GMT+1",
-        "Etc/GMT+2",  "Etc/GMT+3", "Etc/GMT+4",     "Etc/GMT+5",     "Etc/GMT+6",  "Etc/GMT+7",
-        "Etc/GMT+8",  "Etc/GMT+9", "Etc/GMT+10",    "Etc/GMT+11",    "Etc/GMT+12", "Etc/GMT-1",
-        "Etc/GMT-2",  "Etc/GMT-3", "Etc/GMT-4",     "Etc/GMT-5",     "Etc/GMT-6",  "Etc/GMT-7",
-        "Etc/GMT-8",  "Etc/GMT-9", "Etc/GMT-10",    "Etc/GMT-11",    "Etc/GMT-12", "Etc/GMT-13",
-        "Etc/GMT-14",
-    };
-    for (fixed) |z| if (std.ascii.eqlIgnoreCase(s, z)) return z;
-    if (std.ascii.startsWithIgnoreCase(s, "Etc/GMT+") or std.ascii.startsWithIgnoreCase(s, "Etc/GMT-"))
-        return self.throwErrorFmt("RangeError", "invalid time zone: {s}", .{s});
-    const exact_case = [_][]const u8{
-        "Africa/Dar_es_Salaam",
-        "America/Argentina/ComodRivadavia",
-        "America/Knox_IN",
-        "America/Port-au-Prince",
-        "America/Port_of_Spain",
-        "Antarctica/DumontDUrville",
-        "Antarctica/McMurdo",
-        "Australia/ACT",
-        "Australia/LHI",
-        "Australia/NSW",
-        "Brazil/DeNoronha",
-        "Chile/EasterIsland",
-        "Europe/Isle_of_Man",
-        "Mexico/BajaNorte",
-        "Mexico/BajaSur",
-        "US/Alaska",
-        "US/Aleutian",
-        "US/Arizona",
-        "US/Central",
-        "US/East-Indiana",
-        "US/Eastern",
-        "US/Hawaii",
-        "US/Indiana-Starke",
-        "US/Michigan",
-        "US/Mountain",
-        "US/Pacific",
-        "US/Samoa",
-    };
-    for (exact_case) |z| if (std.ascii.eqlIgnoreCase(s, z)) return z;
-    if (std.mem.indexOfScalar(u8, s, '/') == null) return null;
-    var stack_buf: [64]u8 = undefined;
-    var heap_out: std.ArrayListUnmanaged(u8) = .empty;
-    var candidate: []const u8 = undefined;
-    var word_start = true;
-    if (s.len <= stack_buf.len) {
-        for (s, 0..) |c, i| {
-            if (std.ascii.isAlphabetic(c)) {
-                stack_buf[i] = if (word_start) std.ascii.toUpper(c) else std.ascii.toLower(c);
-                word_start = false;
-            } else {
-                stack_buf[i] = c;
-                word_start = (c == '/' or c == '_' or c == '-');
-            }
-        }
-        candidate = stack_buf[0..s.len];
-    } else {
-        for (s) |c| {
-            if (std.ascii.isAlphabetic(c)) {
-                try heap_out.append(alloc, if (word_start) std.ascii.toUpper(c) else std.ascii.toLower(c));
-                word_start = false;
-            } else {
-                try heap_out.append(alloc, c);
-                word_start = (c == '/' or c == '_' or c == '-');
-            }
-        }
-        candidate = heap_out.items;
-    }
-    // Primary IANA zones and known aliases are returned straight from static
-    // tables with zero heap allocation (#1146).
-    for (iana_zones.ids) |z| if (std.mem.eql(u8, z, candidate)) return z;
-    if (findStaticTimeZoneAlias(candidate)) |alias| {
-        if (iana_zones.isCanonical(alias.canonical)) return alias.alias;
-    }
-    // A well-formed `Region/City` string is only a valid time zone if it names a
-    // real IANA zone (after alias resolution). Without this, "Bogus/Nowhere" was
-    // silently accepted; the Intl constructors must throw a RangeError instead.
-    if (!iana_zones.isCanonical(canonicalTimeZoneName(candidate))) return null;
-    return if (s.len <= stack_buf.len) try alloc.dupe(u8, candidate) else candidate;
-}
-
 fn dtfCanonTimeZoneIn(self: *Interpreter, alloc: std.mem.Allocator, s: []const u8) EvalError![]const u8 {
     if (try dtfCanonOffsetTimeZoneIn(self, alloc, s)) |z| return z;
     if (s.len > 0 and (s[0] == '+' or s[0] == '-' or s[0] >= 0x80))
         return self.throwErrorFmt("RangeError", "invalid time zone: {s}", .{s});
-    if (try dtfCanonNamedTimeZoneIn(self, alloc, s)) |z| return z;
+    if (try cldr_dates.zoneId(s)) |id| return id.text();
     return self.throwErrorFmt("RangeError", "invalid time zone: {s}", .{s});
 }
 
-/// The calendar types a full implementation reports from AvailableCalendars.
-/// An unsupported (or not-yet-adopted) request falls back to the locale default.
+/// The calendar types that Intl.supportedValuesOf reports.
 const dtf_available_calendars = [_][]const u8{
     "buddhist", "chinese", "coptic",        "dangi",        "ethioaa",          "ethiopic", "gregory",
     "hebrew",   "indian",  "islamic-civil", "islamic-tbla", "islamic-umalqura", "iso8601",  "japanese",
     "persian",  "roc",
 };
 
-/// CanonicalizeUValue("ca", …): apply the well-known aliases and resolve the
-/// deprecated "islamic"/"islamic-rgsa" types. Unknown values are returned as-is
-/// (availability is decided separately by `dtfCalAvail`).
-fn dtfCanonCalendar(cal: []const u8) []const u8 {
-    const aliases = .{
-        .{ "islamicc", "islamic-civil" },
-        .{ "ethiopic-amete-alem", "ethioaa" },
-        .{ "gregorian", "gregory" },
+/// The calendar that a type asks for, or null for an unknown one.
+fn dtfCalendar(name: []const u8) ?cldr_dates.Calendar {
+    const others = .{
+        .{ "islamic", .@"islamic-tbla" },
+        .{ "islamicc", .@"islamic-civil" },
+        .{ "islamic-rgsa", .gregory },
+        .{ "ethiopic-amete-alem", .ethioaa },
     };
-    var c = cal;
-    inline for (aliases) |a| if (std.mem.eql(u8, c, a[0])) {
-        c = a[1];
-    };
-    if (std.mem.eql(u8, c, "islamic") or std.mem.eql(u8, c, "islamic-rgsa")) c = "islamic-civil";
-    return c;
+    inline for (others) |pair| if (std.mem.eql(u8, name, pair[0])) return pair[1];
+    return std.meta.stringToEnum(cldr_dates.Calendar, name);
 }
 
-/// Whether a (canonicalized) calendar type is one we model / "available".
-fn dtfCalAvail(c: []const u8) bool {
-    for (dtf_available_calendars) |ac| if (std.mem.eql(u8, c, ac)) return true;
-    return false;
+/// The permanent name of a numbering system, or null for an unknown one.
+fn staticNumberingSystem(name: []const u8) ?[]const u8 {
+    for (numbering_systems.names) |known| if (std.mem.eql(u8, known, name)) return known;
+    return null;
 }
 
-/// The processed DateTimeFormat options: the canonical string for each set
-/// component option (empty = not set), plus the cross-cutting fields.
+/// The processed DateTimeFormat options.
 const DtfOptions = struct {
-    weekday: []const u8 = "",
-    era: []const u8 = "",
-    year: []const u8 = "",
-    month: []const u8 = "",
-    day: []const u8 = "",
-    day_period: []const u8 = "",
-    hour: []const u8 = "",
-    minute: []const u8 = "",
-    second: []const u8 = "",
-    frac_sec: ?u8 = null,
-    time_zone_name: []const u8 = "",
-    date_style: []const u8 = "",
-    time_style: []const u8 = "",
+    fields: intl_dates.Options = .{},
     calendar: []const u8 = "",
     numbering_system: []const u8 = "",
-    hour12: ?bool = null,
-    hour_cycle: []const u8 = "",
     time_zone: []const u8 = "UTC",
     defaults_applied: bool = false,
 };
@@ -38806,10 +38728,18 @@ fn dtfProcessOptionsIn(self: *Interpreter, scratch_alloc: std.mem.Allocator, raw
     return dtfProcessOptionsKindIn(self, scratch_alloc, raw, .any, .date);
 }
 
+fn dtfCheckStyles(self: *Interpreter, options: *const intl_dates.Options, required: DtfRequired) EvalError!void {
+    if (required == .date and options.time_style.len > 0)
+        return self.throwError("TypeError", "timeStyle is specified while formatting date is requested");
+    if (required == .time and options.date_style.len > 0)
+        return self.throwError("TypeError", "dateStyle is specified while formatting time is requested");
+}
+
 fn dtfProcessOptionsKindIn(self: *Interpreter, scratch_alloc: std.mem.Allocator, raw_in: Value, required: DtfRequired, defaults: DtfDefaults) EvalError!DtfOptions {
     // CoerceOptionsToObject: undefined -> none; null -> TypeError; primitive -> boxed.
     const raw: Value = if (raw_in.isUndefined()) Value.undef() else Value.obj(try self.toObject(raw_in));
     var r = DtfOptions{ .time_zone = defaultTimeZoneName() };
+    const o = &r.fields;
     // `timeZone` is borrowed from its coerced String until `dtfCanonTimeZoneIn`
     // below replaces it with a canonical name the String does not own.
     var time_zone_root: OperandFrame(1) = .{};
@@ -38825,295 +38755,161 @@ fn dtfProcessOptionsKindIn(self: *Interpreter, scratch_alloc: std.mem.Allocator,
         if (try dtfGetType(self, scratch_alloc, raw, "calendar")) |c| r.calendar = c;
         if (try dtfGetType(self, scratch_alloc, raw, "numberingSystem")) |c| r.numbering_system = c;
         const h12v = try self.getProperty(raw, "hour12");
-        if (!h12v.isUndefined()) r.hour12 = h12v.toBoolean();
-        if (try dtfGetStrPlain(self, raw, "hourCycle", &.{ "h11", "h12", "h23", "h24" }, null)) |c| r.hour_cycle = c;
+        if (!h12v.isUndefined()) o.hour12 = h12v.toBoolean();
+        if (try dtfGetStrPlain(self, raw, "hourCycle", &.{ "h11", "h12", "h23", "h24" }, null)) |c| o.hour_cycle = c;
         const tzv = try self.getProperty(raw, "timeZone");
         if (!tzv.isUndefined()) r.time_zone = try self.toStringWtf8Rooted(tzv, time_zone_root.slot(0));
-        if (try dtfGetStrPlain(self, raw, "weekday", &style3, null)) |c| r.weekday = c;
-        if (try dtfGetStrPlain(self, raw, "era", &style3, null)) |c| r.era = c;
-        if (try dtfGetStrPlain(self, raw, "year", &numeric2, null)) |c| r.year = c;
-        if (try dtfGetStrPlain(self, raw, "month", &.{ "2-digit", "numeric", "narrow", "short", "long" }, null)) |c| r.month = c;
-        if (try dtfGetStrPlain(self, raw, "day", &numeric2, null)) |c| r.day = c;
-        if (try dtfGetStrPlain(self, raw, "dayPeriod", &style3, null)) |c| r.day_period = c;
-        if (try dtfGetStrPlain(self, raw, "hour", &numeric2, null)) |c| r.hour = c;
-        if (try dtfGetStrPlain(self, raw, "minute", &numeric2, null)) |c| r.minute = c;
-        if (try dtfGetStrPlain(self, raw, "second", &numeric2, null)) |c| r.second = c;
+        if (try dtfGetStrPlain(self, raw, "weekday", &style3, null)) |c| o.weekday = c;
+        if (try dtfGetStrPlain(self, raw, "era", &style3, null)) |c| o.era = c;
+        if (try dtfGetStrPlain(self, raw, "year", &numeric2, null)) |c| o.year = c;
+        if (try dtfGetStrPlain(self, raw, "month", &.{ "2-digit", "numeric", "narrow", "short", "long" }, null)) |c| o.month = c;
+        if (try dtfGetStrPlain(self, raw, "day", &numeric2, null)) |c| o.day = c;
+        if (try dtfGetStrPlain(self, raw, "dayPeriod", &style3, null)) |c| o.day_period = c;
+        if (try dtfGetStrPlain(self, raw, "hour", &numeric2, null)) |c| o.hour = c;
+        if (try dtfGetStrPlain(self, raw, "minute", &numeric2, null)) |c| o.minute = c;
+        if (try dtfGetStrPlain(self, raw, "second", &numeric2, null)) |c| o.second = c;
         const fsdv = try self.getProperty(raw, "fractionalSecondDigits");
         if (!fsdv.isUndefined()) {
             const n = try self.toNumberV(fsdv);
-            if (std.math.isNan(n) or n < 1 or n > 3) return self.throwError("RangeError", "fractionalSecondDigits must be between 1 and 3");
-            r.frac_sec = @intFromFloat(@floor(n));
+            if (std.math.isNan(n) or n < 1 or n > 3) return self.throwError("RangeError", "fractionalSecondDigits is out of range");
+            o.fraction_digits = @intFromFloat(@floor(n));
         }
-        if (try dtfGetStrPlain(self, raw, "timeZoneName", &.{ "short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric" }, null)) |c| r.time_zone_name = c;
+        if (try dtfGetStrPlain(self, raw, "timeZoneName", &.{ "short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric" }, null)) |c| o.time_zone_name = c;
         _ = try dtfGetStr(self, raw, "formatMatcher", &.{ "basic", "best fit" }, "best fit");
-        if (try dtfGetStrPlain(self, raw, "dateStyle", &.{ "full", "long", "medium", "short" }, null)) |c| r.date_style = c;
-        if (try dtfGetStrPlain(self, raw, "timeStyle", &.{ "full", "long", "medium", "short" }, null)) |c| r.time_style = c;
+        if (try dtfGetStrPlain(self, raw, "dateStyle", &.{ "full", "long", "medium", "short" }, null)) |c| o.date_style = c;
+        if (try dtfGetStrPlain(self, raw, "timeStyle", &.{ "full", "long", "medium", "short" }, null)) |c| o.time_style = c;
     }
-    // Canonicalize the time zone and map the deprecated "islamic"/"islamic-rgsa"
-    // calendars to a concrete available fallback.
     r.time_zone = try dtfCanonTimeZoneIn(self, scratch_alloc, r.time_zone);
-    if (r.calendar.len > 0) r.calendar = dtfCanonCalendar(r.calendar);
 
     // dateStyle/timeStyle cannot be combined with explicit component options.
-    const has_comp = r.weekday.len + r.era.len + r.year.len + r.month.len + r.day.len +
-        r.day_period.len + r.hour.len + r.minute.len + r.second.len + r.time_zone_name.len > 0 or r.frac_sec != null;
-    if ((r.date_style.len > 0 or r.time_style.len > 0) and has_comp) {
-        return self.throwError("TypeError", "dateStyle/timeStyle may not be used with explicit date-time component options");
+    const has_comp = o.weekday.len + o.era.len + o.year.len + o.month.len + o.day.len +
+        o.day_period.len + o.hour.len + o.minute.len + o.second.len + o.time_zone_name.len > 0 or o.fraction_digits != 0;
+    if ((o.date_style.len > 0 or o.time_style.len > 0) and has_comp) {
+        return self.throwError("TypeError", "dateStyle and timeStyle may not be used with other DateTimeFormat options");
     }
+    try dtfCheckStyles(self, o, required);
     // ToDateTimeOptions: needDefaults is decided by `required` (whether the
     // relevant component group was supplied), and the defaults that get added
     // are governed by `defaults`. So e.g. toLocaleDateString (required=date,
     // defaults=date) with only time components still adds the date defaults.
-    const has_date_comp = r.weekday.len + r.year.len + r.month.len + r.day.len > 0;
-    const has_time_comp = r.hour.len + r.minute.len + r.second.len + r.day_period.len > 0 or r.frac_sec != null;
+    const has_date_comp = o.weekday.len + o.year.len + o.month.len + o.day.len > 0;
+    const has_time_comp = o.hour.len + o.minute.len + o.second.len + o.day_period.len > 0 or o.fraction_digits != 0;
     var need_defaults = true;
     if ((required == .any or required == .date) and has_date_comp) need_defaults = false;
     if ((required == .any or required == .time) and has_time_comp) need_defaults = false;
-    if (need_defaults and r.date_style.len == 0 and r.time_style.len == 0) {
+    if (need_defaults and o.date_style.len == 0 and o.time_style.len == 0) {
         r.defaults_applied = true;
         if (defaults == .date or defaults == .all) {
-            r.year = "numeric";
-            r.month = "numeric";
-            r.day = "numeric";
+            o.year = "numeric";
+            o.month = "numeric";
+            o.day = "numeric";
         }
         if (defaults == .time or defaults == .all) {
-            r.hour = "numeric";
-            r.minute = "numeric";
-            r.second = "numeric";
+            o.hour = "numeric";
+            o.minute = "numeric";
+            o.second = "numeric";
         }
     }
     return r;
 }
 
-/// Resolve the effective hour cycle (CreateDateTimeFormat steps 24-26): an
-/// explicit hour12 picks the locale's 12-/24-hour variant; else an explicit
-/// hourCycle option or the locale's -u-hc keyword; else the territory default.
-/// `locale` is the resolved BCP-47 tag; opt_hc/opt_h12 come from the options.
-fn dtfResolveHourCycle(self: *Interpreter, locale: []const u8, opt_hc: []const u8, opt_h12: ?bool) EvalError![]const u8 {
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    const t = parseTriple(locale);
-    var region: []const u8 = t.r;
-    if (region.len == 0) {
-        if (try cldrMaximize(scratch.allocator(), t)) |m| region = m.r;
-    }
-    if (region.len == 0) region = "001";
-    var rbuf: [8]u8 = undefined;
-    const rl = if (region.len <= rbuf.len) std.ascii.lowerString(rbuf[0..region.len], region) else region;
-    const hcd = cldr_timedata.forRegion(rl);
-    if (opt_h12) |b| return if (b) hcd.h12 else hcd.h24;
-    if (opt_hc.len > 0) return opt_hc;
-    if (localeUValue(locale, "hc")) |e| return e;
-    return hcd.def;
-}
-
 fn localeDefaultNumberingSystem(locale: []const u8) []const u8 {
+    if (cldr_dates.locale(locale) catch null) |found| if (found.defaultNumberingSystem() catch null) |system| return system;
     return cldr_numbers.defaultNumberingSystem(locale);
 }
 
-/// ResolveLocale for DateTimeFormat's relevant extension keys (ca, hc, nu): an
-/// option overrides a `-u-` keyword, but the keyword survives in the resolved
-/// locale only when it came from a supported extension and an option did not
-/// replace it with a different supported value. Returns the rebuilt locale plus
-/// the resolved calendar and numbering system.
-fn dtfResolveLocaleExt(
-    alloc: std.mem.Allocator,
+/// What DateTimeFormat's locale, options and defaults come to.
+const DtfResolved = struct {
+    locale: cldr_dates.Locale,
+    /// With the extension keywords that took effect
     tag: []const u8,
-    opt_ca: []const u8,
-    raw_hc: []const u8,
-    raw_h12: ?bool,
-    opt_nu: []const u8,
-) EvalError!struct { loc: []const u8, calendar: []const u8, numbering_system: []const u8 } {
-    // ca: calendar
-    const ext_ca_raw = localeUValue(tag, "ca");
-    const ext_ca: ?[]const u8 = if (ext_ca_raw) |e| (if (dtfCalAvail(dtfCanonCalendar(e))) dtfCanonCalendar(e) else null) else null;
-    const ca_opt: ?[]const u8 = if (opt_ca.len > 0 and dtfCalAvail(opt_ca)) opt_ca else null;
-    const ca_val: []const u8 = ca_opt orelse (ext_ca orelse "gregory");
-    const keep_ca = ext_ca != null and (ca_opt == null or std.mem.eql(u8, ca_opt.?, ext_ca.?));
+    calendar: cldr_dates.Calendar,
+    /// Whether an option or a keyword chose the calendar.
+    calendar_asked: bool,
+    numbering_system: []const u8,
+    options: intl_dates.Options,
 
-    // hc: hour cycle. The hourCycle option only participates when hour12 is
-    // absent (CreateDateTimeFormat step 3 nulls it otherwise).
-    const ext_hc_raw = localeUValue(tag, "hc");
-    const hcValid = struct {
-        fn f(v: []const u8) bool {
-            return std.mem.eql(u8, v, "h11") or std.mem.eql(u8, v, "h12") or std.mem.eql(u8, v, "h23") or std.mem.eql(u8, v, "h24");
-        }
-    }.f;
-    const ext_hc: ?[]const u8 = if (ext_hc_raw) |e| (if (hcValid(e)) e else null) else null;
-    const hc_opt: ?[]const u8 = if (raw_hc.len > 0 and hcValid(raw_hc)) raw_hc else null;
-    // A present hour12 option (regardless of value) drops the -u-hc keyword, as
-    // does an hourCycle option that disagrees with the extension.
-    const keep_hc = ext_hc != null and raw_h12 == null and (hc_opt == null or std.mem.eql(u8, hc_opt.?, ext_hc.?));
+    fn patterns(self: *const DtfResolved, allocator: std.mem.Allocator) EvalError!intl_dates.Patterns {
+        return .{
+            .allocator = allocator,
+            .locale = self.locale,
+            .names = try self.locale.calendar(self.calendar),
+            .numbering_system = self.numbering_system,
+            .hour = try self.locale.hourLetter(),
+        };
+    }
+};
 
-    // nu: numbering system.
-    const ext_nu = localeUValue(tag, "nu");
-    const ext_nu_ok = if (ext_nu) |e| numbering_systems.digits(e) != null else false;
-    const opt_nu_ok = opt_nu.len > 0 and numbering_systems.digits(opt_nu) != null;
-    const nu_val: []const u8 = if (opt_nu_ok) opt_nu else if (ext_nu_ok) ext_nu.? else localeDefaultNumberingSystem(tag);
-    const keep_nu = ext_nu_ok and std.mem.eql(u8, ext_nu.?, nu_val);
+/// The process-lifetime cell of one of DateTimeFormat's option values.
+fn dtfOptionValue(name: []const u8) Value {
+    return intlValidatedChoiceValue(name, &.{
+        "numeric",     "2-digit",    "long",         "short",       "narrow", "full", "medium",
+        "shortOffset", "longOffset", "shortGeneric", "longGeneric", "h11",    "h12",  "h23",
+        "h24",
+    });
+}
 
-    const base = if (std.mem.indexOf(u8, tag, "-u-")) |u| tag[0..u] else tag;
-    if (!keep_ca and !keep_hc and !keep_nu) {
-        return .{ .loc = base, .calendar = ca_val, .numbering_system = nu_val };
-    }
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    try buf.appendSlice(alloc, base);
-    var any_kw = false;
-    // Canonical -u- key order is alphabetical: ca, hc, nu.
-    if (keep_ca) {
-        try buf.appendSlice(alloc, if (any_kw) "-ca-" else "-u-ca-");
-        try buf.appendSlice(alloc, ext_ca.?);
-        any_kw = true;
-    }
-    if (keep_hc) {
-        try buf.appendSlice(alloc, if (any_kw) "-hc-" else "-u-hc-");
-        try buf.appendSlice(alloc, ext_hc.?);
-        any_kw = true;
-    }
-    if (keep_nu) {
-        try buf.appendSlice(alloc, if (any_kw) "-nu-" else "-u-nu-");
-        try buf.appendSlice(alloc, nu_val);
-        any_kw = true;
-    }
-    return .{ .loc = buf.items, .calendar = ca_val, .numbering_system = nu_val };
+/// ResolveLocale for DateTimeFormat's extension keywords (ca, hc, nu): an
+/// option wins over a keyword, and the keyword stays in the resolved locale
+/// only where no option asked for something else.
+fn dtfResolve(allocator: std.mem.Allocator, tag: []const u8, r: *const DtfOptions) EvalError!DtfResolved {
+    const locale = try cldr_dates.locale(tag) orelse (try cldr_dates.locale("en-US")).?;
+    var out: DtfResolved = .{ .locale = locale, .tag = locale.tag, .calendar = undefined, .calendar_asked = undefined, .numbering_system = undefined, .options = r.fields };
+    var keywords: std.ArrayListUnmanaged(u8) = .empty;
+
+    const asked_calendar = dtfCalendar(r.calendar);
+    const keyword_calendar = if (localeUValue(tag, "ca")) |name| dtfCalendar(name) else null;
+    out.calendar_asked = asked_calendar != null or keyword_calendar != null;
+    out.calendar = asked_calendar orelse keyword_calendar orelse try locale.defaultCalendar();
+    if (keyword_calendar != null and keyword_calendar == out.calendar)
+        try keywords.print(allocator, "-ca-{s}", .{localeUValue(tag, "ca").?});
+
+    if (localeUValue(tag, "hc")) |name| for ([_][]const u8{ "h11", "h12", "h23", "h24" }) |cycle| {
+        if (!std.mem.eql(u8, name, cycle) or r.fields.hour12 != null) continue;
+        if (out.options.hour_cycle.len == 0) out.options.hour_cycle = cycle;
+        if (std.mem.eql(u8, out.options.hour_cycle, cycle)) try keywords.print(allocator, "-hc-{s}", .{cycle});
+    };
+
+    const asked_system = staticNumberingSystem(r.numbering_system);
+    const keyword_system = if (localeUValue(tag, "nu")) |name| staticNumberingSystem(name) else null;
+    out.numbering_system = asked_system orelse keyword_system orelse try locale.defaultNumberingSystem();
+    if (keyword_system) |name| if (std.mem.eql(u8, name, out.numbering_system)) try keywords.print(allocator, "-nu-{s}", .{name});
+
+    if (keywords.items.len != 0) out.tag = try std.mem.concat(allocator, u8, &.{ locale.tag, "-u", keywords.items });
+    return out;
 }
 
 /// Resolve and publish the immutable native DateTimeFormat record. The user
 /// options bag has already been observed in specification order; no ordinary
 /// internal record is needed after this point.
-fn dtfStoreOptions(self: *Interpreter, o: *value.Object, tag: []const u8, r_in: DtfOptions, allow_temporal_zoned_date_time: bool) EvalError!void {
-    var r = r_in;
-    var ext_scratch = self.stringScratch();
-    defer ext_scratch.deinit();
-    // Resolve the ca/hc/nu locale extensions (rebuilds the resolved locale and
-    // fixes the effective calendar / numbering system).
-    const ext = try dtfResolveLocaleExt(ext_scratch.allocator(), tag, r.calendar, r.hour_cycle, r.hour12, r.numbering_system);
-    r.calendar = ext.calendar;
-    r.numbering_system = ext.numbering_system;
-    // Resolve the hour cycle whenever the pattern carries an hour (an explicit
-    // hour component or a timeStyle); otherwise [[HourCycle]] is undefined and
-    // resolvedOptions omits hourCycle/hour12.
-    if (r.hour.len > 0 or r.time_style.len > 0) {
-        const hc = try dtfResolveHourCycle(self, tag, r.hour_cycle, r.hour12);
-        r.hour_cycle = hc;
-        r.hour12 = std.mem.eql(u8, hc, "h11") or std.mem.eql(u8, hc, "h12");
-    } else {
-        r.hour_cycle = "";
-        r.hour12 = null;
-    }
-    var selected_weekday = value.IntlDateTimeFormatData.Field.fromString(r.weekday);
-    const selected_era = value.IntlDateTimeFormatData.Field.fromString(r.era);
-    var selected_year = value.IntlDateTimeFormatData.Field.fromString(r.year);
-    var selected_month = value.IntlDateTimeFormatData.Field.fromString(r.month);
-    var selected_day = value.IntlDateTimeFormatData.Field.fromString(r.day);
-    var selected_day_period = value.IntlDateTimeFormatData.DayPeriod.fromRequested(r.day_period);
-    var selected_hour = value.IntlDateTimeFormatData.Field.fromString(r.hour);
-    var selected_minute = value.IntlDateTimeFormatData.Field.fromString(r.minute);
-    var selected_second = value.IntlDateTimeFormatData.Field.fromString(r.second);
-    var selected_time_zone_name = value.IntlDateTimeFormatData.Field.fromString(r.time_zone_name);
-    // DateTimeStyleFormat selected these concrete pattern fields. They remain
-    // native formatter state even though resolvedOptions reflects only the
-    // style name for this branch.
-    if (r.date_style.len > 0) {
-        selected_weekday = if (eq(r.date_style, "full")) .long else .none;
-        selected_month = if (eq(r.date_style, "short")) .numeric else if (eq(r.date_style, "medium")) .short else .long;
-        selected_day = .numeric;
-        selected_year = if (eq(r.date_style, "short")) .two_digit else .numeric;
-    }
-    if (r.time_style.len > 0) {
-        selected_hour = .numeric;
-        selected_minute = .two_digit;
-        selected_second = if (eq(r.time_style, "short")) .none else .two_digit;
-        selected_time_zone_name = if (eq(r.time_style, "full")) .long else if (eq(r.time_style, "long")) .short else .none;
-    }
-    // BasicFormatMatcher/BestFitFormatMatcher select a DateTime Format Record,
-    // not a copy of the requested components. Project the exact clock widths
-    // and pattern-added dayPeriod from the revision-pinned CLDR pattern. The
-    // same closed record feeds formatting and component reflection below.
-    if (selected_hour != .none) {
-        const twelve_hour = r.hour12 orelse false;
-        const pattern = cldr_timedata.clockPattern(tag, twelve_hour, selected_minute != .none, selected_second != .none);
-        selected_hour = dtfSelectPatternWidth(selected_hour, pattern.hour);
-        selected_minute = dtfSelectPatternWidth(selected_minute, pattern.minute);
-        selected_second = dtfSelectPatternWidth(selected_second, pattern.second);
-        if (twelve_hour) {
-            if (selected_day_period == .none) selected_day_period = dtfPatternDayPeriod(pattern.day_period);
-        } else {
-            selected_day_period = .none;
-        }
-    } else if (selected_minute != .none and selected_second != .none) {
-        const pattern = cldr_timedata.minuteSecondPattern(tag);
-        selected_minute = dtfSelectPatternWidth(selected_minute, pattern.minute);
-        selected_second = dtfSelectPatternWidth(selected_second, pattern.second);
-    }
+fn dtfStoreOptions(self: *Interpreter, o: *value.Object, tag: []const u8, r: DtfOptions, allow_temporal_zoned_date_time: bool) EvalError!void {
+    var scratch_arena = self.stringScratch();
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+    const resolved = try dtfResolve(scratch, tag, &r);
+    const pattern = try intl_dates.choosePattern(try resolved.patterns(scratch), &resolved.options);
 
-    const resolved: value.IntlDateTimeFormatData = .{
-        .locale = tag,
-        .resolved_locale = ext.loc,
-        .calendar = r.calendar,
-        .numbering_system = r.numbering_system,
-        .hour_cycle = value.IntlDateTimeFormatData.HourCycle.fromString(r.hour_cycle),
-        .time_zone = r.time_zone,
-        .weekday = selected_weekday,
-        .era = selected_era,
-        .year = selected_year,
-        .month = selected_month,
-        .day = selected_day,
-        .day_period = selected_day_period,
-        .hour = selected_hour,
-        .minute = selected_minute,
-        .second = selected_second,
-        .time_zone_name = selected_time_zone_name,
-        .fractional_second_digits = r.frac_sec orelse 0,
-        .date_style = value.IntlDateTimeFormatData.Field.fromString(r.date_style),
-        .time_style = value.IntlDateTimeFormatData.Field.fromString(r.time_style),
-        .hour12 = r.hour12 orelse true,
-        .defaults_applied = r.defaults_applied,
-        .allow_temporal_zoned_date_time = allow_temporal_zoned_date_time,
-    };
     const allocator = try o.intlDateTimeFormatAllocator(self.arena);
     const data = try allocator.create(value.IntlDateTimeFormatData);
+    data.owned_bytes = null;
     var installed = false;
     errdefer if (!installed) o.destroyUninstalledIntlDateTimeFormat(self.arena, data);
-    data.* = resolved;
-    const sources = [_][]const u8{ resolved.locale, resolved.resolved_locale, resolved.calendar, resolved.numbering_system, resolved.time_zone };
-    var total: usize = 0;
-    for (sources) |source| total = std.math.add(usize, total, source.len) catch return error.OutOfMemory;
-    data.owned_bytes = try allocator.alloc(u8, total);
-    var offset: usize = 0;
-    var owned: [sources.len][]const u8 = undefined;
-    for (sources, 0..) |source, index| {
-        @memcpy(data.owned_bytes.?[offset..][0..source.len], source);
-        owned[index] = data.owned_bytes.?[offset..][0..source.len];
-        offset += source.len;
-    }
-    data.locale = owned[0];
-    data.resolved_locale = owned[1];
-    data.calendar = owned[2];
-    data.numbering_system = owned[3];
-    data.time_zone = owned[4];
+    const owned = try std.mem.concat(allocator, u8, &.{ resolved.tag, r.time_zone, pattern });
+    data.owned_bytes = owned;
+    const time_zone = owned[resolved.tag.len..][0..r.time_zone.len];
+    data.* = .{
+        .locale = owned[0..resolved.tag.len],
+        .time_zone = time_zone,
+        .pattern = owned[owned.len - pattern.len ..],
+        .options = resolved.options,
+        .formatter = try .init(allocator, resolved.locale, resolved.calendar, resolved.numbering_system, time_zone),
+        .defaults_applied = r.defaults_applied,
+        .allow_temporal_zoned_date_time = allow_temporal_zoned_date_time,
+        .owned_bytes = owned,
+    };
+    data.formatter.calendar_asked = resolved.calendar_asked;
     try o.setIntlDateTimeFormatData(self.arena, data);
     installed = true;
-}
-
-fn dtfSelectPatternWidth(requested: value.IntlDateTimeFormatData.Field, pattern: cldr_timedata.PatternField) value.IntlDateTimeFormatData.Field {
-    if (requested != .numeric) return requested;
-    return switch (pattern) {
-        .none, .numeric => requested,
-        .two_digit => .two_digit,
-    };
-}
-
-fn dtfPatternDayPeriod(pattern: cldr_timedata.PatternDayPeriod) value.IntlDateTimeFormatData.DayPeriod {
-    return switch (pattern) {
-        .none => .none,
-        .am_pm_narrow => .am_pm_narrow,
-        .am_pm_short => .am_pm_short,
-        .am_pm_long => .am_pm_long,
-        .flexible_narrow => .flexible_narrow,
-        .flexible_short => .flexible_short,
-        .flexible_long => .flexible_long,
-    };
 }
 
 /// The single units sanctioned for use in ECMAScript (ECMA-402). A unit
@@ -39757,15 +39553,17 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             const instance = Value.obj(instance_obj);
             const instance_root = try self.pushTempRoot(instance);
             defer self.restoreTempRoots(instance_root);
-            // Resolve the locale (first supported requested, else "en").
+            // Resolve the locale (first supported requested, else the default).
             const locs_obj = try canonicalizeLocaleList(self, if (args.len > 0) args[0] else Value.undef());
             const locs_root = try self.pushTempRoot(Value.obj(locs_obj));
             defer self.restoreTempRoots(locs_root);
             const locs = self.tempRoot(locs_root, Value.obj(locs_obj)).asObj();
+            var locale_scratch = self.stringScratch();
+            defer locale_scratch.deinit();
             const resolved = if (comptime std.mem.eql(u8, service, "DisplayNames"))
                 localeListFirstDisplayNamesOr(locs, "en")
             else
-                localeListFirstSupportedOr(locs, "en");
+                try intlResolveLocale(locale_scratch.allocator(), locs, service);
             // Every installed service below validates and normalizes its
             // options before publishing one typed native sidecar. No parallel
             // ordinary brand, locale, or raw-options record is authoritative.
@@ -39936,767 +39734,143 @@ fn unwrapIntlThis(self: *Interpreter, recv: Value, comptime service: []const u8)
     return null;
 }
 
-/// Format a Number for Intl.NumberFormat — `en`-style grouping with commas.
-const en_months_long = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
-const en_months_short = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-const en_months_narrow = [_][]const u8{ "J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D" };
-const en_islamic_months_long = [_][]const u8{ "Muharram", "Safar", "Rabi I", "Rabi II", "Jumada I", "Jumada II", "Rajab", "Shaban", "Ramadan", "Shawwal", "Dhu al-Qidah", "Dhu al-Hijjah" };
-const en_hebrew_common_months = [_][]const u8{ "Tishri", "Heshvan", "Kislev", "Tevet", "Shevat", "Adar", "Nisan", "Iyar", "Sivan", "Tamuz", "Av", "Elul" };
-const en_hebrew_leap_months = [_][]const u8{ "Tishri", "Heshvan", "Kislev", "Tevet", "Shevat", "Adar I", "Adar II", "Nisan", "Iyar", "Sivan", "Tamuz", "Av", "Elul" };
-const en_days_long = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
-const en_days_short = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-const en_days_narrow = [_][]const u8{ "S", "M", "T", "W", "T", "F", "S" };
-
-/// Closed metadata set for DateTimeFormat structural output. Keeping the native
-/// representation typed makes it impossible to borrow dynamic storage for a
-/// result's `type`; the exposed strings are process-lifetime immutable cells.
-const DtfPartType = enum {
-    weekday,
-    era,
-    year,
-    month,
-    day,
-    hour,
-    minute,
-    second,
-    fractional_second,
-    day_period,
-    time_zone_name,
-    related_year,
-    year_name,
-    literal,
-
-    fn isNumeric(self: DtfPartType) bool {
-        return switch (self) {
-            .year, .month, .day, .hour, .minute, .second, .fractional_second => true,
-            else => false,
-        };
-    }
-
-    fn value(self: DtfPartType) Value {
-        return switch (self) {
-            .weekday => Value.str("weekday"),
-            .era => Value.str("era"),
-            .year => Value.str("year"),
-            .month => Value.str("month"),
-            .day => Value.str("day"),
-            .hour => Value.str("hour"),
-            .minute => Value.str("minute"),
-            .second => Value.str("second"),
-            .fractional_second => Value.str("fractionalSecond"),
-            .day_period => Value.str("dayPeriod"),
-            .time_zone_name => Value.str("timeZoneName"),
-            .related_year => Value.str("relatedYear"),
-            .year_name => Value.str("yearName"),
-            .literal => Value.str("literal"),
-        };
-    }
+/// A value to format: a time, or a Temporal value's own fields.
+const DtfFormattable = union(enum) {
+    time: f64,
+    temporal: *const value.TemporalData,
 };
 
-/// Resolve closed CLDR fragments to process-lifetime cells before result
-/// materialization. JavaScript strings are primitives, so reusing one immutable
-/// cell for punctuation, names, and day-period labels is unobservable while it
-/// avoids manufacturing the same managed cell for every format invocation.
-fn dtfStaticPartValue(bytes: []const u8) ?Value {
-    inline for (.{
-        en_months_long,
-        en_months_short,
-        en_months_narrow,
-        en_islamic_months_long,
-        en_hebrew_common_months,
-        en_hebrew_leap_months,
-        en_days_long,
-        en_days_short,
-        en_days_narrow,
-    }) |candidates| inline for (candidates) |candidate|
-        if (std.mem.eql(u8, bytes, candidate)) return Value.str(candidate);
-
-    inline for ([_][]const u8{
-        ", ",           " ",             ".",             "/",                          " at ",                           ":",              "\xd9\xab",    "\u{5e74}",
-        "AM",           "PM",            "noon",          "in the morning",             "in the afternoon",               "in the evening", "at night",    "n",
-        "UTC",          "GMT",           "GMT+1",         "Coordinated Universal Time", "Central European Standard Time", "BE",             "Anno Domini", "AD",
-        "A",            "Before Christ", "BC",            "B",                          "Reiwa",                          "R",              "Heisei",      "H",
-        "Sh\u{014d}wa", "S",             "Taish\u{014d}", "T",                          "Meiji",                          "M",
-    }) |candidate| if (std.mem.eql(u8, bytes, candidate)) return Value.str(candidate);
-    return null;
+fn dtfTemporalData(v: Value) ?*const value.TemporalData {
+    if (!v.isObject()) return null;
+    const t = v.asObj().temporalData() orelse return null;
+    return if (t.kind == .duration) null else t;
 }
 
-/// One element of a DateTimeFormat formatToParts result: an immutable field,
-/// its invocation-owned bytes, and an optional allocation-free publication
-/// value when those bytes belong to the closed metadata set above.
-const DtfPart = struct {
-    typ: DtfPartType,
-    value: []const u8,
-    static_value: ?Value,
-
-    fn materialize(self: DtfPart, allocator: std.mem.Allocator) EvalError!Value {
-        return self.static_value orelse try Value.strAlloc(allocator, self.value);
-    }
-};
-
-/// The DateTimeFormat pattern has eleven component slots plus their separators,
-/// with Chinese related-year/year-name expansion as its widest date field. The
-/// closed emitter therefore tops out below 24 parts. Keep that common and
-/// specification-bounded structure in the native frame; an unexpected future
-/// emitter expansion fails closed instead of turning a formatter into an
-/// input-sized stack allocation.
-const DtfParts = struct {
-    const capacity = 24;
-
-    storage: [capacity]DtfPart = undefined,
-    len: usize = 0,
-
-    fn append(self: *DtfParts, interpreter: *Interpreter, part: DtfPart) EvalError!void {
-        if (self.len == capacity)
-            return interpreter.throwError("InternalError", "DateTimeFormat structural part bound exceeded");
-        self.storage[self.len] = part;
-        self.len += 1;
-    }
-
-    fn items(self: *const DtfParts) []const DtfPart {
-        return self.storage[0..self.len];
-    }
-};
-
-const DtfOutput = struct {
-    mode: enum { text, parts },
-    text: std.ArrayListUnmanaged(u8) = .empty,
-    /// Dedicated allocator for the owned `.text` buffer when distinct from
-    /// invocation-local `scratch` (which frees temporary helper allocations
-    /// like `dtfChineseYearName`).
-    text_allocator: ?std.mem.Allocator = null,
-    /// Present only for the structural sink. Keeping the fixed buffer in its
-    /// caller avoids adding it to the dominant text-only formatter frame.
-    parts: ?*DtfParts = null,
-    /// Structural output is invocation-local. Callers keep this allocator alive
-    /// through range comparison and managed result materialization.
-    scratch: ?std.mem.Allocator = null,
-    numbering_system: []const u8 = "latn",
-    part_count: usize = 0,
-
-    fn storageAllocator(self: *const DtfOutput, interpreter: *Interpreter) std.mem.Allocator {
-        return self.scratch orelse interpreter.arena;
-    }
-
-    fn textStorageAllocator(self: *const DtfOutput, interpreter: *Interpreter) std.mem.Allocator {
-        return self.text_allocator orelse self.storageAllocator(interpreter);
-    }
-
-    fn push(self: *DtfOutput, interpreter: *Interpreter, typ: DtfPartType, bytes: []const u8) EvalError!void {
-        const digit_set = if (typ.isNumeric() and !std.mem.eql(u8, self.numbering_system, "latn"))
-            numbering_systems.digits(self.numbering_system)
-        else
-            null;
-        switch (self.mode) {
-            .text => {
-                const out_alloc = self.textStorageAllocator(interpreter);
-                if (digit_set) |digits| {
-                    for (bytes) |byte| {
-                        if (byte >= '0' and byte <= '9')
-                            try self.text.appendSlice(out_alloc, numbering_systems.nth(digits, byte - '0'))
-                        else
-                            try self.text.append(out_alloc, byte);
-                    }
-                } else {
-                    try self.text.appendSlice(out_alloc, bytes);
-                }
-            },
-            .parts => {
-                const value_bytes = if (digit_set) |digits| try translateDigitsAlloc(self.storageAllocator(interpreter), bytes, digits) else bytes;
-                try self.parts.?.append(interpreter, .{
-                    .typ = typ,
-                    .value = value_bytes,
-                    .static_value = if (digit_set == null) dtfStaticPartValue(value_bytes) else null,
-                });
-            },
-        }
-        self.part_count += 1;
-    }
-
-    /// `bytes` may point into a caller-owned stack buffer. The text sink consumes
-    /// it immediately; the structural sink gives the part arena-backed storage.
-    fn pushCopied(self: *DtfOutput, interpreter: *Interpreter, typ: DtfPartType, bytes: []const u8) EvalError!void {
-        const translates = typ.isNumeric() and !std.mem.eql(u8, self.numbering_system, "latn") and
-            numbering_systems.digits(self.numbering_system) != null;
-        if (self.mode == .parts and !translates)
-            return self.push(interpreter, typ, try self.storageAllocator(interpreter).dupe(u8, bytes));
-        return self.push(interpreter, typ, bytes);
-    }
-
-    fn pushInt(self: *DtfOutput, interpreter: *Interpreter, typ: DtfPartType, v: anytype, two: bool) EvalError!void {
-        var scratch: [32]u8 = undefined;
-        const bytes = if (two)
-            std.fmt.bufPrint(&scratch, "{d:0>2}", .{v}) catch unreachable
-        else
-            std.fmt.bufPrint(&scratch, "{d}", .{v}) catch unreachable;
-        try self.pushCopied(interpreter, typ, bytes);
-    }
-};
-
-fn dtfTimeZoneOffsetMs(this: Value, epoch_ms: f64) i64 {
-    const data = this.asObj().intlDateTimeFormatData() orelse return 0;
-    const s = data.time_zone;
-    if (std.mem.startsWith(u8, s, "Etc/GMT+") or std.mem.startsWith(u8, s, "Etc/GMT-")) {
-        const sign_ch = s["Etc/GMT".len];
-        const hours = std.fmt.parseInt(i64, s["Etc/GMT+".len..], 10) catch return 0;
-        if (hours == 0) return 0;
-        const sign: i64 = if (sign_ch == '+') -1 else 1;
-        return sign * hours * 60 * 60_000;
-    }
-    const epoch_ns: i128 = @as(i128, @intFromFloat(@trunc(epoch_ms))) * 1_000_000;
-    if (s.len != 6 or (s[0] != '+' and s[0] != '-') or s[3] != ':')
-        return @intCast(@divTrunc(timeZoneOffsetAtEpoch(s, epoch_ns, 0), 1_000_000));
-    const hh = std.fmt.parseInt(i64, s[1..3], 10) catch return 0;
-    const mm = std.fmt.parseInt(i64, s[4..6], 10) catch return 0;
-    const sign: i64 = if (s[0] == '-') -1 else 1;
-    const fallback = sign * (hh * 60 + mm) * 60_000;
-    return @intCast(@divTrunc(timeZoneOffsetAtEpoch(s, epoch_ns, fallback * 1_000_000), 1_000_000));
+/// ToDateTimeFormattable: null for a Temporal value, which must be read again once no more JavaScript runs.
+fn dtfToTime(self: *Interpreter, v: Value) value.HostError!?f64 {
+    if (dtfTemporalData(v) != null) return null;
+    return Interpreter.dateTimeClip(try self.toNumberV(v));
 }
 
-/// The English era name for a calendar's raw era, per era width (long/short/
-/// narrow). Gregorian ce/bce and the modern Japanese eras have distinct widths;
-/// the Buddhist era is "BE" throughout.
-fn dtfEraName(cal: []const u8, raw: []const u8, width: []const u8) []const u8 {
-    const long = std.mem.eql(u8, width, "long");
-    const narrow = std.mem.eql(u8, width, "narrow");
-    if (asciiEqlIgnoreCase(cal, "buddhist")) return "BE";
-    if (asciiEqlIgnoreCase(raw, "ce")) return if (long) "Anno Domini" else if (narrow) "A" else "AD";
-    if (asciiEqlIgnoreCase(raw, "bce")) return if (long) "Before Christ" else if (narrow) "B" else "BC";
-    const Jp = struct { k: []const u8, name: []const u8, n: []const u8 };
-    const jp = [_]Jp{
-        .{ .k = "reiwa", .name = "Reiwa", .n = "R" },
-        .{ .k = "heisei", .name = "Heisei", .n = "H" },
-        .{ .k = "showa", .name = "Sh\u{014d}wa", .n = "S" },
-        .{ .k = "taisho", .name = "Taish\u{014d}", .n = "T" },
-        .{ .k = "meiji", .name = "Meiji", .n = "M" },
+fn dtfFormattable(time: ?f64, v: Value) DtfFormattable {
+    return if (time) |t| .{ .time = t } else .{ .temporal = dtfTemporalData(v).? };
+}
+
+/// One date with the pattern to write it with.
+const DtfDate = struct { date: intl_dates.Date, pattern: []const u8 };
+
+fn dtfPatterns(allocator: std.mem.Allocator, data: *const value.IntlDateTimeFormatData) EvalError!intl_dates.Patterns {
+    return .{
+        .allocator = allocator,
+        .locale = data.formatter.locale,
+        .names = data.formatter.names,
+        .numbering_system = data.formatter.numbering_system,
+        .hour = try data.formatter.locale.hourLetter(),
     };
-    for (jp) |j| if (asciiEqlIgnoreCase(raw, j.k)) return if (narrow) j.n else j.name;
-    return raw;
-}
-fn dtfMonthName(cal: []const u8, month: u8, width: []const u8) ?[]const u8 {
-    if (month < 1 or month > 12) return null;
-    const idx = month - 1;
-    if (std.mem.startsWith(u8, cal, "islamic"))
-        return en_islamic_months_long[idx];
-    return if (eq(width, "narrow")) en_months_narrow[idx] else if (eq(width, "short")) en_months_short[idx] else en_months_long[idx];
 }
 
-fn dtfOffsetZoneName(allocator: std.mem.Allocator, off_ns: i64) EvalError![]const u8 {
-    if (off_ns == 0) return "GMT";
-    const neg = off_ns < 0;
-    var v: u64 = @intCast(if (neg) -off_ns else off_ns);
-    const hh = v / 3_600_000_000_000;
-    v %= 3_600_000_000_000;
-    const mm = v / 60_000_000_000;
-    if (mm == 0) return std.fmt.allocPrint(allocator, "GMT{s}{d}", .{ if (neg) "-" else "+", hh });
-    return std.fmt.allocPrint(allocator, "GMT{s}{d}:{d:0>2}", .{ if (neg) "-" else "+", hh, mm });
-}
-
-fn dtfTimeZoneName(allocator: std.mem.Allocator, name: []const u8, off_ns: i64, width: []const u8) EvalError![]const u8 {
-    if (eq(width, "shortOffset") or eq(width, "longOffset")) {
-        if (eq(width, "longOffset")) {
-            if (off_ns == 0) return "GMT";
-            const neg = off_ns < 0;
-            var v: u64 = @intCast(if (neg) -off_ns else off_ns);
-            const hh = v / 3_600_000_000_000;
-            v %= 3_600_000_000_000;
-            const mm = v / 60_000_000_000;
-            return std.fmt.allocPrint(allocator, "GMT{s}{d:0>2}:{d:0>2}", .{ if (neg) "-" else "+", hh, mm });
-        }
-        return dtfOffsetZoneName(allocator, off_ns);
-    }
-    if (std.mem.eql(u8, name, "UTC")) {
-        return if (eq(width, "long") or eq(width, "longGeneric")) "Coordinated Universal Time" else "UTC";
-    }
-    if (name.len > 0 and (name[0] == '+' or name[0] == '-')) return dtfOffsetZoneName(allocator, off_ns);
-    if (std.mem.eql(u8, name, "Europe/Vienna") or std.mem.eql(u8, name, "Europe/Berlin")) {
-        return if (eq(width, "long") or eq(width, "longGeneric")) "Central European Standard Time" else "GMT+1";
-    }
-    if (off_ns != 0) return dtfOffsetZoneName(allocator, off_ns);
-    return if (eq(width, "long") or eq(width, "longGeneric")) "Coordinated Universal Time" else "UTC";
-}
-
-fn dtfChineseYearName(allocator: std.mem.Allocator, year: i64) EvalError![]const u8 {
-    const stems = [_][]const u8{ "\u{7532}", "\u{4e59}", "\u{4e19}", "\u{4e01}", "\u{620a}", "\u{5df1}", "\u{5e9a}", "\u{8f9b}", "\u{58ec}", "\u{7678}" };
-    const branches = [_][]const u8{ "\u{5b50}", "\u{4e11}", "\u{5bc5}", "\u{536f}", "\u{8fb0}", "\u{5df3}", "\u{5348}", "\u{672a}", "\u{7533}", "\u{9149}", "\u{620c}", "\u{4ea5}" };
-    const offset = year - 4;
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ stems[@intCast(@mod(offset, 10))], branches[@intCast(@mod(offset, 12))] });
-}
-
-fn dtfUsesIsoNumericDate(locale: []const u8) bool {
-    const t = parseTriple(locale);
-    if (std.mem.eql(u8, t.l, "sv") or std.mem.eql(u8, t.l, "lt")) return true;
-    if ((std.mem.eql(u8, t.l, "en") or std.mem.eql(u8, t.l, "fr")) and
-        std.ascii.eqlIgnoreCase(t.r, "CA")) return true;
-    return false;
-}
-
-fn dtfAppendYearPart(self: *Interpreter, output: *DtfOutput, cal: []const u8, display_year: i64, fmt: []const u8) EvalError!void {
-    const two = std.mem.eql(u8, fmt, "2-digit");
-    if (std.mem.eql(u8, cal, "chinese") or std.mem.eql(u8, cal, "dangi")) {
-        if (two)
-            try output.pushInt(self, .related_year, @as(u8, @intCast(@mod(display_year, 100))), true)
-        else
-            try output.pushInt(self, .related_year, display_year, false);
-        try output.push(self, .year_name, try dtfChineseYearName(output.storageAllocator(self), display_year));
-        try output.push(self, .literal, "\u{5e74}");
-        return;
-    }
-    if (two)
-        try output.pushInt(self, .year, @as(u8, @intCast(@mod(display_year, 100))), true)
-    else
-        try output.pushInt(self, .year, display_year, false);
-}
-
-fn dtfAppendMonthPart(self: *Interpreter, output: *DtfOutput, cal: []const u8, year: i64, month: u8, fmt: []const u8) EvalError!void {
-    if (std.mem.eql(u8, cal, "hebrew")) {
-        const names = if (calInLeapYear(cal, year)) &en_hebrew_leap_months else &en_hebrew_common_months;
-        if (month >= 1 and month <= names.len) {
-            try output.push(self, .month, names[month - 1]);
-            return;
-        }
-    }
-    if (std.mem.eql(u8, cal, "chinese") or std.mem.eql(u8, cal, "dangi")) {
-        const info = calMonthCodeInfo(cal, year, month);
-        const two = eq(fmt, "2-digit");
-        if (!info.leap) return output.pushInt(self, .month, info.month, two);
-        var scratch: [32]u8 = undefined;
-        const s = if (two)
-            std.fmt.bufPrint(&scratch, "{d:0>2}bis", .{info.month}) catch unreachable
-        else
-            std.fmt.bufPrint(&scratch, "{d}bis", .{info.month}) catch unreachable;
-        try output.pushCopied(self, .month, s);
-        return;
-    }
-    try output.pushInt(self, .month, month, eq(fmt, "2-digit"));
-}
-
-/// Run the DateTimeFormat emission algorithm once. The text sink appends into
-/// the returned string without materializing structural parts; the parts sink
-/// preserves exact boundaries for formatToParts and range formatting.
-fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: *DtfOutput) value.HostError!void {
-    // Construction publishes the complete immutable record before the object is
-    // observable. Reject a non-branded direct caller before converting its
-    // attacker-controlled value argument, and keep `this` rooted across toNumberV.
-    if (this.asObj().intlDateTimeFormatData() == null)
-        return self.throwError("TypeError", "Intl.DateTimeFormat has no resolved state");
-    var this_root: OperandFrame(1) = .{};
-    this_root.enter(self);
-    defer this_root.leave(self);
-    this_root.slot(0).* = this;
-    // The value to format. A Temporal PlainDate/Time/DateTime/YearMonth/MonthDay
-    // supplies its ISO fields directly (no TimeClip — its range exceeds Date's);
-    // an Instant uses its epoch nanoseconds; everything else is a TimeClip'd time
-    // value. `temporal_kind` (when set) restricts which components may be shown.
-    var temporal_kind: ?value.TemporalData.Kind = null;
-    var temporal_calendar: []const u8 = "iso8601";
-    var temporal_tz_name: []const u8 = "UTC";
-    var temporal_tz_offset_ns: i64 = 0;
-    var civ: Civil = .{ .y = 1970, .m = 1, .d = 1 };
-    var iso_civ: Civil = .{ .y = 1970, .m = 1, .d = 1 };
-    var hour24: u8 = 0;
-    var minute: u8 = 0;
-    var second: u8 = 0;
-    var frac_ms: u32 = 0;
-    {
-        const t_obj: ?*value.TemporalData = if (args.len > 0 and args[0].isObject()) args[0].asObj().temporalData() else null;
-        const direct = t_obj != null and switch (t_obj.?.kind) {
-            .plain_date, .plain_time, .plain_date_time, .plain_year_month, .plain_month_day, .zoned_date_time => true,
-            else => false,
-        };
-        if (direct) {
-            const t = t_obj.?;
-            const init_data = this_root.slot(0).*.asObj().intlDateTimeFormatData().?;
-            if (t.kind == .zoned_date_time and !init_data.allow_temporal_zoned_date_time)
-                return self.throwError("TypeError", "Intl.DateTimeFormat does not support Temporal.ZonedDateTime");
-            temporal_kind = t.kind;
-            temporal_calendar = t.calendar;
-            if (t.kind == .zoned_date_time) {
-                temporal_tz_name = t.tz_name;
-                temporal_tz_offset_ns = timeZoneOffsetAtEpoch(t.tz_name, t.epoch_ns, t.tz_offset_ns);
-                const local_ns = t.epoch_ns + @as(i128, temporal_tz_offset_ns);
-                const days = @divFloor(local_ns, 86_400_000_000_000);
-                const iso = tCivilFromDays(@intCast(days));
-                iso_civ = iso;
-                const cal = calendarDateFromIso(t.calendar, iso.y, iso.m, iso.d);
-                civ = .{ .y = cal.y, .m = cal.m, .d = cal.d };
-                hour24 = @intCast(@divFloor(@mod(local_ns, 86_400_000_000_000), 3_600_000_000_000));
-                minute = @intCast(@divFloor(@mod(local_ns, 3_600_000_000_000), 60_000_000_000));
-                second = @intCast(@divFloor(@mod(local_ns, 60_000_000_000), 1_000_000_000));
-                frac_ms = @intCast(@divFloor(@mod(local_ns, 1_000_000_000), 1_000_000));
-            } else if (t.kind == .plain_month_day) {
-                iso_civ = .{ .y = @as(i64, t.year), .m = t.month, .d = t.day };
-                const cal = calendarDateFromIso(t.calendar, t.year, t.month, t.day);
-                civ = .{ .y = cal.y, .m = cal.m, .d = cal.d };
-                hour24 = t.hour;
-                minute = t.minute;
-                second = t.second;
-                frac_ms = t.millisecond;
-            } else {
-                civ = .{ .y = @as(i64, t.year), .m = t.month, .d = t.day };
-                iso_civ = calendarDateToIso(t.calendar, civ.y, civ.m, civ.d);
-                hour24 = t.hour;
-                minute = t.minute;
-                second = t.second;
-                frac_ms = t.millisecond;
-            }
-        } else {
-            const is_instant = t_obj != null and t_obj.?.kind == .instant;
-            if (is_instant) temporal_kind = .instant;
-            const raw_ms: f64 = if (is_instant)
-                @as(f64, @floatFromInt(@divFloor(t_obj.?.epoch_ns, 1_000_000)))
-            else if (args.len == 0 or args[0].isUndefined())
-                self.dateNowMilliseconds()
-            else
-                try self.toNumberV(args[0]);
-            // PartitionDateTimePattern applies TimeClip before converting the
-            // clipped instant to local civil fields. Applying the offset first
-            // would turn values such as -0.9 into the preceding second.
-            const ms = Interpreter.dateTimeClip(raw_ms);
-            if (std.math.isNan(ms)) return self.throwError("RangeError", "Invalid Date");
-            const live_this = this_root.slot(0).*;
-            const tz_off_ms = dtfTimeZoneOffsetMs(live_this, ms);
-            temporal_tz_name = live_this.asObj().intlDateTimeFormatData().?.time_zone;
-            temporal_tz_offset_ns = tz_off_ms * 1_000_000;
-            const day_ms: i64 = 86_400_000;
-            const total_ms: i64 = @intFromFloat(@trunc(ms + @as(f64, @floatFromInt(tz_off_ms))));
-            const epoch_days = @divFloor(total_ms, day_ms);
-            var tod = @mod(total_ms, day_ms);
-            if (tod < 0) tod += day_ms;
-            civ = tCivilFromDays(epoch_days);
-            iso_civ = civ;
-            hour24 = @intCast(@divFloor(tod, 3_600_000));
-            minute = @intCast(@divFloor(@mod(tod, 3_600_000), 60_000));
-            second = @intCast(@divFloor(@mod(tod, 60_000), 1000));
-            frac_ms = @intCast(@mod(tod, 1000));
-        }
-    }
-    const data = this_root.slot(0).*.asObj().intlDateTimeFormatData().?;
-    // Compute weekday from ISO coordinates before any calendar projection.
-    const wday = isoDayOfWeek(iso_civ.y, iso_civ.m, iso_civ.d) % 7; // 0=Sun..6=Sat
-
-    // Constructor resolution publishes immutable native state. No user or
-    // internal ordinary property lookup occurs on a steady consumer call.
-    var o_weekday = data.weekday.string();
-    var o_era = data.era.string();
-    var o_year = data.year.string();
-    var o_month = data.month.string();
-    var o_day = data.day.string();
-    var o_hour = data.hour.string();
-    var o_minute = data.minute.string();
-    var o_second = data.second.string();
-    var o_frac: usize = data.fractional_second_digits;
-    var o_day_period = data.day_period.field().string();
-    var o_tzname = data.time_zone_name.string();
-    const o_calendar = data.calendar;
-    var hour12 = data.hour12;
-    var hour_cycle = data.hour_cycle.string();
-    var any_comp = o_weekday.len + o_era.len + o_year.len + o_month.len + o_day.len + o_hour.len + o_minute.len + o_second.len + o_day_period.len + o_tzname.len + o_frac > 0;
-    const defaults_applied = data.defaults_applied;
-    const explicit_hour_setting = data.hour_cycle != .none;
-    if (!any_comp) {
-        o_year = "numeric";
-        o_month = "numeric";
-        o_day = "numeric";
-    }
-    const requested_era = o_era;
-    const requested_tzname = o_tzname;
-    if (defaults_applied) if (temporal_kind) |tk| {
-        o_weekday = "";
-        o_era = "";
-        o_year = "";
-        o_month = "";
-        o_day = "";
-        o_hour = "";
-        o_minute = "";
-        o_second = "";
-        o_frac = 0;
-        o_day_period = "";
-        o_tzname = "";
-        switch (tk) {
-            .plain_date => {
-                o_era = requested_era;
-                o_year = "numeric";
-                o_month = "numeric";
-                o_day = "numeric";
-            },
-            .plain_date_time, .instant => {
-                o_era = requested_era;
-                o_year = "numeric";
-                o_month = "numeric";
-                o_day = "numeric";
-                o_hour = "numeric";
-                o_minute = "numeric";
-                o_second = "numeric";
-                if (tk == .instant and requested_tzname.len > 0) o_tzname = requested_tzname;
-            },
-            .plain_time => {
-                o_hour = "numeric";
-                o_minute = "numeric";
-                o_second = "numeric";
-            },
-            .zoned_date_time => {
-                o_era = requested_era;
-                o_year = "numeric";
-                o_month = "numeric";
-                o_day = "numeric";
-                o_hour = "numeric";
-                o_minute = "numeric";
-                o_second = "numeric";
-                o_tzname = if (requested_tzname.len > 0) requested_tzname else "short";
-            },
-            .plain_year_month => {
-                o_era = requested_era;
-                o_year = "numeric";
-                o_month = "numeric";
-            },
-            .plain_month_day => {
-                o_month = "numeric";
-                o_day = "numeric";
-            },
-            else => {},
-        }
-        any_comp = true;
+fn dtfDate(self: *Interpreter, data: *const value.IntlDateTimeFormatData, allocator: std.mem.Allocator, input: DtfFormattable) value.HostError!DtfDate {
+    const t = switch (input) {
+        .time => |ms| return .{ .date = data.formatter.dateAt(@intFromFloat(ms)), .pattern = data.pattern },
+        .temporal => |t| t,
     };
-    if (temporal_kind != null and !explicit_hour_setting and o_hour.len > 0) {
-        hour_cycle = try dtfResolveHourCycle(self, data.locale, hour_cycle, null);
-        hour12 = std.mem.eql(u8, hour_cycle, "h11") or std.mem.eql(u8, hour_cycle, "h12");
-    }
-    if (temporal_kind == null or temporal_kind.? == .instant) {
-        civ = calendarDateFromIso(o_calendar, civ.y, civ.m, civ.d);
-    }
-
-    // Restrict the components to those the Temporal value's type can provide; a
-    // requested component the type lacks is dropped, and if NOTHING the formatter
-    // wants overlaps the value's data model it is a TypeError.
-    if (temporal_kind) |tk| {
-        const has_date = tk == .plain_date or tk == .plain_date_time or tk == .instant or tk == .zoned_date_time;
-        const has_time = tk == .plain_time or tk == .plain_date_time or tk == .instant or tk == .zoned_date_time;
-        const a_year = has_date or tk == .plain_year_month;
-        const a_month = has_date or tk == .plain_year_month or tk == .plain_month_day;
-        const a_day = has_date or tk == .plain_month_day;
-        const a_tz = tk == .instant or tk == .zoned_date_time;
-        var req = false;
-        var kept = false;
-        const F = struct {
-            fn f(ok: bool, slot: *[]const u8, r: *bool, k: *bool) void {
-                if (slot.len == 0) return;
-                r.* = true;
-                if (ok) k.* = true else slot.* = "";
-            }
-        }.f;
-        F(a_year, &o_year, &req, &kept);
-        F(a_year, &o_era, &req, &kept);
-        F(a_month, &o_month, &req, &kept);
-        F(a_day, &o_day, &req, &kept);
-        F(has_date, &o_weekday, &req, &kept);
-        F(has_time, &o_hour, &req, &kept);
-        F(has_time, &o_minute, &req, &kept);
-        F(has_time, &o_second, &req, &kept);
-        F(has_time, &o_day_period, &req, &kept);
-        F(a_tz, &o_tzname, &req, &kept);
-        if (o_frac > 0) {
-            req = true;
-            if (has_time) kept = true else o_frac = 0;
-        }
-        if (req and !kept) return self.throwError("TypeError", "Intl.DateTimeFormat: options do not overlap the Temporal value's fields");
-    }
-
-    const numbering_system = data.numbering_system;
-    const dtf_locale = data.locale;
-    output.numbering_system = numbering_system;
-
-    const P = struct {
-        fn lit(s: *Interpreter, out: *DtfOutput, v: []const u8) EvalError!void {
-            try out.push(s, .literal, v);
-        }
-        fn num(s: *Interpreter, out: *DtfOutput, typ: DtfPartType, v: u64, two: bool) EvalError!void {
-            try out.pushInt(s, typ, v, two);
-        }
+    const model: intl_dates.Model = switch (t.kind) {
+        .plain_date => .date,
+        .plain_time => .time,
+        .plain_date_time => .date_time,
+        .plain_year_month => .year_month,
+        .plain_month_day => .month_day,
+        .zoned_date_time => .zoned_date_time,
+        .instant => .instant,
+        .duration => unreachable,
     };
-
-    // Weekday prefix.
-    if (o_weekday.len > 0) {
-        const name = if (eq(o_weekday, "narrow")) en_days_narrow[wday] else if (eq(o_weekday, "short")) en_days_short[wday] else en_days_long[wday];
-        try output.push(self, .weekday, name);
+    if (model == .zoned_date_time and !data.allow_temporal_zoned_date_time)
+        return self.throwError("TypeError", "Temporal.ZonedDateTime is not supported in Intl.DateTimeFormat; use toLocaleString() or convert to PlainDateTime first");
+    if (temporalCarriesCalendar(t) and !std.mem.eql(u8, t.calendar, @tagName(data.formatter.calendar))) {
+        const partial = model == .year_month or model == .month_day;
+        if (partial or !std.mem.eql(u8, t.calendar, "iso8601"))
+            return self.throwError("RangeError", "Temporal object's calendar does not match DateTimeFormat calendar");
     }
-    // Date part. Numeric month → "M/D/YYYY"; long/short month → "Month D, YYYY".
-    const have_date = o_year.len > 0 or o_month.len > 0 or o_day.len > 0;
-    if (have_date) {
-        const era_info = calEraOf(o_calendar, civ.y, civ.m, civ.d);
-        const use_era_year = era_info.era != null and (o_era.len > 0 or std.mem.eql(u8, o_calendar, "japanese"));
-        const display_year = if (use_era_year) era_info.era_year else civ.y;
-        if (output.part_count > 0) try P.lit(self, output, ", ");
-        const month_textual = o_month.len > 0 and !eq(o_month, "numeric") and !eq(o_month, "2-digit");
-        const part_calendar = if (std.mem.eql(u8, temporal_calendar, "iso8601")) o_calendar else temporal_calendar;
-        if (month_textual) {
-            const mn = dtfMonthName(part_calendar, civ.m, o_month);
-            if (mn) |name|
-                try output.push(self, .month, name)
-            else
-                try output.pushInt(self, .month, civ.m, false);
-            if (o_day.len > 0) {
-                try P.lit(self, output, " ");
-                try P.num(self, output, .day, civ.d, false);
-            }
-            if (o_year.len > 0) {
-                // "Month Day, Year" but "Month Year" when there is no day.
-                try P.lit(self, output, if (o_day.len > 0) ", " else " ");
-                try dtfAppendYearPart(self, output, part_calendar, display_year, o_year);
-            }
-        } else if (dtfUsesIsoNumericDate(dtf_locale)) {
-            // CLDR ISO-ordered numeric dates (en-CA, fr-CA, sv, sv-SE, lt): YYYY-MM-DD.
-            var first = true;
-            if (o_year.len > 0) {
-                try dtfAppendYearPart(self, output, part_calendar, display_year, o_year);
-                first = false;
-            }
-            if (o_month.len > 0) {
-                if (!first) try P.lit(self, output, "-");
-                first = false;
-                try dtfAppendMonthPart(self, output, part_calendar, civ.y, civ.m, "2-digit");
-            }
-            if (o_day.len > 0) {
-                if (!first) try P.lit(self, output, "-");
-                first = false;
-                try P.num(self, output, .day, civ.d, true);
-            }
-        } else if (std.mem.eql(u8, parseTriple(dtf_locale).l, "de")) {
-            // German numeric dates are day.month.year, and ECMA-402 internal
-            // formatting must not observe user changes to String.prototype.split.
-            var first = true;
-            if (o_day.len > 0) {
-                try P.num(self, output, .day, civ.d, eq(o_day, "2-digit"));
-                first = false;
-            }
-            if (o_month.len > 0) {
-                if (!first) try P.lit(self, output, ".");
-                first = false;
-                try dtfAppendMonthPart(self, output, part_calendar, civ.y, civ.m, o_month);
-            }
-            if (o_year.len > 0) {
-                if (!first) try P.lit(self, output, ".");
-                first = false;
-                try dtfAppendYearPart(self, output, part_calendar, display_year, o_year);
-            }
-        } else {
-            // All-numeric "M/D/Y" (only the requested parts, slash-separated).
-            var first = true;
-            if (o_month.len > 0) {
-                try dtfAppendMonthPart(self, output, part_calendar, civ.y, civ.m, o_month);
-                first = false;
-            }
-            if (o_day.len > 0) {
-                if (!first) try P.lit(self, output, "/");
-                first = false;
-                try P.num(self, output, .day, civ.d, eq(o_day, "2-digit"));
-            }
-            if (o_year.len > 0) {
-                if (!first) try P.lit(self, output, "/");
-                first = false;
-                try dtfAppendYearPart(self, output, part_calendar, display_year, o_year);
-            }
-        }
-        if (o_era.len > 0) if (era_info.era) |raw_era| {
-            try P.lit(self, output, " ");
-            try output.push(self, .era, dtfEraName(part_calendar, raw_era, o_era));
-        };
-    }
-    // Time part: "h:mm:ss AM/PM" (or 24-hour).
-    const have_clock = o_hour.len > 0 or o_minute.len > 0 or o_second.len > 0;
-    const have_time = have_clock or o_day_period.len > 0 or o_tzname.len > 0;
-    if (have_time) {
-        // CLDR dateTime connector: a long month uses " at "; a weekday-only date
-        // uses a plain space; otherwise ", ".
-        const dtsep: []const u8 = if (std.mem.eql(u8, o_month, "long"))
-            " at "
-        else if (o_weekday.len > 0 and o_year.len == 0 and o_month.len == 0 and o_day.len == 0)
-            " "
-        else
-            ", ";
-        if (output.part_count > 0) try P.lit(self, output, dtsep);
-        var h = hour24;
-        var ap: []const u8 = "";
-        if (o_day_period.len > 0) {
-            ap = if (data.day_period.isFlexible())
-                enDayPeriod(hour24, o_day_period)
-            else if (h < 12) "AM" else "PM";
-        } else if (temporal_kind != null and hour12 and o_hour.len > 0) {
-            ap = if (h < 12) "AM" else "PM";
-        }
-        if (hour12 and o_hour.len > 0) {
-            h = h % 12;
-            if (h == 0 and !std.mem.eql(u8, hour_cycle, "h11")) h = 12;
-        } else if (std.mem.eql(u8, hour_cycle, "h24") and o_hour.len > 0 and h == 0) {
-            h = 24;
-        }
-        const two_hour = eq(o_hour, "2-digit") or (temporal_kind != null and !hour12 and h < 10);
-        if (o_hour.len > 0) try P.num(self, output, .hour, h, two_hour);
-        if (o_minute.len > 0) {
-            if (o_hour.len > 0) try P.lit(self, output, ":");
-            try P.num(self, output, .minute, minute, eq(o_minute, "2-digit") or (temporal_kind != null and o_hour.len > 0));
-        }
-        if (o_second.len > 0) {
-            if (o_hour.len > 0 or o_minute.len > 0) try P.lit(self, output, ":");
-            try P.num(self, output, .second, second, eq(o_second, "2-digit") or (temporal_kind != null and o_hour.len > 0));
-        }
-        // fractionalSecondDigits: the first N digits of the millisecond (the
-        // sub-second is truncated, not rounded), after the seconds.
-        if (o_frac > 0 and o_second.len > 0) {
-            var mbuf: [3]u8 = .{ '0', '0', '0' };
-            _ = std.fmt.bufPrint(&mbuf, "{d:0>3}", .{frac_ms}) catch {};
-            const frac_sep = if (std.mem.eql(u8, numbering_system, "arab") or std.mem.eql(u8, numbering_system, "arabext")) "\xd9\xab" else ".";
-            try P.lit(self, output, frac_sep);
-            try output.pushCopied(self, .fractional_second, mbuf[0..o_frac]);
-        }
-        if (ap.len > 0) {
-            if (have_clock) try P.lit(self, output, " ");
-            try output.push(self, .day_period, ap);
-        }
-        if (o_tzname.len > 0) {
-            const tzn: []const u8 = try dtfTimeZoneName(output.storageAllocator(self), temporal_tz_name, temporal_tz_offset_ns, o_tzname);
-            if (have_clock or ap.len > 0) try P.lit(self, output, " ");
-            try output.push(self, .time_zone_name, tzn);
-        }
-    }
+    const pattern = try intl_dates.temporalPattern(try dtfPatterns(allocator, data), data.pattern, model, &data.options, data.defaults_applied) orelse
+        return self.throwError("TypeError", "DateTimeFormat has no fields applicable to this Temporal type");
+    if (model == .instant or model == .zoned_date_time)
+        return .{ .date = data.formatter.dateAt(@intCast(@divFloor(t.epoch_ns, 1_000_000))), .pattern = pattern };
+    const iso = calendarDateToIso(t.calendar, t.year, t.month, t.day);
+    const local_ms = @divFloor(@as(i128, tDaysFromCivil(iso.y, iso.m, iso.d)) * DAY_NS + timeToNs(t), 1_000_000);
+    return .{ .date = .at(data.formatter.calendar, @intCast(local_ms), 0), .pattern = pattern };
 }
 
-fn dtfBuildParts(self: *Interpreter, this: Value, args: []const Value, scratch: std.mem.Allocator) value.HostError!DtfParts {
-    var parts = DtfParts{};
-    var output = DtfOutput{ .mode = .parts, .parts = &parts, .scratch = scratch };
-    try dtfBuildOutput(self, this, args, &output);
-    return parts;
+/// PartitionDateTimePattern, into a formatter that lives in `allocator`.
+fn dtfFormat(self: *Interpreter, this: Value, args: []const Value, allocator: std.mem.Allocator, comptime method: []const u8) value.HostError!intl_dates.Formatter {
+    // The receiver and the argument stay rooted across the argument's valueOf.
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    const time = if (roots.slot(1).*.isUndefined()) self.dateNowMilliseconds() else try dtfToTime(self, roots.slot(1).*);
+    if (time) |ms| if (std.math.isNan(ms)) return self.throwError("RangeError", "date value is not finite in DateTimeFormat " ++ method ++ "()");
+    const data = roots.slot(0).*.asObj().intlDateTimeFormatData().?;
+    const what = try dtfDate(self, data, allocator, dtfFormattable(time, roots.slot(1).*));
+    var out = data.formatter;
+    out.allocator = allocator;
+    try out.date(what.pattern, &what.date);
+    return out;
 }
 
-fn dtfBuildTextIn(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError![]u8 {
-    var scratch = self.stringScratch();
-    defer scratch.deinit();
-    var output = DtfOutput{ .mode = .text, .text_allocator = allocator, .scratch = scratch.allocator() };
-    errdefer output.text.deinit(allocator);
-    try dtfBuildOutput(self, this, args, &output);
-    return output.text.toOwnedSlice(allocator);
+const DtfRange = struct { out: intl_dates.Formatter, spans: ?intl_dates.RangeSpans };
+
+/// PartitionDateTimeRangePattern, likewise.
+fn dtfFormatRange(self: *Interpreter, this: Value, args: []const Value, allocator: std.mem.Allocator, to_parts: bool) value.HostError!DtfRange {
+    if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined())
+        return self.throwError("TypeError", "startDate or endDate is undefined");
+    // The receiver and both ends stay rooted across the valueOf of either end.
+    var roots: OperandFrame(3) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = args[0];
+    roots.slot(2).* = args[1];
+    const start_time = try dtfToTime(self, roots.slot(1).*);
+    const end_time = try dtfToTime(self, roots.slot(2).*);
+    const from = dtfFormattable(start_time, roots.slot(1).*);
+    const to = dtfFormattable(end_time, roots.slot(2).*);
+    const same_type = switch (from) {
+        .time => to == .time,
+        .temporal => |t| to == .temporal and to.temporal.kind == t.kind,
+    };
+    if (!same_type) return self.throwError("TypeError", "formatRange requires both arguments to be the same Temporal type");
+    if (from == .time and (std.math.isNan(from.time) or std.math.isNan(to.time)))
+        return self.throwError("RangeError", "Passed date is out of range");
+    const data = roots.slot(0).*.asObj().intlDateTimeFormatData().?;
+    const start = try dtfDate(self, data, allocator, from);
+    const end = try dtfDate(self, data, allocator, to);
+    var range: DtfRange = .{ .out = data.formatter, .spans = null };
+    range.out.allocator = allocator;
+    var patterns = try dtfPatterns(allocator, data);
+    if (intl_dates.patternHour(start.pattern)) |hour| patterns.hour = hour;
+    range.spans = try intl_dates.formatRange(&range.out, patterns, start.pattern, &start.date, &end.date);
+    // JavaScriptCore renames old eras in the parts of a date, but not in those of a range that comes to one.
+    if (range.spans == null) try if (to_parts) range.out.write(start.pattern, &start.date, null) else range.out.date(start.pattern, &start.date);
+    return range;
 }
 
-fn dtfBuildText(self: *Interpreter, this: Value, args: []const Value) value.HostError![]u8 {
-    return dtfBuildTextIn(self, self.arena, this, args);
+fn dtfScratch(self: *Interpreter) std.heap.ArenaAllocator {
+    return .init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
 }
 
-/// en flexible day period for an hour. Per CLDR's *format* dayPeriodRules:
-/// noon at 12 (any minute), morning 00–11, afternoon 13–17, evening 18–20, else
-/// night (21–23). ("n" is narrow noon; the other periods have no narrow form.)
-fn enDayPeriod(h: u8, width: []const u8) []const u8 {
-    if (h == 12) return if (std.mem.eql(u8, width, "narrow")) "n" else "noon";
-    if (h < 12) return "in the morning";
-    if (h >= 13 and h < 18) return "in the afternoon";
-    if (h >= 18 and h < 21) return "in the evening";
-    return "at night";
+fn dtfRequireBrand(self: *Interpreter, this: Value, comptime method: []const u8) EvalError!void {
+    if (!intlBrandOk(this, "DateTimeFormat"))
+        return self.throwError("TypeError", "Intl.DateTimeFormat.prototype." ++ method ++ " called on value that's not a DateTimeFormat");
 }
 
 fn intlDateTimeFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!intlBrandOk(this, "DateTimeFormat")) return self.throwError("TypeError", "Intl.DateTimeFormat.prototype.format on incompatible receiver");
-    const out_alloc = gc_mod.temporaryAllocator(self.arena);
-    return try Value.strOwned(out_alloc, try dtfBuildTextIn(self, out_alloc, this, args));
+    try dtfRequireBrand(self, this, "format");
+    var scratch = dtfScratch(self);
+    defer scratch.deinit();
+    const out = try dtfFormat(self, this, args, scratch.allocator(), "format");
+    return Value.strAlloc(self.arena, out.text.items);
 }
 
 /// A new rooted array for an Intl `formatToParts`-style result.
@@ -40706,11 +39880,10 @@ fn newIntlPartsArray(self: *Interpreter) EvalError!Interpreter.RootedArray {
 }
 
 /// One part field's value, made only once the record holding it is rooted:
-/// a static Value, a byte slice to copy, or a DateTimeFormat part.
+/// a static Value or a byte slice to copy.
 fn intlPartValue(self: *Interpreter, field: anytype) EvalError!Value {
     const T = @TypeOf(field);
     if (T == Value) return field;
-    if (T == DtfPart) return field.materialize(self.arena);
     return Value.strAlloc(self.arena, field);
 }
 
@@ -40736,22 +39909,58 @@ fn appendIntlPart(
     try out.append(part.value());
 }
 
-fn intlDateTimeFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!intlBrandOk(this, "DateTimeFormat")) return self.throwError("TypeError", "Intl.DateTimeFormat.prototype.formatToParts on incompatible receiver");
-    var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
-    defer scratch.deinit();
-    const parts = try dtfBuildParts(self, this, args, scratch.allocator());
-    const out = try newIntlPartsArray(self);
-    defer self.restoreTempRoots(out.root);
-    for (parts.items()) |p| try appendIntlPart(self, out, p.typ.value(), p, null, {});
-    return out.value();
+fn dtfPartType(kind: intl_dates.Kind) Value {
+    return switch (kind) {
+        .literal => Value.str("literal"),
+        .era => Value.str("era"),
+        .year => Value.str("year"),
+        .month => Value.str("month"),
+        .day => Value.str("day"),
+        .weekday => Value.str("weekday"),
+        .day_period => Value.str("dayPeriod"),
+        .hour => Value.str("hour"),
+        .minute => Value.str("minute"),
+        .second => Value.str("second"),
+        .fractional_second => Value.str("fractionalSecond"),
+        .time_zone_name => Value.str("timeZoneName"),
+        .related_year => Value.str("relatedYear"),
+        .year_name => Value.str("yearName"),
+        .unknown => Value.str("unknown"),
+    };
 }
 
-/// Range separator shared by DateTimeFormat formatRange/formatRangeToParts.
-/// CLDR uses a thin space (U+2009) on both sides of the en dash (U+2013) across
-/// locales (en/de/fr/… all agree), matching ICU/Node.
-const dtf_range_sep = "\u{2009}\u{2013}\u{2009}";
+/// The fields of `out` and the literals between them; with `range`, each has a source.
+fn dtfPartsArray(self: *Interpreter, out: *const intl_dates.Formatter, range: ?DtfRange) value.HostError!Value {
+    const array = try newIntlPartsArray(self);
+    defer self.restoreTempRoots(array.root);
+    const text = out.text.items;
+    var at: usize = 0;
+    for (0..out.parts.items.len + 1) |i| {
+        const part: intl_dates.Part = if (i < out.parts.items.len) out.parts.items[i] else .{ .kind = .literal, .letter = 0, .start = text.len, .end = text.len };
+        for ([_]struct { intl_dates.Kind, usize, usize }{ .{ .literal, at, part.start }, .{ part.kind, part.start, part.end } }) |piece| {
+            const kind, const start, const end = piece;
+            if (start == end) continue;
+            if (range) |r| {
+                const source: IntlRangeSource = if (r.spans) |spans|
+                    (if (spans.start.contains(start)) .start_range else if (spans.end.contains(start)) .end_range else .shared)
+                else
+                    .shared;
+                try appendIntlPart(self, array, dtfPartType(kind), text[start..end], "source", source.value());
+            } else try appendIntlPart(self, array, dtfPartType(kind), text[start..end], null, {});
+        }
+        at = part.end;
+    }
+    return array.value();
+}
+
+fn intlDateTimeFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    try dtfRequireBrand(self, this, "formatToParts");
+    var scratch = dtfScratch(self);
+    defer scratch.deinit();
+    const out = try dtfFormat(self, this, args, scratch.allocator(), "formatToParts");
+    return dtfPartsArray(self, &out, null);
+}
 
 /// Like part types, range sources are specification-owned immutable metadata.
 /// The enum keeps dynamic formatted bytes out of the static string-cell path.
@@ -40769,210 +39978,22 @@ const IntlRangeSource = enum {
     }
 };
 
-/// The "kind" of a formatRange argument: a Temporal kind, or null for a legacy
-/// time value (number/Date). The two arguments of formatRange must agree.
-fn dtfArgKind(v: Value) ?value.TemporalData.Kind {
-    if (v.isObject() and v.asObj().temporalData() != null) return v.asObj().temporalData().?.kind;
-    return null;
-}
-
-/// FormatDateTimeRange step: the two arguments must be the same kind (both legacy
-/// time values, or the same Temporal type) — otherwise a TypeError.
-fn dtfRangeCheckKinds(self: *Interpreter, a: Value, b: Value) value.HostError!void {
-    const ka = dtfArgKind(a);
-    const kb = dtfArgKind(b);
-    const same = (ka == null and kb == null) or (ka != null and kb != null and ka.? == kb.?);
-    if (!same) return self.throwError("TypeError", "Intl.DateTimeFormat range: start and end must be the same type");
-    if (ka != null and a.isObject() and b.isObject()) {
-        const ta = a.asObj().temporalData() orelse return;
-        const tb = b.asObj().temporalData() orelse return;
-        if (temporalCarriesCalendar(ta) and !std.mem.eql(u8, ta.calendar, tb.calendar))
-            return self.throwError("RangeError", "Intl.DateTimeFormat range: start and end calendars must match");
-    }
-}
-
-fn dtfToDateTimeFormattable(self: *Interpreter, v: Value) value.HostError!Value {
-    if (dtfArgKind(v) != null) return v;
-    return Value.num(try self.toNumberV(v));
-}
-
-/// An identical canonical formattable needs only one FormatDateTime call. Both
-/// user arguments have already been converted in order before this check. A
-/// distinct Temporal object deliberately stays on the structural comparison
-/// path even when its fields happen to be equal.
-fn dtfFormattableSame(a: Value, b: Value) bool {
-    if (a.isNumber() and b.isNumber()) return a.asNum() == b.asNum();
-    return a.isObject() and b.isObject() and a.asObj() == b.asObj() and dtfArgKind(a) != null;
-}
-
-fn dtfAppendPartValues(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), parts: []const DtfPart) std.mem.Allocator.Error!void {
-    for (parts) |p| try buf.appendSlice(allocator, p.value);
-}
-
-fn dtfPartsSameValues(xp: []const DtfPart, yp: []const DtfPart) bool {
-    if (xp.len != yp.len) return false;
-    for (xp, 0..) |p, i| {
-        if (!std.mem.eql(u8, p.value, yp[i].value)) return false;
-    }
-    return true;
-}
-
-fn dtfSharedDateTimePrefixLen(xp: []const DtfPart, yp: []const DtfPart) usize {
-    const n = @min(xp.len, yp.len);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const a = xp[i];
-        const b = yp[i];
-        if (a.typ != b.typ or !std.mem.eql(u8, a.value, b.value)) break;
-        if (a.typ == .literal and std.mem.eql(u8, a.value, ", ")) return i + 1;
-    }
-    return 0;
-}
-
-fn dtfIsTextualDateOnly(parts: []const DtfPart) bool {
-    return parts.len == 5 and
-        parts[0].typ == .month and
-        parts[1].typ == .literal and std.mem.eql(u8, parts[1].value, " ") and
-        parts[2].typ == .day and
-        parts[3].typ == .literal and std.mem.eql(u8, parts[3].value, ", ") and
-        parts[4].typ == .year;
-}
-
-fn dtfAppendTextualDateRangeText(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), xp: []const DtfPart, yp: []const DtfPart) std.mem.Allocator.Error!bool {
-    if (!dtfIsTextualDateOnly(xp) or !dtfIsTextualDateOnly(yp)) return false;
-    if (!std.mem.eql(u8, xp[4].value, yp[4].value)) return false;
-    if (std.mem.eql(u8, xp[0].value, yp[0].value)) {
-        try dtfAppendPartValues(allocator, buf, xp[0..3]);
-        try buf.appendSlice(allocator, dtf_range_sep);
-        try buf.appendSlice(allocator, yp[2].value);
-        try dtfAppendPartValues(allocator, buf, xp[3..5]);
-    } else {
-        try dtfAppendPartValues(allocator, buf, xp[0..3]);
-        try buf.appendSlice(allocator, dtf_range_sep);
-        try dtfAppendPartValues(allocator, buf, yp[0..3]);
-        try dtfAppendPartValues(allocator, buf, xp[3..5]);
-    }
-    return true;
-}
-
-fn dtfFormatRangePartsTextIn(allocator: std.mem.Allocator, xp: []const DtfPart, yp: []const DtfPart) std.mem.Allocator.Error![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    if (dtfPartsSameValues(xp, yp)) {
-        try dtfAppendPartValues(allocator, &buf, xp);
-        return buf.toOwnedSlice(allocator);
-    }
-    if (try dtfAppendTextualDateRangeText(allocator, &buf, xp, yp))
-        return buf.toOwnedSlice(allocator);
-    if (dtfIsTextualDateOnly(xp) and dtfIsTextualDateOnly(yp)) {
-        try dtfAppendPartValues(allocator, &buf, xp);
-        try buf.appendSlice(allocator, dtf_range_sep);
-        try dtfAppendPartValues(allocator, &buf, yp);
-        return buf.toOwnedSlice(allocator);
-    }
-    const shared_prefix = dtfSharedDateTimePrefixLen(xp, yp);
-    if (shared_prefix > 0) {
-        try dtfAppendPartValues(allocator, &buf, xp[0..shared_prefix]);
-        try dtfAppendPartValues(allocator, &buf, xp[shared_prefix..]);
-        try buf.appendSlice(allocator, dtf_range_sep);
-        try dtfAppendPartValues(allocator, &buf, yp[shared_prefix..]);
-        return buf.toOwnedSlice(allocator);
-    }
-    try dtfAppendPartValues(allocator, &buf, xp);
-    try buf.appendSlice(allocator, dtf_range_sep);
-    try dtfAppendPartValues(allocator, &buf, yp);
-    return buf.toOwnedSlice(allocator);
-}
-
-/// `Intl.DateTimeFormat.prototype.formatRange(start, end)` — compact en range
-/// formatting with equal dates collapsed and textual date intervals sharing
-/// stable month/year fields.
 fn intlDateTimeFormatRangeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!intlBrandOk(this, "DateTimeFormat")) return self.throwError("TypeError", "Intl.DateTimeFormat.prototype.formatRange on incompatible receiver");
-    if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined()) return self.throwError("TypeError", "formatRange requires two defined arguments");
-    var roots: OperandFrame(3) = .{};
-    roots.enter(self);
-    defer roots.leave(self);
-    roots.slot(0).* = this;
-    roots.slot(1).* = args[0];
-    roots.slot(2).* = args[1];
-    roots.slot(1).* = try dtfToDateTimeFormattable(self, roots.slot(1).*);
-    roots.slot(2).* = try dtfToDateTimeFormattable(self, roots.slot(2).*);
-    try dtfRangeCheckKinds(self, roots.slot(1).*, roots.slot(2).*);
-    const out_alloc = gc_mod.temporaryAllocator(self.arena);
-    if (dtfFormattableSame(roots.slot(1).*, roots.slot(2).*))
-        return try Value.strOwned(out_alloc, try dtfBuildTextIn(self, out_alloc, roots.slot(0).*, &.{roots.slot(1).*}));
-    var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse out_alloc);
+    try dtfRequireBrand(self, this, "formatRange");
+    var scratch = dtfScratch(self);
     defer scratch.deinit();
-    const xp = try dtfBuildParts(self, roots.slot(0).*, &.{roots.slot(1).*}, scratch.allocator()); // dtfBuildParts TimeClips (RangeError on bad value)
-    const yp = try dtfBuildParts(self, roots.slot(0).*, &.{roots.slot(2).*}, scratch.allocator());
-    return try Value.strOwned(out_alloc, try dtfFormatRangePartsTextIn(out_alloc, xp.items(), yp.items()));
+    const range = try dtfFormatRange(self, this, args, scratch.allocator(), false);
+    return Value.strAlloc(self.arena, range.out.text.items);
 }
 
 fn intlDateTimeFormatRangeToPartsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!intlBrandOk(this, "DateTimeFormat")) return self.throwError("TypeError", "Intl.DateTimeFormat.prototype.formatRangeToParts on incompatible receiver");
-    if (args.len < 2 or args[0].isUndefined() or args[1].isUndefined()) return self.throwError("TypeError", "formatRangeToParts requires two defined arguments");
-    var roots: OperandFrame(3) = .{};
-    roots.enter(self);
-    defer roots.leave(self);
-    roots.slot(0).* = this;
-    roots.slot(1).* = args[0];
-    roots.slot(2).* = args[1];
-    roots.slot(1).* = try dtfToDateTimeFormattable(self, roots.slot(1).*);
-    roots.slot(2).* = try dtfToDateTimeFormattable(self, roots.slot(2).*);
-    try dtfRangeCheckKinds(self, roots.slot(1).*, roots.slot(2).*);
-    var scratch = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
+    try dtfRequireBrand(self, this, "formatRangeToParts");
+    var scratch = dtfScratch(self);
     defer scratch.deinit();
-    const xp = try dtfBuildParts(self, roots.slot(0).*, &.{roots.slot(1).*}, scratch.allocator());
-    const yp = if (dtfFormattableSame(roots.slot(1).*, roots.slot(2).*)) xp else try dtfBuildParts(self, roots.slot(0).*, &.{roots.slot(2).*}, scratch.allocator());
-    const xparts = xp.items();
-    const yparts = yp.items();
-    const arr = try newIntlPartsArray(self);
-    defer self.restoreTempRoots(arr.root);
-    const emit = struct {
-        fn one(s: *Interpreter, a: Interpreter.RootedArray, prts: []const DtfPart, src: IntlRangeSource) value.HostError!void {
-            for (prts) |p| try appendIntlPart(s, a, p.typ.value(), p, "source", src.value());
-        }
-    }.one;
-    if (dtfPartsSameValues(xparts, yparts)) {
-        try emit(self, arr, xparts, .shared);
-        return arr.value();
-    }
-    if (dtfIsTextualDateOnly(xparts) and dtfIsTextualDateOnly(yparts) and std.mem.eql(u8, xparts[4].value, yparts[4].value)) {
-        if (std.mem.eql(u8, xparts[0].value, yparts[0].value)) {
-            try emit(self, arr, xparts[0..2], .shared);
-            try emit(self, arr, xparts[2..3], .start_range);
-            try appendIntlPart(self, arr, Value.str("literal"), Value.str(dtf_range_sep), "source", Value.str("shared"));
-            try emit(self, arr, yparts[2..3], .end_range);
-            try emit(self, arr, xparts[3..5], .shared);
-        } else {
-            try emit(self, arr, xparts[0..3], .start_range);
-            try appendIntlPart(self, arr, Value.str("literal"), Value.str(dtf_range_sep), "source", Value.str("shared"));
-            try emit(self, arr, yparts[0..3], .end_range);
-            try emit(self, arr, xparts[3..5], .shared);
-        }
-        return arr.value();
-    }
-    if (dtfIsTextualDateOnly(xparts) and dtfIsTextualDateOnly(yparts)) {
-        try emit(self, arr, xparts, .start_range);
-        try appendIntlPart(self, arr, Value.str("literal"), Value.str(dtf_range_sep), "source", Value.str("shared"));
-        try emit(self, arr, yparts, .end_range);
-        return arr.value();
-    }
-    const shared_prefix = dtfSharedDateTimePrefixLen(xparts, yparts);
-    if (shared_prefix > 0) {
-        try emit(self, arr, xparts[0..shared_prefix], .shared);
-        try emit(self, arr, xparts[shared_prefix..], .start_range);
-        try appendIntlPart(self, arr, Value.str("literal"), Value.str(dtf_range_sep), "source", Value.str("shared"));
-        try emit(self, arr, yparts[shared_prefix..], .end_range);
-        return arr.value();
-    }
-    try emit(self, arr, xparts, .start_range);
-    try appendIntlPart(self, arr, Value.str("literal"), Value.str(dtf_range_sep), "source", Value.str("shared"));
-    try emit(self, arr, yparts, .end_range);
-    return arr.value();
+    const range = try dtfFormatRange(self, this, args, scratch.allocator(), true);
+    return dtfPartsArray(self, &range.out, range);
 }
 
 fn appendNum(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), first: *bool, sep: u8, v: anytype, two_digit: bool) EvalError!void {
@@ -40983,12 +40004,17 @@ fn appendNum(self: *Interpreter, buf: *std.ArrayListUnmanaged(u8), first: *bool,
 
 /// Per-locale/system number symbols from the complete pinned CLDR number-data
 /// inventory, combined with the compact locale table's currency placement.
-fn localeNumberSymbols(locale: []const u8, numbering_system: []const u8) cldr_numbers.NumSym {
+fn localeNumberSymbols(locale: []const u8, numbering_system: []const u8) error{OutOfMemory}!cldr_numbers.NumSym {
     var syms = cldr_numbers.lookupFor(locale, numbering_system);
     const t = parseTriple(locale);
     if (std.mem.eql(u8, numbering_system, "latn") and std.ascii.eqlIgnoreCase(t.l, "pt") and std.ascii.eqlIgnoreCase(t.r, "PT")) {
-        syms.group = "\u{00a0}";
         syms.symbol_before = false;
+    }
+    // Countries can have separators of their own whatever the language, which only ICU's data says.
+    if (try cldr_dates.locale(locale)) |found| {
+        const symbols = try found.symbols(numbering_system);
+        syms.decimal = symbols.decimal;
+        syms.group = symbols.group;
     }
     return syms;
 }
@@ -41680,7 +40706,10 @@ fn collatorOptionsFrom(self: *Interpreter, locales: Value, options: Value) EvalE
     // without allocating, as it always has.)
     const locs = try rootedLocaleList(self, locales);
     defer self.restoreTempRoots(locs.root);
-    const locale = localeListFirstOr(locs.object(), "en");
+    const locale = for (0..locs.object().elementsLen()) |i| {
+        const requested = locs.object().elementAt(i) orelse continue;
+        if (requested.isString() and try cldr_dates.collationLocale(requested.asStr()) != null) break requested.asStr();
+    } else "en";
     var opts = CollatorOptions{
         .locale = locale,
         .ignore_punctuation = std.mem.eql(u8, parseTriple(locale).l, "th"),
@@ -42079,7 +41108,7 @@ fn nfCompactPluralCondition(condition: []const u8, integer: []const u8, fraction
 fn nfPluralCategoryExact(locale: []const u8, integer: []const u8, fraction: []const u8, exponent: u8) []const u8 {
     var w = fraction.len;
     while (w > 0 and fraction[w - 1] == '0') w -= 1;
-    const rules = cldr_plurals.cardinal(localeLanguage(locale)) orelse (cldr_plurals.cardinal("en") orelse &.{});
+    const rules = pluralRulesOf(locale, .cardinal);
     for (rules) |rule| if (rule.cond.len > 0 and nfCompactPluralCondition(rule.cond, integer, fraction, fraction[0..w], exponent)) return rule.cat;
     return "other";
 }
@@ -42289,6 +41318,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
     var cur_symbol: []const u8 = ""; // the bare currency symbol, when display=symbol (placement is locale-dependent)
     var cur_code: []const u8 = ""; // the ISO currency code (for locale-dependent symbol selection)
     var unit_prefix: []const u8 = ""; // prefix unit pattern, e.g. ja "時速 <n> キロメートル"
+    var unit_prefix_gap: []const u8 = " ";
     var unit_suffix: []const u8 = ""; // " <unit name>" appended for style:unit
     var compact_pattern: NfCompactPattern = .{};
     var unit_space = true; // narrow unitDisplay drops the space
@@ -42505,7 +41535,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         show_neg = neg and !is_zero;
         show_pos = false;
     }
-    const syms = localeNumberSymbols(locale, data.numbering_system);
+    const syms = try localeNumberSymbols(locale, data.numbering_system);
     if (std.mem.eql(u8, cur_code, "USD")) {
         const lang = parseTriple(locale).l;
         if (!std.ascii.eqlIgnoreCase(lang, "en") and !std.ascii.eqlIgnoreCase(lang, "de") and !std.ascii.eqlIgnoreCase(lang, "ja"))
@@ -42545,13 +41575,25 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         // Compute unit plural category from the rounded formatted digits/fraction.
         const unit_cat = if (finite) nfPluralCategoryExact(unit_locale, digits, frac_str, if (sci) 0 else compact_pattern.exponent) else "other";
         const plural = !std.mem.eql(u8, unit_cat, "one");
-        if (std.ascii.eqlIgnoreCase(unit_lang, "en") and unit_prefix.len == 0) {
+        var has_pattern = false;
+        if (std.meta.stringToEnum(cldr_dates.Locale.DurationUnit, unit)) |known| if (try cldr_dates.locale(unit_locale)) |found| {
+            const style = std.meta.stringToEnum(cldr_dates.Style, ud) orelse .short;
+            const pattern = try found.unitPattern(known, style, std.meta.stringToEnum(cldr_dates.Locale.Plural, unit_cat) orelse .other);
+            // Some singulars and duals say the number themselves.
+            const mark = std.mem.indexOf(u8, pattern, "{0}") orelse return output.push(self, .unit, pattern);
+            unit_prefix = pattern[0 .. mark - unitGap(pattern[0..mark], .end)];
+            unit_prefix_gap = pattern[unit_prefix.len..mark];
+            unit_suffix = pattern[mark + 3 ..];
+            unit_space = false;
+            has_pattern = true;
+        };
+        if (!has_pattern and std.ascii.eqlIgnoreCase(unit_lang, "en") and unit_prefix.len == 0) {
             if (try numberFormatUnitNameEn(output.storageAllocator(self), unit, ud, plural)) |suf| {
                 unit_suffix = suf; // spacing is baked into the CLDR pattern
                 unit_space = false;
             }
         }
-        if (unit_suffix.len == 0) {
+        if (!has_pattern and unit_suffix.len == 0) {
             unit_space = !std.mem.eql(u8, unit, "percent") and
                 if (std.ascii.eqlIgnoreCase(unit_lang, "ko"))
                     false
@@ -42577,7 +41619,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
 
     if (unit_prefix.len > 0) {
         try output.push(self, .unit, unit_prefix);
-        try output.push(self, .literal, " ");
+        if (unit_prefix_gap.len > 0) try output.push(self, .literal, unit_prefix_gap);
     }
     if (currency_display) |display| {
         if (display.leading_literal.len > 0) try output.push(self, .literal, display.leading_literal);
@@ -42603,23 +41645,24 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         if (compact_pattern.show_number) {
             // Integer digits, split into "integer" runs separated by "group"
             // parts (scientific/engineering never groups the mantissa).
-            const group_ok = !sci and (if (data.grouping == .off)
-                false
-            else if (data.grouping == .min2)
-                digits.len >= 5
-            else
-                true);
+            const found = try cldr_dates.locale(locale);
             // South-Asian locales group as 3 then 2,2,… ("#,##,##0").
-            const indic = nfIndicGrouping(locale);
+            const last_group, const other_groups = if (found != null and !std.mem.eql(u8, data.style, "currency"))
+                (try found.?.symbols(data.numbering_system)).groupSizes()
+            else
+                .{ @as(usize, 3), @as(usize, if (nfIndicGrouping(locale)) 2 else 3) };
+            const least: usize = switch (data.grouping) {
+                .off => 0,
+                .min2 => 2,
+                .auto => if (found) |f| try f.minimumGroupingDigits() else 1,
+                else => 1,
+            };
+            const group_ok = !sci and least != 0 and last_group != 0 and digits.len >= last_group + least;
             const n_dig = digits.len;
             var run_start: usize = 0;
             for (digits, 0..) |_, i| {
                 const rem = n_dig - i;
-                const at_boundary = if (indic)
-                    (rem == 3 or (rem > 3 and (rem - 3) % 2 == 0))
-                else
-                    (rem % 3 == 0);
-                if (group_ok and i != 0 and at_boundary) {
+                if (group_ok and i != 0 and rem >= last_group and (rem - last_group) % other_groups == 0) {
                     try output.push(self, .integer, digits[run_start..i]);
                     try output.push(self, .group, syms.group);
                     run_start = i;
@@ -42664,16 +41707,29 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
         if (unit_space) try output.push(self, .literal, " ");
         // The CLDR pattern bakes any number/unit gap into the suffix; expose it as
         // a separate "literal" part (as ICU/Node do) so formatToParts matches.
-        var us = unit_suffix;
-        if (!unit_space and us[0] == ' ') {
-            var i: usize = 0;
-            while (i < us.len and us[i] == ' ') i += 1;
-            try output.push(self, .literal, us[0..i]);
-            us = us[i..];
-        }
-        try output.push(self, .unit, us);
+        const gap = if (unit_space) 0 else unitGap(unit_suffix, .start);
+        if (gap != 0) try output.push(self, .literal, unit_suffix[0..gap]);
+        try output.push(self, .unit, unit_suffix[gap..]);
     }
     if (acct and show_neg) try output.push(self, .literal, ")");
+}
+
+/// The length of the spaces, breaking or not, at one end of the text around a number.
+fn unitGap(text: []const u8, end: enum { start, end }) usize {
+    var rest = text;
+    scan: while (true) {
+        for ([_][]const u8{ " ", "\u{a0}", "\u{202f}" }) |space| switch (end) {
+            .start => if (std.mem.startsWith(u8, rest, space)) {
+                rest = rest[space.len..];
+                continue :scan;
+            },
+            .end => if (std.mem.endsWith(u8, rest, space)) {
+                rest = rest[0 .. rest.len - space.len];
+                continue :scan;
+            },
+        };
+        return text.len - rest.len;
+    }
 }
 
 fn nfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: *NfOutput) value.HostError!void {
@@ -43058,35 +42114,6 @@ fn intlNumberFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value) 
 /// created lazily and cached (so `nf.format === nf.format`). The bound function
 /// has name "" and length 1. The underlying formatter is stored on the
 /// prototype under the hidden `\x00fmtimpl` key.
-/// en unit names for Intl.DurationFormat by style (singular/plural). "digital"
-/// reuses the short forms for the date units.
-fn durationUnitName(unit: []const u8, style: []const u8, plural: bool) []const u8 {
-    const long = std.mem.eql(u8, style, "long");
-    const narrow = std.mem.eql(u8, style, "narrow");
-    const T = struct { u: []const u8, lo: []const u8, lp: []const u8, sh: []const u8, na: []const u8 };
-    const table = [_]T{
-        .{ .u = "years", .lo = "year", .lp = "years", .sh = "yr", .na = "y" },
-        .{ .u = "months", .lo = "month", .lp = "months", .sh = "mth", .na = "m" },
-        .{ .u = "weeks", .lo = "week", .lp = "weeks", .sh = "wk", .na = "w" },
-        .{ .u = "days", .lo = "day", .lp = "days", .sh = "day", .na = "d" },
-        .{ .u = "hours", .lo = "hour", .lp = "hours", .sh = "hr", .na = "h" },
-        .{ .u = "minutes", .lo = "minute", .lp = "minutes", .sh = "min", .na = "min" },
-        .{ .u = "seconds", .lo = "second", .lp = "seconds", .sh = "sec", .na = "s" },
-        .{ .u = "milliseconds", .lo = "millisecond", .lp = "milliseconds", .sh = "ms", .na = "ms" },
-        .{ .u = "microseconds", .lo = "microsecond", .lp = "microseconds", .sh = "\xce\xbcs", .na = "\xce\xbcs" },
-        .{ .u = "nanoseconds", .lo = "nanosecond", .lp = "nanoseconds", .sh = "ns", .na = "ns" },
-    };
-    for (table) |t| if (std.mem.eql(u8, unit, t.u)) {
-        if (narrow) return t.na;
-        if (long) return if (plural) t.lp else t.lo;
-        return t.sh;
-    };
-    return unit;
-}
-
-/// `Intl.DurationFormat.prototype.format(duration)` — en. Joins the non-zero
-/// units as "<n> <unit>" with ", " (a pragmatic approximation; exact CLDR
-/// list/unit patterns are not modeled).
 /// ToDurationRecord + IsValidDurationRecord: read the ten unit fields, each an
 /// integer (RangeError otherwise); at least one must be present (TypeError);
 /// signs must agree, years/months/weeks stay under 2^32, and the combined
@@ -43344,6 +42371,11 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
     roots.slot(0).* = this;
     const d = if (args.len > 0) args[0] else Value.undef();
     const vals = try durationToRecord(self, d);
+    const list_locale, const time_separator = blk: {
+        const data = roots.slot(0).*.asObj().intlDurationFormatData().?;
+        const found = (try cldr_dates.locale(data.locale)).?;
+        break :blk .{ found, (try found.symbols(data.numbering_system)).time_separator };
+    };
 
     // Build the list of formatted items. Consecutive numeric/2-digit units join
     // with ":" into one item (digital style); standalone units are separate
@@ -43391,7 +42423,7 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
             // appends to it with ":" — even standalone ones (digital
             // "4:5:6:7 millisecond").
             if (need_sep and items.items.len > 0) {
-                items.items[items.items.len - 1] = try std.fmt.allocPrint(scratch_alloc, "{s}:{s}", .{ items.items[items.items.len - 1], s });
+                items.items[items.items.len - 1] = try std.fmt.allocPrint(scratch_alloc, "{s}{s}{s}", .{ items.items[items.items.len - 1], time_separator, s });
             } else {
                 try items.append(scratch_alloc, s);
                 if (numeric) need_sep = true;
@@ -43399,22 +42431,24 @@ fn intlDurationFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value
         }
         if (combine and shown) break; // sub-seconds folded into this unit; done
     }
-    // Join the items as a type:"unit" list (locale + style aware; digital uses
-    // the short list style).
     const final_data = roots.slot(0).*.asObj().intlDurationFormatData().?;
-    const lstyle = if (final_data.style == .digital) "short" else final_data.style.string();
-    const uc = unitConnectors(localeLanguage(final_data.locale), lstyle);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
-    for (items.items, 0..) |it, idx| {
-        if (idx != 0) {
-            const sep = if (idx == items.items.len - 1) (if (items.items.len == 2) uc.pair else uc.fin) else uc.mid;
-            try buf.appendSlice(out_alloc, sep);
-        }
-        try buf.appendSlice(out_alloc, it);
-    }
+    for (try intl_lists.join(scratch_alloc, list_locale, .unit, durListStyle(final_data), items.items)) |part| try buf.appendSlice(out_alloc, switch (part) {
+        .literal => |text| text,
+        .item => |i| try intl_lists.isolate(scratch_alloc, list_locale, items.items[i]),
+    });
     return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
+}
+
+/// The style of the list that joins the units; "digital" uses the short one.
+fn durListStyle(data: *const value.IntlDurationFormatData) cldr_dates.Style {
+    return switch (data.style) {
+        .long => .long,
+        .narrow => .narrow,
+        .short, .digital => .short,
+    };
 }
 
 const DurPart = struct { typ: NfPartType, value: []const u8, unit: ?[]const u8 };
@@ -43429,6 +42463,11 @@ fn intlDurationFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value
     roots.slot(0).* = this;
     const d = if (args.len > 0) args[0] else Value.undef();
     const vals = try durationToRecord(self, d);
+    const list_locale, const time_separator = blk: {
+        const data = roots.slot(0).*.asObj().intlDurationFormatData().?;
+        const found = (try cldr_dates.locale(data.locale)).?;
+        break :blk .{ found, (try found.symbols(data.numbering_system)).time_separator };
+    };
 
     // Each group is one ListFormat "element" (a unit, or a ":"-joined numeric run).
     var scratch_arena = std.heap.ArenaAllocator.init(self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena));
@@ -43462,7 +42501,7 @@ fn intlDurationFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value
             var grp: *std.ArrayListUnmanaged(DurPart) = undefined;
             if (need_sep and groups.items.len > 0) {
                 grp = &groups.items[groups.items.len - 1];
-                try grp.append(scratch, .{ .typ = .literal, .value = ":", .unit = null });
+                try grp.append(scratch, .{ .typ = .literal, .value = time_separator, .unit = null });
             } else {
                 try groups.append(scratch, .empty);
                 grp = &groups.items[groups.items.len - 1];
@@ -43510,24 +42549,24 @@ fn intlDurationFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value
         }
         if (combine and shown) break;
     }
-    // Flatten: a type:"unit" list literal between element groups (locale/style aware).
+    const texts = try scratch.alloc([]const u8, groups.items.len);
+    for (groups.items, texts) |grp, *text| {
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        for (grp.items) |p| try joined.appendSlice(scratch, p.value);
+        text.* = joined.items;
+    }
     const final_data = roots.slot(0).*.asObj().intlDurationFormatData().?;
-    const lstyle = if (final_data.style == .digital) "short" else final_data.style.string();
-    const uc = unitConnectors(localeLanguage(final_data.locale), lstyle);
     const out = try newIntlPartsArray(self);
     defer self.restoreTempRoots(out.root);
-    for (groups.items, 0..) |grp, gi| {
-        if (gi != 0) {
-            const sep = if (gi == groups.items.len - 1) (if (groups.items.len == 2) uc.pair else uc.fin) else uc.mid;
-            try appendIntlPart(self, out, Value.str("literal"), sep, null, {});
-        }
-        for (grp.items) |p| {
+    for (try intl_lists.join(scratch, list_locale, .unit, durListStyle(final_data), texts)) |part| switch (part) {
+        .literal => |text| try appendIntlPart(self, out, Value.str("literal"), text, null, {}),
+        .item => |i| for (groups.items[i].items) |p| {
             if (p.unit) |un|
                 try appendIntlPart(self, out, p.typ.value(), p.value, "unit", un)
             else
                 try appendIntlPart(self, out, p.typ.value(), p.value, null, {});
-        }
-    }
+        },
+    };
     return out.value();
 }
 
@@ -43732,10 +42771,18 @@ fn localeLanguage(tag: []const u8) []const u8 {
 }
 
 fn pluralRulesFor(data: *const value.IntlPluralRulesData) []const cldr_plurals.Rule {
-    const lang = localeLanguage(data.locale);
-    const rules = if (data.kind == .ordinal) cldr_plurals.ordinal(lang) else cldr_plurals.cardinal(lang);
-    // Fall back to English cardinal (one/other) when a language has no data.
-    return rules orelse (cldr_plurals.cardinal("en") orelse &.{});
+    return pluralRulesOf(data.locale, data.kind);
+}
+
+/// The rules of the locale's language in its country, of its language, or else of no language at all.
+fn pluralRulesOf(locale: []const u8, kind: @FieldType(value.IntlPluralRulesData, "kind")) []const cldr_plurals.Rule {
+    const find = if (kind == .ordinal) &cldr_plurals.ordinal else &cldr_plurals.cardinal;
+    const parts = parseTriple(locale);
+    var buffer: [16]u8 = undefined;
+    if (std.fmt.bufPrint(&buffer, "{s}-{s}", .{ parts.l, parts.r })) |tag| {
+        if (find(std.ascii.lowerString(&buffer, tag))) |rules| return rules;
+    } else |_| {}
+    return find(localeLanguage(locale)) orelse find("und").?;
 }
 
 fn pluralOperandsForData(num: f64, data: *const value.IntlPluralRulesData) PluralOperands {
@@ -43887,18 +42934,16 @@ const LfPartType = enum {
 };
 const LfPart = struct { typ: LfPartType, value: []const u8 };
 
-/// type:"unit" list connectors (pair / middle / final) by language + style —
-/// shared by Intl.ListFormat and DurationFormat's unit joining: narrow joins
-/// with spaces; es joins with "y" (long ends with "y", short with ", ").
-const UnitConn = struct { pair: []const u8, mid: []const u8, fin: []const u8 };
-fn unitConnectors(lang: []const u8, style: []const u8) UnitConn {
-    if (std.mem.eql(u8, style, "narrow")) return .{ .pair = " ", .mid = " ", .fin = " " };
-    if (std.mem.eql(u8, lang, "es")) return .{ .pair = " y ", .mid = ", ", .fin = if (std.mem.eql(u8, style, "short")) ", " else " y " };
-    return .{ .pair = ", ", .mid = ", ", .fin = ", " };
+/// The width of names for a `style` option.
+fn cldrStyle(style: anytype) cldr_dates.Style {
+    return switch (style) {
+        .long => .long,
+        .short => .short,
+        .narrow => .narrow,
+    };
 }
 
-/// Build the ListFormat parts for `args[0]` (en). The connectors depend on the
-/// instance's `type` (conjunction "and" / disjunction "or" / unit none).
+/// Build the ListFormat parts for `args[0]`.
 fn lfBuildParts(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError!std.ArrayListUnmanaged(LfPart) {
     var parts: std.ArrayListUnmanaged(LfPart) = .empty;
     const v = if (args.len > 0) args[0] else Value.undef();
@@ -43923,7 +42968,7 @@ fn lfBuildParts(self: *Interpreter, allocator: std.mem.Allocator, this: Value, a
         if ((try self.getProperty(roots.slot(3).*, "done")).toBoolean()) break;
         const nv = try self.getProperty(roots.slot(3).*, "value");
         if (!nv.isString()) {
-            self.exception = try self.makeError("TypeError", "Intl.ListFormat: list items must be strings");
+            self.exception = try self.makeError("TypeError", "Iterable passed to ListFormat includes non String");
             self.iteratorCloseKeepingThrow(roots.slot(1).*);
             try self.notifyDebuggerException(false);
             return error.Throw;
@@ -43931,47 +42976,17 @@ fn lfBuildParts(self: *Interpreter, allocator: std.mem.Allocator, this: Value, a
         try strs.append(allocator, try nv.asWtf8(allocator));
     }
     const list = strs.items;
-    const data = roots.slot(0).*.asObj().intlListFormatData() orelse
-        return self.throwError("TypeError", "Intl.ListFormat has no resolved state");
-    const typ = data.kind.string();
-    const style = data.style.string();
-    // en connectors by type+style: pair (two items) / final (≥3) / middle.
-    const is_unit = std.mem.eql(u8, typ, "unit");
-    const is_disj = std.mem.eql(u8, typ, "disjunction");
-    const narrow = std.mem.eql(u8, style, "narrow");
-    const short = std.mem.eql(u8, style, "short");
-    const lang = localeLanguage(data.locale);
-    const es = std.mem.eql(u8, lang, "es");
-    var middle: []const u8 = ", ";
-    var pair: []const u8 = " and ";
-    var final: []const u8 = ", and ";
-    if (is_unit) {
-        const uc = unitConnectors(lang, style);
-        pair = uc.pair;
-        middle = uc.mid;
-        final = uc.fin;
-    } else if (is_disj) {
-        // es disjunction "o" (no comma before the final); en "or".
-        pair = if (es) " o " else " or ";
-        final = if (es) " o " else ", or ";
-    } else if (narrow) { // conjunction
-        middle = " ";
-        pair = " ";
-        final = " ";
-    } else if (es) { // es conjunction "y" (no comma before the final)
-        pair = " y ";
-        final = " y ";
-    } else if (short) {
-        pair = " & ";
-        final = ", & ";
-    }
-    for (list, 0..) |item, i| {
-        if (i != 0) {
-            const sep = if (i == list.len - 1) (if (list.len == 2) pair else final) else middle;
-            try parts.append(allocator, .{ .typ = .literal, .value = sep });
-        }
-        try parts.append(allocator, .{ .typ = .element, .value = item });
-    }
+    const data = roots.slot(0).*.asObj().intlListFormatData().?;
+    const locale = (try cldr_dates.locale(data.locale)).?;
+    const kind: cldr_dates.Locale.ListKind = switch (data.kind) {
+        .conjunction => .conjunction,
+        .disjunction => .disjunction,
+        .unit => .unit,
+    };
+    for (try intl_lists.join(allocator, locale, kind, cldrStyle(data.style), list)) |part| try parts.append(allocator, switch (part) {
+        .literal => |text| .{ .typ = .literal, .value = text },
+        .item => |i| .{ .typ = .element, .value = try intl_lists.isolate(allocator, locale, list[i]) },
+    });
     return parts;
 }
 
@@ -44733,201 +43748,55 @@ fn intlListFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const Value) va
     return out.value();
 }
 
-/// The eight relative-time units, with their long-form names and the
-/// numeric-"auto" exception terms (en). A null past/future term means the unit
-/// has no special word there, so the numeric form ("in 1 hour") is used.
-const RtfUnitInfo = struct {
-    singular: []const u8,
-    past: ?[]const u8, // value -1
-    present: []const u8, // value 0 / -0
-    future: ?[]const u8, // value +1
-};
-fn rtfUnitInfo(unit: []const u8) ?RtfUnitInfo {
-    // Accept the singular or plural ("second"/"seconds") spelling.
-    const table = [_]struct { k: []const u8, i: RtfUnitInfo }{
-        .{ .k = "second", .i = .{ .singular = "second", .past = null, .present = "now", .future = null } },
-        .{ .k = "minute", .i = .{ .singular = "minute", .past = null, .present = "this minute", .future = null } },
-        .{ .k = "hour", .i = .{ .singular = "hour", .past = null, .present = "this hour", .future = null } },
-        .{ .k = "day", .i = .{ .singular = "day", .past = "yesterday", .present = "today", .future = "tomorrow" } },
-        .{ .k = "week", .i = .{ .singular = "week", .past = "last week", .present = "this week", .future = "next week" } },
-        .{ .k = "month", .i = .{ .singular = "month", .past = "last month", .present = "this month", .future = "next month" } },
-        .{ .k = "quarter", .i = .{ .singular = "quarter", .past = "last quarter", .present = "this quarter", .future = "next quarter" } },
-        .{ .k = "year", .i = .{ .singular = "year", .past = "last year", .present = "this year", .future = "next year" } },
-    };
-    for (table) |t| {
-        if (std.mem.eql(u8, unit, t.k)) return t.i;
-        // plural form: singular + "s"
-        if (unit.len == t.k.len + 1 and std.mem.startsWith(u8, unit, t.k) and unit[unit.len - 1] == 's') return t.i;
-    }
-    return null;
-}
+const rtf_units = [_][]const u8{ "second", "minute", "hour", "day", "week", "month", "quarter", "year" };
 
-/// The pieces of a relative-time result: either a single relative `term`
-/// (numeric:"auto" for ±1/0) or a numeric phrase — a `prefix` literal, the
-/// grouped number (`int_str`/`frac_str`, tagged with the singular `unit`), and
-/// a `suffix` literal.
-const RtfResult = struct {
-    term: ?[]const u8 = null,
-    prefix: []const u8 = "",
-    int_str: []const u8 = "",
-    frac_str: []const u8 = "",
-    suffix: []const u8 = "",
-    unit: []const u8 = "",
-    group: []const u8 = ",",
-    decimal: []const u8 = ".",
-    numbering: []const u8 = "latn",
-    min_group_digits: usize = 4,
-};
+const RtfPart = struct { typ: NfPartType, value: []const u8, in_number: bool = false };
 
-/// en short/narrow relative-time unit names (singular/plural). Most units don't
-/// pluralize ("sec."), but day/quarter do ("days"/"qtrs.").
-fn rtfShortName(unit: []const u8, plural: bool) ?[]const u8 {
-    const T = struct { k: []const u8, s: []const u8, p: []const u8 };
-    const table = [_]T{
-        .{ .k = "second", .s = "sec.", .p = "sec." },   .{ .k = "minute", .s = "min.", .p = "min." },
-        .{ .k = "hour", .s = "hr.", .p = "hr." },       .{ .k = "day", .s = "day", .p = "days" },
-        .{ .k = "week", .s = "wk.", .p = "wk." },       .{ .k = "month", .s = "mo.", .p = "mo." },
-        .{ .k = "quarter", .s = "qtr.", .p = "qtrs." }, .{ .k = "year", .s = "yr.", .p = "yr." },
-    };
-    for (table) |t| if (std.mem.eql(u8, unit, t.k)) return if (plural) t.p else t.s;
-    return null;
-}
-
-/// en narrow relative-time unit abbreviation (no plural distinction, no space
-/// between the number and the unit: "3h ago").
-fn rtfNarrowName(unit: []const u8) ?[]const u8 {
-    const T = struct { k: []const u8, n: []const u8 };
-    const table = [_]T{
-        .{ .k = "second", .n = "s" },  .{ .k = "minute", .n = "m" },
-        .{ .k = "hour", .n = "h" },    .{ .k = "day", .n = "d" },
-        .{ .k = "week", .n = "w" },    .{ .k = "month", .n = "mo" },
-        .{ .k = "quarter", .n = "q" }, .{ .k = "year", .n = "y" },
-    };
-    for (table) |t| if (std.mem.eql(u8, unit, t.k)) return t.n;
-    return null;
-}
-
-fn rtfPolishCategory(int_str: []const u8, frac_str: []const u8) []const u8 {
-    if (frac_str.len > 0) return "other";
-    if (std.mem.eql(u8, int_str, "1")) return "one";
-    if (int_str.len == 0) return "many";
-    const mod10: u8 = int_str[int_str.len - 1] - '0';
-    const tens: u8 = if (int_str.len >= 2) int_str[int_str.len - 2] - '0' else 0;
-    const mod100: u8 = tens * 10 + mod10;
-    if (mod10 >= 2 and mod10 <= 4 and !(mod100 >= 12 and mod100 <= 14)) return "few";
-    return "many";
-}
-
-fn rtfPolishUnitName(unit: []const u8, style: []const u8, category: []const u8) ?[]const u8 {
-    const short = std.mem.eql(u8, style, "short");
-    const narrow = std.mem.eql(u8, style, "narrow");
-    const C = struct { many: []const u8, few: []const u8, one: []const u8, other: []const u8 };
-    const pick = struct {
-        fn p(c: C, cat: []const u8) []const u8 {
-            if (std.mem.eql(u8, cat, "one")) return c.one;
-            if (std.mem.eql(u8, cat, "few")) return c.few;
-            if (std.mem.eql(u8, cat, "other")) return c.other;
-            return c.many;
-        }
-    }.p;
-    if (short or narrow) {
-        const table = [_]struct { u: []const u8, sh: C, na: C }{
-            .{ .u = "second", .sh = .{ .many = "sek.", .few = "sek.", .one = "sek.", .other = "sek." }, .na = .{ .many = "s", .few = "s", .one = "s", .other = "s" } },
-            .{ .u = "minute", .sh = .{ .many = "min", .few = "min", .one = "min", .other = "min" }, .na = .{ .many = "min", .few = "min", .one = "min", .other = "min" } },
-            .{ .u = "hour", .sh = .{ .many = "godz.", .few = "godz.", .one = "godz.", .other = "godz." }, .na = .{ .many = "g.", .few = "g.", .one = "g.", .other = "g." } },
-            .{ .u = "day", .sh = .{ .many = "dni", .few = "dni", .one = "dzień", .other = "dnia" }, .na = .{ .many = "dni", .few = "dni", .one = "dzień", .other = "dnia" } },
-            .{ .u = "week", .sh = .{ .many = "tyg.", .few = "tyg.", .one = "tydz.", .other = "tyg." }, .na = .{ .many = "tyg.", .few = "tyg.", .one = "tydz.", .other = "tyg." } },
-            .{ .u = "month", .sh = .{ .many = "mies.", .few = "mies.", .one = "mies.", .other = "mies." }, .na = .{ .many = "mies.", .few = "mies.", .one = "mies.", .other = "mies." } },
-            .{ .u = "quarter", .sh = .{ .many = "kw.", .few = "kw.", .one = "kw.", .other = "kw." }, .na = .{ .many = "kw.", .few = "kw.", .one = "kw.", .other = "kw." } },
-            .{ .u = "year", .sh = .{ .many = "lat", .few = "lata", .one = "rok", .other = "roku" }, .na = .{ .many = "lat", .few = "lata", .one = "rok", .other = "roku" } },
-        };
-        for (table) |t| if (std.mem.eql(u8, unit, t.u)) return pick(if (narrow) t.na else t.sh, category);
-    } else {
-        const table = [_]struct { u: []const u8, c: C }{
-            .{ .u = "second", .c = .{ .many = "sekund", .few = "sekundy", .one = "sekundę", .other = "sekundy" } },
-            .{ .u = "minute", .c = .{ .many = "minut", .few = "minuty", .one = "minutę", .other = "minuty" } },
-            .{ .u = "hour", .c = .{ .many = "godzin", .few = "godziny", .one = "godzinę", .other = "godziny" } },
-            .{ .u = "day", .c = .{ .many = "dni", .few = "dni", .one = "dzień", .other = "dnia" } },
-            .{ .u = "week", .c = .{ .many = "tygodni", .few = "tygodnie", .one = "tydzień", .other = "tygodnia" } },
-            .{ .u = "month", .c = .{ .many = "miesięcy", .few = "miesiące", .one = "miesiąc", .other = "miesiąca" } },
-            .{ .u = "quarter", .c = .{ .many = "kwartałów", .few = "kwartały", .one = "kwartał", .other = "kwartału" } },
-            .{ .u = "year", .c = .{ .many = "lat", .few = "lata", .one = "rok", .other = "roku" } },
-        };
-        for (table) |t| if (std.mem.eql(u8, unit, t.u)) return pick(t.c, category);
-    }
-    return null;
-}
-
-fn rtfCompute(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError!RtfResult {
+/// PartitionRelativeTimePattern, with the name of the unit.
+fn rtfBuildParts(self: *Interpreter, allocator: std.mem.Allocator, this: Value, args: []const Value) value.HostError!struct { []const RtfPart, []const u8 } {
+    // The receiver and the unit stay rooted across both coercions.
     var roots: OperandFrame(3) = .{};
     roots.enter(self);
     defer roots.leave(self);
     roots.slot(0).* = this;
     roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
-    const valnum = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
-    if (!std.math.isFinite(valnum)) return self.throwError("RangeError", "value must be finite");
-    const unit_s = try self.toStringWtf8Rooted(roots.slot(1).*, roots.slot(2));
-    const info = rtfUnitInfo(unit_s) orelse return self.throwErrorFmt("RangeError", "invalid unit '{s}'", .{unit_s});
+    const amount = try self.toNumberV(if (args.len > 0) args[0] else Value.undef());
+    const unit_name = try self.toStringWtf8Rooted(roots.slot(1).*, roots.slot(2));
+    if (!std.math.isFinite(amount)) return self.throwError("RangeError", "number argument must be finite");
+    const singular = if (std.mem.endsWith(u8, unit_name, "s")) unit_name[0 .. unit_name.len - 1] else unit_name;
+    const index = for (rtf_units, 0..) |known, i| {
+        if (std.mem.eql(u8, known, singular)) break i;
+    } else return self.throwError("RangeError", "unit argument is not a recognized unit type");
+    const unit: cldr_dates.Locale.RelativeUnit = @fromBackingInt(@intCast(index));
 
-    const data = roots.slot(0).*.asObj().intlRelativeTimeFormatData() orelse
-        return self.throwError("TypeError", "Intl.RelativeTimeFormat has no resolved state");
-    const numeric = data.numeric.string();
-    const style = data.style.string();
-    const neg = std.math.signbit(valnum); // -0 formats as past
-
-    if (std.mem.eql(u8, numeric, "auto") and valnum == @trunc(valnum) and @abs(valnum) <= 1) {
-        if (valnum == 1) {
-            if (info.future) |w| return .{ .term = w };
-        } else if (valnum == -1) {
-            if (info.past) |w| return .{ .term = w };
-        } else {
-            return .{ .term = info.present };
-        }
+    const data = roots.slot(0).*.asObj().intlRelativeTimeFormatData().?;
+    const locale = (try cldr_dates.locale(data.locale)).?;
+    const style = cldrStyle(data.style);
+    var parts: std.ArrayListUnmanaged(RtfPart) = .empty;
+    if (data.numeric == .auto and @abs(amount) < 2.1) {
+        // ICU takes an amount within a hundredth of a whole one for that.
+        const hundredths: i32 = @intFromFloat(@round(amount * 100));
+        if (@rem(hundredths, 100) == 0) if (try locale.relativeName(unit, style, @intCast(@divTrunc(hundredths, 100)))) |name| {
+            try parts.append(allocator, .{ .typ = .literal, .value = name });
+            return .{ parts.items, rtf_units[index] };
+        };
     }
 
-    const mag = @abs(valnum);
-    var decimal_scratch: NfDecimalScratch = .{};
-    const rounded = nfRound(&decimal_scratch, mag, false, 1, 0, 3, null, null, false, "auto", 1, "halfExpand");
-    const r = NfRound{
-        .int_str = try allocator.dupe(u8, rounded.int_str),
-        .frac_str = if (rounded.frac_str.len > 0) try allocator.dupe(u8, rounded.frac_str) else "",
-        .is_zero = rounded.is_zero,
+    const formatter = try durNumberFormat(self, data.locale, .{ .numbering_system = data.numbering_system, .sign_never = false });
+    const formatter_root = try self.pushTempRoot(formatter);
+    defer self.restoreTempRoots(formatter_root);
+    const number = try nfBuildParts(self, self.tempRoot(formatter_root, formatter), &.{Value.num(@abs(amount))}, allocator);
+    // The plural category goes by the number as it is written, with three decimals at most.
+    const plural = pluralSelectCategory(&.{ .locale = roots.slot(0).*.asObj().intlRelativeTimeFormatData().?.locale }, @abs(amount));
+    const pattern = try locale.relativePattern(unit, style, std.math.signbit(amount), std.meta.stringToEnum(cldr_dates.Locale.Plural, @tagName(plural)).?);
+    const mark = std.mem.indexOf(u8, pattern, "{0}") orelse {
+        try parts.append(allocator, .{ .typ = .literal, .value = pattern });
+        return .{ parts.items, rtf_units[index] };
     };
-    const plural = !(std.mem.eql(u8, r.int_str, "1") and r.frac_str.len == 0);
-    const locale = data.locale;
-    const numbering = try allocator.dupe(u8, data.numbering_system);
-    const syms = localeNumberSymbols(locale, numbering);
-    const lang = localeLanguage(locale);
-    const is_narrow = std.mem.eql(u8, style, "narrow");
-    const unit_name = if (std.mem.eql(u8, lang, "pl"))
-        rtfPolishUnitName(info.singular, style, rtfPolishCategory(r.int_str, r.frac_str)) orelse info.singular
-    else blk: {
-        if (is_narrow) if (rtfNarrowName(info.singular)) |nn| break :blk nn;
-        const short = std.mem.eql(u8, style, "short") or is_narrow;
-        break :blk if (short and rtfShortName(info.singular, plural) != null)
-            rtfShortName(info.singular, plural).?
-        else if (plural)
-            try std.fmt.allocPrint(allocator, "{s}s", .{info.singular})
-        else
-            info.singular;
-    };
-    // Narrow en drops the space between the number and the unit ("3h ago").
-    const sep: []const u8 = if (is_narrow and !std.mem.eql(u8, lang, "pl")) "" else " ";
-    // en long patterns: future "in {0} <unit>", past "{0} <unit> ago".
-    return .{
-        .int_str = r.int_str,
-        .frac_str = r.frac_str,
-        .unit = info.singular,
-        .prefix = if (std.mem.eql(u8, lang, "pl")) (if (neg) "" else "za ") else (if (neg) "" else "in "),
-        .suffix = if (std.mem.eql(u8, lang, "pl"))
-            (if (neg) try std.fmt.allocPrint(allocator, " {s} temu", .{unit_name}) else try std.fmt.allocPrint(allocator, " {s}", .{unit_name}))
-        else
-            (if (neg) try std.fmt.allocPrint(allocator, "{s}{s} ago", .{ sep, unit_name }) else try std.fmt.allocPrint(allocator, "{s}{s}", .{ sep, unit_name })),
-        .group = syms.group,
-        .decimal = syms.decimal,
-        .numbering = numbering,
-        .min_group_digits = if (std.mem.eql(u8, lang, "pl")) 5 else 4,
-    };
+    if (mark != 0) try parts.append(allocator, .{ .typ = .literal, .value = pattern[0..mark] });
+    for (number.items) |part| try parts.append(allocator, .{ .typ = part.typ, .value = part.value, .in_number = true });
+    if (mark + 3 != pattern.len) try parts.append(allocator, .{ .typ = .literal, .value = pattern[mark + 3 ..] });
+    return .{ parts.items, rtf_units[index] };
 }
 
 fn intlRelativeTimeFormatFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -44940,39 +43809,13 @@ fn intlRelativeTimeFormatFn(ctx: *anyopaque, this: Value, args: []const Value) v
     this_root.slot(0).* = this;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const scratch_alloc = scratch.allocator();
-    const r = try rtfCompute(self, scratch_alloc, this_root.slot(0).*, args);
-    if (r.term) |t| return try Value.strAlloc(self.arena, t);
-    const out_alloc = gc_mod.temporaryAllocator(self.arena);
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(out_alloc);
-    try buf.appendSlice(out_alloc, r.prefix);
-    try buf.appendSlice(out_alloc, try rtfTranslateNumberAlloc(scratch_alloc, try rtfGroupIn(scratch_alloc, r.int_str, r.group, r.min_group_digits), r.numbering));
-    if (r.frac_str.len > 0) {
-        try buf.appendSlice(out_alloc, r.decimal);
-        try buf.appendSlice(out_alloc, try rtfTranslateNumberAlloc(scratch_alloc, r.frac_str, r.numbering));
-    }
-    try buf.appendSlice(out_alloc, r.suffix);
-    return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
+    const parts, _ = try rtfBuildParts(self, scratch.allocator(), this_root.slot(0).*, args);
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    for (parts) |part| try text.appendSlice(scratch.allocator(), part.value);
+    return Value.strAlloc(self.arena, text.items);
 }
 
-/// Group an integer digit string every three digits.
-fn rtfGroupIn(allocator: std.mem.Allocator, int_str: []const u8, group: []const u8, min_group_digits: usize) EvalError![]const u8 {
-    if (int_str.len < min_group_digits) return int_str;
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    const first_group = int_str.len % 3;
-    for (int_str, 0..) |c, i| {
-        if (i != 0 and (i % 3) == first_group) try buf.appendSlice(allocator, group);
-        try buf.append(allocator, c);
-    }
-    return buf.toOwnedSlice(allocator);
-}
-
-fn rtfTranslateNumber(self: *Interpreter, s: []const u8, numbering: []const u8) EvalError![]const u8 {
-    return rtfTranslateNumberAlloc(self.arena, s, numbering);
-}
-
-fn rtfTranslateNumberAlloc(allocator: std.mem.Allocator, s: []const u8, numbering: []const u8) EvalError![]const u8 {
+fn translateNumberAlloc(allocator: std.mem.Allocator, s: []const u8, numbering: []const u8) EvalError![]const u8 {
     if (std.mem.eql(u8, numbering, "latn")) return s;
     return if (numbering_systems.digits(numbering)) |ds| try translateDigitsAlloc(allocator, s, ds) else s;
 }
@@ -44987,39 +43830,15 @@ fn intlRelativeTimeFormatToPartsFn(ctx: *anyopaque, this: Value, args: []const V
     this_root.slot(0).* = this;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const scratch_alloc = scratch.allocator();
-    const r = try rtfCompute(self, scratch_alloc, this_root.slot(0).*, args);
+    const parts, const unit = try rtfBuildParts(self, scratch.allocator(), this_root.slot(0).*, args);
     const arr = try newIntlPartsArray(self);
     defer self.restoreTempRoots(arr.root);
-    const addPart = struct {
-        fn p(s: *Interpreter, a: Interpreter.RootedArray, typ: NfPartType, v: []const u8, unit: ?[]const u8) EvalError!void {
-            if (unit) |u|
-                try appendIntlPart(s, a, typ.value(), v, "unit", u)
-            else
-                try appendIntlPart(s, a, typ.value(), v, null, {});
-        }
-    }.p;
-    if (r.term) |t| {
-        try addPart(self, arr, .literal, t, null);
-        return arr.value();
+    for (parts) |part| {
+        if (part.in_number)
+            try appendIntlPart(self, arr, part.typ.value(), part.value, "unit", unit)
+        else
+            try appendIntlPart(self, arr, part.typ.value(), part.value, null, {});
     }
-    if (r.prefix.len > 0) try addPart(self, arr, .literal, r.prefix, null);
-    // Number, split into integer/group parts, each tagged with the unit.
-    const first_group = r.int_str.len % 3;
-    var run_start: usize = 0;
-    for (r.int_str, 0..) |_, i| {
-        if (r.int_str.len >= r.min_group_digits and i != 0 and (i % 3) == first_group) {
-            try addPart(self, arr, .integer, try rtfTranslateNumberAlloc(scratch_alloc, r.int_str[run_start..i], r.numbering), r.unit);
-            try addPart(self, arr, .group, r.group, r.unit);
-            run_start = i;
-        }
-    }
-    try addPart(self, arr, .integer, try rtfTranslateNumberAlloc(scratch_alloc, r.int_str[run_start..], r.numbering), r.unit);
-    if (r.frac_str.len > 0) {
-        try addPart(self, arr, .decimal, r.decimal, r.unit);
-        try addPart(self, arr, .fraction, try rtfTranslateNumberAlloc(scratch_alloc, r.frac_str, r.numbering), r.unit);
-    }
-    if (r.suffix.len > 0) try addPart(self, arr, .literal, r.suffix, null);
     return arr.value();
 }
 
@@ -45083,7 +43902,7 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
             else if (comptime std.mem.eql(u8, service, "NumberFormat"))
                 try Value.strAlloc(self.arena, this.asObj().intlNumberFormatData().?.resolved_locale)
             else if (comptime std.mem.eql(u8, service, "DateTimeFormat"))
-                try Value.strAlloc(self.arena, this.asObj().intlDateTimeFormatData().?.resolved_locale)
+                try Value.strAlloc(self.arena, this.asObj().intlDateTimeFormatData().?.locale)
             else
                 unreachable;
             try o.set("locale", loc);
@@ -45180,37 +43999,29 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
                 try o.set("roundingPriority", data.rounding_priority.value());
                 try o.set("trailingZeroDisplay", data.trailing_zero_display.value());
             } else if (comptime std.mem.eql(u8, service, "DateTimeFormat")) {
-                const data = this.asObj().intlDateTimeFormatData() orelse
-                    return self.throwError("TypeError", "Intl.DateTimeFormat has no resolved state");
-                try o.set("calendar", try Value.strAlloc(self.arena, data.calendar));
-                try o.set("numberingSystem", try Value.strAlloc(self.arena, data.numbering_system));
+                const data = this.asObj().intlDateTimeFormatData().?;
+                const shown = intl_dates.describe(data.pattern);
+                try o.set("calendar", try Value.strAlloc(self.arena, @tagName(data.formatter.calendar)));
+                try o.set("numberingSystem", try Value.strAlloc(self.arena, data.formatter.numbering_system));
                 try o.set("timeZone", try Value.strAlloc(self.arena, data.time_zone));
-                if (data.hour_cycle.value()) |hour_cycle| {
-                    try o.set("hourCycle", hour_cycle);
-                    try o.set("hour12", Value.boolVal(data.hour12));
+                if (shown.hour12) |hour12| {
+                    try o.set("hourCycle", dtfOptionValue(shown.hour_cycle));
+                    try o.set("hour12", Value.boolVal(hour12));
                 }
-                const put = struct {
-                    fn field(_: *Interpreter, target: Interpreter.RootedObject, name: []const u8, resolved: value.IntlDateTimeFormatData.Field) EvalError!void {
-                        if (resolved.value()) |projected| try target.set(name, projected);
-                    }
-                }.field;
-                const component_record = data.date_style == .none and data.time_style == .none;
-                if (component_record) {
-                    try put(self, o, "weekday", data.weekday);
-                    try put(self, o, "era", data.era);
-                    try put(self, o, "year", data.year);
-                    try put(self, o, "month", data.month);
-                    try put(self, o, "day", data.day);
-                    try put(self, o, "dayPeriod", data.day_period.field());
-                    try put(self, o, "hour", data.hour);
-                    try put(self, o, "minute", data.minute);
-                    try put(self, o, "second", data.second);
-                    if (data.fractional_second_digits > 0)
-                        try o.set("fractionalSecondDigits", Value.num(@floatFromInt(data.fractional_second_digits)));
-                    try put(self, o, "timeZoneName", data.time_zone_name);
+                if (data.options.date_style.len != 0 or data.options.time_style.len != 0) {
+                    if (data.options.date_style.len != 0) try o.set("dateStyle", dtfOptionValue(data.options.date_style));
+                    if (data.options.time_style.len != 0) try o.set("timeStyle", dtfOptionValue(data.options.time_style));
+                } else inline for (.{
+                    .{ "weekday", "weekday" },                        .{ "era", "era" },                     .{ "year", "year" },
+                    .{ "month", "month" },                            .{ "day", "day" },                     .{ "dayPeriod", "day_period" },
+                    .{ "hour", "hour" },                              .{ "minute", "minute" },               .{ "second", "second" },
+                    .{ "fractionalSecondDigits", "fraction_digits" }, .{ "timeZoneName", "time_zone_name" },
+                }) |names| {
+                    const option = @field(shown, names[1]);
+                    if (@TypeOf(option) == u8) {
+                        if (option != 0) try o.set(names[0], Value.num(@floatFromInt(option)));
+                    } else if (option.len != 0) try o.set(names[0], dtfOptionValue(option));
                 }
-                try put(self, o, "dateStyle", data.date_style);
-                try put(self, o, "timeStyle", data.time_style);
             } else if (comptime std.mem.eql(u8, service, "RelativeTimeFormat")) {
                 const data = this.asObj().intlRelativeTimeFormatData().?;
                 try o.set("style", data.style.value());
@@ -45285,8 +44096,10 @@ fn intlSupportedLocalesOfFn(comptime service: []const u8) value.NativeFn {
                 if (!lv.isString()) continue;
                 const supported = if (comptime std.mem.eql(u8, service, "DisplayNames"))
                     dnLocaleIndex(lv.asStr()) != null
+                else if (comptime std.mem.eql(u8, service, "Collator"))
+                    try cldr_dates.collationLocale(lv.asStr()) != null
                 else
-                    intlLocaleSupported(lv.asStr());
+                    try intlLocaleSupported(lv.asStr());
                 if (!supported) continue;
                 try out.append(lv);
             }
@@ -55977,9 +54790,9 @@ fn temporalValueOfFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
 fn makeDurationFormatForLocaleString(self: *Interpreter, locales: Value, options: Value) value.HostError!*value.Object {
     const locs = try rootedLocaleList(self, locales);
     defer self.restoreTempRoots(locs.root);
-    const resolved = localeListFirstSupportedOr(locs.object(), "en");
     var df_scratch = self.stringScratch();
     defer df_scratch.deinit();
+    const resolved = try intlResolveLocale(df_scratch.allocator(), locs.object(), "DurationFormat");
     const normalized = try durationFormatProcessOptions(self, df_scratch.allocator(), options);
     const formatter = try self.newObject();
     const formatter_root = try self.pushTempRoot(formatter);
@@ -55999,58 +54812,23 @@ fn temporalToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) v
         // the formatter is made only once every option has been read.
         const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
         defer self.restoreTempRoots(locs.root);
-        const loc = localeListFirstOr(locs.object(), "en");
+        var dtf_scratch = self.stringScratch();
+        defer dtf_scratch.deinit();
+        const loc = try intlResolveLocale(dtf_scratch.allocator(), locs.object(), "DateTimeFormat");
         if (t.kind == .zoned_date_time and args.len > 1 and !args[1].isUndefined()) {
             const raw = Value.obj(try self.toObject(args[1]));
             if (!(try self.getProperty(raw, "timeZone")).isUndefined())
-                return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.toLocaleString does not accept a timeZone option");
+                return self.throwError("TypeError", "ZonedDateTime.toLocaleString does not accept a timeZone option; the ZonedDateTime's time zone is used");
         }
-        var dtf_scratch = self.stringScratch();
-        defer dtf_scratch.deinit();
         var r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), if (args.len > 1) args[1] else Value.undef(), .any, .all);
-        const effective_calendar = blk: {
-            const ext = try dtfResolveLocaleExt(dtf_scratch.allocator(), loc, r.calendar, r.hour_cycle, r.hour12, r.numbering_system);
-            break :blk ext.calendar;
-        };
-        if (t.kind == .plain_date or t.kind == .plain_month_day or t.kind == .plain_year_month) {
-            if (r.time_style.len > 0)
-                return self.throwError("TypeError", "Temporal toLocaleString does not accept timeStyle");
-        }
-        if (t.kind == .plain_time and r.date_style.len > 0)
-            return self.throwError("TypeError", "Temporal.PlainTime.prototype.toLocaleString does not accept dateStyle");
-        if (t.kind == .plain_date or t.kind == .plain_date_time or t.kind == .plain_month_day or t.kind == .plain_year_month) {
-            const iso_ok = (t.kind == .plain_date or t.kind == .plain_date_time) and std.mem.eql(u8, t.calendar, "iso8601");
-            if (!iso_ok and !std.mem.eql(u8, t.calendar, effective_calendar))
-                return self.throwError("RangeError", "Temporal calendar does not match locale calendar");
-        }
+        try dtfCheckStyles(self, &r.fields, switch (t.kind) {
+            .plain_date, .plain_year_month, .plain_month_day => .date,
+            .plain_time => .time,
+            else => .any,
+        });
         if (t.kind == .zoned_date_time) {
-            if (!std.mem.eql(u8, t.calendar, "iso8601") and !std.mem.eql(u8, t.calendar, effective_calendar))
-                return self.throwError("RangeError", "Temporal.ZonedDateTime calendar does not match locale calendar");
-            if (r.defaults_applied and r.time_zone_name.len == 0) r.time_zone_name = "short";
-        }
-        var explicit_hour_cycle = false;
-        var explicit_hour_cycle_option = false;
-        var explicit_hour12_false = false;
-        if (args.len > 1 and !args[1].isUndefined()) {
-            const raw = Value.obj(try self.toObject(args[1]));
-            const h12 = try self.getProperty(raw, "hour12");
-            const hc = try self.getProperty(raw, "hourCycle");
-            explicit_hour_cycle_option = !hc.isUndefined();
-            explicit_hour_cycle = !h12.isUndefined() or explicit_hour_cycle_option;
-            explicit_hour12_false = !h12.isUndefined() and !h12.toBoolean();
-        }
-        const requested_english = args.len > 0 and args[0].isString() and (asciiEqlIgnoreCase(args[0].asStr(), "en") or
-            (args[0].asStr().len > 3 and asciiEqlIgnoreCase(args[0].asStr()[0..2], "en") and args[0].asStr()[2] == '-'));
-        const english_locale = requested_english or (loc.len == 2 and asciiEqlIgnoreCase(loc, "en")) or
-            (loc.len > 3 and asciiEqlIgnoreCase(loc[0..2], "en") and loc[2] == '-');
-        const temporal_default_time = !explicit_hour_cycle and english_locale and (r.hour.len > 0 or r.time_style.len > 0);
-        if (temporal_default_time) {
-            r.hour12 = true;
-            r.hour_cycle = "h12";
-        }
-        if (t.kind == .zoned_date_time and explicit_hour12_false and !explicit_hour_cycle_option) {
-            r.hour_cycle = "h23";
-            r.hour12 = false;
+            r.time_zone = this.asObj().temporalData().?.tz_name;
+            if (r.defaults_applied and r.fields.time_zone_name.len == 0) r.fields.time_zone_name = "short";
         }
         const dtf = try self.newObject();
         const dtf_root = try self.pushTempRoot(dtf);
@@ -56677,7 +55455,7 @@ fn tzOverrideLock() void {
 /// `allocator` and never freed — overrides are a boot-time rarity, like WTF's
 /// process-lifetime global.
 pub fn setTimeZoneOverride(allocator: std.mem.Allocator, canonical_name: ?[]const u8) bool {
-    const owned: ?[]const u8 = if (canonical_name) |n| allocator.dupe(u8, n) catch return false else null;
+    const owned: ?[]const u8 = if (canonical_name) |n| allocator.dupe(u8, icuTimeZoneName(n)) catch return false else null;
     const initial_offset_ns = if (canonical_name) |name| timeZoneOffsetAtEpoch(name, 0, 0) else 0;
     tzOverrideLock();
     tz_override = owned;
@@ -56746,8 +55524,16 @@ fn canonicalHostTimeZone(raw_in: []const u8, canonical_buffer: []u8) ?[]const u8
         return "UTC";
     if (comptime !(engine_options.enable_temporal or engine_options.enable_intl)) return null;
     const exact = canonicalTimeZoneName(raw);
-    if (iana_zones.isCanonical(exact)) return exact;
-    return validCanonicalTimeZoneName(raw, canonical_buffer);
+    if (iana_zones.isCanonical(exact)) return icuTimeZoneName(exact);
+    return icuTimeZoneName(validCanonicalTimeZoneName(raw, canonical_buffer) orelse return null);
+}
+
+/// The name that ICU, and with it JavaScriptCore, gives the default zone: often one that the tz database has since replaced.
+fn icuTimeZoneName(name: []const u8) []const u8 {
+    if (comptime !engine_options.enable_intl) return name;
+    if (std.mem.eql(u8, name, "UTC")) return name;
+    const id = (cldr_dates.zoneId(name) catch null) orelse return name;
+    return id.zone().id() catch name;
 }
 
 test "Date host time zone discovery canonicalizes process inputs" {
@@ -56948,6 +55734,13 @@ const time_zone_aliases = [_]TimeZoneAlias{
 fn findStaticTimeZoneAlias(name: []const u8) ?TimeZoneAlias {
     for (time_zone_aliases) |entry| if (std.mem.eql(u8, name, entry.alias)) return entry;
     return null;
+}
+
+/// The offset and daylight saving of a zone by any of its identifiers, or null for an unknown one.
+fn zoneOffsetAt(name: []const u8, epoch_s: i64) ?iana_offsets.Offset {
+    if (iana_offsets.at(canonicalTimeZoneName(name), epoch_s)) |offset| return offset;
+    const zone = (cldr_dates.zone(name) catch null) orelse return null;
+    return iana_offsets.at((zone.offsetsName() catch null) orelse return null, epoch_s);
 }
 
 fn canonicalTimeZoneName(name: []const u8) []const u8 {
@@ -66659,7 +65452,7 @@ test "Intl.RelativeTimeFormat consumes immutable normalized state" {
         \\try { Intl.RelativeTimeFormat.prototype.formatToParts.call(fake, 0, "day"); } catch (error) { partsRejected = error instanceof TypeError; }
         \\try { Intl.RelativeTimeFormat.prototype.resolvedOptions.call(fake); } catch (error) { resolvedRejected = error instanceof TypeError; }
         \\log.join("|") === "localeMatcher|numberingSystem|style|numeric" &&
-        \\  relative.format(0, "day") === "today" && resolved.locale === "ar-EG" &&
+        \\  relative.format(0, "day") === "اليوم" && resolved.locale === "ar-EG" &&
         \\  resolved.numberingSystem === "latn" && resolved.style === "narrow" && resolved.numeric === "auto" &&
         \\  Object.getOwnPropertyNames(relative).indexOf("\\0opts") === -1 &&
         \\  formatRejected && partsRejected && resolvedRejected
@@ -67111,67 +65904,17 @@ test "Intl.DateTimeFormat resolved-state publication is OOM-safe" {
             };
             var formatter = value.Object{};
             try dtfStoreOptions(&machine, &formatter, "de-DE-u-nu-latn", .{
-                .weekday = "short",
-                .year = "numeric",
-                .month = "long",
-                .day = "2-digit",
-                .hour = "2-digit",
-                .minute = "2-digit",
+                .fields = .{ .weekday = "short", .year = "numeric", .month = "long", .day = "2-digit", .hour = "2-digit", .minute = "2-digit", .hour_cycle = "h23" },
                 .calendar = "gregory",
                 .numbering_system = "latn",
-                .hour_cycle = "h23",
                 .time_zone = "UTC",
             }, false);
             const data = formatter.intlDateTimeFormatData().?;
-            try std.testing.expectEqualStrings("de-DE-u-nu-latn", data.resolved_locale);
-            try std.testing.expectEqualStrings("gregory", data.calendar);
-            try std.testing.expectEqualStrings("latn", data.numbering_system);
-            try std.testing.expectEqual(value.IntlDateTimeFormatData.HourCycle.h23, data.hour_cycle);
-            try std.testing.expectEqualStrings("h23", data.hour_cycle.string());
-            try std.testing.expectEqual(value.IntlDateTimeFormatData.DayPeriod.none, data.day_period);
-            try std.testing.expectEqual(value.IntlDateTimeFormatData.Field.two_digit, data.hour);
-            try std.testing.expectEqualStrings("long", data.month.string());
-
-            var twelve_hour_formatter = value.Object{};
-            try dtfStoreOptions(&machine, &twelve_hour_formatter, "en-US", .{
-                .hour = "numeric",
-                .minute = "numeric",
-                .second = "numeric",
-                .hour_cycle = "h12",
-                .time_zone = "UTC",
-            }, false);
-            const twelve_hour = twelve_hour_formatter.intlDateTimeFormatData().?;
-            try std.testing.expectEqual(value.IntlDateTimeFormatData.DayPeriod.am_pm_short, twelve_hour.day_period);
-            try std.testing.expectEqual(value.IntlDateTimeFormatData.Field.short, twelve_hour.day_period.field());
-            try std.testing.expectEqual(value.IntlDateTimeFormatData.Field.numeric, twelve_hour.hour);
-            try std.testing.expectEqual(value.IntlDateTimeFormatData.Field.two_digit, twelve_hour.minute);
-            try std.testing.expectEqual(value.IntlDateTimeFormatData.Field.two_digit, twelve_hour.second);
-
-            var structural_scratch = std.heap.ArenaAllocator.init(backing);
-            defer structural_scratch.deinit();
-            const scratch = structural_scratch.allocator();
-
-            // Latin numeric fields must copy stack formatting into invocation
-            // storage; translated fields additionally own their expanded UTF-8.
-            var latin_parts = DtfParts{};
-            var latin = DtfOutput{ .mode = .parts, .parts = &latin_parts, .scratch = scratch };
-            try latin.pushInt(&machine, .year, 2024, false);
-            try latin.pushCopied(&machine, .month, "06bis");
-            try latin.push(&machine, .literal, ", ");
-            try std.testing.expectEqualStrings("2024", latin_parts.items()[0].value);
-            try std.testing.expectEqualStrings("06bis", latin_parts.items()[1].value);
-            try std.testing.expectEqual(Value.str(", "), latin_parts.items()[2].static_value.?);
-            try std.testing.expectEqual(Value.str(", "), try latin_parts.items()[2].materialize(backing));
-
-            var translated_parts = DtfParts{};
-            var translated = DtfOutput{ .mode = .parts, .parts = &translated_parts, .scratch = scratch, .numbering_system = "deva" };
-            try translated.pushInt(&machine, .day, 9, true);
-            try translated.pushCopied(&machine, .fractional_second, "789");
-            try std.testing.expectEqualStrings("०९", translated_parts.items()[0].value);
-            try std.testing.expectEqualStrings("७८९", translated_parts.items()[1].value);
-
-            try std.testing.expectEqualStrings("甲辰", try dtfChineseYearName(scratch, 2024));
-            try std.testing.expectEqualStrings("GMT+5:30", try dtfOffsetZoneName(scratch, 19_800_000_000_000));
+            try std.testing.expectEqualStrings("de-DE-u-nu-latn", data.locale);
+            try std.testing.expectEqualStrings("UTC", data.time_zone);
+            try std.testing.expectEqualStrings("EEE, dd. MMMM y 'um' HH:mm", data.pattern);
+            const range = try intlDateTimeFormatRangeFn(@ptrCast(&machine), Value.obj(&formatter), &.{ Value.num(0), Value.num(3_600_000) });
+            try std.testing.expectEqualStrings("Do., 01. Januar 1970, 00:00–01:00", range.asStr());
         }
     }.check;
     const previous_heap = gc_mod.setActiveHeap(null);
@@ -67702,7 +66445,7 @@ test "Intl.DurationFormat consumes complete immutable normalized state" {
         \\  resolved.hoursDisplay === "always" && resolved.minutes === "2-digit" && resolved.seconds === "2-digit" &&
         \\  resolved.secondsDisplay === "always" && resolved.milliseconds === "numeric" && resolved.fractionalDigits === 3 &&
         \\  explicitDisplay.days === "short" && explicitDisplay.daysDisplay === "always" &&
-        \\  arab.resolvedOptions().numberingSystem === "arab" && arabText === "١:٠٢:٠٣٫٠٠٠" && arabPartsText === arabText &&
+        \\  arab.resolvedOptions().numberingSystem === "arab" && arabPartsText === "١:٠٢:٠٣٫٠٠٠" && arabText === "\u2068" + arabPartsText + "\u2069" &&
         \\  formatter.format({ hours:1, minutes:2, seconds:3 }) === "1:02:03.000" &&
         \\  Object.getOwnPropertyNames(formatter).indexOf("\\0opts") === -1 && rejected === 3
     )).asBool());
@@ -68078,6 +66821,42 @@ test "Intl.DateTimeFormat German numeric date pattern" {
     try dtfStoreOptions(&interp, dtf, "de", try dtfProcessOptions(&interp, Value.undef()), false);
     const out = try intlDateTimeFormatFn(@ptrCast(&interp), Value.obj(dtf), &.{Value.num(24 * 60 * 60 * 1000)});
     try std.testing.expectEqualStrings("2.1.1970", out.asStr());
+}
+
+test "Intl.DateTimeFormat follows the locale, calendar and time zone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_][2][]const u8{ // as Bun 1.4.4 has them
+        .{ "Do., 01. Januar 1970, 00:00–01:00", "new Intl.DateTimeFormat('de', {timeZone:'UTC', weekday:'short', year:'numeric', month:'long', day:'2-digit', hour:'2-digit', minute:'2-digit'}).formatRange(0, 3600000)" },
+        .{ "Samstag, 9. März 2024 um 21:05", "new Intl.DateTimeFormat('de', {timeZone:'UTC', dateStyle:'full', timeStyle:'short'}).format(1710018300000)" },
+        .{ "٩ مارس، ٢٠٢٤", "new Intl.DateTimeFormat('ar-EG', {timeZone:'UTC', dateStyle:'long'}).format(1710018300000)" },
+        .{ "令和元年5月1日", "new Intl.DateTimeFormat('ja-u-ca-japanese', {timeZone:'UTC', dateStyle:'long'}).format(1556668800000)" },
+        .{ "29 באדר א׳ 5784", "new Intl.DateTimeFormat('he-u-ca-hebrew', {timeZone:'UTC', dateStyle:'long'}).format(1710018300000)" },
+        .{ "2024甲辰年正月廿九星期六", "new Intl.DateTimeFormat('zh-u-ca-chinese', {timeZone:'UTC', dateStyle:'full'}).format(1710018300000)" },
+        .{ "9 มี.ค. 2567", "new Intl.DateTimeFormat('th', {timeZone:'UTC', dateStyle:'medium'}).format(1710018300000)" },
+        .{ "10:51:40 AM Eastern Daylight Time", "new Intl.DateTimeFormat('en', {timeZone:'America/New_York', timeStyle:'full'}).format(1720018300000)" },
+        .{ "10 h heure de l’Est nord-américain", "new Intl.DateTimeFormat('fr', {timeZone:'America/New_York', hour:'numeric', timeZoneName:'longGeneric'}).format(1720018300000)" },
+        .{ "8 PM GMT+5:30", "new Intl.DateTimeFormat('en', {timeZone:'Asia/Kolkata', hour:'numeric', timeZoneName:'shortOffset'}).format(1720018300000)" },
+        .{ "7:59:00 PM GMT-4", "new Intl.DateTimeFormat('en', {timeZone:'America/New_York', timeStyle:'long'}).format(8.64e15 - 60000)" },
+        .{ "1200 BC", "new Intl.DateTimeFormat('en', {timeZone:'UTC', year:'numeric', era:'short'}).format(-1e14)" },
+        .{ "Jan 1 – 4", "new Intl.DateTimeFormat('en', {timeZone:'UTC', month:'short', day:'numeric'}).formatRange(0, 86400000 * 3)" },
+        .{ "sJan|s |s1|s – |e4", "new Intl.DateTimeFormat('en', {timeZone:'UTC', month:'short', day:'numeric'}).formatRangeToParts(0, 86400000 * 3).map(p => p.source[0] + p.value).join('|')" },
+        .{ "3 дня назад", "new Intl.RelativeTimeFormat('ru').format(-3, 'day')" },
+        .{ "vorgestern", "new Intl.RelativeTimeFormat('de', {numeric:'auto'}).format(-2, 'day')" },
+        .{ "1 heure et 2 minutes", "new Intl.DurationFormat('fr', {style:'long'}).format({hours: 1, minutes: 2})" },
+        .{ "1 Stunde und 2 Minuten", "new Intl.DurationFormat('de', {style:'long'}).format({hours: 1, minutes: 2})" },
+        .{ "898 Before Hijra", "new Intl.DateTimeFormat('en', {timeZone:'UTC', calendar:'islamic-civil', year:'numeric'}).format(-7e13)" },
+        .{ "-897| |AH", "new Intl.DateTimeFormat('en', {timeZone:'UTC', calendar:'islamic-civil', year:'numeric'}).formatRangeToParts(-7e13, -7e13).map(p => p.value).join('|')" },
+        .{ "a, b e iglesia", "new Intl.ListFormat('es').format(['a', 'b', 'iglesia'])" },
+        .{ "03/07/2024", "new Date(1720018300000).toLocaleDateString('pt-BR', {timeZone:'UTC'})" },
+        .{ "en-US", "new Intl.DateTimeFormat('xx').resolvedOptions().locale" },
+        .{ "9 mars 2024", "Temporal.PlainDate.from('2024-03-09').toLocaleString('fr', {dateStyle:'long'})" },
+        .{ "7/9/2024, 07:04:09 AM", "Temporal.Instant.from('2024-07-09T07:04:09Z').toLocaleString('en', {timeZone:'UTC', hour12:false})" },
+        .{ "9.3.2024, 7:04:09 AM", "Temporal.PlainDateTime.from('2024-03-09T07:04:09').toLocaleString('de', {hour12:true})" },
+        .{ "12.345,678", "new Intl.NumberFormat('en-CO').format(12345.678)" },
+        .{ "7/9/2024, 10:00:00 AM EDT", "Temporal.ZonedDateTime.from('2024-07-09T10:00[America/New_York]').toLocaleString('en')" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case[0], try (try evalSource(arena.allocator(), case[1])).asWtf8(arena.allocator()));
 }
 
 test "Intl.DateTimeFormat text sink preserves structural emission" {

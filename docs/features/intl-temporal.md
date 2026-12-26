@@ -42,7 +42,8 @@ actually selected.
 | Locale/likely-subtags data | `cldr_locale.zig` |
 | Number formats and symbols | `cldr_numbers.zig`, `numbering_systems.zig` |
 | Plural rules | `cldr_plurals.zig` |
-| Date/time patterns | `cldr_timedata.zig` |
+| Date, list, relative-time and duration patterns, names of time zones | `cldr_dates.zig` |
+| Calendars | `intl_calendars.zig` |
 | Time-zone aliases | `cldr_tzalias.zig` |
 | Zone rules and offsets | `iana_zones.zig`, `iana_offsets.zig` |
 | Display names | `intl_displaynames_data.zig` |
@@ -52,9 +53,11 @@ actually selected.
 
 These are **generated** by the `tools/gen_*` scripts (`gen_cldr_*.ts`,
 `gen_iana_offsets.ts`, `gen_dn.ts`, `gen_localeinfo.ts`, `gen_units.ts`,
-`gen_weekdata.ts`, `gen_numbering.ts`, `gen_grapheme.ts`). TypeScript generators
+`gen_weekdata.ts`, `gen_calendar_tables.ts`, `gen_numbering.ts`, `gen_grapheme.ts`). TypeScript generators
 run through `~/Code/Home/lang/zig-out/bin/home-tool`. Regenerate the tables from
-an upstream bump — never hand-edit the `.zig` tables.
+an upstream bump — never hand-edit the `.zig` tables. `gen_cldr_dates.ts`,
+`gen_calendar_tables.ts` and `gen_iana_offsets.ts` read the ICU data of macOS,
+which Bun uses there, and need Bun itself.
 
 ## `Temporal`
 

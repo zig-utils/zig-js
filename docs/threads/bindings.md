@@ -118,7 +118,7 @@ string-interning table; runtime StringCells use the active context heap/arena), 
 ### `comptime` / `const` tables
 
 All CLDR data (`cldr_locale.zig`, `cldr_numbers.zig`, `cldr_plurals.zig`,
-`cldr_timedata.zig`, `cldr_tzalias.zig`), Unicode tables
+`cldr_dates.zig`, `cldr_tzalias.zig`), Unicode tables
 (`unicode_case_data.zig`), and `numbering_systems.zig` tables are
 `const`/comptime-built immutable data: **shared read-only, safe from any number
 of threads, not enumerated further.** The same applies to

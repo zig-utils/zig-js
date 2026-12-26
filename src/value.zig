@@ -1,5 +1,6 @@
 const std = @import("std");
 const agent = @import("agent.zig");
+const intl_dates = @import("intl_dates.zig");
 const Shape = @import("shape.zig").Shape;
 const SharedBufferStorage = @import("shared_buffer.zig").SharedBufferStorage;
 const gc_runtime = @import("gc_runtime.zig");
@@ -1230,182 +1231,16 @@ pub const IntlNumberFormatData = struct {
 /// observation completes before publication; every slice which can originate
 /// in movable JavaScript or arena storage is copied into object-owned backing.
 pub const IntlDateTimeFormatData = struct {
-    pub const HourCycle = enum(u8) {
-        none,
-        h11,
-        h12,
-        h23,
-        h24,
-
-        pub fn fromString(bytes: []const u8) HourCycle {
-            const pairs = [_]struct { []const u8, HourCycle }{
-                .{ "h11", .h11 },
-                .{ "h12", .h12 },
-                .{ "h23", .h23 },
-                .{ "h24", .h24 },
-            };
-            for (pairs) |pair| if (std.mem.eql(u8, bytes, pair[0])) return pair[1];
-            return .none;
-        }
-
-        pub fn string(self: HourCycle) []const u8 {
-            return switch (self) {
-                .none => "",
-                .h11 => "h11",
-                .h12 => "h12",
-                .h23 => "h23",
-                .h24 => "h24",
-            };
-        }
-
-        /// ECMA-402 limits [[HourCycle]] to this closed set. Static cells keep
-        /// resolvedOptions reflection allocation-free without interning or a
-        /// mutable cache shared by realms.
-        pub fn value(self: HourCycle) ?Value {
-            return switch (self) {
-                .none => null,
-                .h11 => Value.str("h11"),
-                .h12 => Value.str("h12"),
-                .h23 => Value.str("h23"),
-                .h24 => Value.str("h24"),
-            };
-        }
-    };
-
-    pub const Field = enum(u8) {
-        none,
-        numeric,
-        two_digit,
-        long,
-        short,
-        narrow,
-        full,
-        medium,
-        short_offset,
-        long_offset,
-        short_generic,
-        long_generic,
-
-        pub fn fromString(bytes: []const u8) Field {
-            const pairs = [_]struct { []const u8, Field }{
-                .{ "numeric", .numeric },
-                .{ "2-digit", .two_digit },
-                .{ "long", .long },
-                .{ "short", .short },
-                .{ "narrow", .narrow },
-                .{ "full", .full },
-                .{ "medium", .medium },
-                .{ "shortOffset", .short_offset },
-                .{ "longOffset", .long_offset },
-                .{ "shortGeneric", .short_generic },
-                .{ "longGeneric", .long_generic },
-            };
-            for (pairs) |pair| if (std.mem.eql(u8, bytes, pair[0])) return pair[1];
-            return .none;
-        }
-
-        pub fn string(self: Field) []const u8 {
-            return switch (self) {
-                .none => "",
-                .numeric => "numeric",
-                .two_digit => "2-digit",
-                .long => "long",
-                .short => "short",
-                .narrow => "narrow",
-                .full => "full",
-                .medium => "medium",
-                .short_offset => "shortOffset",
-                .long_offset => "longOffset",
-                .short_generic => "shortGeneric",
-                .long_generic => "longGeneric",
-            };
-        }
-
-        /// ECMA-402 resolved component/style names are a closed set. Project
-        /// them through immutable cells so reflection does not manufacture a
-        /// managed copy of native enum state on every resolvedOptions call.
-        pub fn value(self: Field) ?Value {
-            return switch (self) {
-                .none => null,
-                .numeric => Value.str("numeric"),
-                .two_digit => Value.str("2-digit"),
-                .long => Value.str("long"),
-                .short => Value.str("short"),
-                .narrow => Value.str("narrow"),
-                .full => Value.str("full"),
-                .medium => Value.str("medium"),
-                .short_offset => Value.str("shortOffset"),
-                .long_offset => Value.str("longOffset"),
-                .short_generic => Value.str("shortGeneric"),
-                .long_generic => Value.str("longGeneric"),
-            };
-        }
-    };
-
-    /// The selected DateTime Format Record distinguishes a pattern's ordinary
-    /// AM/PM marker from a requested flexible day-period field. Both reflect a
-    /// closed ECMA-402 width, but formatting must not turn AM/PM into a flexible
-    /// phrase merely because resolvedOptions reports "short".
-    pub const DayPeriod = enum(u8) {
-        none,
-        am_pm_narrow,
-        am_pm_short,
-        am_pm_long,
-        flexible_narrow,
-        flexible_short,
-        flexible_long,
-
-        pub fn fromRequested(bytes: []const u8) DayPeriod {
-            if (std.mem.eql(u8, bytes, "narrow")) return .flexible_narrow;
-            if (std.mem.eql(u8, bytes, "short")) return .flexible_short;
-            if (std.mem.eql(u8, bytes, "long")) return .flexible_long;
-            return .none;
-        }
-
-        pub fn field(self: DayPeriod) Field {
-            return switch (self) {
-                .none => .none,
-                .am_pm_narrow, .flexible_narrow => .narrow,
-                .am_pm_short, .flexible_short => .short,
-                .am_pm_long, .flexible_long => .long,
-            };
-        }
-
-        pub fn isFlexible(self: DayPeriod) bool {
-            return switch (self) {
-                .flexible_narrow, .flexible_short, .flexible_long => true,
-                .none, .am_pm_narrow, .am_pm_short, .am_pm_long => false,
-            };
-        }
-    };
-
-    locale: []const u8 = "en",
-    resolved_locale: []const u8 = "en",
-    calendar: []const u8 = "gregory",
-    numbering_system: []const u8 = "latn",
-    hour_cycle: HourCycle = .none,
-    time_zone: []const u8 = "UTC",
-
-    // Effective fields consumed by format/formatToParts. Date/time styles are
-    // expanded once when this record is installed.
-    weekday: Field = .none,
-    era: Field = .none,
-    year: Field = .none,
-    month: Field = .none,
-    day: Field = .none,
-    day_period: DayPeriod = .none,
-    hour: Field = .none,
-    minute: Field = .none,
-    second: Field = .none,
-    time_zone_name: Field = .none,
-    fractional_second_digits: u8 = 0,
-
-    // Styles still select the effective fields above, but resolvedOptions
-    // projects only dateStyle/timeStyle for a style record.
-    date_style: Field = .none,
-    time_style: Field = .none,
-
-    hour12: bool = true,
+    /// The resolved locale, with the extension keywords that took effect.
+    locale: []const u8,
+    time_zone: []const u8,
+    /// The locale's pattern for `options`, which decides what resolvedOptions reports.
+    pattern: []const u8,
+    /// Its strings are literals.
+    options: intl_dates.Options,
+    /// Everything besides the pattern and the date: copied for each use, which brings its own allocator.
+    formatter: intl_dates.Formatter,
+    /// No option asked for a date or time field.
     defaults_applied: bool = false,
     allow_temporal_zoned_date_time: bool = false,
     owned_bytes: ?[]u8 = null,
