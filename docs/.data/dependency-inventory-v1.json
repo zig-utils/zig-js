@@ -232,7 +232,8 @@
       { "name": "gc", "external": true, "edge": "zig-gc" },
       { "name": "js", "external": false },
       { "name": "private_abi_options", "external": false },
-      { "name": "engine_options", "external": false }
+      { "name": "engine_options", "external": false },
+      { "name": "root", "external": false }
     ],
     "build_links": [
       { "kind": "framework", "name": "Foundation", "count": 6, "edge": "macos-sdk-foundation" },
