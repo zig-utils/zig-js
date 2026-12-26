@@ -8884,13 +8884,13 @@ test "compiler hash seeds preserve frame and nested chunk layout" {
     defer first_arena.deinit();
     var first_state = CompileHashState{ .context = .{ .seed = 0x4649_5253_545f_4b45 } };
     var first_rejection: ?Compiler.PlainFunctionRejection = null;
-    const first = try Compiler.compilePlainFunctionInner(first_arena.allocator(), function, &first_state, &first_rejection);
+    const first = try Compiler.compilePlainFunctionInner(first_arena.allocator(), function, &first_state, null, &first_rejection);
 
     var second_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer second_arena.deinit();
     var second_state = CompileHashState{ .context = .{ .seed = 0x5345_434f_4e44_4b45 } };
     var second_rejection: ?Compiler.PlainFunctionRejection = null;
-    const second = try Compiler.compilePlainFunctionInner(second_arena.allocator(), function, &second_state, &second_rejection);
+    const second = try Compiler.compilePlainFunctionInner(second_arena.allocator(), function, &second_state, null, &second_rejection);
 
     try std.testing.expectEqual(first.local_count, second.local_count);
     try expectChunkLayoutEqual(first.chunk, second.chunk);
