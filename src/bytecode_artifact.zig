@@ -466,9 +466,6 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
 
     for (chunk.binding_reference_plans.items) |plan| {
         if (plan.name_index >= name_len) return error.InvalidOperandIndex;
-        if (plan.direct_eval_frame_depth) |depth| {
-            if (depth != 0) return error.InvalidOperandIndex;
-        }
         switch (plan.fallback.op) {
             .load_local,
             .load_local_mapped,
@@ -488,21 +485,20 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
                     plan.fallback.b & ~(@as(u32, 1) << 31)
                 else
                     plan.fallback.b;
-                // Standalone portable chunks have no parent frame chain.
-                if (plan.fallback.a != 0 or slot >= local_count) return error.InvalidOperandIndex;
+                // Serialized function-template chunks (e.g. realm snapshots) may
+                // reference enclosing parent frames (`a > 0`); validate depth-0 slots.
+                if (plan.fallback.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
             },
             else => return error.InvalidOperandIndex,
         }
     }
     for (chunk.direct_eval_plans.items) |plan| {
         for (plan.scopes) |scope| {
-            if (scope.frame_depth != 0) return error.InvalidSlotMetadata;
-            for (scope.bindings) |binding| {
-                if (binding.slot >= local_count) return error.InvalidSlotMetadata;
+            if (scope.frame_depth == 0) {
+                for (scope.bindings) |binding| {
+                    if (binding.slot >= local_count) return error.InvalidSlotMetadata;
+                }
             }
-        }
-        for (plan.frame_boundaries) |boundary| {
-            if (boundary.child_frame_depth != 0) return error.InvalidSlotMetadata;
         }
     }
 
@@ -656,8 +652,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
                     inst.b & ~(@as(u32, 1) << 31)
                 else
                     inst.b;
-                // Standalone portable chunks cannot index outer parent frames.
-                if (inst.a != 0 or slot >= local_count) return error.InvalidOperandIndex;
+                if (inst.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
             },
 
             .require_object_coercible => {
