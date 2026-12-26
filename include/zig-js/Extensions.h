@@ -130,6 +130,9 @@ typedef struct ZJSHeapStatistics {
 JS_EXPORT bool ZJSContextGetHeapStatistics(JSContextRef ctx, ZJSHeapStatistics* statistics);
 /* Protected values by class, as a JSON object; release with JSStringRelease. */
 JS_EXPORT JSStringRef ZJSContextCreateProtectedTypeCounts(JSContextRef ctx);
+/* Cells of the heap by class, as a JSON object, without collecting or tracing;
+ * release with JSStringRelease. */
+JS_EXPORT JSStringRef ZJSContextCreateObjectTypeCounts(JSContextRef ctx);
 /* The reachable graph as V8 .heapsnapshot JSON; release with JSStringRelease. */
 JS_EXPORT JSStringRef ZJSContextCreateHeapSnapshot(JSContextRef ctx);
 /* Complete a full collection before returning, also from a native function that
@@ -179,6 +182,11 @@ JS_EXPORT bool ZJSEventTargetObserveListeners(JSContextRef ctx, JSValueRef targe
 /* `target.dispatchEvent(event)`, but the event is trusted, as those of the
  * platform are. False when a listener canceled it, or with `exception` set. */
 JS_EXPORT bool ZJSEventTargetDispatchTrusted(JSContextRef ctx, JSValueRef target, JSValueRef event, JSValueRef* exception);
+
+/* Marks an options object for addEventListener(): its listener runs even after
+ * stopImmediatePropagation(), as Node's kResistStopPropagation has it. For
+ * teardown that other code with the same target must not suppress. */
+JS_EXPORT void ZJSEventListenerOptionsResistStop(JSContextRef ctx, JSValueRef options, JSValueRef* exception);
 
 /* The MessageEvent of a message that arrived. Unlike with the constructor,
  * `data` stays undefined if it is. `ports` is an array, which becomes frozen,

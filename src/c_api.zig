@@ -34,6 +34,7 @@ const ast = @import("ast.zig");
 const gc_mod = @import("gc.zig");
 const value = @import("value.zig");
 const web_events = @import("web_events.zig");
+const webidl = @import("webidl.zig");
 const ContextMod = @import("context.zig");
 const agent = @import("agent.zig");
 const interp = @import("interpreter.zig");
@@ -2110,6 +2111,8 @@ fn privateHeapSnapshotCellId(group: *CContextGroup, pointer: *anyopaque) !u64 {
 
 const PrivateHeapSnapshotScope = struct {
     group: *CContextGroup,
+    /// Whether to look only at what a collection leaves.
+    collects: bool = true,
     temp_machine: interp.Interpreter = undefined,
     pushed_machine: bool = false,
     mutator_stop: ?Context.MutatorStop = null,
@@ -2122,7 +2125,7 @@ const PrivateHeapSnapshotScope = struct {
         self.api_locked = true;
         errdefer self.leave();
 
-        if (primary.gc != null) {
+        if (primary.gc != null and self.collects) {
             primary.collectGarbageForHost();
             self.group.reconcilePrivateObjectBoxes();
         }
@@ -16516,6 +16519,103 @@ export fn ZJSContextCreateHeapSnapshot(ctx: JSContextRef) callconv(.c) JSStringR
     return @ptrCast(JsString.create(gpa, json) catch return null);
 }
 
+/// How many cells of each class the heap has, as a JSON object from class name to count, or null when it could not be
+/// built. It neither collects nor traces. Release with JSStringRelease.
+export fn ZJSContextCreateObjectTypeCounts(ctx: JSContextRef) callconv(.c) JSStringRef {
+    const context = ctxFrom(ctx) orelse return null;
+    const group = privateGroupFromVM(JSC__JSGlobalObject__vm(ctx)) orelse return null;
+    const json = objectTypeCountsJSON(group, context, gpa) catch return null;
+    defer gpa.free(json);
+    return @ptrCast(JsString.create(gpa, json) catch return null);
+}
+
+/// Names the cells of a heap by class. Runs while the heap is locked, so it only looks at data and never allocates there.
+const ObjectTypeCounter = struct {
+    allocator: std.mem.Allocator,
+    tag_key: ?[]const u8,
+    /// By name, which is static or owned by `names`.
+    counts: std.StringArrayHashMapUnmanaged(usize) = .empty,
+    /// By prototype: its instances have one class.
+    names: std.AutoHashMapUnmanaged(*const Object, ?[]const u8) = .empty,
+    failed: bool = false,
+
+    fn deinit(self: *ObjectTypeCounter) void {
+        var names = self.names.valueIterator();
+        while (names.next()) |name| if (name.*) |text| self.allocator.free(text);
+        self.names.deinit(self.allocator);
+        self.counts.deinit(self.allocator);
+    }
+
+    fn cell(self: *ObjectTypeCounter, entry: anytype) void {
+        self.count(switch (entry.metadata.kind) {
+            .object => self.className(@ptrCast(@alignCast(entry.payload))) catch return self.fail(),
+            .string => "string",
+            .environment => "JSLexicalEnvironment",
+            .function => "FunctionExecutable",
+            .bound_fn => "BoundFunctionState",
+            .promise => "PromiseState",
+            .generator => "GeneratorState",
+            .iter_helper => "IteratorHelperState",
+            .module_ns => "ModuleNamespaceState",
+            .frame => "VMFrame",
+        }) catch self.fail();
+    }
+
+    fn fail(self: *ObjectTypeCounter) void {
+        self.failed = true;
+    }
+
+    fn count(self: *ObjectTypeCounter, name: []const u8) !void {
+        (try self.counts.getOrPutValue(self.allocator, name, 0)).value_ptr.* += 1;
+    }
+
+    fn className(self: *ObjectTypeCounter, object: *const Object) ![]const u8 {
+        const known = privateHeapSnapshotObjectName(object);
+        if (!std.mem.eql(u8, known, "Object")) return known;
+        const prototype = object.protoAtomic() orelse return known;
+        const entry = try self.names.getOrPut(self.allocator, prototype);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = null;
+            entry.value_ptr.* = try self.taggedName(prototype);
+        }
+        return entry.value_ptr.* orelse known;
+    }
+
+    /// The `Symbol.toStringTag` that a prototype has or inherits, which each class of the platform defines.
+    fn taggedName(self: *ObjectTypeCounter, prototype: *Object) !?[]const u8 {
+        const key = self.tag_key orelse return null;
+        var next: ?*Object = prototype;
+        while (next) |object| : (next = object.protoAtomic()) {
+            if (object.proxyHandler() != null or object.proxy_revoked or object.getAccessor(key) != null) return null;
+            const tag = object.getOwn(key) orelse continue;
+            if (!tag.isString()) return null;
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            const text = try tag.asWtf8(scratch.allocator());
+            return if (text.len == 0) null else try self.allocator.dupe(u8, text);
+        }
+        return null;
+    }
+};
+
+fn objectTypeCountsJSON(group: *CContextGroup, context: *Context, allocator: std.mem.Allocator) ![]u8 {
+    const heap = group.primary.gc orelse return error.NoHeap;
+    var counter: ObjectTypeCounter = .{ .allocator = allocator, .tag_key = webidl.wellKnownKey(&context.env, "toStringTag") };
+    defer counter.deinit();
+    {
+        var scope: PrivateHeapSnapshotScope = .{ .group = group, .collects = false };
+        try scope.enter();
+        defer scope.leave();
+        heap.forEachCell(&counter, struct {
+            fn visit(found: *ObjectTypeCounter, entry: anytype) void {
+                found.cell(entry);
+            }
+        }.visit);
+    }
+    if (counter.failed) return error.OutOfMemory;
+    return countsJSON(allocator, counter.counts);
+}
+
 /// How many values of each class the embedder keeps protected, as a JSON object
 /// from class name to count, or null when it could not be built. Repeated
 /// protection of one value counts once. Release with JSStringRelease.
@@ -16532,6 +16632,10 @@ fn protectedTypeCountsJSON(group: *CContextGroup, allocator: std.mem.Allocator) 
     defer counts.deinit(allocator);
     try countProtectedTypes(group.primary, allocator, &counts);
     for (group.contexts.items) |realm| if (realm != group.primary) try countProtectedTypes(realm, allocator, &counts);
+    return countsJSON(allocator, counts);
+}
+
+fn countsJSON(allocator: std.mem.Allocator, counts: std.StringArrayHashMapUnmanaged(usize)) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.append(allocator, '{');
@@ -19545,6 +19649,17 @@ export fn ZJSEventTargetObserveListeners(ctx: JSContextRef, target: JSValueRef, 
             return Value.undef();
         }
     }.run) != null;
+}
+
+/// zig-js extension: marks options of `addEventListener`, whose listener then runs even after
+/// `stopImmediatePropagation()`.
+export fn ZJSEventListenerOptionsResistStop(ctx: JSContextRef, options: JSValueRef, exception: ExceptionRef) callconv(.c) void {
+    _ = eventTargetOperation(ctx, options, null, exception, struct {
+        fn run(machine: *interp.Interpreter, given: Value, _: Value) interp.EvalError!Value {
+            try web_events.resistStopPropagation(machine, given);
+            return Value.undef();
+        }
+    }.run);
 }
 
 /// zig-js extension: the MessageEvent of a message that arrived. `data` may be undefined, which the constructor turns
@@ -28321,6 +28436,28 @@ test "C-API: heap statistics, snapshot, and a collection inside running JavaScri
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
         defer parsed.deinit();
         try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("Function").?.integer);
+    }
+    {
+        const kept = JSStringCreateWithUTF8CString(
+            \\class Port extends EventTarget {} Object.defineProperty(Port.prototype, Symbol.toStringTag, { value: "Port", configurable: true });
+            \\class Plain {} var seen = Array.from({ length: 30 }, (_, i) => [new Port, new (class extends Port {}), new Plain, new Map, Promise.resolve(i), new Event("x")]);
+        ) orelse return error.StringInitFailed;
+        defer JSStringRelease(kept);
+        _ = JSEvaluateScript(ctx, kept, null, null, 1, &exception);
+        try std.testing.expect(exception == null);
+        const counts = ZJSContextCreateObjectTypeCounts(ctx) orelse return error.NoCounts;
+        defer JSStringRelease(counts);
+        const capacity = JSStringGetMaximumUTF8CStringSize(counts);
+        const buffer = try std.testing.allocator.alloc(u8, capacity);
+        defer std.testing.allocator.free(buffer);
+        const json = buffer[0 .. JSStringGetUTF8CString(counts, buffer.ptr, capacity) - 1];
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        const of = parsed.value.object;
+        // Both kinds of port, and the prototypes that inherit the tag.
+        try std.testing.expect(of.get("Port").?.integer >= 60 and of.get("Port").?.integer <= 95);
+        inline for (.{ "Map", "Promise", "Event" }) |class| try std.testing.expect(of.get(class).?.integer >= 30 and of.get(class).?.integer < 60);
+        try std.testing.expect(of.get("Plain") == null and of.get("Object").?.integer >= 30 and of.get("string").?.integer > 0);
     }
     JSValueUnprotect(ctx, @ptrCast(collect));
 
@@ -39211,7 +39348,7 @@ test "an embedder hears of errors that event listeners throw, between the listen
     try std.testing.expectEqual(@as(usize, 2), count);
 }
 
-fn testEventOperation(comptime operation: enum { listeners, observe, dispatch, message }) *const fn (JSContextRef, JSObjectRef, JSObjectRef, usize, [*c]const JSValueRef, ExceptionRef) callconv(.c) JSValueRef {
+fn testEventOperation(comptime operation: enum { listeners, observe, dispatch, message, resist }) *const fn (JSContextRef, JSObjectRef, JSObjectRef, usize, [*c]const JSValueRef, ExceptionRef) callconv(.c) JSValueRef {
     return &struct {
         fn call(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, count: usize, args: [*c]const JSValueRef, exception: ExceptionRef) callconv(.c) JSValueRef {
             const extra: JSValueRef = if (count > 1) args[1] else null;
@@ -39220,6 +39357,10 @@ fn testEventOperation(comptime operation: enum { listeners, observe, dispatch, m
                 .observe => JSValueMakeBoolean(ctx, ZJSEventTargetObserveListeners(ctx, args[0], extra, exception)),
                 .dispatch => JSValueMakeBoolean(ctx, ZJSEventTargetDispatchTrusted(ctx, args[0], extra, exception)),
                 .message => ZJSMessageEventCreate(ctx, args[0], extra, exception),
+                .resist => resist: {
+                    ZJSEventListenerOptionsResistStop(ctx, args[0], exception);
+                    break :resist args[0];
+                },
             };
         }
     }.call;
@@ -39228,14 +39369,14 @@ fn testEventOperation(comptime operation: enum { listeners, observe, dispatch, m
 test "an embedder lists and observes the listeners of a target, and dispatches trusted events" {
     const context = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.ContextCreateFailed;
     defer JSGlobalContextRelease(context);
-    inline for (.{ .{ "listeners", testEventOperation(.listeners) }, .{ "observe", testEventOperation(.observe) }, .{ "dispatch", testEventOperation(.dispatch) }, .{ "message", testEventOperation(.message) } }) |entry| {
+    inline for (.{ .{ "listeners", testEventOperation(.listeners) }, .{ "observe", testEventOperation(.observe) }, .{ "dispatch", testEventOperation(.dispatch) }, .{ "message", testEventOperation(.message) }, .{ "resist", testEventOperation(.resist) } }) |entry| {
         const name = JSStringCreateWithUTF8CString(entry[0]) orelse return error.StringCreateFailed;
         defer JSStringRelease(name);
         const function = JSObjectMakeFunctionWithCallback(context, name, entry[1]) orelse return error.FunctionInitFailed;
         JSObjectSetProperty(context, JSContextGetGlobalObject(context), name, @ptrCast(function), 0, null);
     }
     var buffer: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("x1+,x2+,y1+,x1-,true,2,true,true,true,false,x0-,0,false,0,1,TypeError,TypeError,TypeError,true,message,true,true,0,true,3,true", try testEvaluateText(context,
+    try std.testing.expectEqualStrings("x1+,x2+,y1+,x1-,true,2,true,true,true,false,x0-,0,false,0,1,TypeError,TypeError,TypeError,true,message,true,true,0,true,3,true,stop,teardown,0", try testEvaluateText(context,
         \\var log = [], target = new EventTarget(), a = e => log.push(e.isTrusted), b = { handleEvent(e) { e.preventDefault(); } };
         \\observe(target, function (type, count, added) { if (this === target) log.push(type + count + (added ? "+" : "-")); });
         \\target.addEventListener("x", a); target.addEventListener("x", a); target.addEventListener("x", b, { once: true, capture: true }); target.addEventListener("y", a);
@@ -39247,7 +39388,9 @@ test "an embedder lists and observes the listeners of a target, and dispatches t
         \\observe(target); target.addEventListener("z", a, { signal: controller.signal }); controller.abort(); log.push(listeners(target, "z").length, listeners(target, "y").length);
         \\for (var f of [() => listeners({}, "x"), () => observe(target, 1), () => dispatch(target, {})]) try { f(); log.push("no error"); } catch (e) { log.push(e.name); }
         \\addEventListener("g", a); log.push(listeners(globalThis, "g")[0] === a);
-        \\var empty = message(undefined), full = message(3, [1]); log.push(empty.type, empty instanceof MessageEvent, empty.data === undefined, empty.ports.length, empty.source === null, full.data, Object.isFrozen(full.ports)); log.join();
+        \\var empty = message(undefined), full = message(3, [1]); log.push(empty.type, empty instanceof MessageEvent, empty.data === undefined, empty.ports.length, empty.source === null, full.data, Object.isFrozen(full.ports));
+        \\var stopped = new EventTarget(), options = resist({ once: true }); stopped.addEventListener("s", e => { log.push("stop"); e.stopImmediatePropagation(); }); stopped.addEventListener("s", () => log.push("suppressed")); stopped.addEventListener("s", () => log.push("teardown"), options);
+        \\stopped.dispatchEvent(new Event("s")); log.push(Reflect.ownKeys(options).length - 1); log.join();
     , null, &buffer));
 }
 

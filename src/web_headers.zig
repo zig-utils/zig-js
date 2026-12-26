@@ -281,20 +281,33 @@ const Iterator = webidl.PairIterator("Headers", struct {
     /// The sorted names and values, one after the other, and the revision they are of.
     const entries_slot = "\x00Ientries";
     const revision_slot = "\x00Irevision";
+    const removals_slot = "\x00Iremovals";
 
     pub fn is(v: Value) bool {
         return fetchHeadersRecord(v) != null;
     }
 
-    pub fn pair(self: *Interpreter, iterator: *value.Object, target: *value.Object, index: usize, out: *[2]Value) EvalError!bool {
+    pub fn pair(self: *Interpreter, iterator: *value.Object, target: *value.Object, index: *usize, out: *[2]Value) EvalError!bool {
         const record = fetchHeadersRecord(Value.obj(target)).?;
-        const revision: f64 = @floatFromInt(record.getRevision());
-        if (index == 0 or iterator.getOwn(revision_slot).?.asNum() != revision) {
+        const changes = record.changes();
+        const revision: f64 = @floatFromInt(changes.revision);
+        const removals: f64 = @floatFromInt(changes.native_removals);
+        if (iterator.getOwn(entries_slot) == null or iterator.getOwn(revision_slot).?.asNum() != revision) {
             const scope = webidl.Scope.enter(self);
             defer scope.leave();
             var scratch = self.stringScratch();
             defer scratch.deinit();
             const snapshot = record.snapshot(scratch.allocator(), .lower) catch return error.OutOfMemory;
+            // Scripts did not ask for what `removeKnown` took out, so that leaves the iterator on the name it stood on.
+            if (iterator.getOwn(entries_slot)) |before| {
+                const removed = removals - iterator.getOwn(removals_slot).?.asNum();
+                if (removed > 0 and removed == revision - iterator.getOwn(revision_slot).?.asNum()) {
+                    for (0..index.*) |passed| {
+                        const name = before.asObj().elementAt(passed * 2) orelse break;
+                        if (!(record.has(try name.asWtf8(scratch.allocator())) catch true)) index.* -= 1;
+                    }
+                }
+            }
             const entries = try scope.keep(try self.newArray());
             for (snapshot.rows) |row| {
                 try entries.asObj().appendElement(self.arena, try headersStringValue(self, row.name));
@@ -302,10 +315,11 @@ const Iterator = webidl.PairIterator("Headers", struct {
             }
             try iterator.setOwn(self.arena, self.root_shape, entries_slot, entries);
             try iterator.setOwn(self.arena, self.root_shape, revision_slot, Value.num(revision));
+            try iterator.setOwn(self.arena, self.root_shape, removals_slot, Value.num(removals));
         }
         const entries = iterator.getOwn(entries_slot).?.asObj();
-        out[0] = entries.elementAt(index * 2) orelse return false;
-        out[1] = entries.elementAt(index * 2 + 1).?;
+        out[0] = entries.elementAt(index.* * 2) orelse return false;
+        out[1] = entries.elementAt(index.* * 2 + 1).?;
         return true;
     }
 });

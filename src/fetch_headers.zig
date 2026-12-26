@@ -468,6 +468,8 @@ pub const Record = struct {
     uncommon_index: ?UncommonIndex = null,
     /// Changes with every mutation, so that an iterator knows when to look again.
     revision: u64 = 0,
+    /// How many of those were `removeKnown`, which scripts did not ask for.
+    native_removals: u64 = 0,
     entries: std.ArrayListUnmanaged(Entry) = .empty,
 
     inline fn knownBit(index: u8) u128 {
@@ -954,6 +956,7 @@ pub const Record = struct {
         if (index >= known_names.len) return;
         self.lock();
         defer self.mutex.unlock();
+        self.native_removals += 1;
         self.removeKnownLocked(index);
     }
 
@@ -1035,10 +1038,12 @@ pub const Record = struct {
         return self.live_count == 0;
     }
 
-    pub fn getRevision(self: *Record) u64 {
+    pub const Changes = struct { revision: u64, native_removals: u64 };
+
+    pub fn changes(self: *Record) Changes {
         self.lock();
         defer self.mutex.unlock();
-        return self.revision;
+        return .{ .revision = self.revision, .native_removals = self.native_removals };
     }
 
     pub fn count(self: *Record) usize {
