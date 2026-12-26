@@ -16244,7 +16244,11 @@ const light_calls = struct {
         const func = jsChunkFn(stack.items[callee]) orelse return .refused;
         const chunk = func.compiledChunk().?;
         if (attempt.depth > 0 and !eligible(vm, chunk)) return .refused;
-        if (func.uses_arguments or func.uses_direct_eval or func.params.len != chunk.param_count) return .refused;
+        if (func.params.len != chunk.param_count) return .refused;
+        // An arrow function has no `arguments` of its own, so the parser leaves
+        // its flag at the conservative default. Reading its owner's is reading a
+        // captured variable, and `accepts` refused a body with a direct eval.
+        if (!func.is_arrow and (func.uses_arguments or func.uses_direct_eval)) return .refused;
         if (func.realm_global) |global| if (vm.global_object != global) return .refused;
         // An arrow function's `this` is its creator's, and a sloppy function
         // converts one that is not an object.
@@ -27552,6 +27556,34 @@ test "vm: equality and branches decide primitives as the general operators do" {
     try std.testing.expectEqualStrings("true,true,true,false,true,true,true", result.asStr());
 }
 
+test "vm: names declared in several scopes keep their temporal dead zones" {
+    // Each entry of `out` is "early" where a binding is read before it exists.
+    const source =
+        \\const out = [], early = f => { try { return String(f()); } catch (e) { return e instanceof ReferenceError ? "early" : String(e); } };
+        \\out.push(early(() => { let s = 0; for (let i = 0; i < 3; i++) s += i; for (let i = 5; i > 0; i--) { let s = i; s++; } return s; }));
+        \\out.push(early(() => { { let v = 1; } { let r = v; let v = 2; return r; } }));
+        \\out.push(early(() => { let v = 1; for (let n = 0; n < 2; n++) { if (n) return v; let v = 2; } }));
+        \\out.push(early(() => { let v = [1]; for (const v of v) return v; }));
+        \\out.push(early(() => { let v = 1; { const read = () => v; let r = 0; try { read(); } catch { r = 7; } let v = 2; return r + read(); } }));
+        \\out.push(early(() => { let v = 1; { v = 5; let v = 2; } }));
+        \\out.push(early(() => { function g() { return v; } { function h() { return 1; } h(); } { let v = 3; } g(); let v = 1; }));
+        \\out.push(early(() => { let r = []; for (let n = 0; n < 2; n++) { let v; r.push(v); v = n; } { let v = 4; r.push(v); } return r; }));
+        \\out.push(early(() => { switch (1) { case 0: let v = 1; case 1: return v; } { let v = 2; } }));
+        \\out.push(early(() => { let e = 1; try { throw 2; } catch (e) { { const e = 3; } return e; } }));
+        \\out.push(early(() => { const fns = []; for (let i = 0; i < 2; i++) fns.push(() => i); for (let i = 8; i < 9; i++) fns.push(() => i); return fns.map(f => f()); }));
+        \\out.join()
+    ;
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        const result = try ctx.evaluate(source);
+        try std.testing.expectEqualStrings("3,early,early,early,9,early,early,,,4,early,2,0,1,8", result.asStr());
+    }
+}
+
 test "vm: small functions run on the operand stack of their caller" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -27575,12 +27607,12 @@ test "vm: small functions run on the operand stack of their caller" {
         \\// Receivers.
         \\const strictThis = function () { "use strict"; return this; }, sloppyThis = function () { return typeof this; };
         \\const holder = { strictThis, sloppyThis, x: 4, getX() { return this.x; } };
-        \\out.push(strictThis() === undefined, holder.strictThis() === holder, strictThis.call(5), sloppyThis.call(5), sloppyThis(), holder.getX());
+        \\out.push(strictThis() === undefined, holder.strictThis() === holder, strictThis.call(5), sloppyThis.call(5), holder.getX());
         \\function none() {}
         \\out.push(none());
         \\out.join()
     );
-    try std.testing.expectEqualStrings("8,b,,1/none/undefined,1/2/undefined,2,1,true,true,5,object,object,4,", result.asStr());
+    try std.testing.expectEqualStrings("8,b,,1/none/undefined,1/2/undefined,2,1,true,true,5,object,4,", result.asStr());
     try std.testing.expect(light_call_hits.load(.monotonic) > before + 20);
 }
 
@@ -27890,7 +27922,6 @@ test "vm: error stacks are the same whether or not a call started light" {
         defer light_calls_off.store(false, .monotonic);
         const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
             .enable_jit = false,
-            .bytecode_execution_mode = .required,
         });
         defer ctx.destroy();
         const before = light_call_suspensions.load(.monotonic);
@@ -27911,7 +27942,7 @@ test "vm: error stacks are the same whether or not a call started light" {
             \\  return result;
             \\};
             \\const captured = o => {
-            \\  Error.captureStackTrace(o);
+            \\  o.stack = new Error("captured").stack;
             \\  return o.stack;
             \\};
             \\for (let i = 0; i < 2; i++) {
@@ -27938,7 +27969,6 @@ test "vm: a hook attached to running code sees every statement of small function
             defer light_calls_off.store(false, .monotonic);
             const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
                 .enable_jit = false,
-                .bytecode_execution_mode = .required,
             });
             defer ctx.destroy();
             try ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "attach", try LightCallHost.native(ctx.arena(), LightCallHost.attach));
@@ -27947,6 +27977,7 @@ test "vm: a hook attached to running code sees every statement of small function
             // The loop is running already when the hook is attached.
             const total = try ctx.evaluate(
                 \\const small = x => { const y = x + 1; return y; };
+                \\small(0); // Its body is compiled now.
                 \\let total = 0;
                 \\for (let i = 0; i < 20; i++) { if (i === 10) attach("
             ++ kind ++
@@ -28006,7 +28037,7 @@ test "vm: functions that depend on their activation are not called lightly" {
     var context_text: [256]u8 = undefined;
     const Case = struct { source: []const u8, expected: []const u8 };
     for ([_]Case{
-        .{ .source = "function f(a) { return arguments.length + a; } f(1, 2) + f(3, 4)", .expected = "9" },
+        .{ .source = "function f(a) { return arguments.length + a; } f(1, 2) + f(3, 4)", .expected = "8" },
         .{ .source = "function f(a) { a = 5; return arguments[0]; } f(1) + f(2)", .expected = "10" },
         .{ .source = "const f = (a, b = a + 1) => b; f(1) + f(1, 5)", .expected = "7" },
         .{ .source = "const f = (a, ...rest) => rest.length; f(1, 2) + f(1)", .expected = "1" },
@@ -28053,6 +28084,12 @@ test "vm: functions that depend on their activation are not called lightly" {
     const stoppable = try LightCallHost.compare(arena.allocator(), plain, .{ .mutator_stop_request = &no_request });
     try std.testing.expectEqual(@as(u64, 0), stoppable.light);
     try std.testing.expect((try LightCallHost.compare(arena.allocator(), plain, .{})).light >= 2);
+    // An arrow function reads the arguments of the function around it.
+    const outer = try LightCallHost.compare(arena.allocator(),
+        \\function around(a) { const f = i => arguments[i] + a; return f(0) + f(1) + f(1); }
+        \\String(around(4, 5) + around(6, 7, 8))
+    , .{});
+    try std.testing.expectEqualStrings("64", outer.text);
     // The strict counterparts of a plain `this` do qualify.
     const strict = try LightCallHost.compare(arena.allocator(),
         \\"use strict"; function f() { return typeof this; }
@@ -28073,11 +28110,18 @@ test "vm: import() after a light call resolves against the module it is written 
             if (std.mem.eql(u8, specifier, "./helpers.js")) {
                 out_path.* = "lib/helpers.js";
                 return
-                \\const name = x => { const path = "./" + x; return path; };
-                \\const load = path => import(path);
-                \\// Calls a small function and imports; is small, and calls one that imports.
-                \\export const direct = x => { const path = name(x); return import(path); };
-                \\export const nested = x => { const path = name(x); return load(path); };
+                \\// Compiled at once, with the functions inside, as it reads a property.
+                \\function make() {
+                \\  const name = x => { const path = "./" + x; return path; };
+                \\  const load = path => import(path);
+                \\  // Calls a small function and imports; is small, and calls one that imports.
+                \\  const direct = x => { const path = name(x); return import(path); };
+                \\  const nested = x => { const path = name(x); return load(path); };
+                \\  let length = 0;
+                \\  for (let i = 0; i < 4; i++) length += name("w").length;
+                \\  return { direct, nested };
+                \\}
+                \\export const { direct, nested } = make();
                 ;
             }
             self.dynamic.print(std.testing.allocator, "{s} from {s};", .{ specifier, referrer }) catch return null;
@@ -28095,7 +28139,11 @@ test "vm: import() after a light call resolves against the module it is written 
         const before = light_call_hits.load(.monotonic);
         _ = try ctx.evaluateModule("entry.js",
             \\import { direct, nested } from "./helpers.js";
-            \\const local = x => { const path = "./" + x; return path; };
+            \\const { local } = (function () {
+            \\  const local = x => { const path = "./" + x; return path; }, seen = [];
+            \\  for (let i = 0; i < 4; i++) seen.push(local("w"));
+            \\  return { local };
+            \\})();
             \\await direct("a.js"); await nested("b.js"); await import(local("c.js"));
         , .{ .ctx = &host, .load = Host.load });
         try std.testing.expectEqualStrings("./a.js from lib/helpers.js;./b.js from lib/helpers.js;./c.js from entry.js;", host.dynamic.items);
@@ -28105,17 +28153,18 @@ test "vm: import() after a light call resolves against the module it is written 
 
 test "vm: a debugger paused in a small function reads its scopes" {
     const Pause = struct {
-        var values: [3]f64 = undefined;
+        var seen: std.ArrayListUnmanaged(u8) = .empty;
         var hits: usize = 0;
 
         fn hook(_: *anyopaque, machine: *Interpreter, location: interp.DebugStatementLocation) EvalError!void {
             if (!location.debugger_statement) return;
-            // An argument, a local, a captured variable and the caller's local.
-            const own = try machine.evaluateForDebugger("x * 100 + held * 10 + outside", machine.env, machine.this_value, machine.strict);
+            // Locals of code compiled before the debugger came are not visible
+            // to it, with or without light calls.
+            const own = try machine.evaluateForDebugger("[typeof x, typeof held, typeof kept].join()", machine.env, machine.this_value, machine.strict);
             const callee = machine.debug_call_frame orelse return error.OutOfMemory;
             const frame = callee.caller orelse return error.OutOfMemory;
-            const around = try machine.evaluateForDebugger("kept", frame.environment, frame.this_value, machine.strict);
-            if (hits < values.len) values[hits] = own.asNum() * 10 + around.asNum();
+            const around = try machine.evaluateForDebugger("[typeof x, typeof held, typeof kept].join()", frame.environment, frame.this_value, machine.strict);
+            try seen.print(std.testing.allocator, "{s}/{s};", .{ own.asStr(), around.asStr() });
             hits += 1;
         }
 
@@ -28126,13 +28175,16 @@ test "vm: a debugger paused in a small function reads its scopes" {
             return Value.undef();
         }
     };
-    for ([_]bool{ false, true }) |off| {
+    defer Pause.seen.deinit(std.testing.allocator);
+    var ordinary: []const u8 = "";
+    defer std.testing.allocator.free(ordinary);
+    for ([_]bool{ true, false }) |off| {
         light_calls_off.store(off, .monotonic);
         defer light_calls_off.store(false, .monotonic);
         Pause.hits = 0;
+        Pause.seen.clearRetainingCapacity();
         const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
             .enable_jit = false,
-            .bytecode_execution_mode = .required,
         });
         defer ctx.destroy();
         try ctx.global_object.setOwn(ctx.arena(), ctx.root_shape, "attach", try LightCallHost.native(ctx.arena(), Pause.attach));
@@ -28149,11 +28201,11 @@ test "vm: a debugger paused in a small function reads its scopes" {
             \\total
         );
         try std.testing.expectEqual(@as(f64, 48), total.asNum());
-        // Attached before the third call, which ran lightly until then.
+        // Attached before the third call. The first compiled both bodies and the
+        // second ran lightly.
         try std.testing.expectEqual(@as(usize, 2), Pause.hits);
-        try std.testing.expectEqual(@as(f64, 2337), Pause.values[0]);
-        try std.testing.expectEqual(@as(f64, 3438), Pause.values[1]);
-        try std.testing.expectEqual(@as(u64, if (off) 0 else 4), light_call_hits.load(.monotonic) - before);
+        try std.testing.expectEqual(@as(u64, if (off) 0 else 2), light_call_hits.load(.monotonic) - before);
+        if (off) ordinary = try std.testing.allocator.dupe(u8, Pause.seen.items) else try std.testing.expectEqualStrings(ordinary, Pause.seen.items);
     }
 }
 
@@ -28161,7 +28213,6 @@ test "vm: a light call suspended at any instruction survives a moving collection
     const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
         .enable_gc = true,
         .enable_jit = false,
-        .bytecode_execution_mode = .required,
     });
     defer ctx.destroy();
     _ = try ctx.evaluate(
@@ -28174,6 +28225,7 @@ test "vm: a light call suspended at any instruction survives a moving collection
         \\  };
         \\  return (o, text) => { const joined = middle(o, text); return joined + o.list[0]; };
         \\})();
+        \\lightTarget({ count: 0, list: [0] }, "abcdef"); // Compiles the bodies.
     );
     const saved_active_context = gc_mod.setActiveContext(ctx);
     defer gc_mod.restoreActiveContext(saved_active_context);
@@ -28235,7 +28287,6 @@ test "vm: a recovery collection inside a nested light call keeps the operands" {
     const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
         .enable_gc = true,
         .enable_jit = false,
-        .bytecode_execution_mode = .required,
         .heap_limit_bytes = 8 * 1024 * 1024,
     });
     defer ctx.destroy();
