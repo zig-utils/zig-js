@@ -38,6 +38,10 @@ const builtin = @import("builtin");
 /// Process-global source of unique cycle ids. Starts at 1 so 0 means "no
 /// request" / "never published".
 var next_cycle: std.atomic.Value(u64) = .init(1);
+/// Process-global source of unique RootHandshake instance ids so per-thread
+/// publication caches never dereference potentially freed `*const RootHandshake`
+/// pointers across sequential `Context` lifetimes (#152).
+var next_handshake_id: std.atomic.Value(u64) = .init(1);
 
 fn allocateCycleId() u64 {
     var current = next_cycle.load(.monotonic);
@@ -52,7 +56,22 @@ fn allocateCycleId() u64 {
     }
 }
 
+fn allocateHandshakeId() u64 {
+    var current = next_handshake_id.load(.monotonic);
+    while (true) {
+        const id = if (current == 0) 1 else current;
+        const next = if (id == std.math.maxInt(u64)) 1 else id + 1;
+        if (next_handshake_id.cmpxchgWeak(current, next, .monotonic, .monotonic)) |observed| {
+            current = observed;
+            continue;
+        }
+        return id;
+    }
+}
+
 pub const RootHandshake = struct {
+    /// Monotonic instance identity (lazily assigned on first use, never reused).
+    id: std.atomic.Value(u64) = .init(0),
     /// Cycle id the collector currently wants roots for; 0 when idle.
     /// Kept on its own cache line so mutator ack traffic never invalidates the
     /// read-mostly `request` line polled at every safepoint.
@@ -70,35 +89,41 @@ pub const RootHandshake = struct {
     in_flight_publishers: std.atomic.Value(u32) = .init(0),
 
     const PublishedEntry = struct {
-        handshake: ?*const RootHandshake = null,
+        handshake_id: u64 = 0,
         cycle: u64 = 0,
     };
-    /// Per-thread table of last published cycle per handshake. Slots holding an
-    /// inactive handshake (`request != cycle`) are reclaimed first so active
-    /// multi-Context handshakes on the same thread are never evicted (#151).
+    /// Per-thread table of last published cycle per handshake id. Stores only
+    /// scalar ids (never raw `*const RootHandshake` pointers), preventing UAF
+    /// when earlier `Context`s are destroyed (#152).
     threadlocal var published: [64]PublishedEntry = @splat(.{});
     threadlocal var published_next: usize = 0;
 
+    fn ensureId(self: *RootHandshake) u64 {
+        const existing = self.id.load(.acquire);
+        if (existing != 0) return existing;
+        const fresh = allocateHandshakeId();
+        return self.id.cmpxchgStrong(0, fresh, .acq_rel, .acquire) orelse fresh;
+    }
+
     fn hasPublished(self: *const RootHandshake, req: u64) bool {
+        const hid = self.id.load(.acquire);
+        if (hid == 0) return false;
         for (published) |entry| {
-            if (entry.handshake == self and entry.cycle == req) return true;
+            if (entry.handshake_id == hid and entry.cycle == req) return true;
         }
         return false;
     }
 
-    fn recordPublished(self: *const RootHandshake, req: u64) void {
+    fn recordPublished(self: *RootHandshake, req: u64) void {
+        const hid = self.ensureId();
         var free_slot: ?usize = null;
         for (&published, 0..) |*entry, idx| {
-            if (entry.handshake == self) {
+            if (entry.handshake_id == hid) {
                 entry.cycle = req;
                 return;
             }
-            if (free_slot == null) {
-                if (entry.handshake) |other| {
-                    if (other.request.load(.acquire) != entry.cycle) free_slot = idx;
-                } else {
-                    free_slot = idx;
-                }
+            if (free_slot == null and entry.handshake_id == 0) {
+                free_slot = idx;
             }
         }
         const slot = free_slot orelse blk: {
@@ -106,13 +131,14 @@ pub const RootHandshake = struct {
             published_next +%= 1;
             break :blk s;
         };
-        published[slot] = .{ .handshake = self, .cycle = req };
+        published[slot] = .{ .handshake_id = hid, .cycle = req };
     }
 
     /// Collector: open a request expecting `expected_mutators` running threads
     /// to publish. Returns the unique cycle id. The `request` store is `release`
     /// so a mutator that acquire-loads it also observes the reset ack_state/expected.
     pub fn open(self: *RootHandshake, expected_mutators: u32) u64 {
+        _ = self.ensureId();
         const cycle = allocateCycleId();
         const seq = self.open_seq.fetchAdd(1, .monotonic) +% 1;
         self.ack_state.store(@as(u64, seq) << 32, .monotonic);
@@ -132,12 +158,13 @@ pub const RootHandshake = struct {
     pub fn serviceSafepoint(self: *RootHandshake, arg: anytype, comptime publish: fn (@TypeOf(arg)) void) void {
         const req = self.request.load(.acquire);
         if (req == 0 or self.hasPublished(req)) return;
-        _ = self.in_flight_publishers.fetchAdd(1, .acq_rel);
+        // Dekker StoreLoad pair with `close()` (.seq_cst on both sides): either
+        // we observe `request == 0` below, or `close()` observes our increment
+        // of `in_flight_publishers` and waits until our `publish` returns (#153).
+        _ = self.in_flight_publishers.fetchAdd(1, .seq_cst);
         defer _ = self.in_flight_publishers.fetchSub(1, .release);
         const seq = self.open_seq.load(.acquire);
-        // Re-check that `request` is still open on `req` after registering
-        // `in_flight_publishers` so `close()` always waits for our `publish`.
-        if (self.request.load(.acquire) != req) return;
+        if (self.request.load(.seq_cst) != req) return;
         publish(arg);
         self.recordPublished(req);
         var cur = self.ack_state.load(.acquire);
@@ -178,9 +205,10 @@ pub const RootHandshake = struct {
     /// Collector: close the request once roots are gathered, waiting for any
     /// in-flight mutator `publish` call to finish before collector state tears down.
     pub fn close(self: *RootHandshake) void {
-        self.request.store(0, .release);
+        // Dekker StoreLoad pair with `serviceSafepoint()` (.seq_cst on both sides).
+        self.request.store(0, .seq_cst);
         var spins: usize = 0;
-        while (self.in_flight_publishers.load(.acquire) != 0) : (spins += 1) {
+        while (self.in_flight_publishers.load(.seq_cst) != 0) : (spins += 1) {
             if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }

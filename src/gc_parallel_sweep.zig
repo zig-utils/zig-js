@@ -175,8 +175,9 @@ pub fn runSweep(
     if (slab_count == 0) return .{};
     const lanes = chooseLaneCount(slab_count, total_bytes, cfg);
 
-    // Small-heap serial fast path: zero atomic range ops, zero helper spawns.
-    if (lanes <= 1) {
+    // Small-heap (or >u32 slab count) serial fast path: zero atomic range ops,
+    // zero helper spawns, and no `@intCast(u32)` overflow (#164).
+    if (lanes <= 1 or slab_count > std.math.maxInt(u32)) {
         var lane_stats = LaneSweepStats{};
         for (0..slab_count) |idx| {
             lane_stats.addSlab(sweepSlab(ctx, idx), false);
@@ -256,6 +257,10 @@ pub fn runSweep(
             threads[lane] = null;
         }
     }
+
+    // If every helper failed to spawn, disable work stealing before lane 0 runs
+    // so lane 0 does not record unspawned fallback lanes as stolen (#164).
+    if (spawned == 0) shared.enable_steal = false;
 
     // Caller executes lane 0, plus any unspawned fallback lanes.
     shared.runLane(0);

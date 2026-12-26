@@ -206,6 +206,10 @@ pub fn parkRecord() *ParkScan {
 /// Must be `inline` so `spillRegisters` and `currentSp()` capture the caller's
 /// live callee-saved registers and stack frame rather than an ephemeral callee
 /// frame that pops before the caller blocks.
+/// SysV x86-64 ABI defines a 128-byte red zone below `%rsp` where leaf
+/// functions may hold live values without adjusting `%rsp` (#162).
+const sysv_red_zone_bytes: usize = if (builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows) 128 else 0;
+
 pub inline fn beginPark() void {
     // Ensure OS stack bounds are populated even for embedder/worker threads
     // that park before entering JS via `enter()`.
@@ -215,7 +219,7 @@ pub inline fn beginPark() void {
     // Clamp to the OS stack bounds: defends the collector against a wild `high`
     // and, when this thread parked with no JS-entry frame, falls back to the
     // real stack base instead of publishing an empty `[sp, sp]` range.
-    const r = clampToBounds(sp, stack_high orelse 0);
+    const r = clampToBounds(sp -| sysv_red_zone_bytes, stack_high orelse 0);
     tl_park.lo = r.lo;
     tl_park.high = if (r.high == 0) sp else r.high;
     @atomicStore(bool, &tl_park.parked, true, .release);
@@ -491,9 +495,10 @@ fn scanNoInline(v: anytype) bool {
     for (regs) |word_val| v.markConservativeWord(word_val);
 
     // Real current stack pointer: the lowest live address. Everything from here
-    // up to `high` is a live frame (downward-growing stacks: aarch64/x86_64).
+    // (minus the SysV x86-64 red zone, if applicable) up to `high` is a live
+    // frame (downward-growing stacks: aarch64/x86_64).
     const sp = currentSp();
-    const clamped = clampToBounds(sp, stack_high orelse 0);
+    const clamped = clampToBounds(sp -| sysv_red_zone_bytes, stack_high orelse 0);
     const lo_raw = clamped.lo;
     const high = clamped.high;
     if (sp == 0 or high == 0 or lo_raw >= high) {
@@ -582,8 +587,8 @@ test "stack_scan: park publishes a bounded, non-empty range" {
 
 test "stack_scan: ABI spill_count covers every callee-saved GPR and scan marks spilled registers (#500 / #1252)" {
     const expected_spills: usize = switch (builtin.cpu.arch) {
-        .aarch64, .aarch64_be => 11,
-        .x86_64 => if (builtin.os.tag == .windows) 8 else 6,
+        .aarch64, .aarch64_be => 11 + 8,
+        .x86_64 => if (builtin.os.tag == .windows) 8 + 20 else 6,
         else => 1,
     };
     try std.testing.expectEqual(expected_spills, spill_count);

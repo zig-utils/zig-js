@@ -530,6 +530,10 @@ pub const Shape = struct {
     /// serializes insertion and same-name convergence.
     transition_head: std.atomic.Value(?*TransitionList.Head) = .init(null),
     transition_count: std.atomic.Value(usize) = .init(0),
+    /// Fixed-size bounded direct-mapped overflow cache lazily allocated only
+    /// once `transition_count >= max_transition_fanout`, so repeated property
+    /// transitions past the skip-list cap converge and stop leaking arena Shapes (#165).
+    overflow_transitions: std.atomic.Value(?*OverflowCache) = .init(null),
     /// The two most recently taken transition edges, newest first. Probed by
     /// name before the keyed skip list: shapes that fan out widely (the root,
     /// prototype-less dictionaries) still see the same few additions in a row
@@ -544,6 +548,20 @@ pub const Shape = struct {
     /// Cap per-Shape outgoing transition fanout cached in the permanent arena
     /// so dynamic-key dictionary objects cannot grow TransitionLists without bound (#155).
     const max_transition_fanout: usize = 4096;
+    const overflow_cache_slots: usize = 256;
+    const OverflowCache = [overflow_cache_slots]std.atomic.Value(?*Shape);
+
+    inline fn overflowSlotIndex(head: *const TransitionList.Head, name: []const u8) usize {
+        return @intCast(TransitionKeySource.SipHash.toInt(name, &head.seed) & (overflow_cache_slots - 1));
+    }
+
+    inline fn recordRecentTransition(self: *Shape, child: *Shape) void {
+        const newest = self.recent_transitions[0].load(.acquire);
+        if (newest != child) {
+            self.recent_transitions[1].store(newest, .release);
+            self.recent_transitions[0].store(child, .release);
+        }
+    }
 
     inline fn lookupStrideForDepth(depth: u32) u32 {
         if (depth < 512) return 8;
@@ -804,9 +822,20 @@ pub const Shape = struct {
         const node_align_bytes = comptime @max(@alignOf(TransitionList.Node), @alignOf(TransitionList.Link));
 
         if (self.transition_head.load(.monotonic)) |head| {
-            // Once a shape exceeds dictionary-mode fanout cutoff, create the
-            // child shape without adding another permanent TransitionList node (#155).
+            // Once a shape exceeds dictionary-mode fanout cutoff, store the
+            // child in a bounded direct-mapped overflow cache + recent_transitions
+            // so repeated transitions for the same property converge without
+            // unbounded skip-list or permanent-arena Shape growth (#165).
             if (self.transition_count.load(.monotonic) >= max_transition_fanout) {
+                const slot_idx = overflowSlotIndex(head, name);
+                if (self.overflow_transitions.load(.monotonic)) |cache| {
+                    if (cache[slot_idx].load(.acquire)) |existing| {
+                        if (existing.name != null and std.mem.eql(u8, existing.name.?, name)) {
+                            self.recordRecentTransition(existing);
+                            return existing;
+                        }
+                    }
+                }
                 const name_off = @sizeOf(Shape);
                 const total_bytes = std.math.add(usize, name_off, name.len) catch return error.OutOfMemory;
                 const raw = try arena.alignedAlloc(u8, slab_align, total_bytes);
@@ -826,6 +855,14 @@ pub const Shape = struct {
                     .lookup_root_depth = next_lookup.depth,
                     .owner = self.owner,
                 };
+                const cache = self.overflow_transitions.load(.monotonic) orelse blk: {
+                    const allocated = try arena.create(OverflowCache);
+                    allocated.* = @splat(.init(null));
+                    self.overflow_transitions.store(allocated, .release);
+                    break :blk allocated;
+                };
+                cache[slot_idx].store(child, .release);
+                self.recordRecentTransition(child);
                 return child;
             }
             // Steady-state fanout: [ Shape | Node + links | name ] in 1 allocation.
@@ -931,10 +968,21 @@ pub const Shape = struct {
             return child;
         };
         if (self.transition_head.load(.acquire)) |head| {
-            const child = TransitionList.get(head, name) orelse return null;
-            self.recent_transitions[1].store(newest, .release);
-            self.recent_transitions[0].store(child, .release);
-            return child;
+            if (TransitionList.get(head, name)) |child| {
+                self.recent_transitions[1].store(newest, .release);
+                self.recent_transitions[0].store(child, .release);
+                return child;
+            }
+            if (self.overflow_transitions.load(.acquire)) |cache| {
+                if (cache[overflowSlotIndex(head, name)].load(.acquire)) |child| {
+                    if (child.name != null and std.mem.eql(u8, child.name.?, name)) {
+                        self.recent_transitions[1].store(newest, .release);
+                        self.recent_transitions[0].store(child, .release);
+                        return child;
+                    }
+                }
+            }
+            return null;
         }
         if (self.single_transition.load(.acquire)) |only| {
             if (std.mem.eql(u8, only.name.?, name)) return only;

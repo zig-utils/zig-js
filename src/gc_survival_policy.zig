@@ -218,23 +218,24 @@ pub const PretenureController = struct {
         const idx = slotIndex(site_id);
         const slot = &self.slots[idx];
         const clamped_surv = @min(survived, allocated);
+        // Atomically claim exclusive ownership (`0|2 -> 1`) before touching
+        // counters or evicting so concurrent writers, `updateAfterCycle`, and
+        // `reset` can never tear or lose updates (#163).
         const st = slot.state.load(.acquire);
-        if (st == 2 and slot.site_id.load(.acquire) == site_id) {
+        if (st == 1) return;
+        if (slot.state.cmpxchgStrong(st, 1, .acq_rel, .acquire) != null) return;
+        defer slot.state.store(2, .release);
+        if (st == 2 and slot.site_id.load(.monotonic) == site_id) {
             _ = slot.allocated_bytes.fetchAdd(allocated, .monotonic);
             _ = slot.survived_bytes.fetchAdd(clamped_surv, .monotonic);
             return;
         }
-        // Atomically claim exclusive ownership to initialize/evict the slot so
-        // concurrent colliding sites cannot tear counters.
-        if (st == 1) return;
-        if (slot.state.cmpxchgStrong(st, 1, .acq_rel, .acquire) != null) return;
         slot.site_id.store(site_id, .release);
         slot.pretenured.store(0, .monotonic);
         slot.ewma_survival_permille.store(ewma_uninitialized, .monotonic);
         slot.cycles_since_probe.store(0, .monotonic);
         slot.allocated_bytes.store(allocated, .monotonic);
         slot.survived_bytes.store(clamped_surv, .monotonic);
-        slot.state.store(2, .release);
     }
 
     /// Re-evaluate all occupied slots at cycle end using fixed-point EWMA and
@@ -294,13 +295,23 @@ pub const PretenureController = struct {
 
     pub fn reset(self: *PretenureController) void {
         for (&self.slots) |*slot| {
-            slot.state.store(0, .release);
+            // Claim exclusive ownership (`0|2 -> 1`) so reset never races
+            // concurrent `recordSiteBytes` or `updateAfterCycle` (#163).
+            while (true) {
+                const st = slot.state.load(.acquire);
+                if (st == 1) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                if (slot.state.cmpxchgWeak(st, 1, .acq_rel, .acquire) == null) break;
+            }
             slot.site_id.store(0, .monotonic);
             slot.allocated_bytes.store(0, .monotonic);
             slot.survived_bytes.store(0, .monotonic);
             slot.ewma_survival_permille.store(ewma_uninitialized, .monotonic);
             slot.pretenured.store(0, .release);
             slot.cycles_since_probe.store(0, .monotonic);
+            slot.state.store(0, .release);
         }
     }
 };
@@ -364,17 +375,8 @@ pub fn selectEvacuationRegions(
             plan.skipped_low_garbage += 1;
         }
     }
-    if (copy_budget_bytes == 0) {
-        for (candidates) |cand| {
-            if (cand.pinned_bytes != 0 or cand.total_bytes == 0) continue;
-            if (cand.deadPermille() < cfg.evacuation_min_dead_permille or
-                cand.livePermille() > cfg.evacuation_max_live_permille) continue;
-            if (cand.live_bytes > 0) plan.skipped_over_budget += 1;
-        }
-        return plan;
-    }
-    if (out_region_ids.len == 0) return plan;
-
+    // Do NOT early-return on `copy_budget_bytes == 0`: 100%-dead regions
+    // (`live_bytes == 0`) require zero copy bytes and still fit within budget 0 (#163).
     // Track already-picked indices in a stack bitset when small, or greedy pass.
     // Bounded O(K * N) selection where K = min(out_region_ids.len, candidates.len)
     // allocates zero heap memory and is 100% deterministic.
