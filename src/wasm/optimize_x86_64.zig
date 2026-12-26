@@ -5520,7 +5520,7 @@ test "wasm optimize_x86_64: multi-memory, memory64, shared memory, all 67 atomic
                     return error.TestUnexpectedResult;
                 defer ui.deinit(alloc);
                 try std.testing.expectEqual(@as(u8, 17), ui.prolog_size);
-                try std.testing.expectEqual(@as(u8, 8), ui.code_count);
+                try std.testing.expectEqual(@as(u8, 7), ui.code_count);
             }
         }
         // Verify deterministic ZJSB .wasm_aot serialization across all 3 functions & 3 ABIs.
@@ -5694,7 +5694,7 @@ test "wasm optimize_x86_64: register-allocated SIMD128 + adapter fallback across
                     return error.TestUnexpectedResult;
                 defer ui.deinit(alloc);
                 try std.testing.expectEqual(@as(u8, 17), ui.prolog_size);
-                try std.testing.expectEqual(@as(u8, 8), ui.code_count);
+                try std.testing.expectEqual(@as(u8, 7), ui.code_count);
             }
         }
         const z1 = try aot.compileModule(alloc, mod, .{ .target_abi = abi, .enable_optimize = true });

@@ -1196,16 +1196,10 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 instr.imm = .{ .call_indirect = .{ .type_index = typeidx, .table_index = tableidx } };
             },
             .return_call_indirect => {
-                // Mirror `.call_indirect`: without reference_types, tableidx must be single-byte 0x00 (#203).
+                // Per the WebAssembly Tail-Call Proposal, `return_call_indirect`
+                // always carries `(typeidx: u32, tableidx: u32)` (no legacy 0x00 flag).
                 const typeidx = try r.readU32Leb();
-                const tableidx = if (r.features.reference_types)
-                    try r.readU32Leb()
-                else blk: {
-                    const z_off = r.offset();
-                    if (try r.readU8() != 0x00)
-                        return r.failAt(z_off, "zero flag expected", .{});
-                    break :blk 0;
-                };
+                const tableidx = try r.readU32Leb();
                 instr.imm = .{ .call_indirect = .{
                     .type_index = typeidx,
                     .table_index = tableidx,
