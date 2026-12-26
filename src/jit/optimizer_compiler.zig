@@ -852,6 +852,8 @@ pub fn lower(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: std
         // out of the tier; they are now modelled as `.load_var` and staged as
         // zero-input runtime operations.
         .interpreter_value => return error.UnsupportedChunk,
+        // `number_loops.zig` makes these in graphs of its own.
+        .convert, .load_element, .store_element => return error.UnsupportedChunk,
         .branch_predicate => {
             types[node.id] = .boolean;
             try operations.append(allocator, .{ .kind = .branch_predicate, .destination = @intCast(node.id), .block = node.block, .lhs = @intCast(try resolveAlias(node.lhs, aliases)), .immediate = node.immediate, .origin = node.origin });
