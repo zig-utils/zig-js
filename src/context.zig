@@ -187,8 +187,8 @@ const gc_auto_compaction_min_reclaimable_bytes: usize = 512 * 1024;
 /// application whose start-up builds a few megabytes of objects that all stay
 /// alive would trace them once per doubling. A Context that promotes less than
 /// this never needs the collection. Contexts with a heap limit keep the small
-/// threshold, and so do Contexts with JavaScript threads, which trace while
-/// their peers run instead of stopping at an evaluation boundary.
+/// threshold, and so do those that trace while script runs (`concurrent_gc`,
+/// JavaScript threads) instead of stopping at an evaluation boundary.
 const runtime_gc_first_full_bytes: usize = 16 * 1024 * 1024;
 
 /// Serializes calls into an embedder allocator that may not itself be safe for
@@ -6078,7 +6078,7 @@ pub const Context = struct {
             h.setNurseryMinimumBytes(runtime_gc_nursery_minimum_bytes);
             h.setNurseryEnabled(true);
             h.setMovingNurseryEnabled(true);
-            if (options.heap_limit_bytes == null and !options.enable_threads) {
+            if (options.heap_limit_bytes == null and !options.enable_threads and !options.concurrent_gc) {
                 h.threshold_bytes = runtime_gc_first_full_bytes;
                 gc_state.quiescent_full_live_bytes = runtime_gc_first_full_bytes;
             }

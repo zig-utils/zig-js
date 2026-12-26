@@ -1258,7 +1258,8 @@ test "script_cache: a body stays unread until its first use and tells its names"
     const names = &outer.body.unread().?.names;
     for ([_][]const u8{ "first", "second", "used", "inner", "Inner", "named", "declaredOnly", "eval", "String" }) |name|
         try std.testing.expect(names.mentions(name));
-    for ([_][]const u8{ "outer", "small", "plain", "length", "method", "use", "" }) |name|
+    // (A method's function node carries the method's name, so "method" counts.)
+    for ([_][]const u8{ "outer", "small", "plain", "length", "use", "" }) |name|
         try std.testing.expect(!names.mentions(name));
     var identifiers = names.identifiers();
     while (identifiers.next()) |name| try std.testing.expect(!std.mem.eql(u8, name, "declaredOnly"));
