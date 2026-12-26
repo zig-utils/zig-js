@@ -15698,29 +15698,25 @@ export fn JSGlobalObject__clearException(global: JSContextRef) callconv(.c) void
 
 fn privateCPUProfilerSetHooks(group: *CContextGroup, enabled: bool) void {
     const hook: ?interp.ProfileStatementHook = if (enabled) privateCPUProfilerStatementBoundary else null;
-    group.primary.profile_statement_ctx = if (enabled) group else null;
-    group.primary.profile_statement_hook = hook;
-    for (group.contexts.items) |context| {
-        context.profile_statement_ctx = if (enabled) group else null;
-        context.profile_statement_hook = hook;
-        // JavaScript that is running now, and called this, is sampled too.
-        // With parallel mutators only this thread's own execution may change.
-        if (context.gc_cooperative_enabled) continue;
-        context.lockActiveInterpreters();
-        defer context.unlockActiveInterpreters();
-        for (context.active_interpreters.items) |machine| {
-            machine.profile_statement_ctx = if (enabled) group else null;
-            machine.profile_statement_hook = hook;
-        }
-    }
-    if (gc_mod.currentInterpreter()) |machine| for (group.contexts.items) |context| {
-        if (!context.gc_cooperative_enabled) continue;
-        context.lockActiveInterpreters();
-        defer context.unlockActiveInterpreters();
-        if (std.mem.indexOfScalar(*interp.Interpreter, context.active_interpreters.items, machine) == null) continue;
-        machine.profile_statement_ctx = if (enabled) group else null;
+    // `contexts` lists only the realms made after the primary one.
+    privateCPUProfilerSetContextHook(group, group.primary, hook);
+    for (group.contexts.items) |context| if (context != group.primary) privateCPUProfilerSetContextHook(group, context, hook);
+}
+
+fn privateCPUProfilerSetContextHook(group: *CContextGroup, context: *Context, hook: ?interp.ProfileStatementHook) void {
+    const hook_ctx: ?*anyopaque = if (hook != null) group else null;
+    context.profile_statement_ctx = hook_ctx;
+    context.profile_statement_hook = hook;
+    // JavaScript that is running now, and called this, is sampled too. With
+    // parallel mutators only this thread's own execution may change.
+    const own = gc_mod.currentInterpreter();
+    context.lockActiveInterpreters();
+    defer context.unlockActiveInterpreters();
+    for (context.active_interpreters.items) |machine| {
+        if (context.gc_cooperative_enabled and machine != own) continue;
+        machine.profile_statement_ctx = hook_ctx;
         machine.profile_statement_hook = hook;
-    };
+    }
 }
 
 fn privateCPUProfilerStatementBoundary(
@@ -21070,6 +21066,9 @@ fn debuggerInspectorStateForGlobal(context: *Context) ?*CInspectorState {
     }
     const opaque_group = context.c_api_group orelse return null;
     const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+    if (inspectorState(group.primary)) |state| {
+        if (inspectorHasDebugger(state)) return state;
+    }
     for (group.contexts.items) |realm| {
         const state = inspectorState(realm) orelse continue;
         if (inspectorHasDebugger(state)) return state;
