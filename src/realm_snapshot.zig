@@ -242,6 +242,16 @@ const StringPoolBuilder = struct {
     }
 };
 
+fn shapeChainHasKey(comptime T: type, shapes: []const T, parent_shape_index: u32, key: []const u8) bool {
+    var cur = parent_shape_index;
+    while (cur != 0) {
+        const tr = shapes[cur - 1];
+        if (std.mem.eql(u8, tr.name, key)) return tr.op == .add;
+        cur = tr.parent_shape_index;
+    }
+    return false;
+}
+
 /// Encode immutable realm bootstrap state into a deterministic, SHA-256-protected
 /// `ZJSB` (`.realm_template`) byte slice owned by `allocator`.
 pub fn encodeSnapshot(
@@ -272,6 +282,9 @@ pub fn encodeSnapshot(
     try writeU32(&payload, allocator, std.math.cast(u32, view.shapes.len) orelse return error.ResourceLimitExceeded);
     for (view.shapes, 0..) |tr, i| {
         if (tr.parent_shape_index > i) return error.InvalidShapeParent;
+        const present = shapeChainHasKey(@TypeOf(tr), view.shapes, tr.parent_shape_index, tr.name);
+        if (tr.op == .delete and !present) return error.InvalidDeleteTransition;
+        if (tr.op == .add and present) return error.MalformedSnapshotPayload;
         try writeU32(&payload, allocator, tr.parent_shape_index);
         try writeU32(&payload, allocator, try pool.intern(tr.name));
         try writeU8(&payload, allocator, @intFromEnum(tr.op));
@@ -369,9 +382,13 @@ pub fn decodeSnapshot(
         if (name_idx >= owned_strings.len) return error.InvalidAtomIndex;
         const raw_op = try r.readU8();
         const op = std.enums.fromInt(ShapeTransitionOp, raw_op) orelse return error.InvalidShapeOp;
+        const name = owned_strings[name_idx];
+        const present = shapeChainHasKey(DecodedShapeTransition, shapes[0..i], parent, name);
+        if (op == .delete and !present) return error.InvalidDeleteTransition;
+        if (op == .add and present) return error.MalformedSnapshotPayload;
         shapes[i] = .{
             .parent_shape_index = parent,
-            .name = owned_strings[name_idx],
+            .name = name,
             .op = op,
         };
     }
@@ -512,6 +529,7 @@ fn dupeOptionalStr(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.Er
 /// ZERO ZJSB re-parsing, and fresh realm-isolated mutable inline caches,
 /// binary profiles, constants, and tiering/profiling state.
 fn cloneTemplateChunkIntoRealm(
+    scratch_allocator: std.mem.Allocator,
     realm_arena: std.mem.Allocator,
     template: *const bc.Chunk,
     string_materializer: ?bytecode_artifact.StringMaterializer,
@@ -662,9 +680,12 @@ fn cloneTemplateChunkIntoRealm(
     std.debug.assert(template.fns.items.len == 0);
     if (template.consts.items.len != 0) {
         try chunk.consts.ensureTotalCapacity(realm_arena, template.consts.items.len);
+        var wtf8_scratch = std.heap.ArenaAllocator.init(scratch_allocator);
+        defer wtf8_scratch.deinit();
         for (template.consts.items) |c| {
             if (c.isString()) {
-                const utf8 = try c.asWtf8(realm_arena);
+                _ = wtf8_scratch.reset(.retain_capacity);
+                const utf8 = try c.asWtf8(wtf8_scratch.allocator());
                 const mat_val = if (string_materializer) |mat|
                     try mat.materialize(mat.ctx, utf8)
                 else
@@ -727,7 +748,6 @@ pub fn materializeIntoRealm(
     limits: artifact_format.ResourceLimits,
     string_materializer: ?bytecode_artifact.StringMaterializer,
 ) RealmSnapshotError!MaterializedRealm {
-    _ = scratch_allocator;
 
     try checkSnapshotLimits(snapshot, limits);
     for (snapshot.builtins) |b| {
@@ -755,6 +775,7 @@ pub fn materializeIntoRealm(
     const builtins = try realm_arena.alloc(MaterializedBuiltin, snapshot.builtins.len);
     for (snapshot.builtins, 0..) |*b, i| {
         const chunk = try cloneTemplateChunkIntoRealm(
+            scratch_allocator,
             realm_arena,
             &b.template_chunk,
             string_materializer,

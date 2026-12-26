@@ -345,6 +345,7 @@ const Decoder = struct {
     decoded_references: usize = 0,
     max_references: usize = default_policy.max_objects,
     allow_node_backrefs: bool = false,
+    require_existing_backref: bool = false,
     stack_floor: usize,
 
     const Object = struct { address: usize, type_index: u32, complete: bool = false };
@@ -515,7 +516,9 @@ const Decoder = struct {
         if (self.decoded_references >= self.max_references) return error.Corrupt;
         self.decoded_references += 1;
         const reference = try self.varint();
-        if (reference != 0) {
+        if (reference == 0) {
+            if (self.require_existing_backref) return error.Corrupt;
+        } else {
             if (!self.allow_node_backrefs and (Child == ast.Node or Child == ast.FunctionNode or Child == ast.ClassExpr))
                 return error.Corrupt;
             const index = std.math.cast(usize, reference - 1) orelse return error.Corrupt;
@@ -563,6 +566,27 @@ pub fn decodeWithPolicy(
         return null;
     const payload = entry[@sizeOf(Header)..];
     if (std.hash.Wyhash.hash(type_fingerprint, payload) != header.payload_checksum) return null;
+    // Validate into a disposable scratch arena first so corrupt payloads never
+    // leak partial AST allocations into the long-lived caller `arena`.
+    {
+        var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+        defer scratch_arena.deinit();
+        var validator = Decoder{
+            .bytes = payload,
+            .arena = scratch_arena.allocator(),
+            .gpa = gpa,
+            .source = source,
+            .max_objects = policy.max_objects,
+            .max_references = std.math.mul(usize, policy.max_objects, 4) catch std.math.maxInt(usize),
+            .stack_floor = stack_scan.nestingStackFloor(),
+        };
+        defer validator.objects.deinit(gpa);
+        const validated = decodeParts(&validator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Corrupt => return null,
+        };
+        if (validator.pos != payload.len or validated.program.* != .program) return null;
+    }
     var decoder = Decoder{
         .bytes = payload,
         .arena = arena,
@@ -585,7 +609,11 @@ fn decodeParts(decoder: *Decoder) DecodeError!Parsed {
     const program = try decoder.pointer(*Node, Node);
     const strict = try decoder.value(bool);
     decoder.allow_node_backrefs = true;
+    decoder.require_existing_backref = true;
     const locations = try decoder.value([]const StatementLocation);
+    for (locations) |loc| {
+        if (loc.offset > decoder.source.len) return error.Corrupt;
+    }
     return .{ .program = program, .statement_locations = locations, .strict = strict };
 }
 

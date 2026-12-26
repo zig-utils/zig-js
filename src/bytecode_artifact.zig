@@ -112,14 +112,17 @@ const StringPoolBuilder = struct {
     }
 
     fn internOwned(self: *StringPoolBuilder, s: []u8) !u32 {
-        errdefer self.allocator.free(s);
+        var owned_transferred = false;
+        errdefer if (!owned_transferred) self.allocator.free(s);
         if (!artifact_format.isValidWtf8(s)) return error.InvalidUtf8;
         if (self.index.get(s)) |existing| {
             self.allocator.free(s);
+            owned_transferred = true;
             return existing;
         }
         const idx = std.math.cast(u32, self.list.items.len) orelse return error.ResourceLimitExceeded;
         try self.owned.append(self.allocator, s);
+        owned_transferred = true;
         try self.list.append(self.allocator, s);
         try self.index.put(self.allocator, s, idx);
         return idx;
@@ -428,6 +431,8 @@ pub fn encodeChunkWithSourceMap(
     }, limits);
 }
 
+pub const max_chunk_slots: u32 = 65536;
+
 /// Validate every decoded instruction's opcode operands and structural chunk
 /// invariants so hostile or corrupted artifacts can never publish out-of-bounds
 /// jump targets, pool indices, or slot references.
@@ -440,6 +445,10 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
     const binding_plan_len = chunk.binding_reference_plans.items.len;
     const eval_plan_len = chunk.direct_eval_plans.items.len;
 
+    if (local_count > max_chunk_slots or scratch_count > max_chunk_slots)
+        return error.ResourceLimitExceeded;
+    if (chunk.debug_sites.items.len != 0)
+        return error.UnsupportedAstDependency;
     if (chunk.param_count > local_count) return error.InvalidSlotMetadata;
     if (chunk.rest_parameter_index) |ri| {
         if (ri >= chunk.parameter_slots.len) return error.InvalidSlotMetadata;
@@ -549,9 +558,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .load_var,
             .load_var_or_undef,
             .store_var,
-            .def_var,
             .name_anon,
-            .init_prop,
             .init_class_field,
             .init_private_field,
             .get_prop,
@@ -567,8 +574,18 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .tail_call_method,
             => if (inst.a >= name_len) return error.InvalidOperandIndex,
 
+            .def_var => {
+                if (inst.a >= name_len or inst.b > 3) return error.InvalidOperandIndex;
+            },
+
+            .init_prop => {
+                if (inst.a >= name_len) return error.InvalidOperandIndex;
+                if ((inst.b & ~(bc.literal_function_method | bc.literal_function_anonymous)) != 0)
+                    return error.InvalidOperandIndex;
+            },
+
             .def_lex => {
-                if (inst.a >= name_len or inst.b > 2) return error.InvalidOperandIndex;
+                if (inst.a >= name_len or inst.b == 0 or inst.b > 4) return error.InvalidOperandIndex;
             },
 
             .super_set_from, .delete_prop => {
@@ -636,10 +653,13 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             .load_local_lexical,
             .store_local,
             .store_local_mapped,
-            .store_local_lexical,
             .collect_rest_parameter,
             .super_construct_default,
             => if (inst.a >= local_count) return error.InvalidOperandIndex,
+
+            .store_local_lexical => {
+                if (inst.a >= local_count or inst.b > 1) return error.InvalidOperandIndex;
+            },
 
             .load_upval,
             .load_upval_mapped,
@@ -1074,9 +1094,12 @@ pub const LocalExportEntry = struct {
 
 pub const IndirectExportEntry = struct {
     module_request_index: u32,
-    /// Imported binding name (or `"default"`); never `"*"`.
-    import_name: []const u8,
+    /// Imported binding name (or `"default"`). Empty when `is_namespace` is true
+    /// (`export * as ns from "./dep"`). Never literal `"*"`.
+    import_name: []const u8 = "",
     export_name: []const u8,
+    /// True for `export * as export_name from "./dep"` (`~all~` namespace re-export).
+    is_namespace: bool = false,
 };
 
 pub const ModuleMetadata = struct {
@@ -1225,9 +1248,15 @@ fn validateModuleMetadata(
     for (meta.indirect_exports) |exp| {
         if (exp.module_request_index >= meta.requested_modules.len)
             return error.InvalidModuleRequestIndex;
-        if (exp.export_name.len == 0 or exp.import_name.len == 0 or
-            !artifact_format.isValidWtf8(exp.export_name) or !artifact_format.isValidWtf8(exp.import_name))
+        if (exp.export_name.len == 0 or !artifact_format.isValidWtf8(exp.export_name))
             return error.InvalidModuleMetadata;
+        if (exp.is_namespace) {
+            if (exp.import_name.len != 0) return error.InvalidModuleMetadata;
+        } else {
+            if (exp.import_name.len == 0 or !artifact_format.isValidWtf8(exp.import_name) or
+                std.mem.eql(u8, exp.import_name, "*"))
+                return error.InvalidModuleMetadata;
+        }
         const gop = try export_names.getOrPut(allocator, exp.export_name);
         if (gop.found_existing) return error.DuplicateExportName;
     }
@@ -1293,11 +1322,12 @@ pub fn encodeModuleArtifact(
         try writeU32(&payload, allocator, try pool.intern(exp.local_name));
     }
 
-    // Indirect exports
+    // Indirect exports (`is_namespace` encodes as sentinel `"*"` on the wire,
+    // which is forbidden for non-namespace `import_name`).
     try writeU32(&payload, allocator, std.math.cast(u32, meta.indirect_exports.len) orelse return error.ResourceLimitExceeded);
     for (meta.indirect_exports) |exp| {
         try writeU32(&payload, allocator, exp.module_request_index);
-        try writeU32(&payload, allocator, try pool.intern(exp.import_name));
+        try writeU32(&payload, allocator, try pool.intern(if (exp.is_namespace) "*" else exp.import_name));
         try writeU32(&payload, allocator, try pool.intern(exp.export_name));
     }
 
@@ -1437,10 +1467,13 @@ pub fn decodeModuleArtifact(
         const iname_idx = try r.readU32();
         const ename_idx = try r.readU32();
         if (iname_idx >= owned_strings.len or ename_idx >= owned_strings.len) return error.InvalidOperandIndex;
+        const raw_iname = owned_strings[iname_idx];
+        const is_ns = std.mem.eql(u8, raw_iname, "*");
         exp.* = .{
             .module_request_index = req_idx,
-            .import_name = owned_strings[iname_idx],
+            .import_name = if (is_ns) "" else raw_iname,
             .export_name = owned_strings[ename_idx],
+            .is_namespace = is_ns,
         };
     }
 

@@ -20,6 +20,8 @@ pub const GraphError = error{
     OutOfMemory,
     EmptyGraph,
     DuplicateSpecifier,
+    DuplicateImportBinding,
+    DuplicateExportName,
     UnresolvedModuleRequest,
     InvalidRequestIndex,
     UnresolvedExport,
@@ -133,6 +135,7 @@ pub fn orderUtf16(a: []const u8, b: []const u8) std.math.Order {
 pub const ResolvedBinding = struct {
     module_idx: u32,
     local_name: []const u8,
+    is_namespace: bool = false,
 };
 
 pub const ResolveExportResult = union(enum) {
@@ -153,6 +156,7 @@ pub const NamespaceExportSlot = struct {
     export_name: []const u8,
     target_module_idx: u32,
     target_local_name: []const u8,
+    is_namespace: bool = false,
 };
 
 /// Immutable, UTF-16-sorted Module Namespace Exotic Object export table
@@ -309,7 +313,10 @@ fn resolveExportIterative(
         if (matched_local) |local_name| {
             const candidate = ResolvedBinding{ .module_idx = item.mod_idx, .local_name = local_name };
             if (resolved) |prev| {
-                if (prev.module_idx != candidate.module_idx or !std.mem.eql(u8, prev.local_name, candidate.local_name)) {
+                if (prev.is_namespace != candidate.is_namespace or
+                    prev.module_idx != candidate.module_idx or
+                    !std.mem.eql(u8, prev.local_name, candidate.local_name))
+                {
                     return .ambiguous;
                 }
             } else {
@@ -318,7 +325,7 @@ fn resolveExportIterative(
             continue;
         }
 
-        // 2. Indirect re-exports (`export { a as b } from "./dep"`).
+        // 2. Indirect re-exports (`export { a as b } from "./dep"` and `export * as ns from "./dep"`).
         var matched_indirect: ?bytecode_artifact.IndirectExportEntry = null;
         for (mod.indirect_exports) |ie| {
             if (std.mem.eql(u8, ie.export_name, item.export_name)) {
@@ -328,7 +335,18 @@ fn resolveExportIterative(
         }
         if (matched_indirect) |ie| {
             const dep_idx = dep_lists[item.mod_idx][ie.module_request_index];
-            try worklist.append(scratch, .{ .mod_idx = dep_idx, .export_name = ie.import_name });
+            if (ie.is_namespace) {
+                const candidate = ResolvedBinding{ .module_idx = dep_idx, .local_name = "", .is_namespace = true };
+                if (resolved) |prev| {
+                    if (!prev.is_namespace or prev.module_idx != candidate.module_idx) {
+                        return .ambiguous;
+                    }
+                } else {
+                    resolved = candidate;
+                }
+            } else {
+                try worklist.append(scratch, .{ .mod_idx = dep_idx, .export_name = ie.import_name });
+            }
             continue;
         }
 
@@ -382,11 +400,21 @@ pub fn linkGraph(
         }
         dep_lists[i] = deps;
 
+        var import_locals = std.StringHashMapUnmanaged(void).empty;
         for (inp.import_entries) |ie| {
             if (ie.module_request_index >= inp.requested_modules.len) return error.InvalidRequestIndex;
+            const gop = try import_locals.getOrPut(scratch, ie.local_name);
+            if (gop.found_existing) return error.DuplicateImportBinding;
+        }
+        var export_names = std.StringHashMapUnmanaged(void).empty;
+        for (inp.local_exports) |le| {
+            const gop = try export_names.getOrPut(scratch, le.export_name);
+            if (gop.found_existing) return error.DuplicateExportName;
         }
         for (inp.indirect_exports) |ie| {
             if (ie.module_request_index >= inp.requested_modules.len) return error.InvalidRequestIndex;
+            const gop = try export_names.getOrPut(scratch, ie.export_name);
+            if (gop.found_existing) return error.DuplicateExportName;
         }
         for (inp.star_exports) |req_idx| {
             if (req_idx >= inp.requested_modules.len) return error.InvalidRequestIndex;
@@ -552,9 +580,11 @@ pub fn linkGraph(
                 seen_rev_dep[v] = u;
                 try dependents_lists[v].append(scratch, u);
             }
-            // Evaluation readiness gate: both sync and async non-back-edge deps.
+            // Evaluation readiness gate: redirect cross-SCC edges into any
+            // multi-node SCC (sync or async) to `cycle_root[v]` so external
+            // dependents never become `.ready` before the entire cycle finishes.
             const eval_target_opt: ?u32 = if (scc_id[v] != scc_id[u])
-                (if (scc_is_async[scc_id[v]]) cycle_root[v] else v)
+                cycle_root[v]
             else if (eval_order[v] < eval_order[u])
                 v
             else
@@ -578,13 +608,14 @@ pub fn linkGraph(
             pending_async[u] += 1;
             try async_parents_lists[target].append(scratch, u);
         }
-        // Ensure the cycle root of an async SCC waits on every non-root member
-        // in its SCC so external dependents waiting on `cycle_root` observe all
-        // SCC exports initialized.
-        if (scc_is_async[scc_id[u]] and cycle_root[u] == u) {
+        // Ensure the cycle root of any multi-node SCC waits on every non-root
+        // member in its SCC so external dependents waiting on `cycle_root`
+        // observe all SCC exports initialized (sync and async cycles alike).
+        if (cycle_root[u] == u and scc_members[scc_id[u]].items.len > 1) {
+            const is_async_scc = scc_is_async[scc_id[u]];
             for (scc_members[scc_id[u]].items) |member| {
                 if (member == u) continue;
-                if (seen_dep[member] != u) {
+                if (is_async_scc and seen_dep[member] != u) {
                     seen_dep[member] = u;
                     pending_async[u] += 1;
                     try async_parents_lists[member].append(scratch, u);
@@ -652,9 +683,9 @@ pub fn linkGraph(
                         .found => |binding| {
                             imports[ii] = .{
                                 .local_name = try ga.dupe(u8, ie.local_name),
-                                .kind = ie.kind,
+                                .kind = if (binding.is_namespace) .namespace else ie.kind,
                                 .target_module_idx = binding.module_idx,
-                                .target_local_name = try ga.dupe(u8, binding.local_name),
+                                .target_local_name = if (binding.is_namespace) "" else try ga.dupe(u8, binding.local_name),
                             };
                         },
                         .not_found => return error.UnresolvedExport,
@@ -667,6 +698,7 @@ pub fn linkGraph(
         // 5a-2. Validate every `IndirectExportEntry` (`export { a as b } from "./dep"`)
         //       per ECMA-262 16.2.1.6.4 step 1.
         for (inp.indirect_exports) |ie| {
+            if (ie.is_namespace) continue;
             const dep_idx = dep_lists[u][ie.module_request_index];
             const res = try resolveExportIterative(scratch, inputs, dep_lists, dep_idx, ie.import_name, limits, &peak_resolve_steps);
             switch (res) {
@@ -718,7 +750,8 @@ pub fn linkGraph(
                     try ns_slots.append(ga, .{
                         .export_name = try ga.dupe(u8, exp_name),
                         .target_module_idx = binding.module_idx,
-                        .target_local_name = try ga.dupe(u8, binding.local_name),
+                        .target_local_name = if (binding.is_namespace) "" else try ga.dupe(u8, binding.local_name),
+                        .is_namespace = binding.is_namespace,
                     });
                 },
                 // Per ECMA-262 10.4.6.12 step 4: ambiguous or unresolvable star
@@ -790,6 +823,7 @@ pub const EvaluationDriver = struct {
     graph: *const LinkedGraph,
     states: []State,
     pending_deps: []u32,
+    reject_queue: []u32,
     completed_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, graph: *const LinkedGraph) std.mem.Allocator.Error!EvaluationDriver {
@@ -797,6 +831,8 @@ pub const EvaluationDriver = struct {
         const states = try allocator.alloc(State, n);
         errdefer allocator.free(states);
         const pending_deps = try allocator.alloc(u32, n);
+        errdefer allocator.free(pending_deps);
+        const reject_queue = try allocator.alloc(u32, n);
 
         for (graph.modules, 0..) |m, i| {
             pending_deps[i] = m.initial_pending_eval_deps;
@@ -807,12 +843,14 @@ pub const EvaluationDriver = struct {
             .graph = graph,
             .states = states,
             .pending_deps = pending_deps,
+            .reject_queue = reject_queue,
         };
     }
 
     pub fn deinit(self: *EvaluationDriver) void {
         self.allocator.free(self.states);
         self.allocator.free(self.pending_deps);
+        self.allocator.free(self.reject_queue);
         self.* = undefined;
     }
 
@@ -873,25 +911,36 @@ pub const EvaluationDriver = struct {
     pub fn markRejected(self: *EvaluationDriver, mod_idx: u32) std.mem.Allocator.Error!usize {
         if (self.states[mod_idx] == .rejected or self.states[mod_idx] == .evaluated) return 0;
 
-        var queue: std.ArrayListUnmanaged(u32) = .empty;
-        defer queue.deinit(self.allocator);
-        try queue.append(self.allocator, mod_idx);
+        // Preallocated queue guarantees infallible, duplicate-free O(V + E)
+        // transitive rejection without corrupting state mid-traversal.
+        var head: usize = 0;
+        var tail: usize = 0;
+        self.states[mod_idx] = .rejected;
+        self.completed_count += 1;
+        self.reject_queue[tail] = mod_idx;
+        tail += 1;
+        var newly_rejected: usize = 1;
 
-        var newly_rejected: usize = 0;
-        while (queue.pop()) |cur| {
-            if (self.states[cur] == .rejected or self.states[cur] == .evaluated) continue;
-            self.states[cur] = .rejected;
-            self.completed_count += 1;
-            newly_rejected += 1;
+        while (head < tail) {
+            const cur = self.reject_queue[head];
+            head += 1;
             const cur_mod = &self.graph.modules[cur];
             for (cur_mod.async_parents) |parent_idx| {
                 if (self.states[parent_idx] != .rejected and self.states[parent_idx] != .evaluated) {
-                    try queue.append(self.allocator, parent_idx);
+                    self.states[parent_idx] = .rejected;
+                    self.completed_count += 1;
+                    self.reject_queue[tail] = parent_idx;
+                    tail += 1;
+                    newly_rejected += 1;
                 }
             }
             for (cur_mod.dependents) |dep_parent| {
                 if (self.states[dep_parent] != .rejected and self.states[dep_parent] != .evaluated) {
-                    try queue.append(self.allocator, dep_parent);
+                    self.states[dep_parent] = .rejected;
+                    self.completed_count += 1;
+                    self.reject_queue[tail] = dep_parent;
+                    tail += 1;
+                    newly_rejected += 1;
                 }
             }
             // Per ECMA-262 AsyncModuleExecutionRejected, rejecting a module in
@@ -899,7 +948,11 @@ pub const EvaluationDriver = struct {
             if (cur_mod.async_evaluation) {
                 for (self.graph.scc_members[cur_mod.scc_id]) |member| {
                     if (self.states[member] != .rejected and self.states[member] != .evaluated) {
-                        try queue.append(self.allocator, member);
+                        self.states[member] = .rejected;
+                        self.completed_count += 1;
+                        self.reject_queue[tail] = member;
+                        tail += 1;
+                        newly_rejected += 1;
                     }
                 }
             }
@@ -970,6 +1023,7 @@ pub fn computeGraphDigest(inputs: []const ModuleInput, root_idx: u32) [32]u8 {
         for (inp.indirect_exports) |ie| {
             std.mem.writeInt(u32, &u32_buf, ie.module_request_index, .little);
             h.update(&u32_buf);
+            h.update(&.{@intFromBool(ie.is_namespace)});
             std.mem.writeInt(u32, &u32_buf, @intCast(ie.import_name.len), .little);
             h.update(&u32_buf);
             h.update(ie.import_name);
@@ -1008,6 +1062,7 @@ const CacheEntry = struct {
     estimated_bytes: usize,
     graph: LinkedGraph,
     refcount: std.atomic.Value(usize),
+    next_evicted: ?*CacheEntry = null,
 
     fn retain(self: *CacheEntry) void {
         const prev = self.refcount.fetchAdd(1, .acq_rel);
@@ -1168,8 +1223,7 @@ pub const ModuleGraphCache = struct {
             .refcount = .init(1),
         };
 
-        var evicted_batch: [32]*CacheEntry = undefined;
-        var evicted_len: usize = 0;
+        var evicted_head: ?*CacheEntry = null;
         var duplicate_to_drop: ?*CacheEntry = null;
         var result_entry: *CacheEntry = new_entry;
 
@@ -1203,12 +1257,8 @@ pub const ModuleGraphCache = struct {
                         const victim = self.entries.pop().?;
                         self.current_bytes -= victim.estimated_bytes;
                         self.evictions += 1;
-                        if (evicted_len < evicted_batch.len) {
-                            evicted_batch[evicted_len] = victim;
-                            evicted_len += 1;
-                        } else {
-                            victim.release();
-                        }
+                        victim.next_evicted = evicted_head;
+                        evicted_head = victim;
                     }
 
                     self.entries.appendAssumeCapacity(new_entry);
@@ -1230,7 +1280,11 @@ pub const ModuleGraphCache = struct {
         }
 
         if (duplicate_to_drop) |dup| dup.release();
-        for (evicted_batch[0..evicted_len]) |victim| victim.release();
+        while (evicted_head) |victim| {
+            evicted_head = victim.next_evicted;
+            victim.next_evicted = null;
+            victim.release();
+        }
 
         return .{ .entry = result_entry };
     }
