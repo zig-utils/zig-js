@@ -32783,7 +32783,11 @@ const ScriptCacheComparison = struct {
         for ([_]?u64{ null, 0, 1 }) |hits| {
             const ctx = try Context.createWithTestingOptions(allocator, options);
             defer ctx.destroy();
-            if (hits != null) try ctx.setScriptCacheDirectory(self.directory());
+            if (hits != null) {
+                if (ctx.gil) |gil| gil.lockApi();
+                defer if (ctx.gil) |gil| gil.unlockApi();
+                try ctx.setScriptCacheDirectory(self.directory());
+            }
             const text: []const u8 = if (ctx.evaluate(source.items)) |result|
                 // Jobs of async code have run by now; they leave their results here.
                 (if (ctx.global_object.getOwn("late")) |found| found else result).asStr()
