@@ -17079,11 +17079,8 @@ pub const Interpreter = struct {
     }
 
     fn stringValueFromCodeUnit(self: *Interpreter, unit: u16) EvalError!Value {
+        if (unit <= 0xFF) return Value.strCell(strcell.latin1UnitCell(@intCast(unit)));
         var buf: [3]u8 = undefined;
-        if (unit < 0x80) {
-            buf[0] = @intCast(unit);
-            return Value.strAlloc(self.arena, buf[0..1]);
-        }
         if (unit >= 0xD800 and unit <= 0xDFFF) {
             buf[0] = 0xE0 | @as(u8, @intCast(unit >> 12));
             buf[1] = 0x80 | @as(u8, @intCast((unit >> 6) & 0x3F));
@@ -17200,6 +17197,7 @@ pub const Interpreter = struct {
             const lo = @min(start, s.len);
             const hi = @min(end, s.len);
             if (lo >= hi) return Value.str("");
+            if (hi - lo == 1) return Value.strCell(strcell.latin1UnitCell(s[lo]));
             return Value.strOwned(output_allocator, try strcell.latin1FlatToWtf8(output_allocator, s[lo..hi]));
         }
         var cursor = self.stringCursor(s, false, cell, start >= index_from_unit);
@@ -26275,8 +26273,7 @@ pub const Interpreter = struct {
         if (eq(name, "charAt")) {
             const pos = try self.stringPosition(s, arg0(args), s_ascii, liveStringCell(s_val_slot)) orelse return Value.str("");
             const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, liveStringCell(s_val_slot)) orelse return Value.str("");
-            var unit_buf: [4]u8 = undefined;
-            return try Value.strAlloc(self.arena, codeUnitWtf8Buf(&unit_buf, cu.unit));
+            return try self.stringValueFromCodeUnit(cu.unit);
         }
         if (eq(name, "charCodeAt")) {
             const pos = try self.stringPosition(s, arg0(args), s_ascii, liveStringCell(s_val_slot)) orelse return Value.num(std.math.nan(f64));
