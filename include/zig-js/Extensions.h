@@ -180,6 +180,11 @@ JS_EXPORT bool ZJSEventTargetObserveListeners(JSContextRef ctx, JSValueRef targe
  * platform are. False when a listener canceled it, or with `exception` set. */
 JS_EXPORT bool ZJSEventTargetDispatchTrusted(JSContextRef ctx, JSValueRef target, JSValueRef event, JSValueRef* exception);
 
+/* The MessageEvent of a message that arrived. Unlike with the constructor,
+ * `data` stays undefined if it is. `ports` is an array, which becomes frozen,
+ * or NULL for none. */
+JS_EXPORT JSValueRef ZJSMessageEventCreate(JSContextRef ctx, JSValueRef data, JSValueRef ports, JSValueRef* exception);
+
 /* What the realm's Date takes for the current time, in milliseconds since the
  * epoch, for hosts that mock it. NaN goes back to the system clock. */
 JS_EXPORT void ZJSContextSetDateNow(JSContextRef ctx, double milliseconds);
