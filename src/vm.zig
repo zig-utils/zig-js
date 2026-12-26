@@ -8527,7 +8527,12 @@ const NumberLoopTest = struct {
     var services: std.atomic.Value(u64) = .init(0);
     var at_every_header: bool = false;
     var leave_after: u64 = 0;
-    var collect: ?*const fn (*Interpreter) void = null;
+    /// Request a moving collection at the first calls of the service and at every
+    /// so many after them. Each one walks the whole heap.
+    var collect_every: u64 = 0;
+    /// Objects in frame slots that a service left at another address.
+    var moved: std.atomic.Value(u64) = .init(0);
+    const collect_first = 25;
     var visible_elements: ?u64 = null;
 
     fn shorten(entry: jit.NumberLoopEntry, loops: *const jit.NumberLoopMetadata, scratch: *[jit.numeric_scratch_capacity]u64) void {
@@ -8554,8 +8559,16 @@ fn nativeNumberLoopService(frame: *jit.NativeFrame, needed: u32) callconv(.c) u3
     if (builtin.is_test) {
         const calls = NumberLoopTest.services.fetchAdd(1, .monotonic) + 1;
         if (NumberLoopTest.leave_after != 0 and calls % NumberLoopTest.leave_after == 0) return 1;
-        if (NumberLoopTest.collect) |collect| collect(vm);
+        if (NumberLoopTest.collect_every != 0 and (calls <= NumberLoopTest.collect_first or calls % NumberLoopTest.collect_every == 0)) {
+            const context: *@import("context.zig").Context = @ptrCast(@alignCast(vm.gc_safepoint_ctx.?));
+            _ = context.requestGarbageCompaction();
+        }
     }
+    // Compared after the safepoint, by address only.
+    var before: [if (builtin.is_test) 64 else 0]u64 = undefined;
+    if (builtin.is_test) if (exec.frame) |current| {
+        for (current.slots[0..@min(current.slots.len, before.len)], before[0..@min(current.slots.len, before.len)]) |slot, *bits| bits.* = slot.rawBits();
+    };
 
     if (vm.use_thread_gil) if (vm.gil) |g| g.yieldIfContended();
     if (vm.gc_safepoint_fn != null) {
@@ -8566,6 +8579,11 @@ fn nativeNumberLoopService(frame: *jit.NativeFrame, needed: u32) callconv(.c) u3
         vm.handoffRuntimeSlotIfContended();
         vm.serviceGcSafepoint();
     } else vm.handoffRuntimeSlotIfContended();
+    if (builtin.is_test) if (exec.frame) |current| {
+        for (current.slots[0..@min(current.slots.len, before.len)], before[0..@min(current.slots.len, before.len)]) |slot, bits| {
+            if (slot.isObject() and slot.rawBits() != bits) _ = NumberLoopTest.moved.fetchAdd(1, .monotonic);
+        }
+    };
 
     // Another thread may have run.
     if (numberLoopMustLeave(vm)) return 1;
@@ -33158,11 +33176,12 @@ const NumberLoopHost = struct {
     }
 };
 
-test "vm jit: number loops: random programs end like bytecode with exits and services at every header" {
+test "vm jit: number loops: random programs end like bytecode with exits, services and collections at loop headers" {
     if (!jit.optimizer_supported) return error.SkipZigTest;
     var owner = jit.Owner.init(std.testing.allocator);
     defer owner.deinit();
     const before = NumberLoopTest.hits.load(.monotonic);
+    const moved = NumberLoopTest.moved.load(.monotonic);
     for (0..40) |seed| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
@@ -33184,11 +33203,32 @@ test "vm jit: number loops: random programs end like bytecode with exits and ser
         const ended = try host.run(source, .{ .native = false, .step_budget = budget });
         try host.expectSame(source, ended, .{ .step_budget = budget });
         try host.expectSame(source, ended, .{ .step_budget = budget, .every_header = true });
+        // With the arrays moving under the loop. Behind the garbage they have
+        // somewhere to go.
+        {
+            const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true, .enable_jit = true });
+            defer ctx.destroy();
+            ctx.jit_number_loops = true;
+            NumberLoopTest.at_every_header = true;
+            NumberLoopTest.collect_every = 211;
+            NumberLoopTest.services.store(0, .monotonic);
+            defer {
+                NumberLoopTest.at_every_header = false;
+                NumberLoopTest.collect_every = 0;
+            }
+            const text = try std.fmt.allocPrint(arena.allocator(), "for (let i = 0, junk = []; i < 400; i++) junk.push({{ i }});\n{s}", .{source});
+            const result = try ctx.evaluate(text);
+            std.testing.expectEqualStrings(expected.text, result.asStr()) catch |err| {
+                std.debug.print("{s}\n", .{source});
+                return err;
+            };
+        }
         // The chunks die with the arena.
         owner.clear();
     }
     // The generator must not drift to programs that stay bytecode.
     try std.testing.expect(NumberLoopTest.hits.load(.monotonic) > before + 40 * 20);
+    try std.testing.expect(NumberLoopTest.moved.load(.monotonic) > moved + 40);
 }
 
 test "vm jit: number loops: numbers that machine arithmetic gets wrong" {
@@ -33351,20 +33391,19 @@ test "vm jit: number loops: moving collections at every header" {
     defer ctx.destroy();
     ctx.jit_number_loops = true;
     NumberLoopTest.at_every_header = true;
-    NumberLoopTest.collect = struct {
-        fn request(vm: *Interpreter) void {
-            if (vm.gc_moving_requested) |requested| requested.store(true, .release);
-        }
-    }.request;
+    NumberLoopTest.collect_every = 1;
     defer {
         NumberLoopTest.at_every_header = false;
-        NumberLoopTest.collect = null;
+        NumberLoopTest.collect_every = 0;
     }
     const before = NumberLoopTest.services.load(.monotonic);
+    const moved = NumberLoopTest.moved.load(.monotonic);
+    const compactions = ctx.gc_moving_safepoint_compactions.load(.monotonic);
     // Objects of the frame that the loop does not read must be found where the
     // collector left them, and those it reads must be addressed again.
     const result = try ctx.evaluate(
         \\(function () {
+        \\  let junk = []; for (let i = 0; i < 400; i++) junk.push({ i }); junk = null;
         \\  const held = { name: "held" + 1, list: [1, 2, 3] }, a = new Uint8Array(64), b = new Int32Array(64);
         \\  let s = 0;
         \\  for (let i = 0; i < 300; i++) { b[i & 63] = a[(i * 5) & 63] + i; a[i & 63] = s; s = (s + b[(i * 7) & 63]) | 0; }
@@ -33372,9 +33411,12 @@ test "vm jit: number loops: moving collections at every header" {
         \\})()
     );
     try std.testing.expect(NumberLoopTest.services.load(.monotonic) > before + 200);
+    try std.testing.expect(ctx.gc_moving_safepoint_compactions.load(.monotonic) > compactions + 200);
+    try std.testing.expect(NumberLoopTest.moved.load(.monotonic) > moved);
     ctx.jit_number_loops = false;
     const expected = try ctx.evaluate(
         \\(function () {
+        \\  let junk = []; for (let i = 0; i < 400; i++) junk.push({ i }); junk = null;
         \\  const held = { name: "held" + 1, list: [1, 2, 3] }, a = new Uint8Array(64), b = new Int32Array(64);
         \\  let s = 0; const read = () => s;
         \\  for (let i = 0; i < 300; i++) { b[i & 63] = a[(i * 5) & 63] + i; a[i & 63] = s; s = (s + b[(i * 7) & 63]) | 0; }
