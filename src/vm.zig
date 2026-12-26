@@ -9274,11 +9274,12 @@ fn executeEnvironmentBinding(
                 while (cur_depth < depth) : (cur_depth += 1) {
                     target = target.parent orelse return vm.throwError("InternalError", "dynamic parameter defining frame is unavailable");
                 }
-                // Walk enclosing frames from `depth` outward (stopping before
-                // the static upvalue's own defining frame if one exists) so
-                // nested sloppy functions with direct eval see outer eval vars.
+                // Walk enclosing frames from `depth` outward through the static
+                // upvalue's own defining frame (`stop_depth`, inclusive, because
+                // a body direct-eval `var` in that same frame shadows its own
+                // default-parameter binding) and stop before walking further out.
                 while (true) {
-                    if (max_upval_depth) |stop_depth| if (cur_depth >= stop_depth) break;
+                    if (max_upval_depth) |stop_depth| if (cur_depth > stop_depth) break;
                     if (target.direct_eval_environment.load(.acquire)) |environment| if (environment.hasOwnBinding(name)) {
                         reference = .{ .environment = environment };
                         break;

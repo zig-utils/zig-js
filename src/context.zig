@@ -635,7 +635,7 @@ pub const BudgetAllocator = struct {
                 }
                 state = self.recovery_reserve_state.load(.acquire);
             },
-            3 => return false,
+            3 => return true,
             else => unreachable,
         };
     }
@@ -669,7 +669,7 @@ pub const BudgetAllocator = struct {
                 }
                 state = self.catch_unwind_reserve_state.load(.acquire);
             },
-            3 => return false,
+            3 => return true,
             else => unreachable,
         };
     }
