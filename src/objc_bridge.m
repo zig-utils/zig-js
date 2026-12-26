@@ -158,8 +158,6 @@ static JSValueRef ZJSAutoreleasedValueRef(JSValue *value)
 @property (nonatomic, strong) id object;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *methods;
 @property (nonatomic, weak) JSContext *methodsContext;
-@property (nonatomic) JSValueRef prototype;
-@property (nonatomic, weak) JSContext *prototypeContext;
 @end
 
 @implementation ZJSHostObjectRecord
@@ -173,11 +171,6 @@ static JSValueRef ZJSAutoreleasedValueRef(JSValue *value)
             if (ref)
                 ZJSValueUnprotect(ctxRef, ref);
         }
-    }
-    JSContext *protoContext = _prototypeContext;
-    if (_prototype && protoContext) {
-        ZJSValueUnprotect(protoContext.JSGlobalContextRef, _prototype);
-        _prototype = NULL;
     }
 }
 @end
@@ -388,6 +381,135 @@ static const char *ZJSSkipTypeQualifiers(const char *type)
     return type;
 }
 
+static BOOL ZJSSkipQuotedFieldName(const char **cursor, const char *end)
+{
+    const char *p = *cursor;
+    if (p >= end || *p != '"')
+        return YES;
+    ++p;
+    while (p < end && *p != '"')
+        ++p;
+    if (p >= end)
+        return NO;
+    *cursor = p + 1;
+    return YES;
+}
+
+static BOOL ZJSSkipBalancedBraces(const char **cursor, const char *end)
+{
+    const char *p = *cursor;
+    if (p >= end || *p != '{')
+        return NO;
+    int depth = 0;
+    while (p < end) {
+        if (*p == '"') {
+            if (!ZJSSkipQuotedFieldName(&p, end))
+                return NO;
+            continue;
+        }
+        if (*p == '{')
+            ++depth;
+        else if (*p == '}') {
+            --depth;
+            if (depth == 0) {
+                *cursor = p + 1;
+                return YES;
+            }
+        }
+        ++p;
+    }
+    return NO;
+}
+
+static BOOL ZJSMatchTwoFieldStruct(const char *body, const char *end, char f0, char f1)
+{
+    const char *p = body;
+    if (!ZJSSkipQuotedFieldName(&p, end))
+        return NO;
+    p = ZJSSkipTypeQualifiers(p);
+    if (p >= end || *p != f0)
+        return NO;
+    ++p;
+    if (!ZJSSkipQuotedFieldName(&p, end))
+        return NO;
+    p = ZJSSkipTypeQualifiers(p);
+    if (p >= end || *p != f1)
+        return NO;
+    ++p;
+    return p == end;
+}
+
+/// Normalize Objective-C struct type encodings (with or without field names or
+/// leading underscores) consistently with `objc_abi_dispatch.zig` (#331).
+static BOOL ZJSClassifyStructKindSpan(const char *start, const char *end, ZJSNativeKind *kind)
+{
+    if (end - start < 4 || *start != '{' || *(end - 1) != '}')
+        return NO;
+    const char *inner = start + 1;
+    const char *innerEnd = end - 1;
+    const char *eq = memchr(inner, '=', (size_t)(innerEnd - inner));
+    if (!eq)
+        return NO;
+    size_t nameLen = (size_t)(eq - inner);
+    const char *body = eq + 1;
+    if ((nameLen == 7 && !memcmp(inner, "CGPoint", 7)) ||
+        (nameLen == 8 && !memcmp(inner, "_CGPoint", 8))) {
+        if (ZJSMatchTwoFieldStruct(body, innerEnd, 'd', 'd')) {
+            *kind = ZJSNativePoint;
+            return YES;
+        }
+        return NO;
+    }
+    if ((nameLen == 6 && !memcmp(inner, "CGSize", 6)) ||
+        (nameLen == 7 && !memcmp(inner, "_CGSize", 7))) {
+        if (ZJSMatchTwoFieldStruct(body, innerEnd, 'd', 'd')) {
+            *kind = ZJSNativeSize;
+            return YES;
+        }
+        return NO;
+    }
+    if ((nameLen == 7 && !memcmp(inner, "NSRange", 7)) ||
+        (nameLen == 8 && !memcmp(inner, "_NSRange", 8))) {
+        if (ZJSMatchTwoFieldStruct(body, innerEnd, 'Q', 'Q')) {
+            *kind = ZJSNativeRange;
+            return YES;
+        }
+        return NO;
+    }
+    if ((nameLen == 6 && !memcmp(inner, "CGRect", 6)) ||
+        (nameLen == 7 && !memcmp(inner, "_CGRect", 7))) {
+        const char *p = body;
+        if (!ZJSSkipQuotedFieldName(&p, innerEnd))
+            return NO;
+        const char *s0 = p;
+        if (!ZJSSkipBalancedBraces(&p, innerEnd))
+            return NO;
+        ZJSNativeKind k0 = ZJSNativeVoid;
+        if (!ZJSClassifyStructKindSpan(s0, p, &k0) || k0 != ZJSNativePoint)
+            return NO;
+        if (!ZJSSkipQuotedFieldName(&p, innerEnd))
+            return NO;
+        const char *s1 = p;
+        if (!ZJSSkipBalancedBraces(&p, innerEnd))
+            return NO;
+        ZJSNativeKind k1 = ZJSNativeVoid;
+        if (!ZJSClassifyStructKindSpan(s1, p, &k1) || k1 != ZJSNativeSize)
+            return NO;
+        if (p != innerEnd)
+            return NO;
+        *kind = ZJSNativeRect;
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL ZJSClassifyStructKind(const char *type, ZJSNativeKind *kind)
+{
+    if (!type || *type != '{')
+        return NO;
+    return ZJSClassifyStructKindSpan(type, type + strlen(type), kind);
+}
+
 static BOOL ZJSNativeKindForType(const char *rawType, ZJSNativeKind *kind)
 {
     const char *type = ZJSSkipTypeQualifiers(rawType);
@@ -412,29 +534,15 @@ static BOOL ZJSNativeKindForType(const char *rawType, ZJSNativeKind *kind)
     case '^':
     case '*': *kind = ZJSNativePointer; return YES;
     case '{':
-        if (!strcmp(type, @encode(CGPoint))) {
-            *kind = ZJSNativePoint;
-            return YES;
-        }
-        if (!strcmp(type, @encode(CGSize))) {
-            *kind = ZJSNativeSize;
-            return YES;
-        }
-        if (!strcmp(type, @encode(CGRect))) {
-            *kind = ZJSNativeRect;
-            return YES;
-        }
-        if (!strcmp(type, @encode(NSRange))) {
-            *kind = ZJSNativeRange;
-            return YES;
-        }
-        return NO;
+        return ZJSClassifyStructKind(type, kind);
     default: return NO;
     }
 }
 
 static const char *ZJSBlockSignature(id block)
 {
+    if (!block)
+        return NULL;
     ZJSBlockLiteral *literal = (__bridge ZJSBlockLiteral *)block;
     if (!(literal->flags & ZJSBlockHasSignature))
         return NULL;
@@ -491,24 +599,19 @@ static void ZJSPrepareFFIArgument(JSValue *value, const char *rawType,
         storage->pointer = (void *)string.UTF8String;
         return;
     }
-    case '{':
-        if (!strcmp(type, @encode(CGPoint))) {
-            storage->point = value.toPoint;
-            return;
-        }
-        if (!strcmp(type, @encode(CGSize))) {
-            storage->size = value.toSize;
-            return;
-        }
-        if (!strcmp(type, @encode(CGRect))) {
-            storage->rect = value.toRect;
-            return;
-        }
-        if (!strcmp(type, @encode(NSRange))) {
-            storage->range = value.toRange;
-            return;
+    case '{': {
+        ZJSNativeKind structKind = ZJSNativeVoid;
+        if (ZJSClassifyStructKind(type, &structKind)) {
+            switch (structKind) {
+            case ZJSNativePoint: storage->point = value.toPoint; return;
+            case ZJSNativeSize: storage->size = value.toSize; return;
+            case ZJSNativeRect: storage->rect = value.toRect; return;
+            case ZJSNativeRange: storage->range = value.toRange; return;
+            default: break;
+            }
         }
         break;
+    }
     }
     [NSException raise:NSInvalidArgumentException
                 format:@"Unsupported Objective-C block argument encoding %s", rawType];
@@ -578,16 +681,19 @@ static JSValue *ZJSValueFromFFIReturnWithOwnership(JSContext *context, const cha
                          ? [NSString stringWithUTF8String:storage->pointer]
                          : nil
                                      inContext:context];
-    case '{':
-        if (!strcmp(type, @encode(CGPoint)))
-            return [JSValue valueWithPoint:storage->point inContext:context];
-        if (!strcmp(type, @encode(CGSize)))
-            return [JSValue valueWithSize:storage->size inContext:context];
-        if (!strcmp(type, @encode(CGRect)))
-            return [JSValue valueWithRect:storage->rect inContext:context];
-        if (!strcmp(type, @encode(NSRange)))
-            return [JSValue valueWithRange:storage->range inContext:context];
+    case '{': {
+        ZJSNativeKind structKind = ZJSNativeVoid;
+        if (ZJSClassifyStructKind(type, &structKind)) {
+            switch (structKind) {
+            case ZJSNativePoint: return [JSValue valueWithPoint:storage->point inContext:context];
+            case ZJSNativeSize: return [JSValue valueWithSize:storage->size inContext:context];
+            case ZJSNativeRect: return [JSValue valueWithRect:storage->rect inContext:context];
+            case ZJSNativeRange: return [JSValue valueWithRange:storage->range inContext:context];
+            default: break;
+            }
+        }
         break;
+    }
     }
     [NSException raise:NSInvalidArgumentException
                 format:@"Unsupported Objective-C block return encoding %s", rawType];
@@ -759,32 +865,48 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
                 return NULL;
             scratch = nativeArguments + nativeCount;
         }
+        // Populate currentArguments with all passed JS arguments (including
+        // variadic calls) and clear context.exception before marshalling so
+        // conversion errors are detected and never swallowed (#326, #327).
+        for (size_t argIndex = 0; argIndex < argumentCount; ++argIndex) {
+            JSValue *arg = [JSValue valueWithJSValueRef:arguments[argIndex] inContext:context];
+            [callbackArguments addObject:arg ?: [JSValue valueWithUndefinedInContext:context]];
+        }
+        context.exception = nil;
         nativeArguments[0].kind = ZJSNativePointer;
         nativeArguments[0].value.pointer = (__bridge void *)block;
         ZJSNativeKind returnKind;
         if (useCachedPlan) {
             for (NSUInteger index = 1; index < nativeCount; ++index) {
-                JSValue *value = index - 1 < argumentCount
-                    ? [JSValue valueWithJSValueRef:arguments[index - 1] inContext:context]
+                JSValue *value = index - 1 < callbackArguments.count
+                    ? callbackArguments[index - 1]
                     : [JSValue valueWithUndefinedInContext:context];
-                [callbackArguments addObject:value];
                 nativeArguments[index].kind = cachedPlan.argKinds[index];
                 ZJSPrepareFFIArgumentByPlan(value, cachedPlan.argKinds[index],
                                             cachedPlan.argTypeChars[index],
                                             &nativeArguments[index].value, retainedObjects);
+                if (context.exception) {
+                    if (exception)
+                        *exception = ZJSAutoreleasedValueRef(context.exception);
+                    return NULL;
+                }
             }
             returnKind = cachedPlan.returnKind;
         } else {
             for (NSUInteger index = 1; index < nativeCount; ++index) {
-                JSValue *value = index - 1 < argumentCount
-                    ? [JSValue valueWithJSValueRef:arguments[index - 1] inContext:context]
+                JSValue *value = index - 1 < callbackArguments.count
+                    ? callbackArguments[index - 1]
                     : [JSValue valueWithUndefinedInContext:context];
-                [callbackArguments addObject:value];
                 const char *type = [signature getArgumentTypeAtIndex:index];
                 if (!ZJSNativeKindForType(type, &nativeArguments[index].kind))
                     [NSException raise:NSInvalidArgumentException
                                 format:@"Unsupported Objective-C block argument encoding %s", type];
                 ZJSPrepareFFIArgument(value, type, &nativeArguments[index].value, retainedObjects);
+                if (context.exception) {
+                    if (exception)
+                        *exception = ZJSAutoreleasedValueRef(context.exception);
+                    return NULL;
+                }
             }
             if (!ZJSNativeKindForType(signature.methodReturnType, &returnKind))
                 [NSException raise:NSInvalidArgumentException
@@ -799,7 +921,6 @@ static JSValueRef ZJSBlockCall(JSContextRef contextRef, JSObjectRef functionRef,
             ? [JSValue valueWithJSValueRef:thisRef inContext:context]
             : [JSValue valueWithUndefinedInContext:context];
         callbackState.arguments = callbackArguments;
-        context.exception = nil;
         threadDictionary[ZJSCallbackStateThreadKey] = callbackState;
 
         ZJSNativeStorage returnStorage = { 0 };
@@ -1168,6 +1289,7 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
     BOOL returnsRetained = ZJSSelectorReturnsRetained(selector);
     void *unconsumedRetainedSelf = NULL;
     @try {
+        context.exception = nil;
         nativeArguments[0].kind = ZJSNativePointer;
         if (consumesSelf) {
             unconsumedRetainedSelf = (__bridge_retained void *)target;
@@ -1186,6 +1308,15 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
                 [NSException raise:NSInvalidArgumentException
                             format:@"Unsupported JSExport argument encoding %s", type];
             ZJSPrepareFFIArgument(value, type, &nativeArguments[index].value, retainedObjects);
+            if (context.exception) {
+                if (unconsumedRetainedSelf) {
+                    (void)CFBridgingRelease(unconsumedRetainedSelf);
+                    unconsumedRetainedSelf = NULL;
+                }
+                if (exception)
+                    *exception = ZJSAutoreleasedValueRef(context.exception);
+                return nil;
+            }
         }
         ZJSNativeKind returnKind;
         if (!ZJSNativeKindForType(signature.methodReturnType, &returnKind))
@@ -1198,7 +1329,6 @@ static JSValue *ZJSInvokeSelector(JSContext *context, id target, SEL selector,
         callbackState.callee = callee;
         callbackState.thisValue = thisValue;
         callbackState.arguments = arguments;
-        context.exception = nil;
         threadDictionary[ZJSCallbackStateThreadKey] = callbackState;
 
         ZJSNativeStorage returnStorage = { 0 };
@@ -1389,9 +1519,11 @@ static bool ZJSExportSetProperty(JSContextRef contextRef, JSObjectRef objectRef,
     ZJSHostObjectRecord *record = ZJSHostRecord(object);
     NSString *name = ZJSStringCopy(propertyName);
     objc_property_t property = ZJSExportedProperty(record.object, name);
-    SEL setter = property ? ZJSPropertySetter(property) : NULL;
-    if (!setter)
+    if (!property)
         return false;
+    SEL setter = ZJSPropertySetter(property);
+    if (!setter)
+        return true;
     JSValue *value = [JSValue valueWithJSValueRef:valueRef inContext:context];
     if (!value)
         return false;
@@ -1431,10 +1563,10 @@ static SEL ZJSExportedInitializer(Class targetClass, size_t argumentCount)
                                                    YES, &count);
             for (unsigned index = 0; index < count; ++index) {
                 SEL selector = methods[index].name;
-                if (!selector || ![NSStringFromSelector(selector) hasPrefix:@"init"] ||
+                const char *name = selector ? sel_getName(selector) : NULL;
+                if (!name || !ZJSSelectorHasFamilyPrefix(name, "init") ||
                     ![targetClass instancesRespondToSelector:selector])
                     continue;
-                const char *name = sel_getName(selector);
                 size_t colons = 0;
                 for (const char *cursor = name; *cursor; ++cursor)
                     colons += *cursor == ':';
@@ -1486,8 +1618,11 @@ static JSObjectRef ZJSClassConstruct(JSContextRef contextRef,
     if (!result)
         return NULL;
     JSObjectRef object = JSValueToObject(contextRef, result.JSValueRef, exception);
-    if (object && record.prototype)
-        JSObjectSetPrototype(contextRef, object, record.prototype);
+    if (object) {
+        JSValue *prototype = [constructor valueForProperty:@"prototype"];
+        if (prototype && prototype.isObject)
+            JSObjectSetPrototype(contextRef, object, prototype.JSValueRef);
+    }
     if (!object)
         return NULL;
     JSValue *wrapped = [JSValue valueWithJSValueRef:object inContext:context];
@@ -1946,6 +2081,10 @@ static JSVirtualMachine *ZJSVirtualMachineForGroup(JSContextGroupRef group)
 
 - (void)setName:(NSString *)name
 {
+    if (!name) {
+        JSGlobalContextSetName(self.JSGlobalContextRef, NULL);
+        return;
+    }
     JSStringRef string = ZJSStringCreate(name);
     if (!string)
         return;
@@ -2191,11 +2330,12 @@ static JSVirtualMachine *ZJSVirtualMachineForGroup(JSContextGroupRef group)
 
 + (JSValue *)valueWithNewSymbolFromDescription:(NSString *)description inContext:(JSContext *)context
 {
-    JSStringRef string = ZJSStringCreate(description);
-    if (!string)
+    JSStringRef string = description ? ZJSStringCreate(description) : NULL;
+    if (description && !string)
         return nil;
     JSValueRef value = JSValueMakeSymbol(context.JSGlobalContextRef, string);
-    JSStringRelease(string);
+    if (string)
+        JSStringRelease(string);
     return [self valueWithJSValueRef:value inContext:context];
 }
 
@@ -2277,8 +2417,7 @@ static JSValue *ZJSValueFromObject(id object, JSContext *context,
         return value;
     }
     if ([object isKindOfClass:[NSNumber class]]) {
-        const char *type = [object objCType];
-        if (!strcmp(type, @encode(BOOL)))
+        if (CFGetTypeID((__bridge CFTypeRef)object) == CFBooleanGetTypeID())
             return [JSValue valueWithBool:[object boolValue] inContext:context];
         return [JSValue valueWithDouble:[object doubleValue] inContext:context];
     }
@@ -2400,10 +2539,6 @@ static JSValue *ZJSValueFromObject(id object, JSContext *context,
     if (isClass) {
         JSValue *prototype = [JSValue valueWithNewObjectInContext:context];
         if (prototype) {
-            if (ZJSValueProtect(context.JSGlobalContextRef, prototype.JSValueRef)) {
-                record.prototypeContext = context;
-                record.prototype = prototype.JSValueRef;
-            }
             [result setValue:prototype forProperty:@"prototype"];
             [prototype setValue:result forProperty:@"constructor"];
         }
@@ -2578,31 +2713,41 @@ static NSDictionary *ZJSDictionaryFromValue(JSValue *value,
     id existing = [state objectForValue:value];
     if (existing)
         return existing;
+    JSContext *context = value.context;
+    JSValue *previousException = context.exception;
+    context.exception = nil;
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     [state recordValue:value object:result];
-    JSPropertyNameArrayRef names = JSObjectCopyPropertyNames(value.context.JSGlobalContextRef,
+    JSPropertyNameArrayRef names = JSObjectCopyPropertyNames(context.JSGlobalContextRef,
                                                             object);
-    if (!names)
+    if (!names) {
+        context.exception = previousException;
         return nil;
+    }
     size_t count = JSPropertyNameArrayGetCount(names);
     for (size_t index = 0; index < count; ++index) {
         JSStringRef name = JSPropertyNameArrayGetNameAtIndex(names, index);
         JSValueRef exception = NULL;
-        JSValueRef property = JSObjectGetProperty(value.context.JSGlobalContextRef,
+        JSValueRef property = JSObjectGetProperty(context.JSGlobalContextRef,
                                                   object, name, &exception);
         if (exception) {
             JSPropertyNameArrayRelease(names);
-            [value.context zjs_recordException:exception];
+            [context zjs_recordException:exception];
             return nil;
         }
         NSString *propertyName = ZJSStringCopy(name);
         if (!propertyName)
             continue;
-        JSValue *propertyValue = [JSValue valueWithJSValueRef:property inContext:value.context];
+        JSValue *propertyValue = [JSValue valueWithJSValueRef:property inContext:context];
         id item = propertyValue ? ZJSObjectFromValue(propertyValue, state) : nil;
+        if (context.exception) {
+            JSPropertyNameArrayRelease(names);
+            return nil;
+        }
         result[propertyName] = item ?: NSNull.null;
     }
     JSPropertyNameArrayRelease(names);
+    context.exception = previousException;
     return result;
 }
 
@@ -2643,7 +2788,17 @@ static id ZJSObjectFromValue(JSValue *value, ZJSObjectConversionState *state)
 
 - (NSDate *)toDate
 {
-    return [NSDate dateWithTimeIntervalSince1970:self.toDouble / 1000.0];
+    if (self.isUndefined || self.isNull)
+        return nil;
+    JSValueRef exception = NULL;
+    double ms = JSValueToNumber(self.context.JSGlobalContextRef, self.JSValueRef, &exception);
+    if (exception) {
+        [self.context zjs_recordException:exception];
+        return nil;
+    }
+    if (isnan(ms))
+        return nil;
+    return [NSDate dateWithTimeIntervalSince1970:ms / 1000.0];
 }
 
 - (NSArray *)toArray
@@ -2960,10 +3115,19 @@ static JSValueRef *ZJSCreateArguments(NSArray *arguments, JSContext *context,
                        [[self valueForProperty:@"y"] toDouble]);
 }
 
+static NSUInteger ZJSNSUIntegerFromDouble(double value)
+{
+    if (!isfinite(value) || value <= 0.0)
+        return 0;
+    if (value >= 18446744073709551616.0)
+        return NSUIntegerMax;
+    return (NSUInteger)value;
+}
+
 - (NSRange)toRange
 {
-    return NSMakeRange((NSUInteger)[[self valueForProperty:@"location"] toDouble],
-                       (NSUInteger)[[self valueForProperty:@"length"] toDouble]);
+    return NSMakeRange(ZJSNSUIntegerFromDouble([[self valueForProperty:@"location"] toDouble]),
+                       ZJSNSUIntegerFromDouble([[self valueForProperty:@"length"] toDouble]));
 }
 
 - (CGRect)toRect
