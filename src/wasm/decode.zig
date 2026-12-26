@@ -330,6 +330,8 @@ const Reader = struct {
         }
         const value_type = types.ValType.fromByte(b) orelse
             return self.failAt(off, "invalid value type", .{});
+        if ((value_type == .funcref or value_type == .externref) and !self.features.reference_types)
+            return self.unsupportedFeature(off, .reference_types);
         if (value_type.isExceptionReference() and !self.features.exception_handling)
             return self.unsupportedFeature(off, .exception_handling);
         if (value_type == .v128 and !self.features.fixed_width_simd)
@@ -464,12 +466,13 @@ const Reader = struct {
 
     fn readTableType(self: *Reader) DecodeError!types.TableType {
         const et_off = self.offset();
-        const elem = try self.readValType();
+        // MVP tables admit `0x70` (funcref) even when `reference_types == false`;
+        // all other reference types go through `readValType`'s feature checks.
+        const elem: types.ValType = if (self.pos < self.bytes.len and self.bytes[self.pos] == 0x70) blk: {
+            self.pos += 1;
+            break :blk .funcref;
+        } else try self.readValType();
         if (!elem.isReference()) return self.failAt(et_off, "invalid element type", .{});
-        // MVP tables admit funcref, but externref is introduced by the
-        // reference-types proposal.
-        if (elem == .externref and !self.features.reference_types)
-            return self.unsupportedFeature(et_off, .reference_types);
         const decoded = try self.readLimits(.table);
         return .{ .address = decoded.address, .elem = elem, .limits = decoded.limits };
     }
@@ -486,10 +489,11 @@ const Reader = struct {
         return .{ .val = val, .mutable = mutable };
     }
 
-    /// MVP uses exactly one constant-producing instruction. GC extends this to
-    /// a typed instruction sequence; keep its decoded offsets for diagnostics.
+    /// MVP uses exactly one constant-producing instruction. Extended-const
+    /// (Core 3 / memory64 / typed-function-references) and GC extend this to a
+    /// typed instruction sequence; keep its decoded offsets for diagnostics.
     fn readConstExpr(self: *Reader, a: Allocator) DecodeError!types.ConstExpr {
-        if (self.features.gc) {
+        if (self.features.gc or self.features.typed_function_references or self.features.memory64) {
             const decoded = try decodeInstrs(self, a);
             return .{ .extended = .{ .instrs = decoded.instrs, .offsets = decoded.offsets } };
         }
@@ -1206,10 +1210,15 @@ fn decodeInstrs(r: *Reader, a: Allocator) DecodeError!struct { instrs: []types.I
                 } };
             },
             .typed_select => {
-                const count_off = r.offset();
+                // Binary format accepts `vec(valtype)`; arity != 1 is a validation
+                // error (`Invalid`), not a binary decoding error (`Malformed`).
                 const count = try r.readU32Leb();
-                if (count != 1) return r.failAt(count_off, "typed select requires exactly one result type", .{});
-                instr.imm = .{ .type = try r.readValType() };
+                if (count == 1) {
+                    instr.imm = .{ .type = try r.readValType() };
+                } else {
+                    for (0..count) |_| _ = try r.readValType();
+                    instr.imm = .{ .typed_select_invalid_arity = count };
+                }
             },
             .ref_null => {
                 const type_off = r.offset();

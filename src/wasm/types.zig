@@ -590,6 +590,7 @@ pub const Instr = struct {
         /// local / global / function / type index, or br depth.
         idx: u32,
         type: ValType,
+        typed_select_invalid_arity: u32,
         call_indirect: CallIndirect,
         i32: i32,
         i64: i64,

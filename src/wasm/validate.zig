@@ -695,9 +695,9 @@ fn validateDefinedTypes(mod: *const types.Module, diag: *types.Diagnostic) Error
     // strictly acyclic before Pass 2 walks supertypes in `compositeTypeMatches` (#205).
     for (mod.types, 0..) |definition, index_usize| {
         const index: u32 = @intCast(index_usize);
-        if (!mod.features.gc and (definition.funcType() == null or definition.subtype.supertypes.len != 0))
-            return unsupportedFeature(mod, diag, .gc);
         const group = mod.rec_groups[definition.rec_group];
+        if (!mod.features.gc and (definition.funcType() == null or !definition.subtype.final or definition.subtype.supertypes.len != 0 or group.len != 1))
+            return unsupportedFeature(mod, diag, .gc);
         try validateCompositeType(mod, definition.subtype.composite, group.start + group.len, diag);
         if (definition.subtype.supertypes.len > 1)
             return failMod(diag, "multiple supertypes");
@@ -798,11 +798,15 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
     // 3. Global initializers: typed constant expressions.
     for (mod.globals, 0..) |g, index| {
         try validateValType(mod, g.type.val, diag);
+        const visible_globals: u32 = if (mod.features.gc)
+            mod.imported_globals + @as(u32, @intCast(index))
+        else
+            mod.imported_globals;
         try checkConstExpr(
             mod,
             g.init,
             g.type.val,
-            mod.imported_globals + @as(u32, @intCast(index)),
+            visible_globals,
             diag,
             allocator,
         );
@@ -813,6 +817,7 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
     }
 
     // 4. Element segments.
+    const segment_visible_globals: u32 = if (mod.features.gc) mod.totalGlobals() else mod.imported_globals;
     for (mod.elems) |e| {
         // MVP element segments use the implicit funcref type without opting
         // into the later reference-types feature. Core 3's active function-
@@ -825,11 +830,11 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
                     return failModFmt(diag, "unknown table {d}", .{active.table});
                 if (!valTypeMatches(mod, e.type, mod.tableType(active.table).elem))
                     return failMod(diag, "type mismatch");
-                try checkConstExpr(mod, active.offset, mod.tableType(active.table).address.valType(), mod.totalGlobals(), diag, allocator);
+                try checkConstExpr(mod, active.offset, mod.tableType(active.table).address.valType(), segment_visible_globals, diag, allocator);
             },
             .passive, .declarative => {},
         }
-        for (e.init) |init| try checkConstExpr(mod, init, e.type, mod.totalGlobals(), diag, allocator);
+        for (e.init) |init| try checkConstExpr(mod, init, e.type, segment_visible_globals, diag, allocator);
     }
 
     // 5. Data segments.
@@ -838,7 +843,7 @@ fn validateAllocating(mod: *types.Module, diag: *types.Diagnostic, allocator: Al
             .active => |active| {
                 if (active.mem >= mod.totalMems())
                     return failModFmt(diag, "unknown memory {d}", .{active.mem});
-                try checkConstExpr(mod, active.offset, mod.memoryType(active.mem).address.valType(), mod.totalGlobals(), diag, allocator);
+                try checkConstExpr(mod, active.offset, mod.memoryType(active.mem).address.valType(), segment_visible_globals, diag, allocator);
             },
             .passive => {},
         }
@@ -935,7 +940,7 @@ fn checkConstExpr(
 ) (Error || Allocator.Error)!void {
     switch (expr) {
         .global => |gi| {
-            if (gi >= mod.imported_globals) return failMod(diag, "unknown global");
+            if (gi >= visible_globals) return failMod(diag, "unknown global");
             const gt = mod.globalType(gi);
             if (gt.mutable) return failMod(diag, "constant expression required");
             if (!valTypeMatches(mod, gt.val, expected)) return failMod(diag, "type mismatch");
@@ -967,7 +972,7 @@ fn gcConstOp(instr: types.Instr) ?gc.Op {
     };
 }
 
-fn isExtendedConstInstruction(instr: types.Instr) bool {
+fn isExtendedConstInstruction(mod: *const types.Module, instr: types.Instr) bool {
     return switch (instr.op) {
         .i32_const,
         .i64_const,
@@ -976,19 +981,20 @@ fn isExtendedConstInstruction(instr: types.Instr) bool {
         .global_get,
         .ref_null,
         .ref_func,
+        .end,
+        => true,
         .i32_add,
         .i32_sub,
         .i32_mul,
         .i64_add,
         .i64_sub,
         .i64_mul,
-        .end,
-        => true,
+        => mod.features.gc or mod.features.typed_function_references or mod.features.memory64,
         .simd => switch (instr.imm) {
             .simd_v128 => |immediate| immediate.op == .v128_const,
             else => false,
         },
-        .gc => switch (gcConstOp(instr) orelse return false) {
+        .gc => if (!mod.features.gc) false else switch (gcConstOp(instr) orelse return false) {
             .ref_i31,
             .struct_new,
             .struct_new_default,
@@ -1013,7 +1019,7 @@ fn checkExtendedConstExpr(
     allocator: Allocator,
 ) (Error || Allocator.Error)!void {
     for (extended.instrs, 0..) |instr, index| {
-        if (!isExtendedConstInstruction(instr) or (instr.op == .end and index != extended.instrs.len - 1)) {
+        if (!isExtendedConstInstruction(mod, instr) or (instr.op == .end and index != extended.instrs.len - 1)) {
             diag.set(extended.offsets[index], "constant expression required", .{});
             return error.Invalid;
         }
@@ -1738,6 +1744,7 @@ const FuncValidator = struct {
                     .nullable = op == .ref_test_null or op == .ref_cast_null,
                     .heap = immediate.heap,
                 };
+                try validateValType(self.mod, types.ValType.fromRef(target_ref), self.diag);
                 try self.popExpect(types.ValType.fromRef(.{
                     .nullable = true,
                     .heap = topHeapType(self.mod, target_ref.heap),
@@ -1762,6 +1769,8 @@ const FuncValidator = struct {
                     .nullable = immediate.target_nullable,
                     .heap = immediate.target_heap,
                 };
+                try validateValType(self.mod, types.ValType.fromRef(source_ref), self.diag);
+                try validateValType(self.mod, types.ValType.fromRef(target_ref), self.diag);
                 if (!refTypeMatches(self.mod, target_ref, source_ref)) return self.fail("type mismatch");
 
                 const branch_frame = try self.target(immediate.label_index);
@@ -2160,9 +2169,9 @@ const FuncValidator = struct {
                     self.push(selected);
                 },
                 .typed_select => {
-                    if (instr.imm.type.refType()) |reference|
-                        if (reference.heap.concreteIndex()) |index|
-                            if (index >= self.mod.types.len) return self.fail("unknown type");
+                    if (instr.imm == .typed_select_invalid_arity)
+                        return self.fail("invalid result arity");
+                    try validateValType(self.mod, instr.imm.type, self.diag);
                     try self.popExpect(.i32);
                     try self.popExpect(instr.imm.type);
                     try self.popExpect(instr.imm.type);

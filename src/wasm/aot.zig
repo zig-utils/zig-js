@@ -166,6 +166,7 @@ fn hashInstr(h: *std.crypto.hash.sha2.Sha256, instr: types.Instr) void {
         .none => {},
         .idx => |v| hashU32(h, v),
         .type => |vt| hashU64(h, @intFromEnum(vt)),
+        .typed_select_invalid_arity => |c| hashU32(h, c),
         .i32 => |v| hashU32(h, @bitCast(v)),
         .i64 => |v| hashU64(h, @bitCast(v)),
         .f32 => |v| hashU32(h, v),

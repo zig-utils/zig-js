@@ -257,6 +257,7 @@ pub const TableInst = struct {
     elems: []ValueSlot,
     address: types.AddressType = .i32,
     type: types.ValType = .funcref,
+    default_null_slot: ValueSlot = .{ .funcref = null },
     limits: types.Limits,
     gpa: Allocator,
     lock: std.atomic.Mutex = .unlocked,
@@ -546,6 +547,7 @@ fn drainRelocateWorklistsLocked(
                 object.wrapper.store(wrapped.asObj(), .release);
             }
             if (object.storage_kind != .slots) continue;
+            object.lockFields();
             for (object.fields) |*slot| switch (slot.*) {
                 .externref, .hostref => |*child| rewrite_value(visitor, child),
                 .exnref => |exception| if (exception) |ex| pushExceptionWorklist(ex, ex_worklist, epoch),
@@ -567,6 +569,7 @@ fn drainRelocateWorklistsLocked(
                 },
                 .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
             };
+            object.unlockFields();
         }
     }
 }
@@ -659,8 +662,11 @@ pub fn relocateInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_val
         relocateGcRootSlot(&global.value, visitor, rewrite_value);
         global.unlockGlobal();
     }
-    for (inst.tables) |table|
+    for (inst.tables) |table| {
+        table.lockTable();
         for (table.elems) |*slot| relocateGcRootSlot(slot, visitor, rewrite_value);
+        table.unlockTable();
+    }
     for (inst.elem_segments) |*segment| {
         if (segment.dropped) continue;
         for (segment.elems) |*slot| relocateGcRootSlot(slot, visitor, rewrite_value);
@@ -971,6 +977,11 @@ fn destroyGcAggregates(inst: *Instance) void {
     inst.gc_external_roots = null;
     while (root) |handle| {
         const next = handle.next;
+        // Clear any live JS wrapper's back-reference before destroying the
+        // handle/object so later JS wrapper finalization never UAFs/double-frees.
+        if (handle.object.wrapper.swap(null, .acq_rel)) |wrapper| {
+            wrapper.wasmGcReference().* = .{};
+        }
         inst.gpa.destroy(handle);
         root = next;
     }
@@ -979,6 +990,9 @@ fn destroyGcAggregates(inst: *Instance) void {
     inst.gc_object_count = 0;
     while (current) |object| {
         const next = object.next;
+        if (object.wrapper.swap(null, .acq_rel)) |wrapper| {
+            wrapper.wasmGcReference().* = .{};
+        }
         object.freePayload(inst.gpa);
         inst.gpa.destroy(object);
         current = next;
@@ -1201,6 +1215,182 @@ fn collectGcAggregatesQuiescentUsing(
             inst.gpa.destroy(object);
             inst.gc_object_count -= 1;
             reclaimed += 1;
+        }
+    }
+    return reclaimed;
+}
+
+/// Store-wide quiescent mark-and-sweep across all live `instances` in a store.
+/// Marks across every instance's roots before sweeping any instance so a
+/// `GcObject` allocated by Instance A but held live by Instance B is never
+/// prematurely swept.
+pub fn collectGcAggregatesQuiescentStore(
+    gpa: Allocator,
+    instances: []const *Instance,
+    roots: []const ValueSlot,
+) error{OutOfMemory}!usize {
+    if (instances.len == 0) return 0;
+    if (instances.len == 1) return collectGcAggregatesQuiescent(instances[0], roots);
+
+    // Deduplicate and sort by pointer address to guarantee deadlock-free lock ordering.
+    const sorted = try gpa.alloc(*Instance, instances.len);
+    defer gpa.free(sorted);
+    @memcpy(sorted, instances);
+    std.mem.sort(*Instance, sorted, {}, struct {
+        fn lt(_: void, a: *Instance, b: *Instance) bool {
+            return @intFromPtr(a) < @intFromPtr(b);
+        }
+    }.lt);
+    var unique_len: usize = 0;
+    for (sorted) |inst| {
+        if (unique_len == 0 or sorted[unique_len - 1] != inst) {
+            sorted[unique_len] = inst;
+            unique_len += 1;
+        }
+    }
+    const live_insts = sorted[0..unique_len];
+
+    var inst_set: std.AutoHashMapUnmanaged(*Instance, void) = .empty;
+    defer inst_set.deinit(gpa);
+    try inst_set.ensureTotalCapacity(gpa, @intCast(live_insts.len));
+    for (live_insts) |inst| inst_set.putAssumeCapacity(inst, {});
+
+    for (live_insts) |inst| {
+        while (!inst.gc_object_lock.tryLock()) std.atomic.spinLoopHint();
+    }
+    defer {
+        var i = live_insts.len;
+        while (i > 0) {
+            i -= 1;
+            live_insts[i].gc_object_lock.unlock();
+        }
+    }
+
+    for (live_insts) |inst| {
+        if (inst.gc_mark_epoch == std.math.maxInt(u32)) {
+            var cur = inst.gc_objects;
+            while (cur) |object| : (cur = object.next) object.mark_epoch = 0;
+            inst.gc_mark_epoch = 1;
+        } else {
+            inst.gc_mark_epoch += 1;
+            if (inst.gc_mark_epoch == 0) inst.gc_mark_epoch = 1;
+        }
+    }
+
+    var worklist: std.ArrayListUnmanaged(*GcObject) = .empty;
+    defer worklist.deinit(gpa);
+    var foreign_seen: std.AutoHashMapUnmanaged(*GcObject, void) = .empty;
+    defer foreign_seen.deinit(gpa);
+    var exception_worklist: std.ArrayListUnmanaged(*js_value.WasmException) = .empty;
+    defer exception_worklist.deinit(gpa);
+    var exception_seen = ExceptionSeenSet{ .context_provider = newExceptionIdentityHashContext };
+    defer exception_seen.deinit(gpa);
+
+    const markSlotStore = struct {
+        fn run(
+            alloc: Allocator,
+            set: *const std.AutoHashMapUnmanaged(*Instance, void),
+            slot: ValueSlot,
+            wl: *std.ArrayListUnmanaged(*GcObject),
+            fseen: *std.AutoHashMapUnmanaged(*GcObject, void),
+            ewl: *std.ArrayListUnmanaged(*js_value.WasmException),
+            eseen: *ExceptionSeenSet,
+        ) error{OutOfMemory}!void {
+            const reference = switch (slot) {
+                .gcref => |v| v orelse return,
+                .externalized_gcref => |v| v,
+                .exnref => |ex_opt| {
+                    const ex = ex_opt orelse return;
+                    const gop = try eseen.getOrPut(alloc, ex);
+                    if (!gop.found_existing) try ewl.append(alloc, ex);
+                    return;
+                },
+                else => return,
+            };
+            const object = gcObjectFromRef(reference);
+            if (!set.contains(object.owner)) {
+                const gop = try fseen.getOrPut(alloc, object);
+                if (!gop.found_existing) try wl.append(alloc, object);
+                return;
+            }
+            const epoch = object.owner.gc_mark_epoch;
+            if (object.mark_epoch == epoch) return;
+            object.mark_epoch = epoch;
+            try wl.append(alloc, object);
+        }
+    }.run;
+
+    for (roots) |slot| try markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+    for (live_insts) |inst| {
+        var ext_root = inst.gc_external_roots;
+        while (ext_root) |handle| : (ext_root = handle.next)
+            try markSlotStore(gpa, &inst_set, .{ .gcref = gcObjectRef(handle.object) }, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+        var reg = inst.gc_active_roots;
+        while (reg) |active| : (reg = active.next) {
+            for (active.roots.stack) |slot| try markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+            for (active.roots.locals) |slot| try markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+            for (active.roots.exceptions) |ex| try markSlotStore(gpa, &inst_set, .{ .exnref = ex }, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+        }
+        for (inst.globals) |global| try markSlotStore(gpa, &inst_set, global.loadValue(), &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+        for (inst.tables) |table| {
+            table.lockTable();
+            for (table.elems) |slot| markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen) catch |err| {
+                table.unlockTable();
+                return err;
+            };
+            table.unlockTable();
+        }
+        for (inst.elem_segments) |segment| {
+            if (segment.dropped) continue;
+            for (segment.elems) |slot| try markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+        }
+        var ex_raw = inst.exception_head.load(.acquire);
+        while (ex_raw != 0) {
+            const ex: *js_value.WasmException = @ptrFromInt(ex_raw);
+            if (ex.wrapper.load(.acquire) != null)
+                try markSlotStore(gpa, &inst_set, .{ .exnref = ex }, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+            ex_raw = if (ex.next) |next| @intFromPtr(next) else 0;
+        }
+    }
+
+    var obj_cursor: usize = 0;
+    var ex_cursor: usize = 0;
+    while (obj_cursor < worklist.items.len or ex_cursor < exception_worklist.items.len) {
+        while (ex_cursor < exception_worklist.items.len) : (ex_cursor += 1) {
+            for (exception_worklist.items[ex_cursor].payload) |slot|
+                try markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+        }
+        while (obj_cursor < worklist.items.len) : (obj_cursor += 1) {
+            const obj = worklist.items[obj_cursor];
+            if (obj.storage_kind != .slots) continue;
+            if (!inst_set.contains(obj.owner)) {
+                obj.lockFields();
+                for (obj.fields) |slot| markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen) catch |err| {
+                    obj.unlockFields();
+                    return err;
+                };
+                obj.unlockFields();
+            } else {
+                for (obj.fields) |slot|
+                    try markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
+            }
+        }
+    }
+
+    var reclaimed: usize = 0;
+    for (live_insts) |inst| {
+        const epoch = inst.gc_mark_epoch;
+        var link = &inst.gc_objects;
+        while (link.*) |object| {
+            if (object.mark_epoch == epoch) {
+                link = &object.next;
+            } else {
+                link.* = object.next;
+                object.freePayload(inst.gpa);
+                inst.gpa.destroy(object);
+                inst.gc_object_count -= 1;
+                reclaimed += 1;
+            }
         }
     }
     return reclaimed;
@@ -1429,18 +1619,24 @@ pub fn createTableTyped(gpa: Allocator, elem_type: types.ValType, initial: u64, 
 }
 
 pub fn createTableAddressed(gpa: Allocator, address: types.AddressType, elem_type: types.ValType, initial: u64, max: ?u64) error{OutOfMemory}!*TableInst {
+    return createTableAddressedInModule(gpa, null, address, elem_type, initial, max);
+}
+
+pub fn createTableAddressedInModule(gpa: Allocator, mod: ?*const types.Module, address: types.AddressType, elem_type: types.ValType, initial: u64, max: ?u64) error{OutOfMemory}!*TableInst {
     const t = try gpa.create(TableInst);
     errdefer gpa.destroy(t);
     if (address == .i64 and !memory64HostSupported()) return error.OutOfMemory;
     if (initial > MAX_HOST_TABLE_ELEMENTS or initial > std.math.maxInt(usize)) return error.OutOfMemory;
+    const null_slot = if (mod != null) zeroSlotIn(mod, elem_type) else nullTableSlot(elem_type);
     t.* = .{
         .elems = try gpa.alloc(ValueSlot, @intCast(initial)),
         .address = address,
         .type = elem_type,
+        .default_null_slot = null_slot,
         .limits = .{ .min = initial, .max = max },
         .gpa = gpa,
     };
-    @memset(t.elems, nullTableSlot(elem_type));
+    @memset(t.elems, null_slot);
     return t;
 }
 
@@ -1452,7 +1648,7 @@ pub fn destroyTable(gpa: Allocator, tab: *TableInst) void {
 /// Grow by `delta` elements (null-initialized). Returns the previous
 /// element count, or -1 on failure.
 pub fn tableGrow(tab: *TableInst, delta: u32) i32 {
-    return tableGrowWith(tab, delta, zeroSlotIn(if (tab.owner_instance) |owner| owner.module else null, tab.type));
+    return tableGrowWith(tab, delta, tab.default_null_slot);
 }
 
 /// Grow and initialize new slots with `fill` while holding the table lock, so
@@ -1614,6 +1810,29 @@ fn importedFuncTypeCompatible(owner: ?*Instance, actual: types.FuncType, target_
     return validate.funcTypesEquivalentAcross(actual_mod, actual, target_mod, declared);
 }
 
+fn funcTypeHasConcreteHeapType(func_type: types.FuncType) bool {
+    for (func_type.params) |vt| {
+        if (vt.refType()) |r| if (r.heap.concreteIndex() != null) return true;
+    }
+    for (func_type.results) |vt| {
+        if (vt.refType()) |r| if (r.heap.concreteIndex() != null) return true;
+    }
+    return false;
+}
+
+/// Canonical check for a plain host function (no nominal GC type owner) against
+/// a module's declared type index: requires a final, supertype-less, singleton
+/// `rec`-group function type with no concrete heap types in its signature.
+pub fn hostFuncMatchesDeclaredType(actual: types.FuncType, target_mod: *const types.Module, target_index: u32) bool {
+    if (target_index >= target_mod.types.len) return false;
+    const def = target_mod.types[target_index];
+    if (!def.subtype.final or def.subtype.supertypes.len != 0) return false;
+    if (def.rec_group >= target_mod.rec_groups.len or target_mod.rec_groups[def.rec_group].len != 1) return false;
+    const declared = def.funcType() orelse return false;
+    if (funcTypeHasConcreteHeapType(declared)) return false;
+    return types.funcTypeEql(actual, declared);
+}
+
 fn importedFunctionSubtype(imported: ImportFunc, target_mod: *const types.Module, target_index: u32) bool {
     if (imported.nominal_type_owner) |actual_mod| {
         const actual_index = imported.nominal_type_index orelse return false;
@@ -1624,16 +1843,17 @@ fn importedFunctionSubtype(imported: ImportFunc, target_mod: *const types.Module
             .concrete(target_index),
         );
     }
-    const declared = target_mod.funcTypeAt(target_index) orelse return false;
-    return types.funcTypeEql(imported.type, declared);
+    return hostFuncMatchesDeclaredType(imported.type, target_mod, target_index);
 }
 
 fn importedTagTypeCompatible(tag: *const TagInst, target_mod: *const types.Module, target_index: u32) bool {
+    const declared = target_mod.funcTypeAt(target_index) orelse return false;
     if (tag.nominal_type_owner) |actual_mod| {
         const actual_index = tag.nominal_type_index orelse return false;
-        return validate.definedTypesEquivalentAcross(actual_mod, actual_index, target_mod, target_index);
+        const actual_ft = actual_mod.funcTypeAt(actual_index) orelse return false;
+        return validate.funcTypesEquivalentAcross(actual_mod, actual_ft, target_mod, declared);
     }
-    const declared = target_mod.funcTypeAt(target_index) orelse return false;
+    if (funcTypeHasConcreteHeapType(declared)) return false;
     return types.funcTypeEql(tag.type, declared);
 }
 
@@ -1644,7 +1864,7 @@ fn evalConstExpr(inst: *Instance, ce: types.ConstExpr) error{OutOfMemory}!ValueS
         .f32 => |bits| .{ .numeric = @as(u64, bits) },
         .f64 => |bits| .{ .numeric = bits },
         .v128 => |bits| .{ .vector = bits },
-        .global => |k| inst.globals[k].value,
+        .global => |k| inst.globals[k].loadValue(),
         .ref_null => |ref_type| zeroSlotIn(inst.module, ref_type),
         .ref_func => |funcidx| .{ .funcref = @ptrCast(inst.funcs[funcidx]) },
         .extended => |extended| try evalExtendedConstExpr(inst, extended.instrs),
@@ -1661,7 +1881,7 @@ fn evalExtendedConstExpr(inst: *Instance, instrs: []const types.Instr) error{Out
         .f32_const => try stack.append(inst.gpa, .{ .numeric = instr.imm.f32 }),
         .f64_const => try stack.append(inst.gpa, .{ .numeric = instr.imm.f64 }),
         .simd => try stack.append(inst.gpa, .{ .vector = instr.imm.simd_v128.bits }),
-        .global_get => try stack.append(inst.gpa, inst.globals[instr.imm.idx].value),
+        .global_get => try stack.append(inst.gpa, inst.globals[instr.imm.idx].loadValue()),
         .ref_null => try stack.append(inst.gpa, zeroSlotIn(inst.module, instr.imm.type)),
         .ref_func => try stack.append(inst.gpa, .{ .funcref = @ptrCast(inst.funcs[instr.imm.idx]) }),
         .i32_add, .i32_sub, .i32_mul => {
@@ -1830,9 +2050,12 @@ pub fn instantiateStore(gpa: Allocator, mod: *const types.Module, imports: Impor
                     fi += 1;
                 },
                 .table => |tt| {
+                    imports.tables[ti].lockTable();
+                    const actual_limits = imports.tables[ti].limits;
+                    imports.tables[ti].unlockTable();
                     if (imports.tables[ti].address != tt.address or
                         !importedValTypeCompatible(imports.tables[ti].owner_instance, imports.tables[ti].type, mod, tt.elem) or
-                        !limitsCompatible(imports.tables[ti].limits, tt.limits))
+                        !limitsCompatible(actual_limits, tt.limits))
                     {
                         diag.set(types.Diagnostic.no_offset, "incompatible import type", .{});
                         return error.Link;
@@ -1936,7 +2159,7 @@ pub fn instantiateStore(gpa: Allocator, mod: *const types.Module, imports: Impor
     inst.globals = try a.alloc(*GlobalInst, mod.totalGlobals());
     for (imports.globals, 0..) |g, k| inst.globals[k] = g;
     for (mod.tables, 0..) |tt, j| {
-        const t = try createTableAddressed(gpa, tt.address, tt.elem, tt.limits.min, tt.limits.max);
+        const t = try createTableAddressedInModule(gpa, mod, tt.address, tt.elem, tt.limits.min, tt.limits.max);
         t.owner_instance = inst;
         @memset(t.elems, zeroSlotIn(mod, tt.elem));
         inst.tables[mod.imported_tables + j] = t;
@@ -2112,23 +2335,23 @@ pub fn callFuncInst(f: *const FuncInst, args: []const u64, results: []u64, diag:
 
 fn slotMatchesType(mod: ?*const types.Module, slot: ValueSlot, val_type: types.ValType) bool {
     if (val_type.refType()) |reference| {
-        if (!reference.nullable and slotIsNull(slot)) return false;
-        return switch (reference.heap) {
-            .func, .nofunc => slot == .funcref,
-            .extern_, .noextern => slot == .externref or slot == .externalized_gcref or slot == .externalized_i31,
-            .exn, .noexn => slot == .exnref,
-            .i31 => slot == .i31ref or (reference.nullable and slot == .gcref and slot.gcref == null),
-            .eq => slot == .i31ref or slot == .gcref,
-            .any => slot == .i31ref or slot == .gcref or slot == .hostref,
-            .struct_, .array, .none => slot == .gcref,
-            _ => if (reference.heap.concreteIndex()) |type_index|
-                if (mod != null and mod.?.funcTypeAt(type_index) != null)
-                    slot == .funcref
+        if (slotIsNull(slot)) {
+            if (!reference.nullable) return false;
+            return switch (reference.heap) {
+                .func, .nofunc => slot == .funcref,
+                .extern_, .noextern => slot == .externref,
+                .exn, .noexn => slot == .exnref,
+                .any, .eq, .i31, .struct_, .array, .none => slot == .gcref,
+                _ => if (reference.heap.concreteIndex()) |type_index|
+                    if (mod != null and mod.?.funcTypeAt(type_index) != null)
+                        slot == .funcref
+                    else
+                        slot == .gcref
                 else
-                    slot == .gcref
-            else
-                false,
-        };
+                    false,
+            };
+        }
+        return gcReferenceMatchesModule(mod, slot, reference);
     }
     return switch (val_type) {
         .i32, .i64, .f32, .f64 => slot == .numeric,
@@ -2525,7 +2748,6 @@ const NativeExecBridge = struct {
             self.pending_err = error.Trap;
             return null;
         };
-        const expected = inst.module.funcTypeAt(type_idx).?;
         const compatible = switch (callable.*) {
             .defined => |defined| blk: {
                 const actual_idx = defined.inst.module.funcs[defined.idx];
@@ -2546,7 +2768,7 @@ const NativeExecBridge = struct {
                     inst.module,
                     .concrete(type_idx),
                 );
-            } else types.funcTypeEql(expected, imported.type),
+            } else hostFuncMatchesDeclaredType(imported.type, inst.module, type_idx),
         };
         if (!compatible) {
             self.diag.set(types.Diagnostic.no_offset, "indirect call type mismatch", .{});
@@ -2728,7 +2950,19 @@ fn tryRunNativeBaseline(
     };
 
     const fty = inst.module.funcTypeAt(inst.module.funcs[def_idx]).?;
-    if (compiled.has_calls and compiled.frame_slots <= 32) {
+    // Check maximum callee frame size across the module so a small entry wrapper
+    // calling a large-frame callee does not hit a false `call stack exhausted`
+    // trap on the 4096-u64 inline buffer.
+    var max_mod_slots: usize = compiled.frame_slots;
+    if (compiled.has_calls) {
+        for (inst.module.funcs, inst.module.code, 0..) |fn_type_idx, body, fi| {
+            const cfty = inst.module.funcTypeAt(fn_type_idx) orelse continue;
+            const op_depth: usize = if (fi < inst.module.operand_depths.len) inst.module.operand_depths[fi] else 64;
+            const est = cfty.params.len + body.locals.len + op_depth + 4;
+            if (est > max_mod_slots) max_mod_slots = est;
+        }
+    }
+    if (compiled.has_calls and compiled.frame_slots <= 32 and max_mod_slots <= 64) {
         return @call(.never_inline, runNativeWithInlineCallBuf, .{
             inst,
             store,
@@ -2762,7 +2996,8 @@ fn tryRunNativeBaseline(
             heap_buf_v128 = alloced;
             break :blk alloced;
         } else blk: {
-            const alloced = try inst.gpa.alignedAlloc(u128, .fromByteUnits(16), @max(@as(usize, compiled.frame_slots) * 64, 8192));
+            const cap_v128 = @max(@as(usize, compiled.frame_slots) * 64, @max(max_mod_slots * 16, 8192));
+            const alloced = try inst.gpa.alignedAlloc(u128, .fromByteUnits(16), cap_v128);
             heap_buf_v128 = alloced;
             break :blk alloced;
         };
@@ -2779,7 +3014,8 @@ fn tryRunNativeBaseline(
             heap_buf = alloced;
             break :blk alloced;
         } else blk: {
-            const alloced = try inst.gpa.alloc(u64, @max(@as(usize, compiled.frame_slots) * 64, 16384));
+            const cap_u64 = @max(@as(usize, compiled.frame_slots) * 64, @max(max_mod_slots * 16, 16384));
+            const alloced = try inst.gpa.alloc(u64, cap_u64);
             heap_buf = alloced;
             break :blk alloced;
         };
@@ -3194,7 +3430,7 @@ fn gcReferenceMatchesModule(target_mod: ?*const types.Module, slot: WasmSlot, ta
                             mod,
                             target.heap,
                         );
-                    } else false,
+                    } else hostFuncMatchesDeclaredType(imported.type, mod, target_idx),
                 };
             }
             break :blk target.heap == .func;
@@ -5058,7 +5294,7 @@ fn finalizeExceptions(s: *State, include_stack: bool) void {
     @memset(live, false);
     if (include_stack) markExceptionSlots(s, live, s.stack.items);
     for (s.touched_instances.items) |instance| {
-        for (instance.globals) |global| markExceptionSlots(s, live, &.{global.value});
+        for (instance.globals) |global| markExceptionSlots(s, live, &.{global.loadValue()});
         for (instance.tables) |table| {
             table.lockTable();
             markExceptionSlots(s, live, table.elems);
@@ -5343,6 +5579,7 @@ fn indirectCallable(
     expected: types.FuncType,
     immediate: types.Instr.CallIndirect,
 ) ExecError!*const FuncInst {
+    _ = expected;
     const tab = inst.tables[immediate.table_index];
     const i = popAddress(s, tab.address);
     tab.lockTable();
@@ -5374,7 +5611,7 @@ fn indirectCallable(
                 inst.module,
                 .concrete(immediate.type_index),
             );
-        } else types.funcTypeEql(expected, imported.type),
+        } else hostFuncMatchesDeclaredType(imported.type, inst.module, immediate.type_index),
     };
     if (!compatible) return s.trap("indirect call type mismatch");
     return callable;
@@ -5402,7 +5639,7 @@ fn referenceCallable(s: *State, inst: *const Instance, expected_type_index: u32)
                 inst.module,
                 .concrete(expected_type_index),
             );
-        } else types.funcTypeEql(inst.module.funcTypeAt(expected_type_index).?, imported.type),
+        } else hostFuncMatchesDeclaredType(imported.type, inst.module, expected_type_index),
     };
     if (!compatible) return s.trap("function reference type mismatch");
     return callable;
