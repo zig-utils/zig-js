@@ -8,29 +8,55 @@ pub const GrowthBudget = struct {
     remaining: *const fn (*anyopaque) usize,
 };
 
-pub const ContextArena = union(enum) {
-    unbounded: std.heap.ArenaAllocator,
-    bounded: BoundedArena,
+pub const ContextArena = struct {
+    storage: Storage,
+    resources: std.atomic.Value(?*Resource) = .init(null),
+
+    const Storage = union(enum) {
+        unbounded: std.heap.ArenaAllocator,
+        bounded: BoundedArena,
+    };
+
+    /// Something arena values refer to that is not arena memory, such as a
+    /// mapped file. Released with the arena, which holds the record itself.
+    pub const Resource = struct {
+        release: *const fn (*Resource) void,
+        next: ?*Resource = null,
+    };
+
+    /// Safe to call from several threads.
+    pub fn own(self: *ContextArena, resource: *Resource) void {
+        var first = self.resources.load(.monotonic);
+        while (true) {
+            resource.next = first;
+            first = self.resources.cmpxchgWeak(first, resource, .release, .monotonic) orelse return;
+        }
+    }
 
     pub fn init(child: std.mem.Allocator, budget: ?GrowthBudget) ContextArena {
-        return if (budget) |limit| .{ .bounded = .{ .child = child, .budget = limit } } else .{ .unbounded = std.heap.ArenaAllocator.init(child) };
+        return .{ .storage = if (budget) |limit| .{ .bounded = .{ .child = child, .budget = limit } } else .{ .unbounded = std.heap.ArenaAllocator.init(child) } };
     }
 
     pub fn deinit(self: *ContextArena) void {
-        switch (self.*) {
+        var resource = self.resources.swap(null, .acquire);
+        while (resource) |current| {
+            resource = current.next;
+            current.release(current);
+        }
+        switch (self.storage) {
             inline else => |*arena| arena.deinit(),
         }
     }
 
     pub fn allocator(self: *ContextArena) std.mem.Allocator {
-        return switch (self.*) {
+        return switch (self.storage) {
             inline else => |*arena| arena.allocator(),
         };
     }
 
     /// Committed payload capacity, excluding block headers, as for std's arena.
     pub fn queryCapacity(self: *ContextArena) usize {
-        return switch (self.*) {
+        return switch (self.storage) {
             inline else => |*arena| arena.queryCapacity(),
         };
     }
@@ -41,7 +67,7 @@ pub const ContextArena = union(enum) {
     /// misses any leak that fits in the current block's slack, and reports one
     /// only when a block boundary happens to fall inside its window.
     pub fn queryUsed(self: *ContextArena) usize {
-        return switch (self.*) {
+        return switch (self.storage) {
             .bounded => |*arena| arena.queryUsed(),
             .unbounded => |*arena| unboundedUsed(arena),
         };
@@ -472,7 +498,7 @@ test "Context arena: oversized allocation preserves active-block slack and does 
         try std.testing.expectEqual(@as(u8, 0x33), small[small.len - 1]);
         try std.testing.expectEqual(@as(u8, 0x44), spill_small[spill_small.len - 1]);
         var walked_used: usize = 0;
-        var cur = arena.bounded.head;
+        var cur = arena.storage.bounded.head;
         while (cur) |b| : (cur = b.next) walked_used += b.used;
         try std.testing.expectEqual(walked_used, arena.queryUsed());
     }

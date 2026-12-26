@@ -2223,9 +2223,11 @@ fn compileQuickArgumentsLeaf(function: *const Function, argument_count: usize) ?
             std.mem.eql(u8, parameter.name, "arguments")) return null;
 
     var executed: usize = 0;
-    const expression = if (function.is_expr_body) function.body else expression: {
-        if (function.body.* != .block or function.body.block.len != 1) return null;
-        const statement = function.body.block[0];
+    if (function.body.unread() != null) return null;
+    const body = function.body.parsed();
+    const expression = if (function.is_expr_body) body else expression: {
+        if (body.* != .block or body.block.len != 1) return null;
+        const statement = body.block[0];
         if (statement.* != .return_stmt) return null;
         const returned = statement.return_stmt orelse return null;
         executed = 2; // block + return statement
@@ -11654,12 +11656,13 @@ fn bodyLexicalEnv(vm: *Interpreter, var_env: *Environment) EvalError!*Environmen
 /// so a closure created in the parameter list cannot see the body's `var`s.
 /// Returns `param_env` unchanged when there is no parameter expression.
 fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) EvalError!*Environment {
-    if (func.body.* != .block) return param_env;
+    const body = try vm.readBody(func.body);
+    if (body.* != .block) return param_env;
     if (!Interpreter.paramsContainExpression(func.params)) {
         // Params and body share one env; hoist the body's `var` names into it so a
         // reference before the declaration (e.g. inside a `with`) resolves to the
         // local binding (undefined) rather than falling through to an outer scope.
-        try vm.hoistVarNames(func.body.block);
+        try vm.hoistVarNames(body.block);
         return param_env;
     }
     const param_root = try vm.pushTempEnvRoot(param_env);
@@ -11670,7 +11673,7 @@ fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) 
     const be_root = try vm.pushTempEnvRoot(be);
     defer vm.restoreTempEnvRoots(be_root);
     vm.env = be;
-    try vm.hoistVarNames(func.body.block);
+    try vm.hoistVarNames(body.block);
     const cur_be = vm.tempEnvRoot(be_root, be);
     const reloaded_param_env = vm.tempEnvRoot(param_root, param_env);
     if (cur_be.vars.contains(cur_be.bindingHashContext(), "arguments")) {
@@ -11699,7 +11702,7 @@ fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) 
 /// Build the generator object produced by calling a `function*`. The body is
 /// not run yet; it runs lazily on the first `.next()`.
 pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.gen_chunk orelse
+    const chunk = func.generatorChunk() orelse
         return vm.throwError("TypeError", "generator body uses syntax not yet supported by the VM");
 
     // Capture caller state precisely with ResumeCallerRoots and root `func`,
@@ -12341,7 +12344,7 @@ fn injectThrowAt(vm: *Interpreter, g: *Generator, e: Value) EvalError!bool {
 /// Call a VM-compiled async function: build the activation, start it, and
 /// return its result promise.
 pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.async_chunk.?;
+    const chunk = func.asyncChunk().?;
     const caller_roots = try ResumeCallerRoots.capture(vm);
     defer caller_roots.restore(vm);
     const saved_strict = vm.strict;
@@ -12953,7 +12956,7 @@ fn asyncOnReject(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
 
 /// Build the async-generator object produced by calling an `async function*`.
 pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.gen_chunk orelse
+    const chunk = func.generatorChunk() orelse
         return vm.throwError("TypeError", "async generator body uses syntax not yet supported by the VM");
     const caller_roots = try ResumeCallerRoots.capture(vm);
     defer caller_roots.restore(vm);
@@ -14670,6 +14673,7 @@ fn publishLazyChunk(func: *Function, chunk: *bc.Chunk) void {
 /// rejected body is left for its first call to move to the tree-walker.
 pub fn compileDeferredForHost(vm: *Interpreter, original: *Function) (EvalError || error{StackExhausted})!?*bc.Chunk {
     if (original.compiledChunk()) |chunk| return chunk;
+    if (original.is_generator or original.is_async) return null;
     const template = original.lazy_template orelse return null;
     const object = original.obj orelse return null;
     const root = try vm.pushTempRoot(Value.obj(object));
@@ -14678,6 +14682,32 @@ pub fn compileDeferredForHost(vm: *Interpreter, original: *Function) (EvalError 
     const current = Interpreter.funcOf(vm.tempRoot(root, Value.obj(object))).?;
     publishLazyChunk(current, chunk);
     return chunk;
+}
+
+/// Whether `func` is a generator or async function whose body has not been
+/// compiled because no one had read it (`LazyFunction.Kind.suspendable`).
+pub fn awaitsSuspendableCode(func: *const Function) bool {
+    if (!func.is_generator and !func.is_async) return false;
+    const template = func.lazy_template orelse return false;
+    if (func.generatorChunk() != null or func.asyncChunk() != null) return false;
+    // A refused body has no chunk and never will: the call proceeds without.
+    return LazyFunction.of(template).?.state.load(.acquire) != .rejected;
+}
+
+/// Compile the code `awaitsSuspendableCode` reported missing, for the function
+/// `object`, which the caller holds in temporary root `root`.
+pub fn compileSuspendableCode(vm: *Interpreter, root: usize, object: *value.Object) EvalError!void {
+    const template = Interpreter.funcOf(vm.tempRoot(root, Value.obj(object))).?.lazy_template.?;
+    const compiled = LazyFunction.of(template).?.ensureCompiled(template) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StackExhausted => return vm.throwUncatchableError("RangeError", "Maximum call stack size exceeded."),
+    };
+    const chunk = compiled orelse return;
+    const func = Interpreter.funcOf(vm.tempRoot(root, Value.obj(object))).?;
+    const slot = if (func.is_generator) &func.gen_chunk else &func.async_chunk;
+    @atomicStore(?*bc.Chunk, slot, chunk, .release);
+    gc_mod.rememberFunction(func);
+    gc_mod.barrierChunkConstants(chunk);
 }
 
 /// Resolve through an actual wrapping-object root. A rejected body's view

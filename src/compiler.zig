@@ -27,6 +27,7 @@ const stack_scan = @import("stack_scan.zig");
 const Node = ast.Node;
 const Chunk = bc.Chunk;
 const value_mod = @import("value.zig");
+const gc_mod = @import("gc.zig");
 const Value = value_mod.Value;
 
 /// `StackExhausted`: the source nests deeper than this thread's stack allows
@@ -79,6 +80,12 @@ const CompileHashState = struct {
         return .{ .seed = std.mem.readInt(u64, &seed_bytes, .little) };
     }
 };
+
+/// Memory for the tables of one scan, which die with it. `arena` lives as long
+/// as the code it holds, so tables left there stay for good.
+fn scanScratch(arena: std.mem.Allocator) std.heap.ArenaAllocator {
+    return .init(gc_mod.temporaryAllocator(arena));
+}
 
 /// A name hashed once with the compilation secret. Name resolution probes the
 /// same name in several maps per enclosing function (lexical counts, body
@@ -701,10 +708,11 @@ fn compilePlainBody(
     sub_c.compilePlainParameterEntries(fnode, &parameter_layout) catch |err| return rejectUnsupported(err);
     try sub_c.emitParameterBodyCopies();
     admission.* = .plain_unsupported_lowering;
+    const body = try fnode.body.node();
     if (fnode.is_expr_body) {
-        sub_c.compileTailExpr(fnode.body) catch |err| return rejectUnsupported(err);
+        sub_c.compileTailExpr(body) catch |err| return rejectUnsupported(err);
     } else {
-        sub_c.compileStmt(fnode.body) catch |err| return rejectUnsupported(err); // body is a block
+        sub_c.compileStmt(body) catch |err| return rejectUnsupported(err); // body is a block
         _ = try compiled.emit(.ret_undef, 0);
     }
     compiled.local_count = scope.count;
@@ -757,11 +765,26 @@ pub const LazyFunction = struct {
     with_depth: u32,
     named_expr: bool,
     debug_checkpoints: bool,
+    kind: Kind = .nested,
     state: std.atomic.Value(State) = .init(.pending),
     /// Set with `.rejected` when `parent` is non-null.
     fallback_plan: ?*bc.DirectEvalPlan = null,
 
     pub const State = enum(u8) { pending, compiled, rejected };
+
+    /// What becomes of a body that waits for its first call.
+    pub const Kind = enum {
+        /// A plain function nested in compiled code: it resolves its captures
+        /// against `parent`.
+        nested,
+        /// A plain function admitted by itself, as the tree-walker makes them.
+        standalone,
+        /// A generator or async body, which needs nothing but its node: it
+        /// resolves names through Environment Records. Its template keeps the
+        /// admission it would have been compiled with; if the compiler refuses
+        /// it after all, a call finds no chunk, as for an eager refusal.
+        suspendable,
+    };
 
     /// Tests only: reject every deferred body that has a defining frame, to
     /// exercise the tree-walker fallback over the frame view.
@@ -791,6 +814,7 @@ pub const LazyFunction = struct {
         const hash_state = self.program.hash_state;
         const stack_floor = stack_scan.nestingStackFloor();
         const fnode = self.fnode;
+        if (self.kind != .nested) return self.compileStandalone(tmpl, arena, hash_state, stack_floor);
         var admission: bc.FnTemplateAdmission = .plain_unsupported_lowering;
         const tdz = Compiler.functionTdzChecks(arena, hash_state, fnode, stack_floor) catch |err| switch (err) {
             error.Unsupported => return self.reject(tmpl, admission),
@@ -828,11 +852,80 @@ pub const LazyFunction = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.StackExhausted => return error.StackExhausted,
         };
+        return self.publish(tmpl, compiled, scope.count);
+    }
+
+    fn publish(self: *LazyFunction, tmpl: *bc.FnTemplate, compiled: *Chunk, local_count: u32) *Chunk {
         if (self.program.reclaimable) markChunkReclaimable(compiled);
-        tmpl.local_count = scope.count;
+        tmpl.local_count = local_count;
         tmpl.chunk = compiled;
         self.state.store(.compiled, .release);
         return compiled;
+    }
+
+    fn compileStandalone(self: *LazyFunction, tmpl: *bc.FnTemplate, arena: std.mem.Allocator, hash_state: *CompileHashState, stack_floor: usize) error{ OutOfMemory, StackExhausted }!?*Chunk {
+        const fnode = self.fnode;
+        const outcome: CompileError!Compiler.PlainFunctionCode = switch (self.kind) {
+            .nested => unreachable,
+            .standalone => plain: {
+                var rejection: ?Compiler.PlainFunctionRejection = null;
+                break :plain Compiler.compilePlainFunctionInner(arena, fnode, hash_state, self.program, &rejection);
+            },
+            .suspendable => suspendable: {
+                if (fnode.is_generator) {
+                    var rejection: ?Compiler.GeneratorRejection = null;
+                    const chunk = Compiler.compileGeneratorInner(arena, fnode, self.debug_checkpoints, hash_state, stack_floor, &rejection) catch |err| break :suspendable err;
+                    break :suspendable .{ .chunk = chunk, .local_count = tmpl.local_count };
+                }
+                var rejection: ?Compiler.AsyncRejection = null;
+                const chunk = Compiler.compileAsyncInner(arena, fnode, self.debug_checkpoints, hash_state, stack_floor, &rejection) catch |err| break :suspendable err;
+                break :suspendable .{ .chunk = chunk, .local_count = tmpl.local_count };
+            },
+        };
+        const compiled = outcome catch |err| switch (err) {
+            error.Unsupported => {
+                self.state.store(.rejected, .release);
+                return null;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StackExhausted => return error.StackExhausted,
+        };
+        return self.publish(tmpl, compiled.chunk, compiled.local_count);
+    }
+
+    /// A template for one function object the tree-walker makes from a body
+    /// that has not been read: compiling it now would read it, and most such
+    /// functions (the methods of a library's classes) are never called.
+    /// `reclaimable` says that `arena` is a class evaluation's code arena.
+    pub fn forUnreadFunction(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, reclaimable: bool) error{OutOfMemory}!*bc.FnTemplate {
+        const Record = struct { hash_state: CompileHashState, program: LazyProgram, lazy: LazyFunction, template: bc.FnTemplate, definition: Node };
+        const record = try arena.create(Record);
+        record.hash_state = .{};
+        record.program = .{ .arena = arena, .hash_state = &record.hash_state, .reclaimable = reclaimable };
+        record.lazy = .{
+            .program = &record.program,
+            .fnode = fnode,
+            .parent = null,
+            .parent_binding_phase = .body,
+            .environment_depth = 0,
+            .with_depth = 0,
+            .named_expr = false,
+            .debug_checkpoints = true,
+            .kind = if (fnode.is_generator or fnode.is_async) .suspendable else .standalone,
+        };
+        record.definition = .{ .function = @constCast(fnode) };
+        record.template = .{
+            .name = fnode.name,
+            .definition_node = &record.definition,
+            .chunk = null,
+            .local_count = 0,
+            .params = fnode.params,
+            .is_expr_body = fnode.is_expr_body,
+            .body = fnode.body,
+            .admission = if (fnode.is_generator) .generator_compiled else if (fnode.is_async) .async_compiled else .plain_compiled,
+            .lazy = &record.lazy,
+        };
+        return &record.template;
     }
 
     /// Mark a chunk (and every nested template or lazy program it reaches) as
@@ -874,7 +967,12 @@ pub const TemplateSnapshot = struct {
 
 pub fn templateSnapshot(template: *const bc.FnTemplate) TemplateSnapshot {
     if (LazyFunction.of(template)) |lazy| switch (lazy.state.load(.acquire)) {
-        .pending => return .{ .chunk = null, .local_count = 0, .admission = .plain_compiled },
+        .pending => return .{
+            .chunk = null,
+            .local_count = 0,
+            // A suspendable template's admission never changes.
+            .admission = if (lazy.kind == .suspendable) template.admission else .plain_compiled,
+        },
         .compiled, .rejected => {},
     };
     return .{ .chunk = template.chunk, .local_count = template.local_count, .admission = template.admission };
@@ -1834,12 +1932,24 @@ fn nameRefInClosure(node: *const ast.Node, name: anytype, in_fn: bool, floor: us
 /// A nested function/arrow captures `name` if its body — or any parameter default
 /// or destructuring-pattern parameter (which execute in the function's own scope)
 /// — references it. Always searched with `in_fn = true`.
+///
+/// An unread body answers from its recorded names. Those include every identifier
+/// this walk can meet, so the answer is the same or over-matches, which is safe.
 fn fnCaptures(fnode: *const ast.FunctionNode, name: anytype, floor: usize) error{StackExhausted}!bool {
     for (fnode.params) |p| {
         if (p.default) |d| if (try nameRefInClosure(d, name, true, floor)) return true;
         if (p.pattern) |pat| if (try nameRefInClosure(pat, name, true, floor)) return true;
     }
-    return try nameRefInClosure(fnode.body, name, true, floor);
+    if (fnode.body.unread()) |body| return unreadBodyReferences(&body.names, name);
+    return try nameRefInClosure(fnode.body.parsed(), name, true, floor);
+}
+
+/// `nameRefInClosure` over a body whose tree does not exist, with `in_fn`.
+fn unreadBodyReferences(names: *const ast.BodyNames, query: anytype) bool {
+    if ((names.calls_eval or names.has_debugger) and directEvalReferenceMatches(query)) return true;
+    var identifiers = names.identifiers();
+    while (identifiers.next()) |identifier| if (identifierReferenceMatches(query, identifier)) return true;
+    return false;
 }
 
 /// Disposal scopes still need resource cleanup on every abrupt completion;
@@ -1934,7 +2044,10 @@ fn classDeferredBodiesCaptureNames(members: []const ast.ClassMember, names: *con
 
 /// Global-only classes need no activation projection. A deferred member that
 /// can observe a real current/enclosing frame binding needs an exact live view.
-fn classDeferredBodiesCaptureFrame(arena: std.mem.Allocator, scope: *const FnScope, members: []const ast.ClassMember, class_name: []const u8, floor: usize) CompileError!bool {
+fn classDeferredBodiesCaptureFrame(code_arena: std.mem.Allocator, scope: *const FnScope, members: []const ast.ClassMember, class_name: []const u8, floor: usize) CompileError!bool {
+    var scratch = scanScratch(code_arena);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
     var frame_names = LoopBindingNames.init(scope.hash_state);
     var current: ?*const FnScope = scope;
     while (current) |frame_scope| : (current = frame_scope.parent) {
@@ -1969,11 +2082,13 @@ fn classDeferredBodiesCaptureFrame(arena: std.mem.Allocator, scope: *const FnSco
     return try classDeferredBodiesCaptureNames(members, &frame_names, floor);
 }
 
+/// The caller has read the body.
 fn functionHasBlockNestedFuncDecl(fnode: *const ast.FunctionNode, floor: usize) error{StackExhausted}!bool {
     if (fnode.is_expr_body) return false;
-    return switch (fnode.body.*) {
+    const body = fnode.body.parsed();
+    return switch (body.*) {
         .block => |stmts| try stmtListContainsNestedFuncDecl(stmts, floor),
-        else => try stmtContainsFuncDecl(fnode.body, floor),
+        else => try stmtContainsFuncDecl(body, floor),
     };
 }
 
@@ -2091,6 +2206,12 @@ fn anyNode(start: *const Node, context: anytype, floor: usize) error{StackExhaus
 }
 
 fn anyChild(comptime T: type, item: T, context: anytype, floor: usize) error{StackExhausted}!bool {
+    if (T == ast.FunctionBody) {
+        // What each predicate looks for leaves its name in an unread body's
+        // record, whichever node it would have been found at.
+        if (item.unread()) |body| return context.inUnreadBody(&body.names);
+        return anyNode(item.parsed(), context, floor);
+    }
     switch (@typeInfo(T)) {
         .optional => |info| return if (item) |present| anyChild(info.child, present, context, floor) else false,
         .pointer => |info| switch (info.size) {
@@ -2133,6 +2254,10 @@ const DeclaresName = struct {
             else => false,
         };
     }
+
+    fn inUnreadBody(self: @This(), names: *const ast.BodyNames) bool {
+        return names.mentions(self.name);
+    }
 };
 
 /// Matches any write to `name`, or any pattern that could write it.
@@ -2155,6 +2280,10 @@ const AssignsName = struct {
             else => false,
         };
     }
+
+    fn inUnreadBody(self: @This(), names: *const ast.BodyNames) bool {
+        return names.mentions(self.name);
+    }
 };
 
 /// Matches a destructuring pattern that could write `name`. Destructuring
@@ -2170,6 +2299,10 @@ const PatternWritesName = struct {
             else => false,
         };
     }
+
+    fn inUnreadBody(self: @This(), names: *const ast.BodyNames) bool {
+        return names.mentions(self.name);
+    }
 };
 
 /// Matches what can reach a binding by name at run time: direct eval (any
@@ -2181,6 +2314,10 @@ const DynamicScope = struct {
             .with_stmt => true,
             else => false,
         };
+    }
+
+    fn inUnreadBody(_: @This(), names: *const ast.BodyNames) bool {
+        return names.has_with or names.mentions("eval");
     }
 };
 
@@ -2284,7 +2421,7 @@ fn scanProgramScratchNode(
                     if (p.pattern) |pat| if (try scanProgramScratchNode(pat, candidates, true, in_init, null, floor)) return true;
                     if (p.default) |def| if (try scanProgramScratchNode(def, candidates, true, in_init, null, floor)) return true;
                 }
-                return scanProgramScratchNode(f.body, candidates, true, in_init, null, floor);
+                return scanProgramScratchBody(f.body, candidates, in_init, floor);
             },
             .function => |f| {
                 if (candidates.get(f.name) != null) return true;
@@ -2292,7 +2429,7 @@ fn scanProgramScratchNode(
                     if (p.pattern) |pat| if (try scanProgramScratchNode(pat, candidates, true, in_init, null, floor)) return true;
                     if (p.default) |def| if (try scanProgramScratchNode(def, candidates, true, in_init, null, floor)) return true;
                 }
-                return scanProgramScratchNode(f.body, candidates, true, in_init, null, floor);
+                return scanProgramScratchBody(f.body, candidates, in_init, floor);
             },
             .class_expr => |c| {
                 if (candidates.get(c.name) != null) return true;
@@ -2384,6 +2521,21 @@ fn scanProgramScratchNode(
     }
 }
 
+/// A function's body keeps a candidate on its Environment Record as soon as it
+/// names one at all, so an unread body's recorded names give the same answer.
+fn scanProgramScratchBody(
+    body: ast.FunctionBody,
+    candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
+    in_init: bool,
+    floor: usize,
+) error{StackExhausted}!bool {
+    const unread = body.unread() orelse return scanProgramScratchNode(body.parsed(), candidates, true, in_init, null, floor);
+    if (unread.names.has_with) return true;
+    var names = unread.names.all();
+    while (names.next()) |name| if (std.mem.eql(u8, name, "eval") or candidates.get(name) != null) return true;
+    return false;
+}
+
 fn scanProgramScratchChildren(
     node: *const Node,
     candidates: *const SecureStringMapUnmanaged(ScratchCandidate),
@@ -2404,6 +2556,7 @@ fn scanProgramScratchChild(
     in_init: bool,
     floor: usize,
 ) error{StackExhausted}!bool {
+    if (T == ast.FunctionBody) return scanProgramScratchBody(item, candidates, in_init, floor);
     switch (@typeInfo(T)) {
         .optional => |info| return if (item) |present| scanProgramScratchChild(info.child, present, candidates, in_fn, in_init, floor) else false,
         .pointer => |info| switch (info.size) {
@@ -2874,9 +3027,10 @@ pub const Compiler = struct {
         chunk.* = Chunk.init(arena);
         // An async generator body may also `await` (in_async enables await_op).
         var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .function, .hash_state = hash_state, .stack_floor = stack_floor, .scope = null, .in_generator = true, .in_async = fnode.is_async, .is_strict = fnode.is_strict, .debug_checkpoints = debug_checkpoints };
-        c.environment_function_body = fnode.body;
-        try c.planEnvironmentDeclarations(fnode.body.block, fnode.params, !fnode.is_arrow);
-        try c.compileStmt(fnode.body); // body is a block
+        const body = try fnode.body.node();
+        c.environment_function_body = body;
+        try c.planEnvironmentDeclarations(body.block, fnode.params, !fnode.is_arrow);
+        try c.compileStmt(body); // body is a block
         _ = try chunk.emit(.ret_undef, 0);
         if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
         try chunk.finalize();
@@ -2923,13 +3077,14 @@ pub const Compiler = struct {
         const chunk = try arena.create(Chunk);
         chunk.* = Chunk.init(arena);
         var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .function, .hash_state = hash_state, .stack_floor = stack_floor, .scope = null, .in_async = true, .is_strict = fnode.is_strict, .debug_checkpoints = debug_checkpoints };
+        const body = try fnode.body.node();
         if (fnode.is_expr_body) {
-            try c.compileExpr(fnode.body);
+            try c.compileExpr(body);
             _ = try chunk.emit(.ret, 0);
         } else {
-            c.environment_function_body = fnode.body;
-            try c.planEnvironmentDeclarations(fnode.body.block, fnode.params, !fnode.is_arrow);
-            try c.compileStmt(fnode.body);
+            c.environment_function_body = body;
+            try c.planEnvironmentDeclarations(body.block, fnode.params, !fnode.is_arrow);
+            try c.compileStmt(body);
             _ = try chunk.emit(.ret_undef, 0);
         }
         if (c.has_abrupt_jump and chunk.code.items.len >= (1 << 20)) return error.Unsupported;
@@ -3009,7 +3164,7 @@ pub const Compiler = struct {
     fn functionBindingInventory(arena: std.mem.Allocator, hash_state: *CompileHashState, fnode: *const ast.FunctionNode, floor: usize) CompileError!FunctionBindingInventory {
         var inventory: FunctionBindingInventory = .{ .bindings = .{ .state = hash_state } };
         for (fnode.params) |param| try shadowAdd(arena, &inventory.bindings, param.name, false);
-        if (!fnode.is_expr_body) try shadowScanStmt(arena, &inventory.bindings, fnode.body, floor);
+        if (!fnode.is_expr_body) try shadowScanStmt(arena, &inventory.bindings, try fnode.body.node(), floor);
         var bindings = inventory.bindings.iterator();
         while (bindings.next()) |entry| if (entry.value_ptr.lexical) {
             inventory.has_lexical = true;
@@ -3039,11 +3194,14 @@ pub const Compiler = struct {
     /// bindings some read can reach before their initialization, and only
     /// those get checked slots.
     fn functionTdzChecks(arena: std.mem.Allocator, hash_state: *CompileHashState, fnode: *const ast.FunctionNode, floor: usize) CompileError!TdzChecks {
-        const binding_inventory = try functionBindingInventory(arena, hash_state, fnode, floor);
+        var scratch = scanScratch(arena);
+        defer scratch.deinit();
+        const binding_inventory = try functionBindingInventory(scratch.allocator(), hash_state, fnode, floor);
         if (binding_inventory.has_shadowing or (binding_inventory.has_lexical and fnode.uses_direct_eval)) return .all;
         if (!binding_inventory.has_lexical or fnode.is_expr_body) return .none;
         var analysis = TdzHazards{
-            .arena = arena,
+            .arena = scratch.allocator(),
+            .memo_arena = arena,
             .floor = floor,
             .state = hash_state,
             .bindings = &binding_inventory.bindings,
@@ -3053,11 +3211,14 @@ pub const Compiler = struct {
             .referenced = .{ .state = hash_state },
             .invocable_refs = .{ .state = hash_state },
         };
-        try analysis.scan(fnode.body);
+        try analysis.scan(try fnode.body.node());
         if (analysis.all) return .all;
         if (analysis.hazards.count() == 0) return .none;
+        // The compiler asks this set about every declaration; it alone stays.
         const set = try arena.create(SecureStringMapUnmanaged(void));
-        set.* = analysis.hazards;
+        set.* = .{ .state = hash_state };
+        var hazards = analysis.hazards.keyIterator();
+        while (hazards.next()) |name| try set.put(arena, name.*, {});
         return .{ .some = set };
     }
 
@@ -3071,7 +3232,11 @@ pub const Compiler = struct {
     /// That keeps a bundle's module-level bindings, initialized before the
     /// functions reading them are first named, on unchecked slots.
     const TdzHazards = struct {
+        /// Dies with the scan.
         arena: std.mem.Allocator,
+        /// Holds `CompileHashState.function_identifiers`, which later scans of
+        /// the same compilation read.
+        memo_arena: std.mem.Allocator,
         floor: usize,
         state: *CompileHashState,
         bindings: *const SecureStringMapUnmanaged(ShadowBind),
@@ -3109,7 +3274,7 @@ pub const Compiler = struct {
             if (T == Node) {
                 switch (item) {
                     .identifier => |name| try self.keep(name),
-                    .function, .func_decl => |function| for (try functionIdentifiers(self.arena, self.state, function, self.floor)) |name| try self.keep(name),
+                    .function, .func_decl => |function| for (try functionIdentifiers(self.memo_arena, self.arena, self.state, function, self.floor)) |name| try self.keep(name),
                     inline else => |payload| try self.gather(@TypeOf(payload), payload),
                 }
                 return;
@@ -3118,6 +3283,12 @@ pub const Compiler = struct {
         }
 
         fn gatherChildren(comptime T: type, item: T, self: anytype) CompileError!void {
+            if (T == ast.FunctionBody) {
+                const body = item.unread() orelse return self.gather(Node, item.parsed().*);
+                var identifiers_read = body.names.identifiers();
+                while (identifiers_read.next()) |name| try self.keep(name);
+                return;
+            }
             switch (@typeInfo(T)) {
                 .optional => |info| if (item) |present| try gatherChildren(info.child, present, self),
                 .pointer => |info| switch (info.size) {
@@ -3136,26 +3307,32 @@ pub const Compiler = struct {
 
         /// Every identifier `function` reads (parameters' defaults and body,
         /// nested functions included), deduplicated and memoized.
-        fn functionIdentifiers(arena: std.mem.Allocator, state: *CompileHashState, function: *const ast.FunctionNode, floor: usize) CompileError![]const []const u8 {
+        fn functionIdentifiers(memo_arena: std.mem.Allocator, arena: std.mem.Allocator, state: *CompileHashState, function: *const ast.FunctionNode, floor: usize) CompileError![]const []const u8 {
             if (state.function_identifiers.get(function)) |known| return known;
-            var collector = Collector{ .arena = arena, .state = state, .floor = floor };
+            var collector = Collector{ .arena = arena, .memo_arena = memo_arena, .state = state, .floor = floor };
+            defer collector.names.deinit(arena);
             try gatherChildren(ast.FunctionNode, function.*, &collector);
-            const names = try arena.dupe([]const u8, collector.names.keys());
-            try state.function_identifiers.put(arena, function, names);
+            const names = try memo_arena.dupe([]const u8, collector.names.keys());
+            try state.function_identifiers.put(memo_arena, function, names);
             return names;
         }
 
         const Collector = struct {
             arena: std.mem.Allocator,
+            memo_arena: std.mem.Allocator,
             state: *CompileHashState,
             floor: usize,
             names: std.StringArrayHashMapUnmanaged(void) = .empty,
 
+            fn keep(self: *Collector, name: []const u8) CompileError!void {
+                try self.names.put(self.arena, name, {});
+            }
+
             fn gather(self: *Collector, comptime T: type, item: T) CompileError!void {
                 if (stack_scan.stackAddress() <= self.floor) return error.StackExhausted;
                 switch (item) {
-                    .identifier => |name| try self.names.put(self.arena, name, {}),
-                    .function, .func_decl => |function| for (try functionIdentifiers(self.arena, self.state, function, self.floor)) |name| try self.names.put(self.arena, name, {}),
+                    .identifier => |name| try self.keep(name),
+                    .function, .func_decl => |function| for (try functionIdentifiers(self.memo_arena, self.arena, self.state, function, self.floor)) |name| try self.keep(name),
                     inline else => |payload| try gatherChildren(@TypeOf(payload), payload, self),
                 }
             }
@@ -3183,7 +3360,7 @@ pub const Compiler = struct {
                 const entry = try self.invocable.getOrPut(self.arena, function);
                 if (entry.found_existing) continue;
                 self.names_buffer.clearRetainingCapacity();
-                for (try functionIdentifiers(self.arena, self.state, function, self.floor)) |name| try self.keep(name);
+                for (try functionIdentifiers(self.memo_arena, self.arena, self.state, function, self.floor)) |name| try self.keep(name);
                 for (try self.arena.dupe([]const u8, self.names_buffer.items)) |name| {
                     if (std.mem.eql(u8, name, "eval")) self.all = true;
                     try self.invocable_refs.put(self.arena, name, {});
@@ -3379,9 +3556,26 @@ pub const Compiler = struct {
     /// `error.Unsupported`. The legacy compile API below deliberately retains its
     /// error contract while tier inventories consume this stable result.
     pub fn admitPlainFunction(arena: std.mem.Allocator, fnode: *const ast.FunctionNode) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
-        var rejection: ?PlainFunctionRejection = null;
         var hash_state: CompileHashState = .{};
-        const compiled = compilePlainFunctionInner(arena, fnode, &hash_state, &rejection) catch |err| switch (err) {
+        return admitPlainFunctionWith(arena, fnode, &hash_state, null);
+    }
+
+    /// Like `admitPlainFunction`, but plain functions nested in `fnode` compile
+    /// on their first call, as they do under `admitProgramLazy`. The arena must
+    /// outlive every closure of the function and be safe to allocate from
+    /// whenever one of them is first called.
+    pub fn admitPlainFunctionLazy(arena: std.mem.Allocator, fnode: *const ast.FunctionNode) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
+        // Deferred bodies compile against these after this call returns.
+        const hash_state = try arena.create(CompileHashState);
+        hash_state.* = .{};
+        const lazy_program = try arena.create(LazyProgram);
+        lazy_program.* = .{ .arena = arena, .hash_state = hash_state };
+        return admitPlainFunctionWith(arena, fnode, hash_state, lazy_program);
+    }
+
+    fn admitPlainFunctionWith(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, lazy_program: ?*LazyProgram) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
+        var rejection: ?PlainFunctionRejection = null;
+        const compiled = compilePlainFunctionInner(arena, fnode, hash_state, lazy_program, &rejection) catch |err| switch (err) {
             error.Unsupported => return .{ .rejected = rejection orelse .unsupported_lowering },
             error.OutOfMemory => return error.OutOfMemory,
             error.StackExhausted => return error.StackExhausted,
@@ -3485,7 +3679,7 @@ pub const Compiler = struct {
         _ = try self.chunk.emit(.exit_field_initializers, 0);
     }
 
-    fn compilePlainFunctionInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, rejection: *?PlainFunctionRejection) CompileError!PlainFunctionCode {
+    fn compilePlainFunctionInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, lazy_program: ?*LazyProgram, rejection: *?PlainFunctionRejection) CompileError!PlainFunctionCode {
         const stack_floor = stack_scan.nestingStackFloor();
         if (fnode.is_generator or fnode.is_async)
             return rejectPlainFunction(rejection, .generator_or_async);
@@ -3533,6 +3727,7 @@ pub const Compiler = struct {
             .is_default_constructor = fnode.is_default_class_constructor,
             .derived_instance_initializers = if (fnode.is_derived_class_constructor) fnode.class_instance_initializers else &.{},
             .debug_checkpoints = true,
+            .lazy_program = lazy_program,
         };
         if (!fnode.is_derived_class_constructor) try c.compileClassInitializers(fnode.class_instance_initializers);
         // FunctionDeclarationInstantiation uses the same expression and pattern
@@ -3545,10 +3740,11 @@ pub const Compiler = struct {
             error.StackExhausted => return error.StackExhausted,
         };
         try c.emitParameterBodyCopies();
+        const body = try fnode.body.node();
         if (fnode.is_expr_body) {
-            try c.compileTailExpr(fnode.body);
+            try c.compileTailExpr(body);
         } else {
-            try c.compileStmt(fnode.body);
+            try c.compileStmt(body);
             _ = try chunk.emit(.ret_undef, 0);
         }
         chunk.local_count = scope.count;
@@ -8053,7 +8249,7 @@ pub const Compiler = struct {
             self.environment_depth,
             self_environment_depth,
         ) catch return error.Unsupported;
-        const tdz: TdzChecks = if (fnode.is_generator or !fnode.is_async) .none else try functionTdzChecks(self.arena, self.hash_state, fnode, self.stack_floor);
+        const tdz: TdzChecks = if (fnode.is_generator or !fnode.is_async or fnode.body.unread() != null) .none else try functionTdzChecks(self.arena, self.hash_state, fnode, self.stack_floor);
         scope.* = .{
             .parent = self.scope,
             .parent_binding_phase = self.function_binding_phase,
@@ -8068,7 +8264,23 @@ pub const Compiler = struct {
 
         var template_admission: bc.FnTemplateAdmission = undefined;
         var lazy: ?*LazyFunction = null;
-        const sub: ?*Chunk = if (fnode.is_generator) blk: {
+        const sub: ?*Chunk = if (self.lazy_program != null and (fnode.is_generator or fnode.is_async) and fnode.body.unread() != null) blk: {
+            // Compiling it here would read the body.
+            lazy = try self.arena.create(LazyFunction);
+            lazy.?.* = .{
+                .program = self.lazy_program.?,
+                .fnode = fnode,
+                .parent = null,
+                .parent_binding_phase = .body,
+                .environment_depth = 0,
+                .with_depth = 0,
+                .named_expr = named_expr,
+                .debug_checkpoints = self.debug_checkpoints,
+                .kind = .suspendable,
+            };
+            template_admission = if (fnode.is_generator) .generator_compiled else .async_compiled;
+            break :blk null;
+        } else if (fnode.is_generator) blk: {
             var rejection: ?GeneratorRejection = null;
             const compiled = try compileGeneratorInner(self.arena, fnode, self.debug_checkpoints, self.hash_state, self.stack_floor, &rejection);
             template_admission = .generator_compiled;
@@ -8324,14 +8536,15 @@ pub const Compiler = struct {
 /// so same-spelled bindings receive distinct activation slots.
 fn planFunctionDeclarations(arena: std.mem.Allocator, scope: *FnScope, function: *const ast.FunctionNode, arguments_object_needed: bool, floor: usize) CompileError!void {
     if (function.is_expr_body) return;
-    scope.function_body = function.body;
-    const statements = switch (function.body.*) {
+    const body = try function.body.node();
+    scope.function_body = body;
+    const statements = switch (body.*) {
         .block => |statements| statements,
         else => return error.Unsupported,
     };
     // FunctionDeclarationInstantiation: only declarations directly in the body
     // own ordinary variable slots. Block functions get separate lexical cells.
-    try collectFunctionLocals(arena, scope, function.body, floor);
+    try collectFunctionLocals(arena, scope, body, floor);
     if (!function.is_strict and try functionHasBlockNestedFuncDecl(function, floor)) {
         const Collector = struct {
             arena: std.mem.Allocator,
@@ -8721,13 +8934,13 @@ test "compiler hash seeds preserve frame and nested chunk layout" {
     defer first_arena.deinit();
     var first_state = CompileHashState{ .context = .{ .seed = 0x4649_5253_545f_4b45 } };
     var first_rejection: ?Compiler.PlainFunctionRejection = null;
-    const first = try Compiler.compilePlainFunctionInner(first_arena.allocator(), function, &first_state, &first_rejection);
+    const first = try Compiler.compilePlainFunctionInner(first_arena.allocator(), function, &first_state, null, &first_rejection);
 
     var second_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer second_arena.deinit();
     var second_state = CompileHashState{ .context = .{ .seed = 0x5345_434f_4e44_4b45 } };
     var second_rejection: ?Compiler.PlainFunctionRejection = null;
-    const second = try Compiler.compilePlainFunctionInner(second_arena.allocator(), function, &second_state, &second_rejection);
+    const second = try Compiler.compilePlainFunctionInner(second_arena.allocator(), function, &second_state, null, &second_rejection);
 
     try std.testing.expectEqual(first.local_count, second.local_count);
     try expectChunkLayoutEqual(first.chunk, second.chunk);
@@ -9037,7 +9250,7 @@ test "compiler loop binding query preserves capture classifications" {
         defer arena.deinit();
         var parser = try @import("parser.zig").Parser.init(arena.allocator(), case.source);
         const program = try parser.parseProgram();
-        const body = program.program[0].func_decl.body.block[0];
+        const body = program.program[0].func_decl.body.parsed().block[0];
         var hash_state = CompileHashState{ .context = .{ .seed = 0x4c4f_4f50_5445_5354 } };
         const captured = switch (body.*) {
             .for_stmt => |loop| try forLoopCapturesLexical(arena.allocator(), &hash_state, loop.init.?, loop.cond, loop.update, loop.body, stack_scan.nestingStackFloor()),
@@ -9077,7 +9290,7 @@ test "compiler repeated body query preserves capture classifications" {
         defer arena.deinit();
         var parser = try @import("parser.zig").Parser.init(arena.allocator(), case.source);
         const program = try parser.parseProgram();
-        const statement = program.program[0].func_decl.body.block[0];
+        const statement = program.program[0].func_decl.body.parsed().block[0];
         if (statement.* != .while_stmt) return error.TestUnexpectedResult;
         const body = statement.while_stmt.body;
         var hash_state = CompileHashState{ .context = .{ .seed = 0x424f_4459_5445_5354 } };
@@ -9101,7 +9314,7 @@ fn exerciseRepeatedBodyIdentityAllocationFailures(allocator: std.mem.Allocator) 
         "function f(){ while(false){ try{}catch([first,last]){ (function(){ return last; }); } } }",
     );
     const program = try parser.parseProgram();
-    const statement = program.program[0].func_decl.body.block[0];
+    const statement = program.program[0].func_decl.body.parsed().block[0];
     if (statement.* != .while_stmt) return error.TestUnexpectedResult;
     const body = statement.while_stmt.body;
 

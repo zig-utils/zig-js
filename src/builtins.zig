@@ -199,13 +199,17 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
         null;
     const fn_code_owner_root = if (fn_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
     const code_alloc: std.mem.Allocator = if (fn_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
-    const source = try std.fmt.allocPrint(code_alloc, "(function({s}\n) {{\n{s}\n}})", .{ params.items, body });
+    var syntax = Interpreter.DynamicSyntax.init(self, fn_code_owner, code_alloc, params.items.len + body.len);
+    defer syntax.deinit();
+    const syntax_alloc = syntax.allocator();
+    const source = try std.fmt.allocPrint(syntax_alloc, "(function({s}\n) {{\n{s}\n}})", .{ params.items, body });
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(syntax_alloc, self.scratch_allocator orelse gc_mod.temporaryAllocator(syntax_alloc), source, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     const synthetic_suffix_start = source.len - 3;
-    const prog = parser.parseProgram() catch |err| {
+    var prog = parser.parseProgram() catch |err| {
         parser.classifySyntheticSuffixAsEndOfScript(synthetic_suffix_start, err);
         return self.throwParserSyntaxError(&parser, err);
     };
@@ -217,7 +221,8 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
         self.tempRoot(root, Value.obj(fn_code_owner.?)).asObj()
     else
         null;
-    try self.registerParsedDynamicDebugScript(live_code_owner, source, "Function", 1, &parser);
+    try syntax.register(self, live_code_owner, source, "Function", &parser);
+    prog = try syntax.finish(self, live_code_owner, source, "Function", &parser, prog);
     self.call_state.current_code_owner = live_code_owner;
     // Create the function in the Function constructor's own realm (so its
     // closure — and thus [[Realm]] — is that realm).

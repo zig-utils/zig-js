@@ -9,22 +9,35 @@
 //!   - the identity (path, size, mtime, inode) of the running executable, so
 //!     any rebuilt binary, whose parser may produce different trees for the
 //!     same text, starts from a cold cache;
-//!   - the source's length and full SHA-256 digest;
+//!   - the source's length and its text, compared byte for byte (the file's
+//!     name comes from a fast digest, which alone would prove nothing);
 //!   - a checksum over the payload, against torn or corrupted files.
 //! Decoding is bounds-checked throughout (offsets stay inside the source, tags
-//! name real variants, references name earlier objects of the same type), and
-//! any mismatch is a miss: the entry is removed and the script parses as if
-//! there were no cache. A miss after a successful parse writes a fresh entry,
-//! atomically (temporary file, then rename), so a concurrent reader sees either
-//! the old entry, the new one, or none.
+//! name real variants; the encoding has no references, so it cannot describe a
+//! cycle or a shared node), and any mismatch is a miss: the entry is removed
+//! and the script parses as if there were no cache. A miss after a successful
+//! parse writes a fresh entry, atomically (temporary file, then rename), so a
+//! concurrent reader sees either the old entry, the new one, or none.
 //!
 //! The cache directory must be private to the embedding application, as for
 //! any code cache: an entry is trusted to describe a tree the parser produced.
+//! An entry stays mapped while its tree lives, so a file must never be written
+//! in place. This module only replaces and removes entries, which leaves an
+//! existing mapping as it was.
+//!
+//! Function bodies are not decoded with the rest. A large script defines
+//! thousands of functions and one process calls a few, so a body becomes an
+//! `ast.UnreadBody`: its place in the entry, and the names the compiler asks a
+//! nested body about. `ast.FunctionBody.node` builds the tree at its first use,
+//! on whichever thread that is. The checksum has covered the whole payload by
+//! then; should a body still not decode, the script is parsed again and its
+//! payload rebuilt, which gives the same bytes for the same source.
 //!
 //! Only parse results are cached. The tree is serialized right after parsing,
 //! before execution: evaluation may later bake one-time values into the tree.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const parser_mod = @import("parser.zig");
 const stack_scan = @import("stack_scan.zig");
@@ -33,10 +46,14 @@ const Node = ast.Node;
 const StatementLocation = parser_mod.StatementLocation;
 
 /// Raise when the encoding changes without a change to the AST types.
-pub const format_version: u32 = 1;
+pub const format_version: u32 = 2;
 
 /// Scripts shorter than this parse faster than a cache file is opened.
 pub const min_source_len: usize = 32 * 1024;
+
+/// A body encoded in fewer bytes than this is decoded with its function: its
+/// tree is no larger than the record that would stand in for it.
+const min_deferred_body: usize = 48;
 
 const magic = "ZJSAST\x00\x01".*;
 const extension = ".zjsast";
@@ -44,8 +61,150 @@ const extension = ".zjsast";
 /// What a parse produces that evaluation needs afterwards.
 pub const Parsed = struct {
     program: *Node,
+    /// For a tree from the cache: of the nodes decoded so far. The rest go to
+    /// the script's `Sink`.
     statement_locations: []const StatementLocation,
     strict: bool,
+    /// The cached script the tree came from; null after a parse.
+    script: ?*Script = null,
+};
+
+/// A script read from the cache, shared by the unread bodies of its tree. Lives
+/// in the tree's arena.
+pub const Script = struct {
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    /// The script's text, inside the entry.
+    source: []const u8,
+    payload: []const u8,
+    /// Held while a body is decoded. Bodies of one script are read by several
+    /// threads when closures are shared between them.
+    lock: std.atomic.Mutex = .unlocked,
+    /// What is left of `CachePolicy.max_objects`.
+    objects_left: usize,
+    /// Every body left unread so far, newest first; some may have been read
+    /// since.
+    bodies: ?*Body = null,
+    sink: ?Sink = null,
+    /// The payload never left this process: nothing can have damaged it, and
+    /// the tree may point into it.
+    in_memory: bool = false,
+
+    /// Where the statement locations of bodies read later go. Called with the
+    /// script locked.
+    pub const Sink = struct {
+        owner: *anyopaque,
+        register: *const fn (*anyopaque, []const StatementLocation) error{OutOfMemory}!void,
+    };
+
+    fn acquire(self: *Script) void {
+        var spins: usize = 0;
+        while (!self.lock.tryLock()) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
+    }
+
+    /// Set or clear the sink. After clearing it, nothing calls the old one.
+    pub fn setSink(self: *Script, sink: ?Sink) void {
+        self.acquire();
+        defer self.lock.unlock();
+        self.sink = sink;
+    }
+
+    /// Read every body, for a debugger that lists the script's statements.
+    pub fn readAll(self: *Script) ast.FunctionBody.Error!void {
+        while (true) {
+            self.acquire();
+            const body = self.bodies orelse {
+                self.lock.unlock();
+                return;
+            };
+            defer self.lock.unlock();
+            if (body.unread.tree.load(.acquire) == null) _ = try body.readLocked();
+            // Reading may have put nested bodies in front of this one.
+            var link = &self.bodies;
+            while (link.*.? != body) link = &link.*.?.next;
+            link.* = body.next;
+        }
+    }
+
+    /// The payload did not hold up after its checksum did. Build it again from
+    /// the source: the encoding is a function of the source alone, so every
+    /// place recorded in the tree still names the same body.
+    fn rebuildPayload(self: *Script) DecodeError!void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        var diagnostic: ?parser_mod.SourceLocation = null;
+        var parser = parser_mod.Parser.initForScript(scratch.allocator(), self.gpa, self.source, &diagnostic) catch |err| return reparseError(err);
+        defer parser.deinit();
+        const program = parser.parseProgram() catch |err| return reparseError(err);
+        const payload = (try encodePayload(self.gpa, self.source, .{
+            .program = program,
+            .statement_locations = parser.statement_locations.items,
+            .strict = parser.strict,
+        }, 0)) orelse return error.TooDeep;
+        defer self.gpa.free(payload);
+        if (payload.len != self.payload.len) return error.Corrupt;
+        self.payload = try self.arena.dupe(u8, payload);
+    }
+
+    fn reparseError(err: anyerror) DecodeError {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.StackExhausted => error.TooDeep,
+            else => error.Corrupt,
+        };
+    }
+};
+
+/// One function's body in its script's payload.
+const Body = struct {
+    unread: ast.UnreadBody,
+    script: *Script,
+    offset: usize,
+    len: usize,
+    next: ?*Body,
+
+    fn read(unread: *ast.UnreadBody) ast.FunctionBody.Error!*Node {
+        const self: *Body = @fieldParentPtr("unread", unread);
+        self.script.acquire();
+        defer self.script.lock.unlock();
+        return unread.tree.load(.acquire) orelse self.readLocked();
+    }
+
+    fn readLocked(self: *Body) ast.FunctionBody.Error!*Node {
+        const tree = self.decodeTree() catch |first| repaired: {
+            if (first != error.Corrupt or self.script.in_memory) return callError(first);
+            self.script.rebuildPayload() catch |err| return callError(err);
+            break :repaired self.decodeTree() catch |err| return callError(err);
+        };
+        self.unread.tree.store(tree, .release);
+        return tree;
+    }
+
+    /// A body that is damaged even after a fresh parse cannot be told apart
+    /// from memory running out: the tree of a valid function is not available.
+    fn callError(err: DecodeError) ast.FunctionBody.Error {
+        return switch (err) {
+            error.OutOfMemory, error.Corrupt => error.OutOfMemory,
+            error.TooDeep => error.StackExhausted,
+        };
+    }
+
+    fn decodeTree(self: *Body) DecodeError!*Node {
+        const script = self.script;
+        var decoder = Decoder{
+            .bytes = script.payload[0 .. self.offset + self.len],
+            .pos = self.offset,
+            .script = script,
+            .stack_floor = stack_scan.nestingStackFloor(),
+        };
+        defer decoder.locations.deinit(script.gpa);
+        const tree = try decoder.pointer(*Node, Node);
+        if (decoder.pos != decoder.bytes.len) return error.Corrupt;
+        if (script.sink) |sink| try sink.register(sink.owner, decoder.locations.items);
+        return tree;
+    }
 };
 
 const Header = extern struct {
@@ -55,22 +214,26 @@ const Header = extern struct {
     fingerprint: u64,
     executable: u64,
     source_len: u64,
-    source_digest: [32]u8,
+    source_digest: Digest,
+    /// The source's text follows the header, and the payload follows it.
     payload_len: u64,
     payload_checksum: u64,
 };
 
-pub const Digest = [32]u8;
+/// Names an entry. Two scripts with one digest would take turns replacing each
+/// other's entry; neither would be given the other's tree.
+pub const Digest = [16]u8;
 
 pub fn digestSource(source: []const u8) Digest {
     var digest: Digest = undefined;
-    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+    std.mem.writeInt(u64, digest[0..8], std.hash.Wyhash.hash(0x7a6a_7361_7374_0001, source), .little);
+    std.mem.writeInt(u64, digest[8..16], std.hash.Wyhash.hash(0x7a6a_7361_7374_0002, source), .little);
     return digest;
 }
 
-/// `<dir>/<first 16 digest bytes in hex>.zjsast`.
+/// `<dir>/<digest in hex>.zjsast`.
 fn entryPath(buf: []u8, dir: []const u8, digest: *const Digest) ?[]const u8 {
-    const hex = std.fmt.bytesToHex(digest[0..16].*, .lower);
+    const hex = std.fmt.bytesToHex(digest.*, .lower);
     return std.fmt.bufPrint(buf, "{s}/{s}" ++ extension, .{ dir, &hex }) catch null;
 }
 
@@ -108,6 +271,7 @@ fn pointeeIndex(comptime T: type) u32 {
 fn signature(comptime T: type, comptime by_name: bool) []const u8 {
     // Run-time state is not part of the tree's encoding (see `Encoder.value`).
     if (T == ast.RuntimeSlot) return "r";
+    if (T == ast.FunctionBody) return "B";
     return switch (@typeInfo(T)) {
         .bool => "b",
         .void => "v",
@@ -170,19 +334,69 @@ pub fn executableIdentity(io: std.Io) u64 {
 
 // ---- encoding ---------------------------------------------------------------
 
-const EncodeError = error{ OutOfMemory, TooDeep };
+const EncodeError = error{
+    OutOfMemory,
+    TooDeep,
+    /// Two pointers to one node. The parser makes trees; a script that breaks
+    /// this is not cached.
+    Shared,
+};
+
+/// The names of `ast.BodyNames`, gathered while a body is encoded.
+const NameSet = struct {
+    /// Whether an `identifier` node has the name.
+    names: std.StringArrayHashMapUnmanaged(bool) = .empty,
+    calls_eval: bool = false,
+    has_debugger: bool = false,
+    has_with: bool = false,
+
+    fn add(self: *NameSet, gpa: std.mem.Allocator, name: []const u8, referenced: bool) error{OutOfMemory}!void {
+        if (name.len == 0) return;
+        const entry = try self.names.getOrPut(gpa, name);
+        entry.value_ptr.* = referenced or (entry.found_existing and entry.value_ptr.*);
+    }
+
+    fn note(self: *NameSet, gpa: std.mem.Allocator, node: *const Node) error{OutOfMemory}!void {
+        switch (node.*) {
+            .identifier => |name| try self.add(gpa, name, true),
+            .var_decl => |declaration| try self.add(gpa, declaration.name, false),
+            .function, .func_decl => |function| try self.add(gpa, function.name, false),
+            .class_expr => |class| try self.add(gpa, class.name, false),
+            .call => |call| if (!call.optional and call.callee.* == .identifier and std.mem.eql(u8, call.callee.identifier, "eval")) {
+                self.calls_eval = true;
+            },
+            .debugger_stmt => self.has_debugger = true,
+            .with_stmt => self.has_with = true,
+            else => {},
+        }
+    }
+
+    fn addAll(self: *NameSet, gpa: std.mem.Allocator, inner: *const NameSet) error{OutOfMemory}!void {
+        for (inner.names.keys(), inner.names.values()) |name, referenced| try self.add(gpa, name, referenced);
+        self.calls_eval = self.calls_eval or inner.calls_eval;
+        self.has_debugger = self.has_debugger or inner.has_debugger;
+        self.has_with = self.has_with or inner.has_with;
+    }
+};
+
+const has_location: u8 = 1;
+const body_inline: u8 = 0;
+const body_deferred: u8 = 1;
 
 const Encoder = struct {
     out: std.ArrayListUnmanaged(u8) = .empty,
     gpa: std.mem.Allocator,
     source: []const u8,
-    ids: std.AutoHashMapUnmanaged(usize, u32) = .empty,
-    next_id: u32 = 0,
+    visited: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    locations: std.AutoHashMapUnmanaged(usize, StatementLocation) = .empty,
+    /// Of the innermost body being encoded.
+    names: ?*NameSet = null,
     stack_floor: usize,
 
     fn deinit(self: *Encoder) void {
         self.out.deinit(self.gpa);
-        self.ids.deinit(self.gpa);
+        self.visited.deinit(self.gpa);
+        self.locations.deinit(self.gpa);
     }
 
     fn varint(self: *Encoder, raw: u64) EncodeError!void {
@@ -210,6 +424,7 @@ const Encoder = struct {
         // A node's run-time slot describes one execution of one process, and
         // may hold an address. A decoded tree starts with every slot empty.
         if (T == ast.RuntimeSlot) return;
+        if (T == ast.FunctionBody) return self.body(item);
         switch (@typeInfo(T)) {
             .void => {},
             .bool => try self.out.append(self.gpa, @intFromBool(item)),
@@ -254,17 +469,69 @@ const Encoder = struct {
         }
     }
 
-    /// Objects are numbered in first-visit order; a repeated pointer encodes
-    /// as a reference, so shared subtrees keep their identity.
     fn pointer(self: *Encoder, comptime Child: type, target: *const Child) EncodeError!void {
         _ = comptime pointeeIndex(Child);
         if (stack_scan.stackAddress() <= self.stack_floor) return error.TooDeep;
-        const entry = try self.ids.getOrPut(self.gpa, @intFromPtr(target));
-        if (entry.found_existing) return self.varint(@as(u64, entry.value_ptr.*) + 1);
-        entry.value_ptr.* = self.next_id;
-        self.next_id += 1;
-        try self.varint(0);
+        if ((try self.visited.getOrPut(self.gpa, @intFromPtr(target))).found_existing) return error.Shared;
+        if (Child == Node) {
+            if (self.names) |names| try names.note(self.gpa, target);
+            if (self.locations.get(@intFromPtr(target))) |entry| {
+                try self.out.append(self.gpa, has_location);
+                try self.value(parser_mod.SourceLocation, entry.location);
+                try self.value(bool, entry.debugger_statement);
+            } else try self.out.append(self.gpa, 0);
+        }
         try self.value(Child, target.*);
+    }
+
+    /// `body_inline` and the tree, or `body_deferred`, the byte lengths of the
+    /// tree and of its names, the tree, and its names (see `Decoder.body`).
+    fn body(self: *Encoder, item: ast.FunctionBody) EncodeError!void {
+        const outer = self.names;
+        var names: NameSet = .{};
+        defer names.names.deinit(self.gpa);
+        self.names = &names;
+        defer self.names = outer;
+        const at = self.out.items.len;
+        try self.out.appendNTimes(self.gpa, body_inline, 1 + 2 * @sizeOf(u32));
+        const start = self.out.items.len;
+        try self.pointer(Node, item.parsed());
+        if (outer) |set| try set.addAll(self.gpa, &names);
+        const tree_len = self.out.items.len - start;
+        if (tree_len < min_deferred_body) {
+            std.mem.copyForwards(u8, self.out.items[at + 1 ..][0..tree_len], self.out.items[start..]);
+            self.out.shrinkRetainingCapacity(at + 1 + tree_len);
+            return;
+        }
+        const names_start = self.out.items.len;
+        const flags = @as(u8, @intFromBool(names.calls_eval)) | @as(u8, @intFromBool(names.has_debugger)) << 1 | @as(u8, @intFromBool(names.has_with)) << 2;
+        try self.out.append(self.gpa, flags);
+        var referenced: usize = 0;
+        for (names.names.values()) |is_referenced| referenced += @intFromBool(is_referenced);
+        try self.varint(referenced);
+        try self.varint(names.names.count() - referenced);
+        for ([_]bool{ true, false }) |wanted| {
+            for (names.names.keys(), names.names.values()) |name, is_referenced|
+                if (is_referenced == wanted) try self.bodyName(name);
+        }
+        self.out.items[at] = body_deferred;
+        const tree_field = std.math.cast(u32, tree_len) orelse return error.TooDeep;
+        const names_field = std.math.cast(u32, self.out.items.len - names_start) orelse return error.TooDeep;
+        std.mem.writeInt(u32, self.out.items[at + 1 ..][0..4], tree_field, .little);
+        std.mem.writeInt(u32, self.out.items[at + 5 ..][0..4], names_field, .little);
+    }
+
+    /// The form `ast.BodyNames.readName` reads.
+    fn bodyName(self: *Encoder, name: []const u8) EncodeError!void {
+        const base = @intFromPtr(self.source.ptr);
+        const at = @intFromPtr(name.ptr);
+        if (at >= base and at + name.len <= base + self.source.len) {
+            try self.varint(name.len * 2);
+            try self.varint(at - base);
+        } else {
+            try self.varint(name.len * 2 + 1);
+            try self.out.appendSlice(self.gpa, name);
+        }
     }
 };
 
@@ -273,22 +540,9 @@ const Encoder = struct {
 pub fn encode(gpa: std.mem.Allocator, io: std.Io, source: []const u8, digest: *const Digest, parsed: Parsed) error{OutOfMemory}!?[]u8 {
     const executable = executableIdentity(io);
     if (executable == 0) return null;
-    var encoder = Encoder{ .gpa = gpa, .source = source, .stack_floor = stack_scan.nestingStackFloor() };
-    defer encoder.deinit();
-    try encoder.out.appendNTimes(gpa, 0, @sizeOf(Header));
-    encoder.pointer(Node, parsed.program) catch |err| switch (err) {
-        error.TooDeep => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    encoder.value(bool, parsed.strict) catch |err| switch (err) {
-        error.TooDeep => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    encoder.value([]const StatementLocation, parsed.statement_locations) catch |err| switch (err) {
-        error.TooDeep => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    const payload = encoder.out.items[@sizeOf(Header)..];
+    const prefix = @sizeOf(Header) + source.len;
+    const entry = (try encodePayload(gpa, source, parsed, prefix)) orelse return null;
+    const payload = entry[prefix..];
     const header = Header{
         .magic = magic,
         .format_version = format_version,
@@ -300,8 +554,30 @@ pub fn encode(gpa: std.mem.Allocator, io: std.Io, source: []const u8, digest: *c
         .payload_len = payload.len,
         .payload_checksum = std.hash.Wyhash.hash(type_fingerprint, payload),
     };
-    @memcpy(encoder.out.items[0..@sizeOf(Header)], std.mem.asBytes(&header));
+    @memcpy(entry[0..@sizeOf(Header)], std.mem.asBytes(&header));
+    @memcpy(entry[@sizeOf(Header)..][0..source.len], source);
+    return entry;
+}
+
+/// The payload for `parsed`, after `prefix` bytes left to the caller. The same
+/// source gives the same payload: `Script.rebuildPayload` depends on it.
+fn encodePayload(gpa: std.mem.Allocator, source: []const u8, parsed: Parsed, prefix: usize) error{OutOfMemory}!?[]u8 {
+    var encoder = Encoder{ .gpa = gpa, .source = source, .stack_floor = stack_scan.nestingStackFloor() };
+    defer encoder.deinit();
+    encodeParts(&encoder, parsed, prefix) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep, error.Shared => return null,
+    };
     return try encoder.out.toOwnedSlice(gpa);
+}
+
+fn encodeParts(encoder: *Encoder, parsed: Parsed, prefix: usize) EncodeError!void {
+    try encoder.out.appendNTimes(encoder.gpa, 0, prefix);
+    // A location whose node the parser dropped names nothing that can run.
+    try encoder.locations.ensureTotalCapacity(encoder.gpa, std.math.cast(u32, parsed.statement_locations.len) orelse return error.TooDeep);
+    for (parsed.statement_locations) |entry| encoder.locations.putAssumeCapacity(@intFromPtr(entry.node), entry);
+    try encoder.value(bool, parsed.strict);
+    try encoder.pointer(Node, parsed.program);
 }
 
 // ---- decoding ---------------------------------------------------------------
@@ -331,26 +607,19 @@ pub const PruneReport = struct {
     removed_tmp_files: usize = 0,
 };
 
-const DecodeError = error{ OutOfMemory, Corrupt };
+const DecodeError = error{ OutOfMemory, Corrupt, TooDeep };
 
 const Decoder = struct {
     bytes: []const u8,
     pos: usize = 0,
-    arena: std.mem.Allocator,
-    gpa: std.mem.Allocator,
-    source: []const u8,
-    objects: std.ArrayListUnmanaged(Object) = .empty,
-    max_objects: usize = default_policy.max_objects,
-    decoded_elements: usize = 0,
-    decoded_references: usize = 0,
-    max_references: usize = default_policy.max_objects,
-    allow_node_backrefs: bool = false,
+    /// Locked by the caller, unless no one else knows it yet.
+    script: *Script,
+    locations: std.ArrayListUnmanaged(StatementLocation) = .empty,
     stack_floor: usize,
-
-    const Object = struct { address: usize, type_index: u32, complete: bool = false };
 
     fn minEncodedBytes(comptime T: type) usize {
         if (T == ast.RuntimeSlot) return 0;
+        if (T == ast.FunctionBody) return 1;
         return switch (@typeInfo(T)) {
             .void => 0,
             .bool, .int, .@"enum", .optional => 1,
@@ -432,13 +701,14 @@ const Decoder = struct {
             0 => {
                 const offset = std.math.cast(usize, try self.varint()) orelse return error.Corrupt;
                 const len = std.math.cast(usize, try self.varint()) orelse return error.Corrupt;
-                if (offset > self.source.len or len > self.source.len - offset) return error.Corrupt;
-                return self.source[offset..][0..len];
+                const source = self.script.source;
+                if (offset > source.len or len > source.len - offset) return error.Corrupt;
+                return source[offset..][0..len];
             },
             1 => {
                 const len = try self.length();
                 defer self.pos += len;
-                return try self.arena.dupe(u8, self.bytes[self.pos..][0..len]);
+                return try self.script.arena.dupe(u8, self.bytes[self.pos..][0..len]);
             },
             2 => return "",
             else => return error.Corrupt,
@@ -447,6 +717,7 @@ const Decoder = struct {
 
     fn value(self: *Decoder, comptime T: type) DecodeError!T {
         if (T == ast.RuntimeSlot) return .{};
+        if (T == ast.FunctionBody) return self.body();
         switch (@typeInfo(T)) {
             .void => return {},
             .bool => return switch (try self.byte()) {
@@ -492,10 +763,9 @@ const Decoder = struct {
                     const len = std.math.cast(usize, try self.varint()) orelse return error.Corrupt;
                     const min_elem = comptime minEncodedBytes(info.child);
                     if (min_elem > 0 and len > (self.bytes.len - self.pos) / min_elem) return error.Corrupt;
-                    if (len > self.max_objects - self.decoded_elements) return error.Corrupt;
-                    self.decoded_elements += len;
+                    try self.count(len);
                     if (len == 0) return &.{};
-                    const items = try self.arena.alloc(info.child, len);
+                    const items = try self.script.arena.alloc(info.child, len);
                     for (items) |*item| item.* = try self.value(info.child);
                     return items;
                 },
@@ -505,39 +775,84 @@ const Decoder = struct {
         }
     }
 
+    /// Bound what an entry can make the engine allocate.
+    fn count(self: *Decoder, objects: usize) DecodeError!void {
+        if (objects > self.script.objects_left) return error.Corrupt;
+        self.script.objects_left -= objects;
+    }
+
     fn pointer(self: *Decoder, comptime Ptr: type, comptime Child: type) DecodeError!Ptr {
-        const type_index = comptime pointeeIndex(Child);
-        if (stack_scan.stackAddress() <= self.stack_floor) return error.Corrupt;
-        // Count every decoded pointer (including DAG back-references) against a
-        // strict budget so a tiny cached DAG cannot cause exponential AST
-        // amplification, and disallow back-references to AST nodes that own
-        // mutable RuntimeSlot metadata.
-        if (self.decoded_references >= self.max_references) return error.Corrupt;
-        self.decoded_references += 1;
-        const reference = try self.varint();
-        if (reference != 0) {
-            if (!self.allow_node_backrefs and (Child == ast.Node or Child == ast.FunctionNode or Child == ast.ClassExpr))
-                return error.Corrupt;
-            const index = std.math.cast(usize, reference - 1) orelse return error.Corrupt;
-            if (index >= self.objects.items.len) return error.Corrupt;
-            const object = self.objects.items[index];
-            // Reject cyclic back-references to an ancestor still being decoded (#493 / #1246).
-            if (!object.complete or object.type_index != type_index) return error.Corrupt;
-            return @ptrFromInt(object.address);
-        }
-        if (self.objects.items.len >= self.max_objects) return error.Corrupt;
-        const target = try self.arena.create(Child);
-        const obj_idx = self.objects.items.len;
-        try self.objects.append(self.gpa, .{ .address = @intFromPtr(target), .type_index = type_index, .complete = false });
+        _ = comptime pointeeIndex(Child);
+        if (stack_scan.stackAddress() <= self.stack_floor) return error.TooDeep;
+        try self.count(1);
+        const target = try self.script.arena.create(Child);
+        if (Child == Node) switch (try self.byte()) {
+            0 => {},
+            has_location => try self.locations.append(self.script.gpa, .{
+                .node = target,
+                .location = try self.value(parser_mod.SourceLocation),
+                .debugger_statement = try self.value(bool),
+            }),
+            else => return error.Corrupt,
+        };
         target.* = try self.value(Child);
-        self.objects.items[obj_idx].complete = true;
         return target;
+    }
+
+    fn body(self: *Decoder) DecodeError!ast.FunctionBody {
+        switch (try self.byte()) {
+            body_inline => return .of(try self.pointer(*Node, Node)),
+            body_deferred => {},
+            else => return error.Corrupt,
+        }
+        if (self.bytes.len - self.pos < 2 * @sizeOf(u32)) return error.Corrupt;
+        const len: usize = std.mem.readInt(u32, self.bytes[self.pos..][0..4], .little);
+        const names_len: usize = std.mem.readInt(u32, self.bytes[self.pos + 4 ..][0..4], .little);
+        self.pos += 2 * @sizeOf(u32);
+        const offset = self.pos;
+        if (len > self.bytes.len - offset or names_len > self.bytes.len - offset - len) return error.Corrupt;
+        self.pos = offset + len + names_len;
+        const script = self.script;
+        try self.count(1);
+        const names = try bodyNames(script, self.bytes[offset + len ..][0..names_len]);
+        const record = try script.arena.create(Body);
+        record.* = .{
+            .unread = .{ .read = Body.read, .names = names },
+            .script = script,
+            .offset = offset,
+            .len = len,
+            .next = script.bodies,
+        };
+        script.bodies = record;
+        return .deferred(&record.unread);
+    }
+
+    /// Checked here once, and copied, so that asking for names cannot fail.
+    fn bodyNames(script: *Script, bytes: []const u8) DecodeError!ast.BodyNames {
+        if (bytes.len == 0 or bytes[0] >= 1 << 3) return error.Corrupt;
+        var pos: usize = 1;
+        const referenced = std.math.cast(u32, ast.BodyNames.readNumber(bytes, &pos) orelse return error.Corrupt) orelse return error.Corrupt;
+        const declared = std.math.cast(u32, ast.BodyNames.readNumber(bytes, &pos) orelse return error.Corrupt) orelse return error.Corrupt;
+        const start = pos;
+        for (0..std.math.add(u32, referenced, declared) catch return error.Corrupt) |_|
+            _ = ast.BodyNames.readName(script.source, bytes, &pos) orelse return error.Corrupt;
+        if (pos != bytes.len) return error.Corrupt;
+        return .{
+            .source = script.source,
+            .encoded = if (script.in_memory) bytes[start..] else try script.arena.dupe(u8, bytes[start..]),
+            .referenced = referenced,
+            .declared = declared,
+            .calls_eval = bytes[0] & 1 != 0,
+            .has_debugger = bytes[0] & 2 != 0,
+            .has_with = bytes[0] & 4 != 0,
+        };
     }
 };
 
 /// Rebuild the tree stored in `entry` for `source`, allocating it in `arena`.
 /// Null when the entry does not match this source, engine and executable, or
-/// fails any structural check.
+/// fails any structural check. The tree refers to `entry`, for its bodies and
+/// for the source's text, so the entry must outlive it; `source` need not.
 pub fn decode(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, source: []const u8, digest: *const Digest, entry: []const u8) error{OutOfMemory}!?Parsed {
     return decodeWithPolicy(arena, gpa, io, source, digest, entry, default_policy);
 }
@@ -559,41 +874,108 @@ pub fn decodeWithPolicy(
         header.reserved != 0 or header.fingerprint != type_fingerprint or
         executable == 0 or header.executable != executable or
         header.source_len != source.len or !std.mem.eql(u8, &header.source_digest, digest) or
-        header.payload_len != entry.len - @sizeOf(Header))
+        source.len > entry.len - @sizeOf(Header) or
+        header.payload_len != entry.len - @sizeOf(Header) - source.len)
         return null;
-    const payload = entry[@sizeOf(Header)..];
+    const text = entry[@sizeOf(Header)..][0..source.len];
+    if (!std.mem.eql(u8, text, source)) return null;
+    const payload = entry[@sizeOf(Header) + source.len ..];
     if (std.hash.Wyhash.hash(type_fingerprint, payload) != header.payload_checksum) return null;
-    var decoder = Decoder{
-        .bytes = payload,
-        .arena = arena,
-        .gpa = gpa,
-        .source = source,
-        .max_objects = policy.max_objects,
-        .max_references = std.math.mul(usize, policy.max_objects, 4) catch std.math.maxInt(usize),
-        .stack_floor = stack_scan.nestingStackFloor(),
-    };
-    defer decoder.objects.deinit(gpa);
+    const script = try arena.create(Script);
+    script.* = .{ .arena = arena, .gpa = gpa, .source = text, .payload = payload, .objects_left = policy.max_objects };
+    var decoder = Decoder{ .bytes = payload, .script = script, .stack_floor = stack_scan.nestingStackFloor() };
+    defer decoder.locations.deinit(gpa);
     const parsed = decodeParts(&decoder) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Corrupt => return null,
+        error.Corrupt, error.TooDeep => return null,
     };
     if (decoder.pos != payload.len or parsed.program.* != .program) return null;
     return parsed;
 }
 
 fn decodeParts(decoder: *Decoder) DecodeError!Parsed {
-    const program = try decoder.pointer(*Node, Node);
     const strict = try decoder.value(bool);
-    decoder.allow_node_backrefs = true;
-    const locations = try decoder.value([]const StatementLocation);
-    return .{ .program = program, .statement_locations = locations, .strict = strict };
+    const program = try decoder.pointer(*Node, Node);
+    const locations = try decoder.script.arena.dupe(StatementLocation, decoder.locations.items);
+    return .{ .program = program, .statement_locations = locations, .strict = strict, .script = decoder.script };
+}
+
+// ---- in memory --------------------------------------------------------------
+
+/// `source` and the encoded tree of `parsed`, in one allocation of `gpa`: a
+/// form some twenty times smaller than the tree, for code that a process keeps
+/// but mostly never calls. Null for a tree the encoding cannot describe.
+pub fn condense(gpa: std.mem.Allocator, source: []const u8, parsed: Parsed) error{OutOfMemory}!?[]u8 {
+    const entry = (try encodePayload(gpa, source, parsed, source.len)) orelse return null;
+    @memcpy(entry[0..source.len], source);
+    return entry;
+}
+
+/// The tree of a `condense`d script, with its function bodies unread. It refers
+/// to `entry`, which must outlive it. `arena` must be safe to use from every
+/// thread that may call the script's functions.
+pub fn expand(arena: std.mem.Allocator, gpa: std.mem.Allocator, entry: []const u8, source_len: usize) error{OutOfMemory}!?Parsed {
+    const script = try arena.create(Script);
+    script.* = .{
+        .arena = arena,
+        .gpa = gpa,
+        .source = entry[0..source_len],
+        .payload = entry[source_len..],
+        .objects_left = std.math.maxInt(usize),
+        .in_memory = true,
+    };
+    var decoder = Decoder{ .bytes = script.payload, .script = script, .stack_floor = stack_scan.nestingStackFloor() };
+    defer decoder.locations.deinit(gpa);
+    return decodeParts(&decoder) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Corrupt, error.TooDeep => return null,
+    };
 }
 
 // ---- files ------------------------------------------------------------------
 
+/// A cached tree, and the entry it refers to.
+pub const Loaded = struct {
+    parsed: Parsed,
+    entry: Entry,
+};
+
+/// An entry's bytes, mapped where the system can, so that processes running
+/// the same script share them.
+pub const Entry = struct {
+    bytes: []align(std.heap.page_size_min) const u8,
+
+    const maps = builtin.link_libc and switch (builtin.os.tag) {
+        .windows, .wasi, .emscripten, .freestanding => false,
+        else => true,
+    };
+
+    fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: usize) error{OutOfMemory}!?Entry {
+        if (!maps) {
+            const bytes = std.Io.Dir.cwd().readFileAllocOptions(io, path, gpa, .limited(max_bytes), .fromByteUnits(std.heap.page_size_min), null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            return .{ .bytes = bytes };
+        }
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+        defer file.close(io);
+        const stat = file.stat(io) catch return null;
+        const size = std.math.cast(usize, stat.size) orelse return null;
+        if (stat.kind != .file or size == 0 or size > max_bytes) return null;
+        const bytes = std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return null;
+        return .{ .bytes = bytes };
+    }
+
+    pub fn close(self: Entry, gpa: std.mem.Allocator) void {
+        if (maps) std.posix.munmap(self.bytes) else gpa.free(self.bytes);
+    }
+};
+
 /// The cached tree for `source` in `dir`, or null. An entry that exists but
-/// does not match is deleted so the caller's fresh parse can replace it.
-pub fn load(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dir: []const u8, source: []const u8, digest: *const Digest) error{OutOfMemory}!?Parsed {
+/// does not match is deleted so the caller's fresh parse can replace it. The
+/// caller closes the returned entry once nothing can reach the tree.
+pub fn load(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dir: []const u8, source: []const u8, digest: *const Digest) error{OutOfMemory}!?Loaded {
     return loadWithPolicy(arena, gpa, io, dir, source, digest, default_policy);
 }
 
@@ -605,15 +987,14 @@ pub fn loadWithPolicy(
     source: []const u8,
     digest: *const Digest,
     policy: CachePolicy,
-) error{OutOfMemory}!?Parsed {
+) error{OutOfMemory}!?Loaded {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = entryPath(&path_buf, dir, digest) orelse return null;
-    const entry = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(policy.max_entry_bytes)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer gpa.free(entry);
-    if (try decodeWithPolicy(arena, gpa, io, source, digest, entry, policy)) |parsed| return parsed;
+    const entry = (try Entry.open(gpa, io, path, policy.max_entry_bytes)) orelse return null;
+    errdefer entry.close(gpa);
+    if (try decodeWithPolicy(arena, gpa, io, source, digest, entry.bytes, policy)) |parsed|
+        return .{ .parsed = parsed, .entry = entry };
+    entry.close(gpa);
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
     return null;
 }
@@ -625,12 +1006,12 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
     var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return report;
     defer handle.close(io);
 
-    const Entry = struct {
+    const File = struct {
         name: []u8,
         size: u64,
         mtime_ns: i128,
     };
-    var entries: std.ArrayListUnmanaged(Entry) = .empty;
+    var entries: std.ArrayListUnmanaged(File) = .empty;
     defer {
         for (entries.items) |e| gpa.free(e.name);
         entries.deinit(gpa);
@@ -680,12 +1061,12 @@ pub fn pruneDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, polic
 
     // Sort oldest mtime first (tie-broken lexicographically by filename for determinism).
     const Sort = struct {
-        fn lessThan(_: void, a: Entry, b: Entry) bool {
+        fn lessThan(_: void, a: File, b: File) bool {
             if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
             return std.mem.order(u8, a.name, b.name) == .lt;
         }
     };
-    std.mem.sort(Entry, entries.items, {}, Sort.lessThan);
+    std.mem.sort(File, entries.items, {}, Sort.lessThan);
 
     for (entries.items) |e| {
         const still_over_count = policy.max_entries != 0 and report.entries_after > policy.max_entries;
@@ -770,7 +1151,9 @@ test "script_cache: deterministic round-trip, header/checksum/reserved checks, a
     const decoded = (try decode(dec_arena.allocator(), alloc, io, source, &digest, bytes1)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(decoded.program.* == .program);
     try std.testing.expectEqual(parsed.strict, decoded.strict);
-    try std.testing.expectEqual(parsed.statement_locations.len, decoded.statement_locations.len);
+    // The two top-level statements; the body's own two come when it is read.
+    try std.testing.expectEqual(4, parsed.statement_locations.len);
+    try std.testing.expectEqual(2, decoded.statement_locations.len);
 
     // Non-zero reserved header field must fail closed!
     const bad_reserved = try alloc.dupe(u8, bytes1);
@@ -791,35 +1174,171 @@ test "script_cache: deterministic round-trip, header/checksum/reserved checks, a
     try std.testing.expect((try decodeWithPolicy(dec_arena.allocator(), alloc, io, source, &digest, bytes1, .{ .max_entry_bytes = 32 })) == null);
     try std.testing.expect((try decodeWithPolicy(dec_arena.allocator(), alloc, io, source, &digest, bytes1, .{ .max_objects = 1 })) == null);
 
-    // Crafted self-referential cycle: first Node (reference 0) is a `.block` or `.expr_stmt` whose
-    // child pointer encodes back-reference `1` (pointing to object 0 BEFORE object 0 completes!).
-    // Re-sign the Wyhash checksum so ONLY the cycle guard can reject it!
-    var cyclic_payload: std.ArrayListUnmanaged(u8) = .empty;
-    defer cyclic_payload.deinit(alloc);
-    // Program Node: ref=0 (new), union tag = .program, stmts slice len = 1, stmt[0] = ref 1 (SELF CYCLE!)
-    try cyclic_payload.append(alloc, 0); // new object 0 (*Node)
-    try cyclic_payload.append(alloc, @intFromEnum(std.meta.Tag(Node).program));
-    try cyclic_payload.append(alloc, 1); // slice len = 1
-    try cyclic_payload.append(alloc, 1); // back-reference index 0 (incomplete object 0!)
-    try cyclic_payload.append(alloc, 0); // strict = false
-    try cyclic_payload.append(alloc, 0); // statement_locations len = 0
+    // An entry whose source text differs from the script's is not that
+    // script's entry, whatever its digest says.
+    const wrong_source = try alloc.dupe(u8, bytes1);
+    defer alloc.free(wrong_source);
+    wrong_source[@sizeOf(Header)] ^= 0x01;
+    try std.testing.expect((try decode(dec_arena.allocator(), alloc, io, source, &digest, wrong_source)) == null);
 
-    var cyclic_entry = try alloc.alloc(u8, @sizeOf(Header) + cyclic_payload.items.len);
-    defer alloc.free(cyclic_entry);
-    const cyclic_hdr = Header{
+    // Payloads with a valid checksum but no valid tree. The format has no
+    // references, so none of them can name an object still being decoded.
+    const bad_payloads = [_][]const u8{
+        &.{}, // nothing
+        &.{2}, // strict is neither true nor false
+        &.{ 0, 2 }, // unknown node prefix
+        &.{ 0, 0, 0xff }, // unfinished tag
+        &.{ 0, has_location, 0xff, 0xff }, // unfinished location
+        &.{ 0, 0, @intFromEnum(std.meta.Tag(Node).program), 0xff, 0xff, 0x03 }, // more statements than bytes
+        &.{ 0, 0, @intFromEnum(std.meta.Tag(Node).program), 0, 0 }, // trailing byte
+        &.{ 0, 0, @intFromEnum(std.meta.Tag(Node).debugger_stmt) }, // not a program
+    };
+    for (bad_payloads) |payload| {
+        const entry = try testSignedEntry(alloc, io, source, &digest, payload);
+        defer alloc.free(entry);
+        try std.testing.expect((try decode(dec_arena.allocator(), alloc, io, source, &digest, entry)) == null);
+    }
+}
+
+fn testSignedEntry(alloc: std.mem.Allocator, io: std.Io, source: []const u8, digest: *const Digest, payload: []const u8) ![]u8 {
+    const header = Header{
         .magic = magic,
         .format_version = format_version,
         .reserved = 0,
         .fingerprint = type_fingerprint,
         .executable = executableIdentity(io),
         .source_len = source.len,
-        .source_digest = digest,
-        .payload_len = cyclic_payload.items.len,
-        .payload_checksum = std.hash.Wyhash.hash(type_fingerprint, cyclic_payload.items),
+        .source_digest = digest.*,
+        .payload_len = payload.len,
+        .payload_checksum = std.hash.Wyhash.hash(type_fingerprint, payload),
     };
-    @memcpy(cyclic_entry[0..@sizeOf(Header)], std.mem.asBytes(&cyclic_hdr));
-    @memcpy(cyclic_entry[@sizeOf(Header)..], cyclic_payload.items);
-    try std.testing.expect((try decode(dec_arena.allocator(), alloc, io, source, &digest, cyclic_entry)) == null);
+    return std.mem.concat(alloc, u8, &.{ std.mem.asBytes(&header), source, payload });
+}
+
+const TestEntry = struct {
+    source: []const u8,
+    digest: Digest,
+    bytes: []u8,
+
+    fn init(alloc: std.mem.Allocator, io: std.Io, source: []const u8) !TestEntry {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var parser = try parser_mod.Parser.init(arena.allocator(), source);
+        const program = try parser.parseProgram();
+        const digest = digestSource(source);
+        const bytes = (try encode(alloc, io, source, &digest, .{
+            .program = program,
+            .statement_locations = parser.statement_locations.items,
+            .strict = parser.strict,
+        })) orelse return error.TestUnexpectedResult;
+        return .{ .source = source, .digest = digest, .bytes = bytes };
+    }
+};
+
+const test_nested_source =
+    \\function outer(first, { second } = {}) {
+    \\  var declaredOnly; let used = first + second;
+    \\  function inner() { return used + "0123456789012345678901234567890123456789".length + String(first); }
+    \\  class Inner { method() { return super.toString() + inner() + used + first + second; } }
+    \\  return function named() { with (first) { eval("used"); } debugger; return new Inner().method(); };
+    \\}
+    \\function small() { return 1; }
+    \\const plain = (value) => { const doubled = value * 2; return [doubled, value, `${doubled}`, small()].join(value); };
+;
+
+test "script_cache: a body stays unread until its first use and tells its names" {
+    const alloc = std.testing.allocator;
+    const io = @import("engine_io.zig").get();
+    const entry = try TestEntry.init(alloc, io, test_nested_source);
+    defer alloc.free(entry.bytes);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const parsed = (try decode(arena.allocator(), alloc, io, entry.source, &entry.digest, entry.bytes)) orelse return error.TestUnexpectedResult;
+    const script = parsed.script.?;
+
+    const outer = parsed.program.program[0].func_decl;
+    const names = &outer.body.unread().?.names;
+    for ([_][]const u8{ "first", "second", "used", "inner", "Inner", "named", "declaredOnly", "eval", "String" }) |name|
+        try std.testing.expect(names.mentions(name));
+    // (A method's function node carries the method's name, so "method" counts.)
+    for ([_][]const u8{ "outer", "small", "plain", "length", "use", "" }) |name|
+        try std.testing.expect(!names.mentions(name));
+    var identifiers = names.identifiers();
+    while (identifiers.next()) |name| try std.testing.expect(!std.mem.eql(u8, name, "declaredOnly"));
+    try std.testing.expect(names.calls_eval and names.has_debugger and names.has_with);
+
+    // A body shorter than its record is read with its function.
+    try std.testing.expect(parsed.program.program[1].func_decl.body.unread() == null);
+    const plain = parsed.program.program[2].var_decl.init.?.function;
+    try std.testing.expect(!plain.body.unread().?.names.calls_eval);
+
+    // Reading gives the parser's tree once, whoever asks, and reports the
+    // statements of that body only.
+    const Seen = struct {
+        count: usize = 0,
+        fn register(owner: *anyopaque, locations: []const StatementLocation) error{OutOfMemory}!void {
+            const self: *@This() = @ptrCast(@alignCast(owner));
+            self.count += locations.len;
+        }
+    };
+    var seen: Seen = .{};
+    script.setSink(.{ .owner = &seen, .register = Seen.register });
+    const tree = try outer.body.node();
+    try std.testing.expectEqual(tree, try outer.body.node());
+    try std.testing.expect(outer.body.unread() == null);
+    try std.testing.expectEqual(tree, outer.body.parsed());
+    const after_outer = seen.count;
+    try std.testing.expect(after_outer != 0);
+
+    // Everything read, the statements add up to those of a parse.
+    try script.readAll();
+    try std.testing.expect(script.bodies == null);
+    var fresh = try parser_mod.Parser.init(arena.allocator(), entry.source);
+    _ = try fresh.parseProgram();
+    try std.testing.expect(seen.count > after_outer);
+    try std.testing.expectEqual(fresh.statement_locations.items.len, seen.count + parsed.statement_locations.len);
+}
+
+test "script_cache: a payload that stops decoding after its checksum is rebuilt from the source" {
+    const alloc = std.testing.allocator;
+    const io = @import("engine_io.zig").get();
+    const entry = try TestEntry.init(alloc, io, test_nested_source);
+    defer alloc.free(entry.bytes);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const parsed = (try decode(arena.allocator(), alloc, io, entry.source, &entry.digest, entry.bytes)) orelse return error.TestUnexpectedResult;
+    const script = parsed.script.?;
+    const damaged = try alloc.alloc(u8, script.payload.len);
+    defer alloc.free(damaged);
+    @memset(damaged, 0xff);
+    script.payload = damaged;
+    try script.readAll();
+    try std.testing.expect(script.payload.ptr != damaged.ptr);
+    try std.testing.expectEqualSlices(u8, entry.bytes[@sizeOf(Header) + entry.source.len ..], script.payload);
+}
+
+test "script_cache: no single damaged byte with a matching checksum escapes the structural checks" {
+    const alloc = std.testing.allocator;
+    const io = @import("engine_io.zig").get();
+    const entry = try TestEntry.init(alloc, io, test_nested_source);
+    defer alloc.free(entry.bytes);
+    const payload = try alloc.dupe(u8, entry.bytes[@sizeOf(Header) + entry.source.len ..]);
+    defer alloc.free(payload);
+    for (payload) |*byte| {
+        const original = byte.*;
+        defer byte.* = original;
+        for ([_]u8{ 0x01, 0x80, 0xff }) |flip| {
+            byte.* = original ^ flip;
+            const signed = try testSignedEntry(alloc, io, entry.source, &entry.digest, payload);
+            defer alloc.free(signed);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            // A miss, or a tree every part of which can be read: a body that
+            // does not decode is rebuilt from the source.
+            const parsed = (try decode(arena.allocator(), alloc, io, entry.source, &entry.digest, signed)) orelse continue;
+            parsed.script.?.readAll() catch |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }
 
 test "script_cache: bounded CachePolicy evicts oldest entries and removes orphan .tmp files (#480 / #492 / #1246)" {
