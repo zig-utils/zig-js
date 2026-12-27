@@ -175,6 +175,9 @@ const ewma_uninitialized: u32 = std.math.maxInt(u32);
 const SiteSlot = struct {
     /// Slot lifecycle state: 0 = empty, 1 = claiming/resetting, 2 = ready.
     state: std.atomic.Value(u8) = .init(0),
+    /// Monotonic seqlock version (odd while mutated, even while stable) so
+    /// lock-free `shouldPretenure` reads are immune to ABA eviction (#96).
+    version: std.atomic.Value(u64) = .init(0),
     /// Exact 64-bit site identifier (no bit-aliasing between even/odd IDs).
     site_id: std.atomic.Value(u64) = .init(0),
     allocated_bytes: std.atomic.Value(u64) = .init(0),
@@ -189,6 +192,7 @@ pub const PretenureController = struct {
     slots: [pretenure_table_slots]SiteSlot = @splat(.{}),
     transitions_to_old: std.atomic.Value(u64) = .init(0),
     transitions_to_nursery: std.atomic.Value(u64) = .init(0),
+    contended_samples_dropped: std.atomic.Value(u64) = .init(0),
 
     inline fn slotIndex(site_id: u64) usize {
         // SplitMix64 finalizer for uniform fixed-table placement.
@@ -203,11 +207,14 @@ pub const PretenureController = struct {
     pub fn shouldPretenure(self: *const PretenureController, site_id: u64) bool {
         const idx = slotIndex(site_id);
         const slot = &self.slots[idx];
+        const v1 = slot.version.load(.acquire);
+        if ((v1 & 1) != 0) return false;
         if (slot.state.load(.acquire) != 2) return false;
         if (slot.site_id.load(.acquire) != site_id) return false;
         const pret = slot.pretenured.load(.acquire) != 0;
-        // Re-verify slot did not transition while reading `pretenured`.
-        if (slot.state.load(.acquire) != 2 or slot.site_id.load(.acquire) != site_id) return false;
+        // Re-verify version counter so an eviction + re-claim of the same site
+        // cannot produce an ABA stale `pretenured` read (#96).
+        if (slot.version.load(.acquire) != v1) return false;
         return pret;
     }
 
@@ -218,14 +225,35 @@ pub const PretenureController = struct {
         const idx = slotIndex(site_id);
         const slot = &self.slots[idx];
         const clamped_surv = @min(survived, allocated);
-        // Atomically claim exclusive ownership (`0|2 -> 1`) before touching
-        // counters or evicting so concurrent writers, `updateAfterCycle`, and
-        // `reset` can never tear or lose updates (#163).
-        const st = slot.state.load(.acquire);
-        if (st == 1) return;
-        if (slot.state.cmpxchgStrong(st, 1, .acq_rel, .acquire) != null) return;
-        defer slot.state.store(2, .release);
-        if (st == 2 and slot.site_id.load(.monotonic) == site_id) {
+        // Bounded spin to claim exclusive ownership (`0|2 -> 1`) before touching
+        // counters or evicting so transient contention does not silently drop
+        // samples (#96).
+        var claimed_state: u8 = 0;
+        var claimed = false;
+        var attempt: usize = 0;
+        while (attempt < 16) : (attempt += 1) {
+            const st = slot.state.load(.acquire);
+            if (st == 1) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            if (slot.state.cmpxchgStrong(st, 1, .acq_rel, .acquire) == null) {
+                claimed_state = st;
+                claimed = true;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
+        if (!claimed) {
+            _ = self.contended_samples_dropped.fetchAdd(1, .monotonic);
+            return;
+        }
+        _ = slot.version.fetchAdd(1, .acq_rel);
+        defer {
+            _ = slot.version.fetchAdd(1, .release);
+            slot.state.store(2, .release);
+        }
+        if (claimed_state == 2 and slot.site_id.load(.monotonic) == site_id) {
             _ = slot.allocated_bytes.fetchAdd(allocated, .monotonic);
             _ = slot.survived_bytes.fetchAdd(clamped_surv, .monotonic);
             return;
@@ -247,7 +275,11 @@ pub const PretenureController = struct {
             // Claim exclusive ownership (`2 -> 1`) so concurrent `recordSiteBytes`
             // eviction cannot race our EWMA/pretenure state update (#149).
             if (slot.state.cmpxchgStrong(2, 1, .acq_rel, .acquire) != null) continue;
-            defer slot.state.store(2, .release);
+            _ = slot.version.fetchAdd(1, .acq_rel);
+            defer {
+                _ = slot.version.fetchAdd(1, .release);
+                slot.state.store(2, .release);
+            }
             const alloc_b = slot.allocated_bytes.swap(0, .acq_rel);
             const surv_b = slot.survived_bytes.swap(0, .acq_rel);
             var is_pret = slot.pretenured.load(.acquire) != 0;
@@ -305,12 +337,14 @@ pub const PretenureController = struct {
                 }
                 if (slot.state.cmpxchgWeak(st, 1, .acq_rel, .acquire) == null) break;
             }
+            _ = slot.version.fetchAdd(1, .acq_rel);
             slot.site_id.store(0, .monotonic);
             slot.allocated_bytes.store(0, .monotonic);
             slot.survived_bytes.store(0, .monotonic);
             slot.ewma_survival_permille.store(ewma_uninitialized, .monotonic);
             slot.pretenured.store(0, .release);
             slot.cycles_since_probe.store(0, .monotonic);
+            _ = slot.version.fetchAdd(1, .release);
             slot.state.store(0, .release);
         }
     }

@@ -549,6 +549,7 @@ pub const Shape = struct {
     /// so dynamic-key dictionary objects cannot grow TransitionLists without bound (#155).
     const max_transition_fanout: usize = 4096;
     const overflow_cache_slots: usize = 256;
+    const overflow_probe_ways: usize = 8;
     const OverflowCache = [overflow_cache_slots]std.atomic.Value(?*Shape);
 
     inline fn overflowSlotIndex(head: *const TransitionList.Head, name: []const u8) usize {
@@ -827,12 +828,23 @@ pub const Shape = struct {
             // so repeated transitions for the same property converge without
             // unbounded skip-list or permanent-arena Shape growth (#165).
             if (self.transition_count.load(.monotonic) >= max_transition_fanout) {
-                const slot_idx = overflowSlotIndex(head, name);
+                // Probe an 8-way linear window in the overflow cache so 2-key
+                // (and up to 8-key) hash collisions never thrash and leak
+                // permanent arena Shapes (#102).
+                const base_idx = overflowSlotIndex(head, name);
+                var insert_idx = base_idx;
                 if (self.overflow_transitions.load(.monotonic)) |cache| {
-                    if (cache[slot_idx].load(.acquire)) |existing| {
-                        if (existing.name != null and std.mem.eql(u8, existing.name.?, name)) {
-                            self.recordRecentTransition(existing);
-                            return existing;
+                    var found_empty = false;
+                    for (0..overflow_probe_ways) |way| {
+                        const probe_idx = (base_idx + way) & (overflow_cache_slots - 1);
+                        if (cache[probe_idx].load(.acquire)) |existing| {
+                            if (existing.name != null and std.mem.eql(u8, existing.name.?, name)) {
+                                self.recordRecentTransition(existing);
+                                return existing;
+                            }
+                        } else if (!found_empty) {
+                            insert_idx = probe_idx;
+                            found_empty = true;
                         }
                     }
                 }
@@ -861,7 +873,7 @@ pub const Shape = struct {
                     self.overflow_transitions.store(allocated, .release);
                     break :blk allocated;
                 };
-                cache[slot_idx].store(child, .release);
+                cache[insert_idx].store(child, .release);
                 self.recordRecentTransition(child);
                 return child;
             }
@@ -968,17 +980,15 @@ pub const Shape = struct {
             return child;
         };
         if (self.transition_head.load(.acquire)) |head| {
-            if (TransitionList.get(head, name)) |child| {
-                self.recent_transitions[1].store(newest, .release);
-                self.recent_transitions[0].store(child, .release);
-                return child;
-            }
+            // Keep read-only parallel lookups free of `.release` writes to
+            // `recent_transitions` to avoid cross-core cache-line ping-pong (#102).
+            if (TransitionList.get(head, name)) |child| return child;
             if (self.overflow_transitions.load(.acquire)) |cache| {
-                if (cache[overflowSlotIndex(head, name)].load(.acquire)) |child| {
-                    if (child.name != null and std.mem.eql(u8, child.name.?, name)) {
-                        self.recent_transitions[1].store(newest, .release);
-                        self.recent_transitions[0].store(child, .release);
-                        return child;
+                const base_idx = overflowSlotIndex(head, name);
+                for (0..overflow_probe_ways) |way| {
+                    const probe_idx = (base_idx + way) & (overflow_cache_slots - 1);
+                    if (cache[probe_idx].load(.acquire)) |child| {
+                        if (child.name != null and std.mem.eql(u8, child.name.?, name)) return child;
                     }
                 }
             }

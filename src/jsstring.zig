@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// A reference-counted, heap-allocated UTF-8 string backing the JavaScriptCore
 /// `JSStringRef` C-API type. Unlike interpreter values (which live in the
@@ -156,6 +157,11 @@ pub const JsString = struct {
         } else {
             const written = std.unicode.utf8ToUtf16Le(buf, self.bytes) catch unreachable;
             std.debug.assert(written == self.utf16_len);
+            // `utf8ToUtf16Le` writes little-endian u16 values; convert to native
+            // endianness on big-endian hosts (#103).
+            if (comptime builtin.cpu.arch.endian() == .big) {
+                for (buf) |*unit| unit.* = @byteSwap(unit.*);
+            }
         }
         if (self.utf16_ptr.cmpxchgStrong(null, buf.ptr, .acq_rel, .acquire)) |existing| {
             self.gpa.free(buf);
@@ -171,8 +177,12 @@ pub const JsString = struct {
         if (!self.has_unpaired_surrogate and !other.has_unpaired_surrogate) {
             return std.mem.eql(u8, self.bytes, other.bytes);
         }
-        const a = self.utf16Slice() catch return false;
-        const b = other.utf16Slice() catch return false;
+        if (self.utf16_len == 0) return true;
+        // `createUtf16` eagerly retains UTF-16 storage whenever
+        // `has_unpaired_surrogate` is true, so comparison never allocates or
+        // risks swallowing OOM as `false` (#103).
+        const a = self.utf16_ptr.load(.acquire).?[0..self.utf16_len];
+        const b = other.utf16_ptr.load(.acquire).?[0..other.utf16_len];
         return std.mem.eql(u16, a, b);
     }
 };

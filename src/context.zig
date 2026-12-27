@@ -443,10 +443,12 @@ pub const LockedArena = struct {
             my_id = next_id.fetchAdd(1, .monotonic);
             self.id.store(my_id, .release);
         }
+        // Reserve tracking slot before allocating the 64 KiB slab so metadata OOM
+        // never orphans the newly allocated chunk (#86).
+        self.local_chunks.ensureUnusedCapacity(self.inner, 1) catch return null;
         const raw = self.inner.vtable.alloc(self.inner.ptr, local_chunk_bytes, local_chunk_alignment, ret_addr) orelse return null;
         const start = @intFromPtr(raw);
         const end = start + local_chunk_bytes;
-        self.local_chunks.ensureUnusedCapacity(self.inner, 1) catch return null;
         const items = self.local_chunks.items;
         var lo: usize = 0;
         var hi: usize = items.len;
@@ -621,6 +623,7 @@ pub const BudgetAllocator = struct {
     fn releaseRecoveryReserve(self: *BudgetAllocator) bool {
         var state = self.recovery_reserve_state.load(.acquire);
         var spins: usize = 0;
+        var waited = false;
         while (true) switch (state) {
             0 => return false,
             1 => {
@@ -635,12 +638,16 @@ pub const BudgetAllocator = struct {
                 return true;
             },
             2 => {
+                waited = true;
                 while (self.recovery_reserve_state.load(.acquire) == 2) : (spins += 1) {
                     if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
                 }
                 state = self.recovery_reserve_state.load(.acquire);
             },
-            3 => return true,
+            // Only signal newly released headroom if this call waited on an
+            // in-flight release; an already-released reserve has nothing left
+            // to free (#87).
+            3 => return waited,
             else => unreachable,
         };
     }
@@ -656,6 +663,7 @@ pub const BudgetAllocator = struct {
     fn releaseCatchUnwindReserve(self: *BudgetAllocator) bool {
         var state = self.catch_unwind_reserve_state.load(.acquire);
         var spins: usize = 0;
+        var waited = false;
         while (true) switch (state) {
             0 => return false,
             1 => {
@@ -670,12 +678,13 @@ pub const BudgetAllocator = struct {
                 return true;
             },
             2 => {
+                waited = true;
                 while (self.catch_unwind_reserve_state.load(.acquire) == 2) : (spins += 1) {
                     if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
                 }
                 state = self.catch_unwind_reserve_state.load(.acquire);
             },
-            3 => return true,
+            3 => return waited,
             else => unreachable,
         };
     }
@@ -1278,10 +1287,8 @@ pub const RuntimeAttributionProfiler = struct {
         _ = self.gc_cycle_started_ns.swap(0, .acq_rel);
     }
 
-    fn tryCounterSnapshot(self: *RuntimeAttributionProfiler) ?Snapshot {
-        if (self.counter_mutations_active.load(.acquire) != 0) return null;
-        const before = self.counter_mutation_epoch.load(.acquire);
-        const out = Snapshot{
+    fn readCounterSnapshot(self: *RuntimeAttributionProfiler) Snapshot {
+        return .{
             .allocation = .{
                 .backing_allocations = self.backing_allocations.load(.acquire),
                 .backing_allocation_bytes = self.backing_allocation_bytes.load(.acquire),
@@ -1314,6 +1321,12 @@ pub const RuntimeAttributionProfiler = struct {
             .json_stringify_frame_cache = self.json_stringify_frame_cache.snapshot(),
             .cell_slab_lock = self.cellSlabLockSnapshot(),
         };
+    }
+
+    fn tryCounterSnapshot(self: *RuntimeAttributionProfiler) ?Snapshot {
+        if (self.counter_mutations_active.load(.acquire) != 0) return null;
+        const before = self.counter_mutation_epoch.load(.acquire);
+        const out = self.readCounterSnapshot();
 
         // Check the active count before the closing epoch. If a writer ends
         // between those reads, its release of the active count happens-before
@@ -1326,15 +1339,14 @@ pub const RuntimeAttributionProfiler = struct {
     }
 
     pub fn snapshot(self: *RuntimeAttributionProfiler) Snapshot {
+        // Bound optimistic retries so continuous parallel allocation cannot
+        // livelock a profiler snapshot reader (#88).
+        const max_optimistic_spins: usize = 256;
         var spins: usize = 0;
-        var out: Snapshot = undefined;
-        while (true) : (spins += 1) {
-            if (self.tryCounterSnapshot()) |counter_snapshot| {
-                out = counter_snapshot;
-                break;
-            }
+        var out: Snapshot = while (spins < max_optimistic_spins) : (spins += 1) {
+            if (self.tryCounterSnapshot()) |counter_snapshot| break counter_snapshot;
             if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
-        }
+        } else self.readCounterSnapshot();
         self.lockPauses();
         defer self.pause_lock.unlock();
         out.minor_pauses.len = self.minor_pause_len;
@@ -2778,23 +2790,47 @@ pub const GcCellBacking = struct {
     pub fn allocateCellBatch(self: *GcCellBacking, len: usize, out: []*anyopaque) usize {
         if (out.len == 0) return 0;
         const idx = bucketIndex(len, .@"16") orelse return 0;
+        const can_recover = self.recover_fn != null and
+            !gc_runtime.allocationRecoveryBlocked() and
+            (!self.parallel or !gc_runtime.inTraceSensitiveLock());
         self.acquireBucket(idx, .batch_allocation);
-        defer self.unlockBucket(idx);
-        if (self.bulk_teardown) return 0;
+        if (self.bulk_teardown) {
+            self.unlockBucket(idx);
+            return 0;
+        }
 
         var allocated: usize = 0;
         var fresh: usize = 0;
         var reused: usize = 0;
-        while (allocated < out.len) : (allocated += 1) {
-            const ptr = if (self.takeFreedSlotLocked(idx)) |ptr| reused_slot: {
-                reused += 1;
-                break :reused_slot ptr;
-            } else if (self.bumpFreshSlotLocked(idx)) |ptr| fresh_slot: {
-                fresh += 1;
-                break :fresh_slot ptr;
-            } else break;
-            out[allocated] = @ptrCast(ptr);
+        var retried = false;
+        while (true) {
+            while (allocated < out.len) : (allocated += 1) {
+                const ptr = if (self.takeFreedSlotLocked(idx)) |ptr| reused_slot: {
+                    reused += 1;
+                    break :reused_slot ptr;
+                } else if (self.bumpFreshSlotLocked(idx)) |ptr| fresh_slot: {
+                    fresh += 1;
+                    break :fresh_slot ptr;
+                } else break;
+                out[allocated] = @ptrCast(ptr);
+            }
+            if (allocated == 0 and can_recover and !retried) {
+                // Mirror `allocFn`: drop the bucket lock, invoke emergency GC
+                // recovery once, and retry when a batch could not allocate even
+                // a single cell (#84).
+                retried = true;
+                self.unlockBucket(idx);
+                _ = self.recover_fn.?(self.recover_ctx.?);
+                self.acquireBucket(idx, .batch_allocation);
+                if (self.bulk_teardown) {
+                    self.unlockBucket(idx);
+                    return 0;
+                }
+                continue;
+            }
+            break;
         }
+        self.unlockBucket(idx);
         if (allocated != 0) {
             if (self.parallel and self.parallel_cell_tracking_enabled.load(.monotonic))
                 self.recordParallelCellAllocation(len * allocated);
@@ -2884,7 +2920,7 @@ pub const GcCellBacking = struct {
         defer self.unlockBucket(idx);
         if (self.bulk_teardown) return null;
         if (self.relocation_planning) {
-            const target = self.relocation_target_chunks[idx] orelse return null;
+            const target = self.relocationTargetChunksLocked(idx);
             while (self.relocation_free_cursor[idx] < target) {
                 const chunk_idx = self.relocation_free_cursor[idx];
                 if (self.takeFreedSlotFromChunkLocked(idx, chunk_idx)) |ptr| {
@@ -3061,7 +3097,10 @@ pub const GcCellBacking = struct {
             self.acquireOwnershipBucket(idx, .allocator_resize);
             const owned = self.ownsPtrLocked(idx, mem.ptr);
             self.unlockBucket(idx);
-            if (owned) return new_len <= bucket_sizes[idx];
+            // Never shrink/grow a slab slot across bucket boundaries, or a
+            // subsequent `freeFn` will look up the wrong bucket and hand an
+            // interior slab pointer to `self.inner.vtable.free` (#80).
+            if (owned) return new_len > 0 and bucketIndex(new_len, alignment) == idx;
         }
         self.acquireInner();
         defer self.unlockInner();
@@ -3078,7 +3117,7 @@ pub const GcCellBacking = struct {
             const owned = self.ownsPtrLocked(idx, mem.ptr);
             self.unlockBucket(idx);
             if (owned) {
-                if (new_len <= bucket_sizes[idx]) return mem.ptr;
+                if (new_len > 0 and bucketIndex(new_len, alignment) == idx) return mem.ptr;
                 return null;
             }
         }
@@ -3283,6 +3322,10 @@ pub const GcCellBacking = struct {
         self.bucket_free_counts[idx] -= removed_free;
         var expected_free: usize = 0;
 
+        // Invalidate per-thread stable-identity range caches BEFORE releasing
+        // any slab memory so a concurrent cache probe cannot hit a freed range (#82).
+        self.advanceStableIdentityEpoch();
+
         for (self.bucket_chunks[idx].items[first_trimmed..old_len], first_trimmed..) |chunk, chunk_idx| {
             const slot_size = bucket_sizes[idx];
             const capacity_slots = chunk.len / slot_size;
@@ -3307,9 +3350,6 @@ pub const GcCellBacking = struct {
         self.bucket_next_offsets[idx].shrinkRetainingCapacity(first_trimmed);
         self.bucket_chunks[idx].shrinkRetainingCapacity(first_trimmed);
         self.refreshBucketHintsAfterTrimLocked(idx);
-        // Invalidate per-thread stable-identity range caches before any freed
-        // slab address can be dereferenced via a cached range hit (#159).
-        self.advanceStableIdentityEpoch();
         return trimmed;
     }
 
@@ -5987,7 +6027,10 @@ pub const Context = struct {
             primary.gil != null or primary.parallel_js or primary.gc_concurrent)
             return error.UnsupportedSharedRuntime;
         primary.assertOwnerThread();
-        return createWithTestingOptionsForSharedOwner(primary.host_gpa, .{
+        // Route sibling realm allocations through primary's BudgetAllocator
+        // when configured so shared-heap siblings cannot bypass `heap_limit_bytes` (#85).
+        const sibling_gpa = if (primary.budget_allocator) |ba| ba.allocator() else primary.host_gpa;
+        return createWithTestingOptionsForSharedOwner(sibling_gpa, .{
             .enable_jit = primary.enable_jit,
             .bytecode_execution_mode = primary.bytecode_execution_mode,
             .bytecode_binary_quickening = primary.bytecode_binary_quickening,
@@ -6056,11 +6099,18 @@ pub const Context = struct {
             runtime_attribution_profiler = profile;
             break :blk profile.allocator();
         } else limited_gpa;
-        const arena_state = try context_gpa.create(ContextArena);
-        arena_state.* = ContextArena.init(context_gpa, if (budget_allocator) |ba| .{
+        const arena_budget: ?ContextArena.BudgetProbe = if (budget_allocator) |ba| .{
             .context = ba,
             .remaining = BudgetAllocator.arenaRemaining,
-        } else null);
+        } else if (shared_owner) |owner|
+            if (owner.budget_allocator) |ba| .{
+                .context = ba,
+                .remaining = BudgetAllocator.arenaRemaining,
+            } else null
+        else
+            null;
+        const arena_state = try context_gpa.create(ContextArena);
+        arena_state.* = ContextArena.init(context_gpa, arena_budget);
         errdefer {
             arena_state.deinit();
             context_gpa.destroy(arena_state);
@@ -7469,6 +7519,8 @@ pub const Context = struct {
         self.unlockActiveInterpreters();
         if (has_active_interpreters) return error.RealmNotQuiescent;
         for (self.js_threads.items) |record| if (!record.exited) return error.RealmNotQuiescent;
+        // Validate realm registration before mutating/clearing realm queues (#92).
+        if (state.realms.realmForId(self.gc_realm_id) != self) return error.RealmNotRegistered;
         self.teardown_stop.store(true, .release);
         agent.interruptWaiters();
         self.cancelAllTimers();
@@ -7478,6 +7530,7 @@ pub const Context = struct {
         if (owner.finishConcurrentGCIfActive() == .deferred)
             return error.RealmNotQuiescent;
         var waiter_cleanup = self.interpreter();
+        defer waiter_cleanup.deinit();
         waiter_cleanup.abandonAsyncWaiters();
         self.microtasks.clearRetainingCapacity();
         self.next_ticks.clearRetainingCapacity();
@@ -9070,25 +9123,53 @@ pub const Context = struct {
     }
 
     /// Deliver private weak-owner cleanup after zig-gc has atomically cleared
-    /// dead targets. Claim one callback under the realm lock, then invoke it
-    /// unlocked because host cleanup may delete handles or otherwise re-enter.
+    /// dead targets. Drain dead entries in stack-buffered batches using a scan
+    /// cursor under the realm lock, then invoke callbacks unlocked because host
+    /// cleanup may delete handles or otherwise re-enter (#93).
     pub fn runPrivateWeakFinalizers(self: *Context) void {
+        const Callback = struct {
+            finalize_fn: PrivateWeakFinalizeFn,
+            finalize_context: ?*anyopaque,
+        };
+        var cursor: usize = 0;
+        var ran_any_after_zero = false;
         while (true) {
-            var found = false;
-            var finalize_fn: ?PrivateWeakFinalizeFn = null;
-            var finalize_context: ?*anyopaque = null;
+            var batch: [32]Callback = undefined;
+            var batch_len: usize = 0;
+            var reached_end = false;
             self.realmLock();
-            for (self.private_weak_roots.items) |root| {
+            const items = self.private_weak_roots.items;
+            if (cursor > items.len) cursor = 0;
+            while (cursor < items.len and batch_len < batch.len) : (cursor += 1) {
+                const root = items[cursor];
                 if (root.target.load(.acquire) != null) continue;
                 if (root.notify_on_collect.cmpxchgStrong(true, false, .acq_rel, .acquire) != null) continue;
-                found = true;
-                finalize_fn = root.finalize_fn;
-                finalize_context = root.finalize_context;
-                break;
+                if (root.finalize_fn) |function| {
+                    batch[batch_len] = .{
+                        .finalize_fn = function,
+                        .finalize_context = root.finalize_context,
+                    };
+                    batch_len += 1;
+                }
             }
+            if (cursor >= items.len) reached_end = true;
             self.realmUnlock();
-            if (!found) return;
-            if (finalize_fn) |function| function(finalize_context);
+
+            for (batch[0..batch_len]) |entry| {
+                entry.finalize_fn(entry.finalize_context);
+                ran_any_after_zero = true;
+            }
+            if (batch_len == 0) {
+                if (reached_end and ran_any_after_zero) {
+                    // Re-scan once from 0 in case a re-entrant callback removed
+                    // an earlier entry (shifting later indices via swapRemove)
+                    // or newly registered a dead weak handle.
+                    cursor = 0;
+                    ran_any_after_zero = false;
+                    continue;
+                }
+                return;
+            }
         }
     }
 
@@ -12426,6 +12507,9 @@ pub const Context = struct {
 
     fn moduleError(self: *Context, msg: []const u8) RunError {
         var machine = self.interpreter();
+        defer machine.deinit();
+        const registered = if (self.pushActiveInterpreter(&machine)) |_| true else |_| false;
+        defer if (registered) self.popActiveInterpreter(&machine);
         machine.throwError("SyntaxError", msg) catch {};
         self.setException(machine.exception); // surface to the caller (load/link run outside evalModule)
         return error.Throw;
@@ -12433,6 +12517,9 @@ pub const Context = struct {
 
     fn moduleTypeError(self: *Context, msg: []const u8) RunError {
         var machine = self.interpreter();
+        defer machine.deinit();
+        const registered = if (self.pushActiveInterpreter(&machine)) |_| true else |_| false;
+        defer if (registered) self.popActiveInterpreter(&machine);
         machine.throwError("TypeError", msg) catch {};
         self.setException(machine.exception);
         return error.Throw;
@@ -12626,6 +12713,9 @@ pub const Context = struct {
 
     fn instantiateModuleFunctions(self: *Context, m: *Module) RunError!void {
         var machine = self.interpreter();
+        defer machine.deinit();
+        try self.pushActiveInterpreter(&machine);
+        defer self.popActiveInterpreter(&machine);
         machine.env = m.env;
         machine.strict = true;
         machine.call_state.cur_module = m.path;
@@ -13380,7 +13470,15 @@ pub const Context = struct {
     /// accessor properties. The namespace exposes every export name (plus those
     /// reachable through `export *`), with `@@toStringTag` "Module".
     fn fillNamespace(self: *Context, machine: *interp.Interpreter, module: *Module, ns: *value.Object) interp.EvalError!void {
+        // Skip duplicate population when `namespaceObject` and `dynImportHook`
+        // / `loadAndEvaluateModule` both reach `fillNamespace` (#95).
+        if (ns.moduleNs() != null) return;
         const a = self.arena();
+        // Keep temporary export-resolution lists in a local scratch arena so
+        // only the final persisted namespace slices live in `self.arena()` (#95).
+        var scratch_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch_arena.deinit();
+        const scratch = scratch_arena.allocator();
         // Collect every resolvable export name (own exports + `export *` sources,
         // default excluded from `*`), with its live binding.
         var names: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -13425,7 +13523,7 @@ pub const Context = struct {
         var it = module.exports.iterator();
         while (it.next()) |e| {
             switch (self.resolveExport(module, e.key_ptr.*, 0)) {
-                .found => |res| try add(a, &names, &envs, &locals, &ns_targets, &ambiguous, e.key_ptr.*, res),
+                .found => |res| try add(scratch, &names, &envs, &locals, &ns_targets, &ambiguous, e.key_ptr.*, res),
                 .not_found, .ambiguous => {},
             }
         }
@@ -13433,8 +13531,8 @@ pub const Context = struct {
         // transitively with a visited set, excluding `"default"`.
         var star_queue: std.ArrayListUnmanaged(*Module) = .empty;
         var star_seen: std.ArrayListUnmanaged(*Module) = .empty;
-        try star_seen.append(a, module);
-        for (module.star_sources.items) |src| try star_queue.append(a, src);
+        try star_seen.append(scratch, module);
+        for (module.star_sources.items) |src| try star_queue.append(scratch, src);
         var sq_idx: usize = 0;
         while (sq_idx < star_queue.items.len) : (sq_idx += 1) {
             const src = star_queue.items[sq_idx];
@@ -13446,18 +13544,18 @@ pub const Context = struct {
                 }
             }
             if (seen_src) continue;
-            try star_seen.append(a, src);
+            try star_seen.append(scratch, src);
             var sit = src.exports.iterator();
             while (sit.next()) |e| {
                 const name = e.key_ptr.*;
                 if (std.mem.eql(u8, name, "default")) continue;
                 if (module.exports.contains(name)) continue;
                 switch (self.resolveExport(module, name, 0)) {
-                    .found => |res| try add(a, &names, &envs, &locals, &ns_targets, &ambiguous, name, res),
+                    .found => |res| try add(scratch, &names, &envs, &locals, &ns_targets, &ambiguous, name, res),
                     .not_found, .ambiguous => {},
                 }
             }
-            for (src.star_sources.items) |nested| try star_queue.append(a, nested);
+            for (src.star_sources.items) |nested| try star_queue.append(scratch, nested);
         }
         var write_i: usize = 0;
         for (names.items, 0..) |name, read_i| {
@@ -13481,7 +13579,7 @@ pub const Context = struct {
         // (ECMA-262 §10.4.6.11): U+E000..U+FFFF must sort AFTER astral U+10000..
         // whose UTF-16 lead surrogates are U+D800..U+DBFF.
         const N = names.items.len;
-        var order = try a.alloc(usize, N);
+        const order = try scratch.alloc(usize, N);
         for (0..N) |i| order[i] = i;
         std.sort.block(usize, order, names.items, struct {
             fn lt(ctx: []const []const u8, x: usize, y: usize) bool {

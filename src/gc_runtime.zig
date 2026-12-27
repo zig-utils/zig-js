@@ -81,9 +81,12 @@ threadlocal var weak_barrier_fn: ?WeakBarrierFn = null;
 threadlocal var managed_barrier_fn: ?ManagedBarrierFn = null;
 const StableIdentityFn = *const fn (*anyopaque, ?*anyopaque, u64) ?u64;
 const StableIdentityEpochFn = *const fn (*anyopaque) u64;
+const CellOwnerAllocatorFn = *const fn (*anyopaque, *const anyopaque) ?std.mem.Allocator;
 threadlocal var stable_identity_context: ?*anyopaque = null;
 threadlocal var stable_identity_fn: ?StableIdentityFn = null;
 threadlocal var stable_identity_epoch_fn: ?StableIdentityEpochFn = null;
+threadlocal var cell_owner_allocator_context: ?*anyopaque = null;
+threadlocal var cell_owner_allocator_fn: ?CellOwnerAllocatorFn = null;
 threadlocal var stable_identity_cached_context: ?*anyopaque = null;
 threadlocal var stable_identity_cached_cell: ?*anyopaque = null;
 threadlocal var stable_identity_cached_epoch: u64 = 0;
@@ -112,6 +115,22 @@ pub fn setStableIdentity(context: ?*anyopaque, f: ?StableIdentityFn, epoch_f: ?S
     stable_identity_cached_epoch = 0;
     stable_identity_cached_value = 0;
     return prev;
+}
+
+/// Install the owning-realm allocator lookup for managed GC cells so
+/// cross-realm auxiliary allocations (such as StringCell UTF-16 indexes) always
+/// allocate from the cell's owning realm `gpa` (#97).
+pub fn setCellOwnerAllocator(context: ?*anyopaque, f: ?CellOwnerAllocatorFn) struct { ?*anyopaque, ?CellOwnerAllocatorFn } {
+    const prev = .{ cell_owner_allocator_context, cell_owner_allocator_fn };
+    cell_owner_allocator_context = context;
+    cell_owner_allocator_fn = f;
+    return prev;
+}
+
+pub inline fn cellOwnerAllocator(cell: *const anyopaque) ?std.mem.Allocator {
+    const context = cell_owner_allocator_context orelse return null;
+    const f = cell_owner_allocator_fn orelse return null;
+    return f(context, cell);
 }
 
 /// Stable identity for a managed cell, or null for arena/static storage.

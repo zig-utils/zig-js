@@ -2641,6 +2641,12 @@ pub const PackedDenseStorageSnapshot = struct {
 const ErrorStack = struct {
     frames: []const ErrorStackFrame,
     text_storage: []u8 = &.{},
+    retired_next: ?*ErrorStack = null,
+};
+
+pub const RetiredErrorName = struct {
+    bytes: []const u8,
+    next: ?*RetiredErrorName = null,
 };
 
 pub const SparseArrayIndexHashContext = struct {
@@ -2682,6 +2688,11 @@ pub const ObjectRareState = union(ObjectRareTag) {
         /// The stack record and its frame slice belong to the object's own
         /// backing and are released with it (see `setErrorStackFrames`).
         stack_owned: bool = false,
+        /// Under `parallel_js`, replaced error names and stacks stay alive
+        /// until GC finalization so concurrent lock-free readers of borrowed
+        /// slices from `errorName()` / `errorStackFrames()` cannot UAF (#98).
+        retired_names: ?*RetiredErrorName = null,
+        retired_stacks: ?*ErrorStack = null,
         stack_materialized: bool = false,
         wasm_uncatchable: bool = false,
     },
@@ -3607,7 +3618,7 @@ pub const Object = struct {
         const cold = try self.ensureCold(fallback);
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
-        _ = self.backingForTrackedLocked(fallback, backing_field);
+        const coll_backing = self.backingForTrackedLocked(fallback, backing_field);
         if (cold.collection_state.load(.monotonic)) |existing| {
             if (!existing.coll_hash_seeded) {
                 existing.coll_hash_seed = hash_seed;
@@ -3618,6 +3629,7 @@ pub const Object = struct {
         const backing = self.backingForTrackedLocked(fallback, "collection_state");
         const state = backing.allocator.create(ObjectCollectionState) catch |err| {
             if (backing.activated) self.deactivateBackingLocked("collection_state");
+            if (coll_backing.activated) self.deactivateBackingLocked(backing_field);
             return err;
         };
         state.* = .{
@@ -5066,6 +5078,8 @@ pub const Object = struct {
     pub fn setErrorName(self: *Object, fallback: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .error_state, .{});
         const backing = self.backingFor(fallback, "cold");
+        const defer_free = element_locks_enabled.load(.acquire);
+        var retired_node: ?*RetiredErrorName = if (defer_free) try backing.create(RetiredErrorName) else null;
         var prev_name: []const u8 = "";
         var prev_owned = false;
         {
@@ -5073,9 +5087,17 @@ pub const Object = struct {
             defer self.unlockBacking(backing_locked);
             prev_name = state.name;
             prev_owned = state.name_owned;
+            if (defer_free and prev_owned and prev_name.len != 0) {
+                const node = retired_node.?;
+                retired_node = null;
+                node.* = .{ .bytes = prev_name, .next = state.retired_names };
+                state.retired_names = node;
+                prev_owned = false;
+            }
             state.name = name;
             state.name_owned = false;
         }
+        if (retired_node) |unused| backing.destroy(unused);
         if (prev_owned and prev_name.len != 0) backing.free(prev_name);
     }
 
@@ -5084,6 +5106,9 @@ pub const Object = struct {
         const backing = self.backingFor(fallback, "cold");
         const owned = self.backingAllocatorIfActive() != null;
         const copy = if (name.len == 0) "" else try backing.dupe(u8, name);
+        errdefer if (owned and copy.len != 0) backing.free(copy);
+        const defer_free = element_locks_enabled.load(.acquire);
+        var retired_node: ?*RetiredErrorName = if (defer_free) try backing.create(RetiredErrorName) else null;
         var prev_name: []const u8 = "";
         var prev_owned = false;
         {
@@ -5091,9 +5116,17 @@ pub const Object = struct {
             defer self.unlockBacking(backing_locked);
             prev_name = state.name;
             prev_owned = state.name_owned;
+            if (defer_free and prev_owned and prev_name.len != 0) {
+                const node = retired_node.?;
+                retired_node = null;
+                node.* = .{ .bytes = prev_name, .next = state.retired_names };
+                state.retired_names = node;
+                prev_owned = false;
+            }
             state.name = copy;
             state.name_owned = owned and copy.len != 0;
         }
+        if (retired_node) |unused| backing.destroy(unused);
         if (prev_owned and prev_name.len != 0) backing.free(prev_name);
     }
 
@@ -5111,6 +5144,7 @@ pub const Object = struct {
     pub fn setErrorStackFrames(self: *Object, fallback: std.mem.Allocator, frames: []const ErrorStackFrame) std.mem.Allocator.Error!void {
         const state = try self.ensureRare(fallback, .error_state, .{});
         const backing = self.backingFor(fallback, "cold");
+        const defer_free = element_locks_enabled.load(.acquire);
         if (frames.len == 0) {
             var previous: ?*ErrorStack = null;
             var previous_owned = false;
@@ -5119,6 +5153,11 @@ pub const Object = struct {
                 defer self.unlockBacking(backing_locked);
                 previous = state.stack;
                 previous_owned = state.stack_owned;
+                if (defer_free and previous_owned) if (previous) |old| {
+                    old.retired_next = state.retired_stacks;
+                    state.retired_stacks = old;
+                    previous_owned = false;
+                };
                 state.stack = null;
                 state.stack_owned = false;
             }
@@ -5163,6 +5202,11 @@ pub const Object = struct {
             defer self.unlockBacking(backing_locked);
             previous = state.stack;
             previous_owned = state.stack_owned;
+            if (defer_free and previous_owned) if (previous) |old| {
+                old.retired_next = state.retired_stacks;
+                state.retired_stacks = old;
+                previous_owned = false;
+            };
             state.stack = stack;
             state.stack_owned = owned;
         }
@@ -6470,6 +6514,7 @@ pub const Object = struct {
     }
 
     fn ensureHolesCapacityUnlocked(self: *Object, arena: std.mem.Allocator, additional: usize) std.mem.Allocator.Error!*SparseArrayHoleState {
+        if (additional > std.math.maxInt(u32)) return error.OutOfMemory;
         const state = try self.sparseArrayState(arena);
         const a = try self.holesAllocator(arena);
         if (state.holes == null) {
@@ -9017,14 +9062,21 @@ fn objectToStringWithVisited(o: *Object, arena: std.mem.Allocator, visited: *std
         try visited.append(arena, o);
         defer _ = visited.pop();
 
+        // Cap serialized length up front so a sparse `new Array(2**32 - 1)`
+        // fails immediately instead of attempting a 4 GiB comma storm (#100).
+        const max_object_string_bytes: usize = 1 << 26;
         var snapshot: []Value = &.{};
+        defer if (snapshot.len > 0) arena.free(snapshot);
         var holes_mask: []bool = &.{};
+        defer if (holes_mask.len > 0) arena.free(holes_mask);
         var logical_len: usize = 0;
         {
             const elements_locked = o.lockElements();
             defer o.unlockElements(elements_locked);
             const items = o.elementsItems();
             logical_len = @max(items.len, o.arrayLengthFloor());
+            if (logical_len > 1 and (logical_len - 1) > max_object_string_bytes)
+                return error.OutOfMemory;
             if (items.len > 0) {
                 snapshot = try arena.dupe(Value, items);
                 if (o.holesMap() != null) {
@@ -9034,8 +9086,12 @@ fn objectToStringWithVisited(o: *Object, arena: std.mem.Allocator, visited: *std
             }
         }
         var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(arena);
         for (0..logical_len) |i| {
-            if (i != 0) try buf.append(arena, ',');
+            if (i != 0) {
+                if (buf.items.len >= max_object_string_bytes) return error.OutOfMemory;
+                try buf.append(arena, ',');
+            }
             if (i >= snapshot.len or (holes_mask.len > 0 and holes_mask[i])) continue;
             const el = snapshot[i];
             // null/undefined render as empty per Array.prototype.join.
@@ -9047,6 +9103,8 @@ fn objectToStringWithVisited(o: *Object, arena: std.mem.Allocator, visited: *std
                     try el.toString(arena),
                 else => try el.toString(arena),
             };
+            if (part.len > max_object_string_bytes or buf.items.len > max_object_string_bytes - part.len)
+                return error.OutOfMemory;
             try buf.appendSlice(arena, part);
         }
         return buf.toOwnedSlice(arena);
@@ -9390,16 +9448,36 @@ fn stringToBigIntEquals(big_obj: *const Object, cell: *const StringCell) bool {
         }
         if (big_obj.bigIntText()) |text| {
             if (text.len > 0 and text[0] == '-') return false;
+            // Strip leading zeros and reject impossible bit-lengths in O(1)
+            // before allocating any conversion buffers (#101).
+            var nz: usize = 0;
+            while (nz + 1 < digits.len and digits[nz] == '0') nz += 1;
+            const canon_digits = digits[nz..];
+            if (canon_digits.len == 1 and canon_digits[0] == '0') return std.mem.eql(u8, text, "0");
+            const bits_per_digit: usize = switch (radix) {
+                16 => 4,
+                8 => 3,
+                else => 1,
+            };
+            // `text.len` decimal digits represent values in [10^(L-1), 10^L - 1].
+            // Since 2^10 = 1024 > 10^3 = 1000, bit_len <= text.len * 4 and
+            // bit_len >= (text.len - 1) * 3. Reject out-of-range strings immediately.
+            const min_bits: usize = (canon_digits.len - 1) *| bits_per_digit + 1;
+            const max_bits: usize = canon_digits.len *| bits_per_digit;
+            if (min_bits > text.len *| 4) return false;
+            if (text.len > 1 and max_bits < (text.len - 1) *| 3) return false;
             // Convert non-decimal digits to canonical base-10 string in base-10^9 limbs;
-            // fall back to heap buffers if the stack fast path overflows (#167).
+            // use the object's accounted backing allocator when the stack buffer
+            // overflows rather than bypassing BudgetAllocator (#101).
             const base: u64 = 1_000_000_000;
             var stack_limbs: [256]u32 = @splat(0);
             var limb_len: usize = 1;
             var heap_limbs: std.ArrayListUnmanaged(u32) = .empty;
-            const heap_alloc = NativeArrayBufferHandle.global_allocator;
+            const heap_alloc = big_obj.backingAllocatorIfActive() orelse
+                (if (gc_runtime.activeObjectBacking()) |b| b.allocator else NativeArrayBufferHandle.global_allocator);
             defer heap_limbs.deinit(heap_alloc);
             var use_heap = false;
-            for (digits) |c| {
+            for (canon_digits) |c| {
                 var carry: u64 = std.fmt.charToDigit(c, radix) catch return false;
                 if (!use_heap) {
                     for (0..limb_len) |idx| {

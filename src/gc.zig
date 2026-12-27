@@ -1855,21 +1855,23 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
         released += 1;
     }
     if (flags.weak_entries) {
-        const collection = o.collectionState().?;
-        collection.weak_entries.deinit(a);
-        collection.weak_entries = .empty;
-        collection.weak_index.deinit(a);
-        collection.weak_index = .empty;
+        if (o.collectionState()) |collection| {
+            collection.weak_entries.deinit(a);
+            collection.weak_entries = .empty;
+            collection.weak_index.deinit(a);
+            collection.weak_index = .empty;
+        }
         released += 1;
     }
     if (flags.coll_index) {
-        const collection = o.collectionState().?;
-        collection.coll_index.deinit(a);
-        collection.coll_index = .empty;
-        collection.coll_next.deinit(a);
-        collection.coll_next = .empty;
-        collection.coll_serials.deinit(a);
-        collection.coll_serials = .empty;
+        if (o.collectionState()) |collection| {
+            collection.coll_index.deinit(a);
+            collection.coll_index = .empty;
+            collection.coll_next.deinit(a);
+            collection.coll_next = .empty;
+            collection.coll_serials.deinit(a);
+            collection.coll_serials = .empty;
+        }
         released += 1;
     }
     if (flags.collection_state) {
@@ -2026,19 +2028,38 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
             cold.rare.primitive.bigint.text = .{};
             cold.rare.primitive.bigint.text_owned = false;
         }
-        if (cold.hasRare(.error_state) and cold.rare.error_state.name_owned) {
-            if (cold.rare.error_state.name.len != 0) a.free(cold.rare.error_state.name);
-            cold.rare.error_state.name = "";
-            cold.rare.error_state.name_owned = false;
-        }
-        if (cold.hasRare(.error_state) and cold.rare.error_state.stack_owned) {
-            if (cold.rare.error_state.stack) |stack| {
+        if (cold.hasRare(.error_state)) {
+            if (cold.rare.error_state.name_owned) {
+                if (cold.rare.error_state.name.len != 0) a.free(cold.rare.error_state.name);
+                cold.rare.error_state.name = "";
+                cold.rare.error_state.name_owned = false;
+            }
+            var retired_name = cold.rare.error_state.retired_names;
+            cold.rare.error_state.retired_names = null;
+            while (retired_name) |node| {
+                const next = node.next;
+                if (node.bytes.len != 0) a.free(node.bytes);
+                a.destroy(node);
+                retired_name = next;
+            }
+            if (cold.rare.error_state.stack_owned) {
+                if (cold.rare.error_state.stack) |stack| {
+                    if (stack.text_storage.len != 0) a.free(stack.text_storage);
+                    if (stack.frames.len != 0) a.free(stack.frames);
+                    a.destroy(stack);
+                }
+                cold.rare.error_state.stack = null;
+                cold.rare.error_state.stack_owned = false;
+            }
+            var retired_stack = cold.rare.error_state.retired_stacks;
+            cold.rare.error_state.retired_stacks = null;
+            while (retired_stack) |stack| {
+                const next = stack.retired_next;
                 if (stack.text_storage.len != 0) a.free(stack.text_storage);
                 if (stack.frames.len != 0) a.free(stack.frames);
                 a.destroy(stack);
+                retired_stack = next;
             }
-            cold.rare.error_state.stack = null;
-            cold.rare.error_state.stack_owned = false;
         }
         a.destroy(cold);
         storage.cold.store(null, .release);
@@ -6258,6 +6279,7 @@ pub fn setActiveHeap(h: ?*anyopaque) ?*anyopaque {
         });
         _ = gc_runtime.setBarrier(raw, barrierThunk, weakBarrierThunk, managedBarrierThunk);
         _ = gc_runtime.setStableIdentity(raw, stableIdentityThunk, stableIdentityEpochThunk);
+        _ = gc_runtime.setCellOwnerAllocator(raw, cellOwnerAllocatorThunk);
     } else {
         active_realm_context = null;
         active_realm_id = ContextMod.GcCellBacking.no_realm;
@@ -6265,6 +6287,7 @@ pub fn setActiveHeap(h: ?*anyopaque) ?*anyopaque {
         _ = gc_runtime.setActive(.{});
         _ = gc_runtime.setBarrier(null, null, null, null);
         _ = gc_runtime.setStableIdentity(null, null, null);
+        _ = gc_runtime.setCellOwnerAllocator(null, null);
     }
     return prev;
 }
@@ -6487,6 +6510,20 @@ pub fn temporaryAllocator(fallback: std.mem.Allocator) std.mem.Allocator {
     if (active_heap == null) return fallback;
     const realm = active_realm_context orelse return fallback;
     return realm.gpa;
+}
+
+/// Return the accounted `gpa` of the realm that owns `cell` (matching
+/// `finalize`), preventing cross-realm UAFs when a sibling realm allocates
+/// auxiliary backing (e.g. `Utf16Index`) onto a shared `StringCell` (#97).
+pub fn cellOwnerAllocator(cell: *const anyopaque, fallback: std.mem.Allocator) std.mem.Allocator {
+    const raw = active_heap orelse return fallback;
+    return cellOwnerAllocatorThunk(raw, cell) orelse temporaryAllocator(fallback);
+}
+
+fn cellOwnerAllocatorThunk(raw: *anyopaque, cell: *const anyopaque) ?std.mem.Allocator {
+    const heap: *Heap = @ptrCast(@alignCast(raw));
+    const owner = heap.ctx.realmForCell(@constCast(cell)) orelse return null;
+    return owner.gpa;
 }
 
 /// Relocation-stable identity for a live cell in the current precise heap.

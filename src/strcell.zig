@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const agent = @import("agent.zig");
+const gc_runtime = @import("gc_runtime.zig");
 
 /// XXH3, the canonical content hash for a string cell. The fixed seed keeps
 /// compile-time literal cells compatible with runtime cells. Hash equality is
@@ -666,19 +667,28 @@ pub const StringCell = struct {
         return utf16LengthOfWtf8(self.bytes);
     }
 
-    fn indexAllocator(raw: ?*anyopaque, fallback: std.mem.Allocator) std.mem.Allocator {
-        const owner = priorOwner(raw) orelse return fallback;
-        if (stringAuxKind(owner) != .intern_owner) return fallback;
-        const header: *const StringAuxHeader = @ptrCast(owner);
-        const unaligned: *align(1) const InternStringOwner = @fieldParentPtr("aux_header", header);
-        const intern_owner: *const InternStringOwner = @alignCast(unaligned);
-        return intern_owner.allocator;
+    fn indexAllocator(self: *const StringCell, raw: ?*anyopaque, fallback: std.mem.Allocator) std.mem.Allocator {
+        if (priorOwner(raw)) |owner| {
+            if (stringAuxKind(owner) == .intern_owner) {
+                const header: *const StringAuxHeader = @ptrCast(owner);
+                const unaligned: *align(1) const InternStringOwner = @fieldParentPtr("aux_header", header);
+                const intern_owner: *const InternStringOwner = @alignCast(unaligned);
+                return intern_owner.allocator;
+            }
+        }
+        // For GC-managed strings, always allocate the sparse UTF-16 index from
+        // the string cell's owning realm `gpa` so sibling-realm reads never
+        // bind a transient or foreign realm allocator onto a shared cell (#97).
+        if (self.isGcManaged()) {
+            if (gc_runtime.cellOwnerAllocator(self)) |owner_alloc| return owner_alloc;
+        }
+        return fallback;
     }
 
     /// Publish one immutable sparse index. A loser frees its complete candidate;
     /// an allocation failure leaves the cell byte-for-byte unchanged. Interned
-    /// cells select their table allocator, managed callers pass the realm's
-    /// accounted allocator, and arena callers pass their owning arena.
+    /// cells select their table allocator, managed cells select their owning
+    /// realm's accounted allocator, and arena callers pass their owning arena.
     fn publishUtf16Index(
         self: *const StringCell,
         fallback_allocator: std.mem.Allocator,
@@ -691,7 +701,7 @@ pub const StringCell = struct {
         var observed = self.aux.load(.acquire);
         while (true) {
             if (indexFromAux(observed)) |index| return index;
-            const allocator = indexAllocator(observed, fallback_allocator);
+            const allocator = self.indexAllocator(observed, fallback_allocator);
             const candidate = try Utf16Index.create(allocator, self.bytes, units, observed);
             if (@constCast(self).aux.cmpxchgStrong(observed, @ptrCast(&candidate.aux_header), .release, .acquire)) |actual| {
                 candidate.destroy(allocator);
