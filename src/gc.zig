@@ -881,7 +881,7 @@ test "Wasm relocation: Object rare state rewrites every JavaScript-bearing slot"
     table.refs = &table_ref;
     table.owner_obj = &old_objects[8];
 
-    var global_ref = std.atomic.Value(u64).init(Value.obj(&old_objects[9]).rawBits());
+    var global_ref = value.WasmGlobalRefCell{ .bits = std.atomic.Value(u64).init(Value.obj(&old_objects[9]).rawBits()) };
     const global = try wrappers[3].wasmGlobalState(allocator);
     global.ref = &global_ref;
     global.owner_obj = &old_objects[10];
