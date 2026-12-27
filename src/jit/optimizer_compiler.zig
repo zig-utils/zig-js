@@ -3707,7 +3707,7 @@ pub fn runVerifiedOptimizationPipeline(
     defer licm_plan.deinit();
     try licm_plan.verify(plan, chunk);
 
-    const abi = backend_contract.TargetAbi.host() orelse .darwin_arm64;
+    const abi = backend_contract.TargetAbi.host() orelse .darwin_aarch64;
     var ra = try regalloc.allocate(plan, &rep, null, &sra, abi, allocator);
     defer ra.deinit();
     try ra.verify(plan, &rep, allocator);

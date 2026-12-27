@@ -638,8 +638,6 @@ const Compiler = struct {
                 try self.asm_.store64(self.slotMem(tmp_base + 1), .rax);
                 try self.asm_.store64(self.slotMem(tmp_base + 3), .r9);
                 try self.emitHostCallFromSlots("atomic_notify_fn", tmp_base, 4);
-                try self.asm_.aluImm32(.cmp, .rax, -1);
-                try self.emitTrapIfCond(.e, .external_error);
                 try self.asm_.movReg32(.rax, .rax);
                 try self.push64(.rax);
             },

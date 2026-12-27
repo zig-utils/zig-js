@@ -274,6 +274,16 @@ pub const ValType = enum(u64) {
         };
     }
 
+    /// Module-aware GC reference predicate: excludes concrete function
+    /// references `(ref null? $func_idx)` whose composite type is `.func` (#252).
+    pub fn isGcReferenceIn(self: ValType, mod: *const Module) bool {
+        const ref_type = self.refType() orelse return false;
+        if (ref_type.heap.concreteIndex()) |idx| {
+            return idx < mod.types.len and mod.types[idx].subtype.composite != .func;
+        }
+        return self.isGcReference();
+    }
+
     pub fn isExceptionReference(self: ValType) bool {
         const ref_type = self.refType() orelse return false;
         return ref_type.heap == .exn or ref_type.heap == .noexn;

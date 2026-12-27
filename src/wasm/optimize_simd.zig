@@ -1830,7 +1830,8 @@ test "wasm optimize AArch64: MOVI/FMOV constant splats, const-addr mem0 LDR/STR,
     defer decode.destroyModule(alloc, mod);
     try validate.validate(mod, &diag);
 
-    // Codegen check on f3 with LSE: LDADDAL with Rt=XZR (31) and Rn=X27!
+    // Codegen check on f3 with LSE: LDADDAL with dead scratch Rt=x14 (not XZR,
+    // which ARM64 aliases to Release-only STADDL) and Rn=X27 (#274)!
     if (optimize.host_has_lse) {
         var cc = try optimize.compileAArch64CodeWithLse(alloc, mod, false, 3, false, true);
         defer cc.deinit();
@@ -1838,8 +1839,8 @@ test "wasm optimize AArch64: MOVI/FMOV constant splats, const-addr mem0 LDR/STR,
         var off: usize = 0;
         while (off + 4 <= cc.code.len) : (off += 4) {
             const w = std.mem.readInt(u32, cc.code[off..][0..4], .little);
-            // LDADDAL Ws, WZR(31), [X27]: (w & 0xffe0_ffff) == (0xb8e0_0000 | (27 << 5) | 31)
-            if ((w & 0xffe0_ffff) == (0xb8e0_0000 | (27 << 5) | 31)) {
+            // LDADDAL Ws, W14, [X27]: (w & 0xffe0_ffff) == (0xb8e0_0000 | (27 << 5) | 14)
+            if ((w & 0xffe0_ffff) == (0xb8e0_0000 | (27 << 5) | 14)) {
                 found_dropped_lse_x27 = true;
             }
         }

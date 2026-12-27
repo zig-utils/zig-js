@@ -299,8 +299,6 @@ pub fn compileAtomic(c: anytype, instr: types.Instr) !void {
             try c.asm_.movImm32(.rax, memarg.memory_index);
             try c.asm_.store64(c.slotMem(tmp_base + 1), .rax);
             try c.emitHostCallFromSlots("atomic_notify_fn", tmp_base, 4);
-            try c.asm_.aluImm32(.cmp, .rax, -1);
-            try c.emitTrapIfCond(.e, .external_error);
             try c.asm_.movReg32(.rax, .rax);
             c.claimGpr(.rax);
             try c.vstack.append(c.allocator, .{ .gpr = .rax });

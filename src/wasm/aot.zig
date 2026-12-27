@@ -105,6 +105,15 @@ pub fn featureFlags(f: types.Features) u64 {
     return mask;
 }
 
+/// Encode `types.Features` together with the required `MitigationPolicy`
+/// into the 64-bit `CompatibilityKey.feature_flags` bitmask (#273).
+/// When `mitigations == .{}`, bits 32..39 are zero and the mask equals
+/// `featureFlags(f)`.
+pub fn featureFlagsWithMitigations(f: types.Features, mitigations: backend_contract.MitigationPolicy) u64 {
+    const mit_bits: u8 = @bitCast(mitigations);
+    return featureFlags(f) | (@as(u64, mit_bits) << 32);
+}
+
 fn hashU32(h: *std.crypto.hash.sha2.Sha256, v: u32) void {
     var buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &buf, v, .little);
@@ -638,7 +647,7 @@ pub fn compileModule(
 
     const compat = artifact_format.CompatibilityKey{
         .engine_semantics_version = semantics_version,
-        .feature_flags = featureFlags(mod.features),
+        .feature_flags = featureFlagsWithMitigations(mod.features, opts.mitigations),
         .target_abi = opts.target_abi,
         .cpu_features = opts.cpu_features | required_x86_features,
         .deps_fingerprint = moduleFingerprint(mod),
@@ -766,13 +775,33 @@ pub const SharedAotModule = struct {
         limits: artifact_format.ResourceLimits,
         max_code_bytes: ?usize,
     ) AotError!*SharedAotModule {
+        return publishFromBytesWithMitigations(
+            allocator,
+            mod,
+            bytes,
+            host_cpu_features,
+            .{},
+            limits,
+            max_code_bytes,
+        );
+    }
+
+    pub fn publishFromBytesWithMitigations(
+        allocator: std.mem.Allocator,
+        mod: *const types.Module,
+        bytes: []const u8,
+        host_cpu_features: u64,
+        mitigations: backend_contract.MitigationPolicy,
+        limits: artifact_format.ResourceLimits,
+        max_code_bytes: ?usize,
+    ) AotError!*SharedAotModule {
         const host_abi = backend_contract.TargetAbi.host() orelse return error.TargetMismatch;
         if (!baseline.supported) return error.UnsupportedTarget;
         if (executable_memory.runtimePolicy() == .restricted_no_jit) return error.PolicyRestricted;
 
         const expected = artifact_format.CompatibilityKey{
             .engine_semantics_version = semantics_version,
-            .feature_flags = featureFlags(mod.features),
+            .feature_flags = featureFlagsWithMitigations(mod.features, mitigations),
             .target_abi = host_abi,
             .cpu_features = host_cpu_features,
             .deps_fingerprint = moduleFingerprint(mod),
@@ -863,6 +892,7 @@ pub const SharedAotModule = struct {
             const used_opt = (flags_bits & 8) != 0;
             const env = backend_contract.ArtifactEnvelope{
                 .abi = host_abi,
+                .mitigations = mitigations,
                 .kind = if (used_opt) .wasm_optimizer else .wasm_baseline,
                 .code = fn_code,
                 .unwind = unwind,

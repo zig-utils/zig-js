@@ -87,7 +87,7 @@ pub fn decodeWithFeatures(gpa: Allocator, bytes: []const u8, features: types.Fea
                 8 => mod.start = try r.readU32Leb(),
                 9 => mod.elems = try parseElemSection(&r, a),
                 12 => {
-                    if (!features.bulk_memory) return r.unsupportedFeature(sec_off, .bulk_memory);
+                    if (!features.bulk_memory and !features.gc) return r.unsupportedFeature(sec_off, .bulk_memory);
                     mod.data_count = try r.readU32Leb();
                 },
                 10 => {
@@ -224,13 +224,17 @@ const Reader = struct {
     fn readMemArg(self: *Reader) DecodeError!types.Instr.MemArg {
         const flags_off = self.offset();
         const flags = try self.readU32Leb();
-        if (flags >= 0x80) return self.failAt(flags_off, "malformed memop flags", .{});
-        const has_memory_index = flags & 0x40 != 0;
-        if (has_memory_index and !self.features.multi_memory)
-            return self.unsupportedFeature(flags_off, .multi_memory);
-        const memory_index = if (has_memory_index) try self.readU32Leb() else 0;
+        var align_ = flags;
+        var memory_index: u32 = 0;
+        if (self.features.multi_memory) {
+            if (flags >= 0x80) return self.failAt(flags_off, "malformed memop flags", .{});
+            if (flags & 0x40 != 0) {
+                align_ = flags - 0x40;
+                memory_index = try self.readU32Leb();
+            }
+        }
         return .{
-            .align_ = if (has_memory_index) flags - 0x40 else flags,
+            .align_ = align_,
             // Without memory64 no memory can be 64-bit, so the offset is a u32
             // field and its encoding must satisfy the u32 constraints here:
             // `assert_malformed` requires a DECODE failure, which deferring the
@@ -468,7 +472,7 @@ const Reader = struct {
         const et_off = self.offset();
         // MVP tables admit `0x70` (funcref) even when `reference_types == false`;
         // all other reference types go through `readValType`'s feature checks.
-        const elem: types.ValType = if (self.pos < self.bytes.len and self.bytes[self.pos] == 0x70) blk: {
+        const elem: types.ValType = if (self.pos < self.limit and self.bytes[self.pos] == 0x70) blk: {
             self.pos += 1;
             break :blk .funcref;
         } else try self.readValType();
@@ -531,7 +535,9 @@ const Reader = struct {
                 const type_off = self.offset();
                 const heap = try self.readHeapType();
                 const ref_type = types.ValType.fromRef(.{ .nullable = true, .heap = heap });
-                if ((heap.concreteIndex() != null or ref_type == .nofuncref or ref_type == .noexternref or ref_type == .nullexnref) and
+                if (ref_type.isExceptionReference() and !self.features.exception_handling)
+                    return self.unsupportedFeature(type_off, .exception_handling);
+                if ((heap.concreteIndex() != null or ref_type == .nofuncref or ref_type == .noexternref) and
                     !self.features.typed_function_references)
                     return self.unsupportedFeature(type_off, .typed_function_references);
                 if (ref_type.isAbstractGcReference() and !self.features.gc)
@@ -766,10 +772,9 @@ fn parseExportSection(r: *Reader, a: Allocator) DecodeError![]const types.Export
 }
 
 fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
-    // Core 3 refines the active function-index shorthands (flags 0 and 2) to
-    // `(ref func)`. Earlier profiles decode them as `funcref`; the passive and
-    // declarative elemkind forms (flags 1 and 3) remain `funcref`.
-    const active_func_index_type = if (r.features.typed_function_references)
+    // Core 3 refines all function-index shorthands (`elemkind 0x00`, flags
+    // 0..3) to `(ref func)`; earlier profiles decode them as `funcref` (#247).
+    const func_index_elem_type = if (r.features.typed_function_references)
         types.ValType.fromRef(.{ .nullable = false, .heap = .func })
     else
         types.ValType.funcref;
@@ -780,7 +785,7 @@ fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
         const kind = try r.readU32Leb();
         e.* = switch (kind) {
             0 => .{
-                .type = active_func_index_type,
+                .type = func_index_elem_type,
                 .mode = .{ .active = .{ .table = 0, .offset = try r.readConstExpr(a) } },
                 .init = try readFuncElemInit(r, a),
             },
@@ -788,7 +793,7 @@ fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
                 if (!r.features.bulk_memory) return r.unsupportedFeature(kind_off, .bulk_memory);
                 try readElemKind(r);
                 break :blk .{
-                    .type = .funcref,
+                    .type = func_index_elem_type,
                     .mode = .passive,
                     .init = try readFuncElemInit(r, a),
                 };
@@ -799,7 +804,7 @@ fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
                 const offset = try r.readConstExpr(a);
                 try readElemKind(r);
                 break :blk .{
-                    .type = active_func_index_type,
+                    .type = func_index_elem_type,
                     .mode = .{ .active = .{ .table = table, .offset = offset } },
                     .init = try readFuncElemInit(r, a),
                 };
@@ -808,7 +813,7 @@ fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
                 if (!r.features.bulk_memory) return r.unsupportedFeature(kind_off, .bulk_memory);
                 try readElemKind(r);
                 break :blk .{
-                    .type = .funcref,
+                    .type = func_index_elem_type,
                     .mode = .declarative,
                     .init = try readFuncElemInit(r, a),
                 };

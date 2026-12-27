@@ -719,14 +719,22 @@ pub const Store = struct {
         if (owner != null) {
             try self.shared_code_owners.ensureUnusedCapacity(self.gpa, 1);
         }
+        try self.owned_entries.ensureUnusedCapacity(self.gpa, pending_count);
 
-        // Phase 2: install each entry, rolling back completely if observability
-        // publication hits OOM mid-batch.
-        const installed_indices = try self.gpa.alloc(u32, pending_count);
-        defer self.gpa.free(installed_indices);
+        // Phase 2: install each entry, rolling back completely (including
+        // restoring prior `.rejected` states and unregistering any partially
+        // published observability record) if OOM occurs mid-batch (#271).
+        const InstalledBackup = struct {
+            def_idx: u32,
+            prior_state: FuncSlotState,
+        };
+        const installed_backups = try self.gpa.alloc(InstalledBackup, pending_count);
+        defer self.gpa.free(installed_backups);
         var installed_len: usize = 0;
+        const owned_entries_before = self.owned_entries.items.len;
         errdefer {
-            for (installed_indices[0..installed_len]) |idx| {
+            for (installed_backups[0..installed_len]) |backup| {
+                const idx = backup.def_idx;
                 self.published_entries[idx].store(null, .release);
                 switch (self.slots[idx]) {
                     .compiled => |*compiled| {
@@ -734,17 +742,22 @@ pub const Store = struct {
                     },
                     else => {},
                 }
-                self.slots[idx] = .uncompiled;
+                self.slots[idx] = backup.prior_state;
                 @atomicStore(usize, &self.call_entries[idx], 0, .release);
                 @atomicStore(usize, &self.call_entries_v128[idx], 0, .release);
             }
+            for (self.owned_entries.items[owned_entries_before..]) |entry_ptr| {
+                self.gpa.destroy(entry_ptr);
+            }
+            self.owned_entries.items.len = owned_entries_before;
         }
 
         var loaded: usize = 0;
         var optimized: usize = 0;
         var installed_bytes: usize = 0;
         for (entries) |e| {
-            switch (self.slots[e.def_idx]) {
+            const prior_state = self.slots[e.def_idx];
+            switch (prior_state) {
                 .compiled, .compiling => continue,
                 else => {},
             }
@@ -765,6 +778,7 @@ pub const Store = struct {
                 .shared_code = e.code_slice,
             };
             try self.publishObservabilityLocked(mod, e.def_idx, &compiled);
+            errdefer self.retireAndFreeCompiled(&compiled);
             _ = try self.publishEntryLocked(e.def_idx, &compiled);
             self.slots[e.def_idx] = .{ .compiled = compiled };
             if (compiled.has_v128) {
@@ -774,7 +788,10 @@ pub const Store = struct {
                 @atomicStore(usize, &self.call_entries[e.def_idx], @intFromPtr(compiled.entry), .release);
                 @atomicStore(usize, &self.call_entries_v128[e.def_idx], 0, .release);
             }
-            installed_indices[installed_len] = e.def_idx;
+            installed_backups[installed_len] = .{
+                .def_idx = e.def_idx,
+                .prior_state = prior_state,
+            };
             installed_len += 1;
             loaded += 1;
             if (compiled.used_optimizer) optimized += 1;
