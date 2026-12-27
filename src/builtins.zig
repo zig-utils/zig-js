@@ -3721,7 +3721,7 @@ pub fn jsonStringify(ctx: *anyopaque, this: Value, args: []const Value) HostErro
         .output_allocator = temporary_allocator,
         .key_snapshot_allocator = if (key_snapshot_arena) |*arena| arena.allocator() else null,
     };
-    defer st.active.deinit(a, temporary_allocator);
+    defer st.active.deinit(temporary_allocator, temporary_allocator);
     defer st.indent.deinit(temporary_allocator);
 
     const root_mark = self.gc_temp_roots.items.len;
@@ -4201,7 +4201,6 @@ const Stringifier = struct {
         key: []const u8,
     ) HostError!PreparedDisposition {
         const self = st.self;
-        const a = self.arena;
         const output_allocator = st.output_allocator;
         // Scoped roots for toJSON / replacer / boxed-primitive coercion.
         // Restored BEFORE `pushContainer` so each container frame keeps its
@@ -4231,7 +4230,9 @@ const Stringifier = struct {
         v = self.tempRoot(v_root, v);
         // A JSON.rawJSON object emits its validated text verbatim.
         if (v.isObject() and v.asObj().behavior.is_raw_json) {
-            const raw = try (v.asObj().getOwn("rawJSON") orelse Value.str("")).asWtf8(a);
+            var raw_scratch = self.stringScratch();
+            defer raw_scratch.deinit();
+            const raw = try (v.asObj().getOwn("rawJSON") orelse Value.str("")).asWtf8(raw_scratch.allocator());
             try buf.appendSlice(output_allocator, raw);
             return .complete;
         }
@@ -4280,8 +4281,14 @@ const Stringifier = struct {
                 } else {
                     var num_buf: [128]u8 = undefined;
                     var fba = std.heap.FixedBufferAllocator.init(&num_buf);
-                    const s = value.numberToString(fba.allocator(), n) catch try value.numberToString(a, n);
-                    try buf.appendSlice(output_allocator, s);
+                    if (value.numberToString(fba.allocator(), n)) |s| {
+                        try buf.appendSlice(output_allocator, s);
+                    } else |_| {
+                        var num_scratch = self.stringScratch();
+                        defer num_scratch.deinit();
+                        const s = try value.numberToString(num_scratch.allocator(), n);
+                        try buf.appendSlice(output_allocator, s);
+                    }
                 }
             },
             .string => try writeJsonValueString(output_allocator, buf, v),
@@ -4393,7 +4400,7 @@ const Stringifier = struct {
             }
         }
 
-        try st.active.appendAbsent(self, a, st.cycle_allocator, identity);
+        try st.active.appendAbsent(self, st.cycle_allocator, st.cycle_allocator, identity);
 
         const root_mark = try self.pushTempRoot(container);
         const holder = self.tempRoot(root_mark, container);

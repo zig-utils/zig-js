@@ -16906,7 +16906,9 @@ pub const Interpreter = struct {
             const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
             // ASCII has no astral chars, so regexpSearchInput would rescan O(n)
             // only to return `input` unchanged — skip it so exec-in-a-loop is O(n).
-            const search_input = if (ascii) input else try self.regexpSearchInput(input, unicode);
+            var rx_scratch = self.stringScratch();
+            defer rx_scratch.deinit();
+            const search_input = if (ascii) input else try regexpSearchInputAlloc(rx_scratch.allocator(), input, unicode);
             const start_units = if (global or sticky) li else 0;
             if (start_units > utf16LenOfStringA(input, ascii)) {
                 if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
@@ -16986,7 +16988,9 @@ pub const Interpreter = struct {
         const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
         // ASCII has no astral chars, so regexpSearchInput would rescan O(n) only to
         // return `input` unchanged — skip it so test-in-a-loop is O(n).
-        const search_input = if (ascii) input else try self.regexpSearchInput(input, unicode);
+        var rx_scratch = self.stringScratch();
+        defer rx_scratch.deinit();
+        const search_input = if (ascii) input else try regexpSearchInputAlloc(rx_scratch.allocator(), input, unicode);
         const start_units = if (global or sticky) li else 0;
         if (start_units > utf16LenOfStringA(input, ascii)) {
             if (global or sticky) try self.setRegExpLastIndex(roots.slot(0).*.asObj(), 0);
@@ -18147,7 +18151,9 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(roots.slot(0).*);
         const orig_flags = if (fast) roots.slot(0).*.asObj().regexFlags() else "";
         const orig_unicode = fast and (std.mem.indexOfScalar(u8, orig_flags, 'u') != null or std.mem.indexOfScalar(u8, orig_flags, 'v') != null);
-        const search_input = if (fast) try self.regexpSearchInput(s, orig_unicode) else "";
+        var rx_scratch = self.stringScratch();
+        defer rx_scratch.deinit();
+        const search_input = if (fast) try regexpSearchInputAlloc(rx_scratch.allocator(), s, orig_unicode) else "";
         const exec_input = try Value.strAlloc(self.arena, s);
         const exec_input_root = try self.pushTempRoot(exec_input);
         defer self.restoreTempRoots(exec_input_root);
@@ -18227,7 +18233,9 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(replace_roots_buf[4]);
         const orig_flags = if (fast) replace_roots_buf[4].asObj().regexFlags() else "";
         const orig_unicode = fast and (std.mem.indexOfScalar(u8, orig_flags, 'u') != null or std.mem.indexOfScalar(u8, orig_flags, 'v') != null);
-        const search_input = if (fast) try self.regexpSearchInput(s, orig_unicode) else "";
+        var rx_scratch = self.stringScratch();
+        defer rx_scratch.deinit();
+        const search_input = if (fast) try regexpSearchInputAlloc(rx_scratch.allocator(), s, orig_unicode) else "";
         // One string value serves every generic exec and every replacer call's
         // `string` argument (#971).
         const exec_input = try Value.strAlloc(self.arena, s);
@@ -18499,7 +18507,9 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(roots.slot(3).*);
         const splitter_orig_flags = if (fast) roots.slot(3).*.asObj().regexFlags() else "";
         const splitter_orig_unicode = fast and (std.mem.indexOfScalar(u8, splitter_orig_flags, 'u') != null or std.mem.indexOfScalar(u8, splitter_orig_flags, 'v') != null);
-        const search_input = if (fast) try self.regexpSearchInput(s, splitter_orig_unicode) else "";
+        var rx_scratch = self.stringScratch();
+        defer rx_scratch.deinit();
+        const search_input = if (fast) try regexpSearchInputAlloc(rx_scratch.allocator(), s, splitter_orig_unicode) else "";
         const exec_input = try Value.strAlloc(self.arena, s);
         const exec_input_root = try self.pushTempRoot(exec_input);
         defer self.restoreTempRoots(exec_input_root);
@@ -26790,7 +26800,9 @@ pub const Interpreter = struct {
             var pad_root: OperandFrame(1) = .{};
             pad_root.enter(self);
             defer pad_root.leave(self);
-            const pad = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8Rooted(args[1], pad_root.slot(0)) else " ";
+            var pad_scratch = self.stringScratch();
+            defer pad_scratch.deinit();
+            const pad = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8RootedIn(pad_scratch.allocator(), args[1], pad_root.slot(0)) else " ";
             const pad_units = utf16LenOfString(pad);
             if (pad_units == 0) return try self.stringReceiverValue(s, liveStringCell(s_val_slot));
             // The result has `target` code units, each at least one byte, so a
@@ -26903,7 +26915,7 @@ pub const Interpreter = struct {
                         repl_call_roots.slot(0).*,
                         &.{ repl_call_roots.slot(1).*, Value.num(@floatFromInt(position)), repl_call_roots.slot(2).* },
                     );
-                    const repl_s = try self.toStringWtf8Rooted(r, &str_repl_roots_buf[2]);
+                    const repl_s = try self.toStringWtf8RootedIn(arg_alloc, r, &str_repl_roots_buf[2]);
                     try self.appendStringSlice(&buf, out_alloc, repl_s);
                 } else {
                     try self.getSubstitutionValues(&buf, out_alloc, template, pat, s, position, &.{}, Value.undef());
@@ -29447,6 +29459,38 @@ fn mapGroupByFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
 /// language GetIterator path. Even a packed Array must perform the observable
 /// @@iterator and `next` lookups once; direct snapshots are reserved for
 /// internal cursor consumers.
+fn collectIterableFromMethodInto(self: *Interpreter, buf: *Interpreter.RootedArgBuffer, v: Value, iter_method: Value) EvalError![]const Value {
+    buf.begin(self);
+    const alloc = gc_mod.temporaryAllocator(self.arena);
+    buf.heap_alloc = alloc;
+    var iter_roots: OperandFrame(2) = .{};
+    iter_roots.enter(self);
+    defer iter_roots.leave(self);
+    iter_roots.slot(0).* = v;
+    iter_roots.slot(1).* = iter_method;
+    const iter = try self.requireIteratorObject(try self.callValueWithThis(iter_roots.slot(1).*, &.{}, iter_roots.slot(0).*));
+    const iter_root = try self.pushTempRoot(iter);
+    defer self.restoreTempRoots(iter_root);
+    const next_method = try self.getProperty(self.tempRoot(iter_root, iter), "next");
+    const next_root = try self.pushTempRoot(next_method);
+    defer self.restoreTempRoots(next_root);
+    var done = false;
+    errdefer if (!done) self.iteratorCloseKeepingThrow(self.tempRoot(iter_root, iter));
+    while (true) {
+        const step = try self.iterStepM(
+            self.tempRoot(iter_root, iter),
+            self.tempRoot(next_root, next_method),
+        );
+        if (step.done) {
+            done = true;
+            break;
+        }
+        try buf.heap.append(alloc, step.value);
+        buf.roots.values = buf.heap.items;
+    }
+    return buf.roots.values;
+}
+
 fn collectIterableInto(self: *Interpreter, buf: *Interpreter.RootedArgBuffer, v: Value) EvalError![]const Value {
     buf.begin(self);
     const alloc = gc_mod.temporaryAllocator(self.arena);
@@ -39695,7 +39739,9 @@ fn dtfGetStr(self: *Interpreter, opts: Value, name: []const u8, allowed: []const
     var s_root: OperandFrame(1) = .{};
     s_root.enter(self);
     defer s_root.leave(self);
-    const s = try self.toStringWtf8Rooted(v, s_root.slot(0));
+    var opt_scratch = self.stringScratch();
+    defer opt_scratch.deinit();
+    const s = try self.toStringWtf8RootedIn(opt_scratch.allocator(), v, s_root.slot(0));
     for (allowed) |a| if (std.mem.eql(u8, s, a)) return a;
     return intlBadOptionValue(self, name, allowed, true);
 }
@@ -39708,7 +39754,9 @@ fn dtfGetStrPlain(self: *Interpreter, opts: Value, name: []const u8, allowed: []
     var s_root: OperandFrame(1) = .{};
     s_root.enter(self);
     defer s_root.leave(self);
-    const s = try self.toStringWtf8Rooted(v, s_root.slot(0));
+    var opt_scratch = self.stringScratch();
+    defer opt_scratch.deinit();
+    const s = try self.toStringWtf8RootedIn(opt_scratch.allocator(), v, s_root.slot(0));
     for (allowed) |a| if (std.mem.eql(u8, s, a)) return a;
     return intlBadOptionValue(self, name, allowed, false);
 }
@@ -39721,7 +39769,9 @@ fn dtfGetType(self: *Interpreter, alloc: std.mem.Allocator, opts: Value, name: [
     var s_root: OperandFrame(1) = .{};
     s_root.enter(self);
     defer s_root.leave(self);
-    const s = try self.toStringWtf8Rooted(v, s_root.slot(0));
+    var opt_scratch = self.stringScratch();
+    defer opt_scratch.deinit();
+    const s = try self.toStringWtf8RootedIn(opt_scratch.allocator(), v, s_root.slot(0));
     // The well-formedness check runs on the raw value (so a non-ASCII char like
     // U+0130 İ rejects); the canonical form is then ASCII-lowercased.
     if (!dtfWellFormedType(s)) return self.throwErrorFmt("RangeError", "{s} is not a well-formed {s} value", .{
@@ -39899,6 +39949,12 @@ const DtfOptions = struct {
     hour_cycle: []const u8 = "",
     time_zone: []const u8 = "UTC",
     defaults_applied: bool = false,
+    /// Presence metadata returned from `dtfProcessOptionsKindIn` so callers
+    /// such as `Temporal.*.prototype.toLocaleString` never re-read observable
+    /// `options.timeZone`/`hour12`/`hourCycle` getters a second time (#150).
+    has_time_zone: bool = false,
+    has_hour12: bool = false,
+    has_hour_cycle: bool = false,
 };
 
 /// Process and validate the options bag for Intl.DateTimeFormat per
@@ -39937,10 +39993,19 @@ fn dtfProcessOptionsKindIn(self: *Interpreter, scratch_alloc: std.mem.Allocator,
         if (try dtfGetType(self, scratch_alloc, raw, "calendar")) |c| r.calendar = c;
         if (try dtfGetType(self, scratch_alloc, raw, "numberingSystem")) |c| r.numbering_system = c;
         const h12v = try self.getProperty(raw, "hour12");
-        if (!h12v.isUndefined()) r.hour12 = h12v.toBoolean();
-        if (try dtfGetStrPlain(self, raw, "hourCycle", &.{ "h11", "h12", "h23", "h24" }, null)) |c| r.hour_cycle = c;
+        if (!h12v.isUndefined()) {
+            r.hour12 = h12v.toBoolean();
+            r.has_hour12 = true;
+        }
+        if (try dtfGetStrPlain(self, raw, "hourCycle", &.{ "h11", "h12", "h23", "h24" }, null)) |c| {
+            r.hour_cycle = c;
+            r.has_hour_cycle = true;
+        }
         const tzv = try self.getProperty(raw, "timeZone");
-        if (!tzv.isUndefined()) r.time_zone = try self.toStringWtf8Rooted(tzv, time_zone_root.slot(0));
+        if (!tzv.isUndefined()) {
+            r.has_time_zone = true;
+            r.time_zone = try self.toStringWtf8RootedIn(scratch_alloc, tzv, time_zone_root.slot(0));
+        }
         if (try dtfGetStrPlain(self, raw, "weekday", &style3, null)) |c| r.weekday = c;
         if (try dtfGetStrPlain(self, raw, "era", &style3, null)) |c| r.era = c;
         if (try dtfGetStrPlain(self, raw, "year", &numeric2, null)) |c| r.year = c;
@@ -43298,7 +43363,9 @@ fn nfPushSymbol(self: *Interpreter, output: *NfOutput, typ: NfPartType, prefix: 
 
 const NfExactDecimal = struct { neg: bool, int_str: []const u8, frac_str: []const u8 };
 
-fn nfParseExactDecimalString(s: []const u8) ?NfExactDecimal {
+fn nfParseExactDecimalString(alloc: std.mem.Allocator, raw_s: []const u8) std.mem.Allocator.Error!?NfExactDecimal {
+    // Trim leading/trailing ASCII whitespace before validating decimal syntax (#146).
+    const s = std.mem.trim(u8, raw_s, " \t\n\r\x0B\x0C");
     if (s.len == 0) return null;
     var i: usize = 0;
     var neg = false;
@@ -43309,42 +43376,98 @@ fn nfParseExactDecimalString(s: []const u8) ?NfExactDecimal {
     }
     const int_start = i;
     while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {}
-    if (i == int_start) return null;
     const int_end = i;
-    var frac: []const u8 = "";
+    var frac_start = i;
+    var frac_end = i;
     if (i < s.len and s[i] == '.') {
         i += 1;
-        const frac_start = i;
+        frac_start = i;
         while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {}
-        if (i == frac_start) return null;
-        frac = s[frac_start..i];
+        frac_end = i;
+    }
+    // Must have at least one digit in either integer or fraction part
+    // (accepts leading-dot `.5` and trailing-dot `5.`, rejects bare `.`).
+    if (int_end == int_start and frac_end == frac_start) return null;
+
+    var exp_val: i64 = 0;
+    var has_exp = false;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        has_exp = true;
+        i += 1;
+        var exp_neg = false;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) {
+            exp_neg = s[i] == '-';
+            i += 1;
+        }
+        const exp_start = i;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+            if (exp_val < 1_000_000) exp_val = exp_val * 10 + (s[i] - '0');
+        }
+        if (i == exp_start) return null;
+        if (exp_neg) exp_val = -exp_val;
     }
     if (i != s.len) return null;
-    var first_nonzero = int_start;
-    while (first_nonzero + 1 < int_end and s[first_nonzero] == '0') : (first_nonzero += 1) {}
-    return .{ .neg = neg, .int_str = s[first_nonzero..int_end], .frac_str = frac };
+
+    if (!has_exp or exp_val == 0) {
+        const raw_int = s[int_start..int_end];
+        const frac = s[frac_start..frac_end];
+        if (raw_int.len == 0) return .{ .neg = neg, .int_str = "0", .frac_str = frac };
+        var first_nonzero: usize = 0;
+        while (first_nonzero + 1 < raw_int.len and raw_int[first_nonzero] == '0') : (first_nonzero += 1) {}
+        return .{ .neg = neg, .int_str = raw_int[first_nonzero..], .frac_str = frac };
+    }
+
+    // Shift decimal point by `exp_val` for bounded exponents (large exponents
+    // fall back to IEEE-754 formatting).
+    if (exp_val > 1000 or exp_val < -1000) return null;
+    const raw_int = s[int_start..int_end];
+    const raw_frac = s[frac_start..frac_end];
+    const total_digits = raw_int.len + raw_frac.len;
+    const dec_pos: i64 = @as(i64, @intCast(raw_int.len)) + exp_val;
+    if (dec_pos <= 0) {
+        const lead_zeros: usize = @intCast(-dec_pos);
+        const frac_buf = try alloc.alloc(u8, lead_zeros + total_digits);
+        @memset(frac_buf[0..lead_zeros], '0');
+        @memcpy(frac_buf[lead_zeros .. lead_zeros + raw_int.len], raw_int);
+        @memcpy(frac_buf[lead_zeros + raw_int.len ..], raw_frac);
+        return .{ .neg = neg, .int_str = "0", .frac_str = frac_buf };
+    }
+    const upos: usize = @intCast(dec_pos);
+    if (upos >= total_digits) {
+        const trail_zeros = upos - total_digits;
+        const int_buf = try alloc.alloc(u8, total_digits + trail_zeros);
+        @memcpy(int_buf[0..raw_int.len], raw_int);
+        @memcpy(int_buf[raw_int.len..total_digits], raw_frac);
+        @memset(int_buf[total_digits..], '0');
+        var fnz: usize = 0;
+        while (fnz + 1 < int_buf.len and int_buf[fnz] == '0') : (fnz += 1) {}
+        return .{ .neg = neg, .int_str = int_buf[fnz..], .frac_str = "" };
+    }
+    const all_buf = try alloc.alloc(u8, total_digits);
+    @memcpy(all_buf[0..raw_int.len], raw_int);
+    @memcpy(all_buf[raw_int.len..], raw_frac);
+    var fnz: usize = 0;
+    while (fnz + 1 < upos and all_buf[fnz] == '0') : (fnz += 1) {}
+    return .{ .neg = neg, .int_str = all_buf[fnz..upos], .frac_str = all_buf[upos..] };
 }
 
 /// Run the Intl.NumberFormat emission algorithm once. The text sink appends
 /// directly to the final string buffer; the structural sink retains exact part
 /// boundaries for formatToParts and range formatting.
 fn nfBuildOutputForFormatter(self: *Interpreter, this_val: Value, input: Value, output: *NfOutput, currency_plural_override: ?[]const u8) value.HostError!void {
-    // Root `this_val` and `input` across `toNumberV(input)` so user valueOf/
-    // toString triggering moving GC cannot invalidate `this_val` or its data.
+    // Route `input` through `nfMathematicalArg` (ToIntlMathematicalValue) so
+    // objects whose `valueOf()` returns a BigInt or exact decimal string work
+    // identically across `format`, `formatToParts`, and `formatRange` (#146).
     var roots: OperandFrame(2) = .{};
     roots.enter(self);
     defer roots.leave(self);
     roots.slot(0).* = this_val;
     roots.slot(1).* = input;
     _ = try numberFormatDataFor(self, roots.slot(0).*.asObj());
-    const coerced: Value = if (input.isObject() and input.asObj().is_bigint)
-        roots.slot(1).*
-    else if (input.isString()) blk: {
-        const num = try self.toNumberV(roots.slot(1).*);
-        break :blk if (!std.math.isNan(num)) roots.slot(1).* else Value.num(num);
-    } else Value.num(try self.toNumberV(roots.slot(1).*));
+    const coerced = try nfMathematicalArg(self, roots.slot(1).*);
+    roots.slot(1).* = coerced;
     const data = try numberFormatDataFor(self, roots.slot(0).*.asObj());
-    return nfBuildOutputResolved(self, coerced, data, output, currency_plural_override);
+    return nfBuildOutputResolved(self, roots.slot(1).*, data, output, currency_plural_override);
 }
 
 fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.IntlNumberFormatData, output: *NfOutput, currency_plural_override: ?[]const u8) value.HostError!void {
@@ -43408,7 +43531,7 @@ fn nfBuildOutputResolved(self: *Interpreter, input: Value, data: *const value.In
     }
 
     const exact_decimal = if (live_input.isString() and rounding_increment == 1 and !is_percent and !is_unit and cur_prefix.len == 0 and cur_suffix.len == 0 and cur_name_code.len == 0 and cur_symbol.len == 0 and std.mem.eql(u8, notation, "standard") and min_sig == null and max_sig == null)
-        nfParseExactDecimalString(live_input.asStr())
+        try nfParseExactDecimalString(output.storageAllocator(self), live_input.asStr())
     else
         null;
     const is_nan = big == null and std.math.isNan(n);
@@ -46370,7 +46493,9 @@ fn intlSupportedLocalesOfFn(comptime service: []const u8) value.NativeFn {
                     var s_root: OperandFrame(1) = .{};
                     s_root.enter(self);
                     defer s_root.leave(self);
-                    const s = try self.toStringWtf8Rooted(lm, s_root.slot(0));
+                    var opt_scratch = self.stringScratch();
+                    defer opt_scratch.deinit();
+                    const s = try self.toStringWtf8RootedIn(opt_scratch.allocator(), lm, s_root.slot(0));
                     if (!std.mem.eql(u8, s, "lookup") and !std.mem.eql(u8, s, "best fit")) return self.throwError("RangeError", "invalid value for option localeMatcher");
                 }
             }
@@ -50524,7 +50649,7 @@ const RelTo = struct { y: i64, m: u8, d: u8, time_ns: i128, cal: []const u8 = "i
 /// Resolve the `relativeTo` option (a Temporal date/dateTime/zonedDateTime, an
 /// ISO string, or a property bag). Null when absent.
 fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
-    if (!opts.isObject()) return null;
+    if (!builtins.isRealObject(opts)) return null;
     var roots: OperandFrame(2) = .{};
     roots.enter(self);
     defer roots.leave(self);
@@ -50580,7 +50705,7 @@ fn resolveRelativeTo(self: *Interpreter, opts: Value) EvalError!?RelTo {
         }
         return .{ .y = p.y, .m = p.mo, .d = p.d, .time_ns = tod, .cal = p.cal, .zoned = ann.has_tz and !isFixedTimeZone(rel_tz), .has_time_zone = ann.has_tz, .epoch_ns = rel_epoch_ns, .tz_name = rel_tz.name, .tz_offset_ns = rel_tz.offset_ns };
     }
-    if (rv.isObject()) {
+    if (builtins.isRealObject(rv)) {
         const bag_cal = try readCalendarField(self, roots.slot(1).*);
         var y: ?i64 = null;
         var m: ?f64 = null;
@@ -51415,7 +51540,7 @@ fn temporalDurationAddImpl(comptime sign: f64) value.NativeFn {
 /// `unit`/`smallestUnit`.
 fn readUnitArg(self: *Interpreter, v: Value, key: []const u8) EvalError!?TUnit {
     if (v.isString()) return tUnitFromStr(v.asStr()) orelse self.throwError("RangeError", "invalid unit");
-    if (v.isObject()) {
+    if (builtins.isRealObject(v)) {
         const u = try self.getProperty(v, key);
         if (u.isString()) return tUnitFromStr(u.asStr()) orelse self.throwError("RangeError", "invalid unit");
         return null;
@@ -51425,10 +51550,15 @@ fn readUnitArg(self: *Interpreter, v: Value, key: []const u8) EvalError!?TUnit {
 
 fn readUnitOption(self: *Interpreter, v: Value, key: []const u8) EvalError!?TUnit {
     if (v.isString()) return tUnitFromStr(v.asStr()) orelse self.throwError("RangeError", "invalid unit");
-    if (v.isObject()) {
+    if (builtins.isRealObject(v)) {
         const u = try self.getProperty(v, key);
         if (u.isUndefined()) return null;
-        return tUnitFromStr(try self.toStringV(u)) orelse self.throwError("RangeError", "invalid unit");
+        var opt_scratch = self.stringScratch();
+        defer opt_scratch.deinit();
+        var s_root: OperandFrame(1) = .{};
+        s_root.enter(self);
+        defer s_root.leave(self);
+        return tUnitFromStr(try self.toStringWtf8RootedIn(opt_scratch.allocator(), u, s_root.slot(0))) orelse self.throwError("RangeError", "invalid unit");
     }
     return null;
 }
@@ -53417,7 +53547,7 @@ fn toPlainDateFields(self: *Interpreter, v: Value, constrain: bool) EvalError!Is
         const t = zdtLocal(v.asObj().temporalData().?);
         return .{ .y = t.year, .m = t.month, .d = t.day, .cal = t.calendar };
     }
-    if (v.isObject()) {
+    if (builtins.isRealObject(v)) {
         const f = try readPlainDateBagFields(self, v);
         return try finishPlainDateBagFields(self, f, constrain);
     }
@@ -54699,7 +54829,7 @@ fn toYearMonthFields(self: *Interpreter, v: Value, constrain: bool) EvalError!Is
         const t = v.asObj().temporalData().?;
         return .{ .y = t.year, .m = t.month, .d = t.day, .cal = t.calendar };
     }
-    if (v.isObject()) {
+    if (builtins.isRealObject(v)) {
         return validateYearMonthRaw(self, try readYearMonthBagRaw(self, v), constrain);
     }
     if (v.isString()) {
@@ -54784,7 +54914,7 @@ fn temporalYearMonthFromFn(ctx: *anyopaque, this: Value, args: []const Value) va
         _ = try readOverflowReject(self, roots.slot(1).*);
         return makeYearMonth(self, f.y, f.m, f.cal, f.d);
     }
-    if (!input.isObject()) return self.throwError("TypeError", "cannot convert to a PlainYearMonth");
+    if (!builtins.isRealObject(input)) return self.throwError("TypeError", "cannot convert to a PlainYearMonth");
     const raw = try readYearMonthBagRaw(self, input);
     const reject = try readOverflowReject(self, roots.slot(1).*);
     const f = try validateYearMonthRaw(self, raw, !reject);
@@ -54801,7 +54931,7 @@ fn temporalYearMonthWithFn(ctx: *anyopaque, this: Value, args: []const Value) va
     roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
     roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
     const bag = roots.slot(1).*;
-    if (!bag.isObject()) return self.throwError("TypeError", "Temporal.PlainYearMonth.prototype.with: argument must be an object");
+    if (!builtins.isRealObject(bag)) return self.throwError("TypeError", "Temporal.PlainYearMonth.prototype.with: argument must be an object");
     if (bag.asObj().temporalData() != null) return self.throwError("TypeError", "Temporal.PlainYearMonth.prototype.with: argument must be a partial object");
 
     if (!(try self.getProperty(roots.slot(1).*, "calendar")).isUndefined())
@@ -54988,13 +55118,13 @@ fn temporalYearMonthUntilFn(comptime sign: f64) value.NativeFn {
             const other_iso = calendarDateToIso(other.cal, other.y, other.m, 1);
             try checkIsoDate(self, @floatFromInt(a_iso.y), @floatFromInt(a_iso.m), @floatFromInt(a_iso.d));
             try checkIsoDate(self, @floatFromInt(other_iso.y), @floatFromInt(other_iso.m), @floatFromInt(other_iso.d));
-            // Whole months between the two first-of-month dates.
-            var total_months = calendarYearMonthDistance(a.calendar, a.year, a.month, other.y, other.m);
-            if (sign < 0) total_months = -total_months;
+            // Whole months between the two first-of-month dates (directed a -> other).
+            const dist_months = calendarYearMonthDistance(a.calendar, a.year, a.month, other.y, other.m);
+            const eff_mode = if (sign < 0) negateRoundMode(opts.mode) else opts.mode;
             // Round to the requested smallest unit / increment.
             const incr: i64 = @intFromFloat(opts.increment);
             if (opts.increment != 1) {
-                const dir: i64 = if (total_months >= 0) 1 else -1;
+                const dir: i64 = if (dist_months >= 0) 1 else -1;
                 var probe_y: i64 = undefined;
                 var probe_m: u8 = undefined;
                 if (opts.smallest == .year) {
@@ -55011,12 +55141,22 @@ fn temporalYearMonthUntilFn(comptime sign: f64) value.NativeFn {
             var years: f64 = 0;
             var months: f64 = 0;
             if (opts.smallest == .year) {
-                const q = applyRounding(total_months, 12 * incr, opts.mode);
-                years = @floatFromInt(q * incr);
+                // Calendar-aware year-span rounding (handles 13-month / lunisolar
+                // calendars and negates asymmetric rounding modes for `since`) (#149).
+                const ym_diff = calendarYearMonthDiff(a.calendar, a.year, a.month, other.y, other.m);
+                const dir: i64 = if (dist_months >= 0) 1 else -1;
+                const r1_years = @divTrunc(ym_diff.years, incr) * incr;
+                const r2_years = r1_years + dir * incr;
+                const c1 = calendarYearMonthAddYearsCandidate(a.calendar, a.year, a.month, r1_years);
+                const c2 = calendarYearMonthAddYearsCandidate(a.calendar, a.year, a.month, r2_years);
+                const span_months: i64 = @intCast(@abs(calendarYearMonthDistance(a.calendar, c1.y, c1.m, c2.y, c2.m)));
+                const rem_months = calendarYearMonthDistance(a.calendar, c1.y, c1.m, other.y, other.m);
+                const step = if (span_months > 0) applyRounding(rem_months, span_months, eff_mode) else 0;
+                years = sign * @as(f64, @floatFromInt(r1_years + step * incr));
             } else {
                 if (opts.largest == .year) {
                     const ym_diff = calendarYearMonthDiff(a.calendar, a.year, a.month, other.y, other.m);
-                    const rounded_months: i64 = @intCast(applyRounding(ym_diff.months, incr, opts.mode) * incr);
+                    const rounded_months: i64 = @intCast(applyRounding(ym_diff.months, incr, eff_mode) * incr);
                     const year_candidate = calendarYearMonthAddYearsCandidate(a.calendar, a.year, a.month, ym_diff.years);
                     const rounded = balanceCalendarYearMonth(a.calendar, year_candidate.y, year_candidate.m, rounded_months);
                     const balanced = calendarYearMonthDiff(a.calendar, a.year, a.month, rounded.y, rounded.m);
@@ -55025,13 +55165,13 @@ fn temporalYearMonthUntilFn(comptime sign: f64) value.NativeFn {
                     years = sign * @as(f64, @floatFromInt(balanced.years));
                     months = sign * @as(f64, @floatFromInt(balanced.months));
                 } else {
-                    const q = applyRounding(total_months, incr, opts.mode);
+                    const q = applyRounding(dist_months, incr, eff_mode);
                     const m_total = q * incr;
-                    const probe_total = if (total_months >= 0) incr else -incr;
+                    const probe_total = if (dist_months >= 0) incr else -incr;
                     const probe = balanceCalendarYearMonth(a.calendar, a.year, a.month, probe_total);
                     const probe_iso = calendarDateToIso(a.calendar, probe.y, probe.m, 1);
                     try checkIsoDate(self, @floatFromInt(probe_iso.y), @floatFromInt(probe_iso.m), @floatFromInt(probe_iso.d));
-                    months = @floatFromInt(m_total);
+                    months = sign * @as(f64, @floatFromInt(m_total));
                 }
             }
             var dd: [10]f64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -55050,7 +55190,7 @@ fn temporalYearMonthToPlainDateFn(ctx: *anyopaque, this: Value, args: []const Va
     defer roots.leave(self);
     roots.slot(0).* = this;
     const bag = if (args.len > 0) args[0] else Value.undef();
-    if (!bag.isObject()) return self.throwError("TypeError", "Temporal.PlainYearMonth.prototype.toPlainDate: argument must be an object");
+    if (!builtins.isRealObject(bag)) return self.throwError("TypeError", "Temporal.PlainYearMonth.prototype.toPlainDate: argument must be an object");
     const dv = try self.getProperty(bag, "day");
     if (dv.isUndefined()) return self.throwError("TypeError", "toPlainDate requires a day");
     const d = try temporalIntArg(self, dv, "day");
@@ -55266,7 +55406,7 @@ fn regulateMonthDay(self: *Interpreter, cal: []const u8, ref_year: i64, mf: i64,
 }
 
 fn readMonthCodeInfo(self: *Interpreter, v: Value) EvalError!MonthCodeInfo {
-    const s = if (v.isString()) v.asStr() else if (v.isObject()) blk: {
+    const s = if (v.isString()) v.asStr() else if (builtins.isRealObject(v)) blk: {
         const prim = try self.toPrimitive(v, .string);
         if (!prim.isString()) return self.throwError("TypeError", "monthCode must be a string");
         break :blk prim.asStr();
@@ -55416,7 +55556,7 @@ fn toMonthDayFields(self: *Interpreter, v: Value, constrain: bool) EvalError!Iso
         const t = v.asObj().temporalData().?;
         return .{ .y = t.year, .m = t.month, .d = t.day, .cal = t.calendar };
     }
-    if (v.isObject()) {
+    if (builtins.isRealObject(v)) {
         const raw = try readMonthDayBagRaw(self, v);
         var out = try validateMonthDayRaw(self, raw, constrain);
         out.cal = raw.cal;
@@ -55497,7 +55637,7 @@ fn temporalMonthDayFromFn(ctx: *anyopaque, this: Value, args: []const Value) val
         _ = try readOverflowReject(self, options);
         return makeMonthDay(self, f.y, f.m, f.d, f.cal);
     }
-    if (!input.isObject()) return self.throwError("TypeError", "cannot convert to a PlainMonthDay");
+    if (!builtins.isRealObject(input)) return self.throwError("TypeError", "cannot convert to a PlainMonthDay");
     const raw = try readMonthDayBagRaw(self, input);
     const reject = try readOverflowReject(self, options);
     const f = try validateMonthDayRaw(self, raw, !reject);
@@ -55558,7 +55698,7 @@ fn temporalMonthDayWithFn(ctx: *anyopaque, this: Value, args: []const Value) val
     roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
     roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
     const bag = roots.slot(1).*;
-    if (!bag.isObject()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with: argument must be an object");
+    if (!builtins.isRealObject(bag)) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with: argument must be an object");
     if (bag.asObj().temporalData() != null) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with requires a partial object");
     if (!(try self.getProperty(roots.slot(1).*, "calendar")).isUndefined()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with does not accept calendar");
     if (!(try self.getProperty(roots.slot(1).*, "timeZone")).isUndefined()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.with does not accept timeZone");
@@ -55592,7 +55732,7 @@ fn temporalMonthDayToPlainDateFn(ctx: *anyopaque, this: Value, args: []const Val
     defer this_root.leave(self);
     this_root.slot(0).* = this;
     const bag = if (args.len > 0) args[0] else Value.undef();
-    if (!bag.isObject()) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.toPlainDate: argument must be an object");
+    if (!builtins.isRealObject(bag)) return self.throwError("TypeError", "Temporal.PlainMonthDay.prototype.toPlainDate: argument must be an object");
     const y = (try bagCalendarYear(self, bag, this_root.slot(0).*.asObj().temporalData().?.calendar)) orelse return self.throwError("TypeError", "toPlainDate requires a year");
     const t = this_root.slot(0).*.asObj().temporalData().?;
     const m_out = t.month;
@@ -56029,10 +56169,13 @@ fn readRoundOpts(self: *Interpreter, opts: Value, def: RoundOpts, allow_string: 
         return r;
     }
     if (!opts.isObject() or opts.asObj().is_symbol or opts.asObj().is_bigint) return self.throwError("TypeError", "options must be an object or undefined");
-    var frame: OperandFrame(1) = .{};
+    var frame: OperandFrame(2) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = opts;
+    var opt_scratch = self.stringScratch();
+    defer opt_scratch.deinit();
+    const opt_alloc = opt_scratch.allocator();
     // Each unit/mode option is coerced to a string (GetOption) and validated
     // against its allowed set; a wrong-typed value is therefore a RangeError.
     // round() and since/until are DIFFERENT abstract operations with different
@@ -56055,17 +56198,17 @@ fn readRoundOpts(self: *Interpreter, opts: Value, def: RoundOpts, allow_string: 
             r.increment = inc;
         }
         const rm = try self.getProperty(frame.slot(0).*, "roundingMode");
-        if (!rm.isUndefined()) r.mode = roundModeFromStr(try self.toStringV(rm)) orelse return self.throwError("RangeError", "invalid roundingMode");
+        if (!rm.isUndefined()) r.mode = roundModeFromStr(try self.toStringWtf8RootedIn(opt_alloc, rm, frame.slot(1))) orelse return self.throwError("RangeError", "invalid roundingMode");
         const su = try self.getProperty(frame.slot(0).*, "smallestUnit");
         if (!su.isUndefined()) {
-            r.smallest = tUnitFromStr(try self.toStringV(su)) orelse return self.throwError("RangeError", "invalid smallestUnit");
+            r.smallest = tUnitFromStr(try self.toStringWtf8RootedIn(opt_alloc, su, frame.slot(1))) orelse return self.throwError("RangeError", "invalid smallestUnit");
             smallest_set = true;
             r.smallest_set = true;
         }
     } else {
         const lu = try self.getProperty(frame.slot(0).*, "largestUnit");
         if (!lu.isUndefined()) {
-            const s = try self.toStringV(lu);
+            const s = try self.toStringWtf8RootedIn(opt_alloc, lu, frame.slot(1));
             if (std.mem.eql(u8, s, "auto")) {} else {
                 r.largest = tUnitFromStr(s) orelse return self.throwError("RangeError", "invalid largestUnit");
                 largest_set = true;
@@ -56081,10 +56224,10 @@ fn readRoundOpts(self: *Interpreter, opts: Value, def: RoundOpts, allow_string: 
             r.increment = inc;
         }
         const rm = try self.getProperty(frame.slot(0).*, "roundingMode");
-        if (!rm.isUndefined()) r.mode = roundModeFromStr(try self.toStringV(rm)) orelse return self.throwError("RangeError", "invalid roundingMode");
+        if (!rm.isUndefined()) r.mode = roundModeFromStr(try self.toStringWtf8RootedIn(opt_alloc, rm, frame.slot(1))) orelse return self.throwError("RangeError", "invalid roundingMode");
         const su = try self.getProperty(frame.slot(0).*, "smallestUnit");
         if (!su.isUndefined()) {
-            r.smallest = tUnitFromStr(try self.toStringV(su)) orelse return self.throwError("RangeError", "invalid smallestUnit");
+            r.smallest = tUnitFromStr(try self.toStringWtf8RootedIn(opt_alloc, su, frame.slot(1))) orelse return self.throwError("RangeError", "invalid smallestUnit");
             smallest_set = true;
             r.smallest_set = true;
         }
@@ -56101,24 +56244,34 @@ fn readDurationRoundOptions(self: *Interpreter, opts_v: Value, dur: [10]f64) Eva
     var r = RoundOpts{ .largest = durPresentLargest(dur), .smallest = .nanosecond, .mode = .half_expand, .increment = 1 };
     if (opts_v.isString()) {
         r.smallest = tUnitFromStr(opts_v.asStr()) orelse return self.throwError("RangeError", "invalid smallestUnit");
+        if (@backingInt(r.largest) > @backingInt(r.smallest)) r.largest = r.smallest;
         return .{ .opts = r, .relative_to = null, .has_unit = true };
     }
-    if (!opts_v.isObject() or opts_v.asObj().is_symbol or opts_v.asObj().is_bigint)
+    if (!builtins.isRealObject(opts_v))
         return self.throwError("TypeError", "options must be an object or undefined");
-    var frame: OperandFrame(1) = .{};
+    var frame: OperandFrame(2) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = opts_v;
+    var opt_scratch = self.stringScratch();
+    defer opt_scratch.deinit();
+    const opt_alloc = opt_scratch.allocator();
 
-    var largest_set = false;
+    // Track `largest_explicit` separately from `has_largest` so
+    // `largestUnit: "auto"` satisfies `has_unit` without spuriously rejecting
+    // a `smallestUnit` larger than `durPresentLargest(dur)` (#147).
+    var has_largest = false;
+    var largest_explicit = false;
     var smallest_set = false;
     const lu = try self.getProperty(frame.slot(0).*, "largestUnit");
     if (!lu.isUndefined()) {
-        const s = try self.toStringV(lu);
-        largest_set = true;
-        r.largest_set = true;
-        if (!std.mem.eql(u8, s, "auto"))
+        const s = try self.toStringWtf8RootedIn(opt_alloc, lu, frame.slot(1));
+        has_largest = true;
+        if (!std.mem.eql(u8, s, "auto")) {
             r.largest = tUnitFromStr(s) orelse return self.throwError("RangeError", "invalid largestUnit");
+            largest_explicit = true;
+            r.largest_set = true;
+        }
     }
 
     const rel = try resolveRelativeTo(self, frame.slot(0).*);
@@ -56134,23 +56287,25 @@ fn readDurationRoundOptions(self: *Interpreter, opts_v: Value, dur: [10]f64) Eva
 
     const rm = try self.getProperty(frame.slot(0).*, "roundingMode");
     if (!rm.isUndefined())
-        r.mode = roundModeFromStr(try self.toStringV(rm)) orelse return self.throwError("RangeError", "invalid roundingMode");
+        r.mode = roundModeFromStr(try self.toStringWtf8RootedIn(opt_alloc, rm, frame.slot(1))) orelse return self.throwError("RangeError", "invalid roundingMode");
 
     const su = try self.getProperty(frame.slot(0).*, "smallestUnit");
     if (!su.isUndefined()) {
-        r.smallest = tUnitFromStr(try self.toStringV(su)) orelse return self.throwError("RangeError", "invalid smallestUnit");
+        r.smallest = tUnitFromStr(try self.toStringWtf8RootedIn(opt_alloc, su, frame.slot(1))) orelse return self.throwError("RangeError", "invalid smallestUnit");
         smallest_set = true;
         r.smallest_set = true;
     }
 
-    if (largest_set and smallest_set and @backingInt(r.largest) > @backingInt(r.smallest))
+    if (largest_explicit and smallest_set and @backingInt(r.largest) > @backingInt(r.smallest))
         return self.throwError("RangeError", "largestUnit cannot be smaller than smallestUnit");
-    if (!largest_set and r.smallest == .week and r.increment != 1 and (dur[0] != 0 or dur[1] != 0))
+    if (!largest_explicit and smallest_set and @backingInt(r.largest) > @backingInt(r.smallest))
+        r.largest = r.smallest;
+    if (!largest_explicit and r.smallest == .week and r.increment != 1 and (dur[0] != 0 or dur[1] != 0))
         return self.throwError("RangeError", "largestUnit is required when rounding calendar durations to week increments");
-    if (largest_set and smallest_set and r.increment != 1 and @backingInt(r.largest) < @backingInt(r.smallest) and @backingInt(r.smallest) <= @backingInt(TUnit.day))
+    if (largest_explicit and smallest_set and r.increment != 1 and @backingInt(r.largest) < @backingInt(r.smallest) and @backingInt(r.smallest) <= @backingInt(TUnit.day))
         return self.throwError("RangeError", "roundingIncrement cannot be combined with calendar unit balancing");
     try validateDurationRoundingIncrement(self, r.smallest, r.increment);
-    return .{ .opts = r, .relative_to = rel, .has_unit = largest_set or smallest_set };
+    return .{ .opts = r, .relative_to = rel, .has_unit = has_largest or smallest_set };
 }
 
 fn validateDurationRoundingIncrement(self: *Interpreter, unit: TUnit, increment: f64) EvalError!void {
@@ -56497,8 +56652,15 @@ fn toPlainTimeDataOpt(self: *Interpreter, v: Value, require_any: bool, reject: b
     if (tIsTemporal(v, .plain_time) or tIsTemporal(v, .plain_date_time)) {
         return v.asObj().temporalData().?.*;
     }
+    if (tIsZdt(v)) {
+        // Read internal ZonedDateTime local wall-clock time directly without
+        // invoking observable prototype getters (#148).
+        var out = zdtLocal(v.asObj().temporalData().?);
+        out.kind = .plain_time;
+        return out;
+    }
     var t: value.TemporalData = .{ .kind = .plain_time };
-    if (v.isObject()) {
+    if (builtins.isRealObject(v)) {
         return regulatePlainTimeRawFields(self, try readPlainTimeRawFields(self, v, .{ 0, 0, 0, 0, 0, 0 }, require_any), reject);
     }
     if (v.isString()) {
@@ -56544,11 +56706,11 @@ fn temporalPlainTimeFromFn(ctx: *anyopaque, this: Value, args: []const Value) va
     roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
     roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     const item = roots.slot(0).*;
-    const t = if (tIsTemporal(item, .plain_time) or tIsTemporal(item, .plain_date_time) or item.isString()) blk: {
+    const t = if (tIsTemporal(item, .plain_time) or tIsTemporal(item, .plain_date_time) or tIsZdt(item) or item.isString()) blk: {
         const parsed = try toPlainTimeDataOpt(self, item, true, false);
         _ = try readOverflowReject(self, roots.slot(1).*);
         break :blk parsed;
-    } else if (item.isObject()) blk: {
+    } else if (builtins.isRealObject(item)) blk: {
         const raw = try readPlainTimeRawFields(self, item, .{ 0, 0, 0, 0, 0, 0 }, true);
         const reject = try readOverflowReject(self, roots.slot(1).*);
         break :blk try regulatePlainTimeRawFields(self, raw, reject);
@@ -56980,7 +57142,14 @@ fn toPlainDateTimeData(self: *Interpreter, v: Value, constrain: bool) EvalError!
         try checkPlainDateTimeNs(self, dateTimeToNs(&t));
         return t;
     }
-    if (v.isObject()) {
+    if (tIsZdt(v)) {
+        // Direct internal ZonedDateTime local conversion (#148).
+        var t = zdtLocal(v.asObj().temporalData().?);
+        t.kind = .plain_date_time;
+        try checkPlainDateTimeNs(self, dateTimeToNs(&t));
+        return t;
+    }
+    if (builtins.isRealObject(v)) {
         return finishPlainDateTimeBagFields(self, try readPlainDateTimeBagFields(self, v), constrain);
     }
     if (v.isString()) {
@@ -57263,14 +57432,13 @@ fn temporalToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) v
         const locs = try rootedLocaleList(self, roots.slot(1).*);
         defer self.restoreTempRoots(locs.root);
         const loc = localeListFirstOr(locs.object(), "en");
-        if (kind == .zoned_date_time and !roots.slot(2).*.isUndefined()) {
-            roots.slot(3).* = Value.obj(try self.toObject(roots.slot(2).*));
-            if (!(try self.getProperty(roots.slot(3).*, "timeZone")).isUndefined())
-                return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.toLocaleString does not accept a timeZone option");
-        }
+        // Single-pass option read via `dtfProcessOptionsKindIn` so observable
+        // `timeZone`, `hour12`, and `hourCycle` getters are read only once (#150).
         var dtf_scratch = self.stringScratch();
         defer dtf_scratch.deinit();
         var r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), roots.slot(2).*, .any, .all);
+        if (kind == .zoned_date_time and r.has_time_zone)
+            return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.toLocaleString does not accept a timeZone option");
         const effective_calendar = blk: {
             const ext = try dtfResolveLocaleExt(dtf_scratch.allocator(), loc, r.calendar, r.hour_cycle, r.hour12, r.numbering_system);
             break :blk ext.calendar;
@@ -57292,17 +57460,9 @@ fn temporalToLocaleStringFn(ctx: *anyopaque, this: Value, args: []const Value) v
                 return self.throwError("RangeError", "Temporal.ZonedDateTime calendar does not match locale calendar");
             if (r.defaults_applied and r.time_zone_name.len == 0) r.time_zone_name = "short";
         }
-        var explicit_hour_cycle = false;
-        var explicit_hour_cycle_option = false;
-        var explicit_hour12_false = false;
-        if (!roots.slot(2).*.isUndefined()) {
-            roots.slot(3).* = Value.obj(try self.toObject(roots.slot(2).*));
-            const h12 = try self.getProperty(roots.slot(3).*, "hour12");
-            const hc = try self.getProperty(roots.slot(3).*, "hourCycle");
-            explicit_hour_cycle_option = !hc.isUndefined();
-            explicit_hour_cycle = !h12.isUndefined() or explicit_hour_cycle_option;
-            explicit_hour12_false = !h12.isUndefined() and !h12.toBoolean();
-        }
+        const explicit_hour_cycle_option = r.has_hour_cycle;
+        const explicit_hour_cycle = r.has_hour12 or explicit_hour_cycle_option;
+        const explicit_hour12_false = r.has_hour12 and r.hour12 == false;
         const a0_live = roots.slot(1).*;
         const requested_english = a0_live.isString() and (asciiEqlIgnoreCase(a0_live.asStr(), "en") or
             (a0_live.asStr().len > 3 and asciiEqlIgnoreCase(a0_live.asStr()[0..2], "en") and a0_live.asStr()[2] == '-'));
@@ -59430,7 +59590,7 @@ fn temporalZdtWithFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
     roots.slot(2).* = if (args.len > 1) args[1] else Value.undef();
     const bag = roots.slot(1).*;
-    if (!bag.isObject()) return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.with: argument must be an object");
+    if (!builtins.isRealObject(bag)) return self.throwError("TypeError", "Temporal.ZonedDateTime.prototype.with: argument must be an object");
     var l = zdtLocal(roots.slot(0).*.asObj().temporalData().?);
     try rejectObjectWithCalendarOrTimeZone(self, roots.slot(1).*);
 
@@ -59544,7 +59704,7 @@ fn temporalZdtStartOfDayFn(ctx: *anyopaque, this: Value, args: []const Value) va
 fn toZdtArg(self: *Interpreter, v: Value, constrain: bool, offset_behavior: ZdtOffsetBehavior, disambiguation: ZdtDisambiguation) EvalError!value.TemporalData {
     if (tIsZdt(v)) return v.asObj().temporalData().?.*;
     if (v.isString()) return parseZdtString(self, v.asStr(), offset_behavior, disambiguation);
-    if (v.isObject()) {
+    if (builtins.isRealObject(v)) {
         return finishZonedDateTimeBagFields(self, try readZonedDateTimeBagFields(self, v), constrain, offset_behavior, disambiguation);
     }
     return self.throwError("TypeError", "cannot convert to a ZonedDateTime");
@@ -60717,7 +60877,13 @@ fn textDecoderDecodeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
                 try tdEmit(out_alloc, &out, b);
             } else {
                 const cp = tbl[b - 0x80];
-                if (cp == 0xFFFD and fatal) return self.throwError("TypeError", "The encoded data was not valid.");
+                if (cp == 0xFFFD and fatal) {
+                    if (!stream) {
+                        try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdbomseen", Value.boolVal(false));
+                        try roots.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00tdpend", Value.num(0));
+                    }
+                    return self.throwError("TypeError", "The encoded data was not valid.");
+                }
                 try tdEmit(out_alloc, &out, cp);
             }
         }
@@ -60940,6 +61106,20 @@ pub fn urlParse(arena: std.mem.Allocator, input_raw: []const u8, base: ?UrlParts
     }
 
     const special = urlIsSpecialScheme(p.scheme);
+    // WHATWG URL §4.3 (special-scheme-missing-following-solidus): when a
+    // special-scheme input matches `base.scheme` and does NOT begin with two
+    // slashes (`//`, `\\`, `/\`, `\/`), parse the remainder relative to `base`
+    // (e.g. `new URL("http:foo", "http://example.com/a/b")` -> `.../a/foo`) (#138).
+    const starts_double_slash = rest.len >= 2 and
+        (rest[0] == '/' or (special and rest[0] == '\\')) and
+        (rest[1] == '/' or (special and rest[1] == '\\'));
+    if (special and !starts_double_slash) {
+        if (base) |b| if (std.mem.eql(u8, p.scheme, b.scheme)) {
+            p = b;
+            p.fragment = null;
+            return try urlParseRelative(arena, &p, rest);
+        };
+    }
     const has_authority = std.mem.startsWith(u8, rest, "//") or (special and std.mem.startsWith(u8, rest, "/"));
     if (special or std.mem.startsWith(u8, rest, "//")) {
         // A special non-file scheme tolerates ANY number of leading `/`/`\`
@@ -61078,13 +61258,20 @@ fn urlHostEndsInNumber(host: []const u8) bool {
         } else last = host[dot + 1 ..];
     }
     if (last.len == 0) return false;
+    // WHATWG URL §3.5 ends-in-a-number check: purely syntactic so overflowing
+    // hex/decimal values like `0xfffffffff` still enter IPv4 validation and
+    // fail rather than slipping through as domain names (#140).
     var all_digits = true;
     for (last) |c| if (!std.ascii.isDigit(c)) {
         all_digits = false;
         break;
     };
     if (all_digits) return true;
-    return urlParseIPv4Number(last) != null and last.len >= 2 and last[0] == '0' and (last[1] == 'x' or last[1] == 'X');
+    if (last.len >= 2 and last[0] == '0' and (last[1] == 'x' or last[1] == 'X')) {
+        for (last[2..]) |c| if (!std.ascii.isHex(c)) return false;
+        return true;
+    }
+    return false;
 }
 
 /// WHATWG IPv4 parser + serializer: parse `host` (already known to end in a
@@ -61242,6 +61429,7 @@ fn urlSerializeIPv6(arena: std.mem.Allocator, address: [8]u16) EvalError![]const
 fn urlCanonHost(arena: std.mem.Allocator, scheme: []const u8, host_str: []const u8) EvalError!?[]const u8 {
     if (host_str.len > 0 and host_str[0] == '[') {
         const close = std.mem.indexOfScalar(u8, host_str, ']') orelse return null;
+        if (close != host_str.len - 1) return null;
         return try urlSerializeIPv6(arena, urlParseIPv6(host_str[1..close]) orelse return null);
     }
     if (urlIsSpecialScheme(scheme)) {
@@ -61332,9 +61520,11 @@ fn urlParseRelative(arena: std.mem.Allocator, p: *UrlParts, input: []const u8) E
     const special = urlIsSpecialScheme(p.scheme);
     // Empty reference: keep the base path and query verbatim (fragment dropped).
     if (input.len == 0) return p.*;
-    // Scheme-relative ("//authority…"): reuse the base scheme, parse fresh.
-    if (std.mem.startsWith(u8, input, "//")) {
-        const full = try std.mem.concat(arena, u8, &.{ p.scheme, ":", input });
+    // Scheme-relative ("//authority…", and for special schemes also "\\\\", "/\\", "\\/") (#139).
+    if (input.len >= 2 and (input[0] == '/' or (special and input[0] == '\\')) and
+        (input[1] == '/' or (special and input[1] == '\\')))
+    {
+        const full = try std.mem.concat(arena, u8, &.{ p.scheme, "://", input[2..] });
         return try urlParse(arena, full, null);
     }
     // Fragment-only: keep the base path and query.
@@ -61360,8 +61550,9 @@ fn urlParseRelative(arena: std.mem.Allocator, p: *UrlParts, input: []const u8) E
         return p.*;
     }
     // Merge path: absolute path replaces; relative merges onto the base dir.
+    // For special schemes, leading `\` is equivalent to leading `/` (#139).
     var merged: []const u8 = undefined;
-    if (input.len > 0 and input[0] == '/') {
+    if (input.len > 0 and (input[0] == '/' or (special and input[0] == '\\'))) {
         merged = input;
     } else {
         // base dir = up to last '/'
@@ -61491,15 +61682,18 @@ fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         base = (try urlParse(scratch_alloc, bs, null)) orelse return self.throwError("TypeError", "Invalid base URL");
     }
     const parts = (try urlParse(scratch_alloc, input, base)) orelse return self.throwError("TypeError", "Invalid URL");
-    const obj = try gc_mod.allocObj(self.arena);
-    obj.* = .{};
+    // Honor `self.new_target` for `class MyURL extends URL {}` (#137).
+    const proto_opt = try webCtorProto(self, "\x00URLProto");
     const root_mark = self.gc_temp_roots.items.len;
     defer self.restoreTempRoots(root_mark);
+    const proto_root = if (proto_opt) |pp| try self.pushTempRoot(Value.obj(pp)) else null;
+    const obj = try gc_mod.allocObj(self.arena);
+    obj.* = .{};
     const obj_root = try self.pushTempRoot(Value.obj(obj));
-    if (self.env.get("URL")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
-    try obj.addPrivateBrand(self.arena, url_receiver_brand);
+    if (proto_root) |pr| {
+        self.tempRoot(obj_root, Value.obj(obj)).asObj().setProtoAtomic(self.tempRoot(pr, Value.obj(proto_opt.?)).asObj());
+    }
+    try self.tempRoot(obj_root, Value.obj(obj)).asObj().addPrivateBrand(self.arena, url_receiver_brand);
     try urlStore(self, self.tempRoot(obj_root, Value.obj(obj)).asObj(), parts);
     // Construct URLSearchParams internally without consulting user-mutable
     // `globalThis.URLSearchParams` (#272).
@@ -61588,7 +61782,8 @@ fn urlHashSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     frame.slot(0).* = this;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    var v = try self.toStringWtf8RootedIn(scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), frame.slot(1));
+    const raw_v = try self.toStringWtf8RootedIn(scratch.allocator(), if (args.len > 0) args[0] else Value.undef(), frame.slot(1));
+    var v = try urlStripTabsNewlines(scratch.allocator(), raw_v);
     var p = urlLoad(frame.slot(0).*.asObj());
     if (v.len > 0 and v[0] == '#') v = v[1..];
     if (v.len == 0) {
@@ -61640,7 +61835,9 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
             const tmp = scratch.allocator();
             // Coerce `args[0]` BEFORE `urlLoad` so moving GC during user
             // `toString()` cannot invalidate UrlParts slices (#272).
-            const val = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(1));
+            const raw_val = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(1));
+            // Strip ASCII tab/newline for all state-override setters per WHATWG (#142).
+            const val = if (comptime std.mem.eql(u8, which, "href")) raw_val else try urlStripTabsNewlines(tmp, raw_val);
             const o = frame.slot(0).*.asObj();
             var p = urlLoad(o);
             const special = urlIsSpecialScheme(p.scheme);
@@ -61668,8 +61865,11 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
                 }
                 // WHATWG forbids toggling the special/non-special class of a scheme.
                 if (urlIsSpecialScheme(sb.items) != special) return Value.undef();
-                // WHATWG URL protocol setter: cannot switch to "file" when credentials or port are set.
+                // WHATWG URL protocol setter: cannot switch to "file" when credentials or port are set,
+                // and cannot switch away from "file" to another special scheme with an empty host (#142).
                 if (std.mem.eql(u8, sb.items, "file") and (p.username.len > 0 or p.password.len > 0 or p.port.len > 0))
+                    return Value.undef();
+                if (std.mem.eql(u8, p.scheme, "file") and !std.mem.eql(u8, sb.items, "file") and (p.host == null or p.host.?.len == 0))
                     return Value.undef();
                 p.scheme = sb.items;
                 if (urlDefaultPort(sb.items)) |dp| {
@@ -61696,15 +61896,32 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
                     p.port = (try urlNormalizePort(tmp, p.scheme, val[0..end])) orelse return Value.undef();
                 }
             } else if (comptime std.mem.eql(u8, which, "hostname")) {
-                if (val.len == 0 and special) return Value.undef();
-                p.host = if (val.len == 0) "" else (try urlCanonHost(tmp, p.scheme, val)) orelse return Value.undef();
+                var hs = val;
+                for (hs, 0..) |c, idx| {
+                    if (c == '/' or c == '?' or c == '#' or (special and c == '\\')) {
+                        hs = hs[0..idx];
+                        break;
+                    }
+                }
+                if (hs.len == 0 and special) return Value.undef();
+                p.host = if (hs.len == 0) "" else (try urlCanonHost(tmp, p.scheme, hs)) orelse return Value.undef();
             } else if (comptime std.mem.eql(u8, which, "host")) {
                 var hs = val;
+                // Truncate at the first path/query/fragment delimiter per WHATWG (#142).
+                for (hs, 0..) |c, idx| {
+                    if (c == '/' or c == '?' or c == '#' or (special and c == '\\')) {
+                        hs = hs[0..idx];
+                        break;
+                    }
+                }
                 var new_port: ?[]const u8 = null;
                 if (hs.len > 0 and hs[0] == '[') {
                     const close = std.mem.indexOfScalar(u8, hs, ']') orelse return Value.undef();
                     const tail = hs[close + 1 ..];
-                    if (tail.len > 0 and tail[0] == ':') new_port = (try urlNormalizePort(tmp, p.scheme, tail[1..])) orelse return Value.undef();
+                    if (tail.len > 0) {
+                        if (tail[0] != ':') return Value.undef();
+                        new_port = (try urlNormalizePort(tmp, p.scheme, tail[1..])) orelse return Value.undef();
+                    }
                     hs = hs[0 .. close + 1];
                 } else if (std.mem.lastIndexOfScalar(u8, hs, ':')) |colon| {
                     new_port = (try urlNormalizePort(tmp, p.scheme, hs[colon + 1 ..])) orelse return Value.undef();
@@ -63161,6 +63378,7 @@ fn installURL(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalEr
     try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
     try setConstructor(a, rs, proto, ctor);
     try setNative(a, rs, ctor, "canParse", 1, urlCanParseFn);
+    try env.put("\x00URLProto", Value.obj(proto));
     try env.put("URL", Value.obj(ctor));
 }
 
@@ -63407,22 +63625,22 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
     defer scratch.deinit();
     const tmp = scratch.allocator();
     if (builtins.isRealObject(frame.slot(0).*)) {
-        // Check @@iterator per WebIDL sequence/record union rules: any iterable
-        // (Array, Map, URLSearchParams, generator, ...) takes the sequence path.
-        var has_iterator = false;
+        // Check @@iterator once per WebIDL sequence/record union rules and reuse
+        // the fetched method rather than invoking the getter twice (#143).
+        var iter_method = Value.undef();
         if (Interpreter.envIntrinsicObject(rootEnv(self.env), "Symbol")) |sym_obj| {
             if (sym_obj.getOwn("iterator")) |iter_sym| if (iter_sym.isObject() and iter_sym.asObj().is_symbol) {
-                const iter_method = try self.getProperty(frame.slot(0).*, iter_sym.asObj().symbolKey());
-                if (!iter_method.isUndefined() and !iter_method.isNull()) {
-                    if (!iter_method.isCallable()) return self.throwError("TypeError", "URLSearchParams init @@iterator is not callable");
-                    has_iterator = true;
+                const fetched = try self.getProperty(frame.slot(0).*, iter_sym.asObj().symbolKey());
+                if (!fetched.isUndefined() and !fetched.isNull()) {
+                    if (!fetched.isCallable()) return self.throwError("TypeError", "URLSearchParams init @@iterator is not callable");
+                    iter_method = fetched;
                 }
             };
         }
-        if (has_iterator) {
+        if (!iter_method.isUndefined()) {
             var entry_buf: Interpreter.RootedArgBuffer = .{};
             defer entry_buf.deinit(self);
-            const entries = try collectIterableInto(self, &entry_buf, frame.slot(0).*);
+            const entries = try collectIterableFromMethodInto(self, &entry_buf, frame.slot(0).*, iter_method);
             var pair_roots_buf = [_]Value{ Value.undef(), Value.undef() };
             var pair_roots = OperandRoots{ .values = &pair_roots_buf, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &pair_roots;
@@ -63446,15 +63664,22 @@ fn urlSearchParamsConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
             for (key_snapshot.items) |k| {
                 if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
                 const live_init = frame.slot(0).*;
-                if (!objectHasOwn(live_init.asObj(), k) or !live_init.asObj().getAttr(k).enumerable) continue;
-                const v_raw = try self.toStringWtf8RootedIn(tmp, try self.getProperty(live_init, k), frame.slot(3));
+                const is_proxy = live_init.asObj().proxyHandler() != null or live_init.asObj().proxy_revoked;
+                const enumerable = if (is_proxy) blk: {
+                    const key_val = try self.keyToValue(k);
+                    const desc = try builtins.objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ live_init, key_val });
+                    break :blk desc.isObject() and (try self.getProperty(desc, "enumerable")).toBoolean();
+                } else (objectHasOwn(live_init.asObj(), k) and live_init.asObj().getAttr(k).enumerable);
+                if (!enumerable) continue;
+                const v_raw = try self.toStringWtf8RootedIn(tmp, try self.getProperty(frame.slot(0).*, k), frame.slot(3));
                 const k_usv = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, value.decodeStringKey(k)));
                 const v_usv = try wtf8ToUtf8Bytes(tmp, v_raw);
                 try uspPush(self, frame.slot(2).*.asObj(), k_usv, v_usv);
             }
         }
     } else if (!frame.slot(0).*.isUndefined()) {
-        try uspParseString(self, frame.slot(2).*.asObj(), try self.toStringWtf8RootedIn(tmp, frame.slot(0).*, frame.slot(3)));
+        const raw_init = try self.toStringWtf8RootedIn(tmp, frame.slot(0).*, frame.slot(3));
+        try uspParseString(self, frame.slot(2).*.asObj(), try wtf8ToUtf8Bytes(tmp, raw_init));
     }
     return frame.slot(1).*;
 }
@@ -63482,7 +63707,7 @@ fn uspGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const name = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(1));
+    const name = try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(1)));
     for (try (try uspPairs(self, frame.slot(0).*)).internalElementsSnapshot(tmp)) |pair| {
         const kv = try uspPairKVIn(tmp, pair);
         if (std.mem.eql(u8, kv.k, name)) return try Value.strAlloc(self.arena, kv.v);
@@ -63498,7 +63723,7 @@ fn uspGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(1)));
+    const name = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(1))));
     const snap = try (try uspPairs(self, frame.slot(0).*)).internalElementsSnapshot(tmp);
     const snap_mark = try self.pushTempRootSlice(snap);
     defer self.restoreTempRoots(snap_mark);
@@ -63519,9 +63744,9 @@ fn uspHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(2)));
+    const name = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(2))));
     const check_val = args.len > 1 and !frame.slot(1).*.isUndefined();
-    const val = if (check_val) try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3)) else "";
+    const val = if (check_val) try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3))) else "";
     for (try (try uspPairs(self, frame.slot(0).*)).internalElementsSnapshot(tmp)) |pair| {
         const kv = try uspPairKVIn(tmp, pair);
         if (std.mem.eql(u8, kv.k, name) and (!check_val or std.mem.eql(u8, kv.v, val))) return Value.boolVal(true);
@@ -63538,8 +63763,8 @@ fn uspAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(2)));
-    const val = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3)));
+    const name = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(2))));
+    const val = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3))));
     try uspPush(self, try uspPairs(self, frame.slot(0).*), name, val);
     try uspSyncToUrl(self, frame.slot(0).*);
     return Value.undef();
@@ -63608,8 +63833,8 @@ fn uspSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!V
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(2)));
-    const val = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3)));
+    const name = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(2))));
+    const val = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3))));
     try uspRebuild(self, frame.slot(0).*, name, val, null);
     return Value.undef();
 }
@@ -63623,8 +63848,8 @@ fn uspDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const name = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(2)));
-    const dv: ?[]const u8 = if (args.len > 1 and !frame.slot(1).*.isUndefined()) try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3))) else null;
+    const name = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(2))));
+    const dv: ?[]const u8 = if (args.len > 1 and !frame.slot(1).*.isUndefined()) try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3)))) else null;
     try uspRebuild(self, frame.slot(0).*, name, null, dv);
     return Value.undef();
 }
