@@ -26,6 +26,7 @@ const jsthread = @import("jsthread.zig");
 const parser_mod = @import("parser.zig");
 const iana_zones = @import("iana_zones.zig");
 const iana_offsets = @import("iana_offsets.zig");
+const host_time_zone = @import("host_time_zone.zig");
 const dn_data = @import("intl_displaynames_data.zig");
 const units_data = @import("intl_units_data.zig");
 const weekdata = @import("intl_weekdata.zig");
@@ -57091,6 +57092,9 @@ pub fn timeZoneOverride() ?[]const u8 {
     return tz_override;
 }
 
+/// Whether this build carries the IANA zone and transition tables.
+const has_zone_tables = engine_options.enable_temporal or engine_options.enable_intl;
+
 fn nowTimeZone() TimeZone {
     return defaultTimeZone();
 }
@@ -57115,7 +57119,8 @@ fn defaultTimeZone() TimeZone {
 /// systems conventionally expose the selected IANA file through
 /// `/etc/localtime`. Unsupported rule strings and non-IANA localtime files
 /// fall back to UTC because the engine requires a stable canonical identifier
-/// for Intl and Temporal as well as an offset.
+/// for Intl and Temporal as well as an offset. A slim build has neither, so it
+/// keeps any zone libc can answer for (see `host_time_zone.zig`).
 fn discoverHostTimeZone() []const u8 {
     var link_buffer: [1024]u8 = undefined;
     var candidate: ?[]const u8 = null;
@@ -57130,6 +57135,12 @@ fn discoverHostTimeZone() []const u8 {
         }
     }
     const raw = candidate orelse return "UTC";
+    if (comptime !has_zone_tables and host_time_zone.supported) {
+        const name = host_time_zone.label(raw);
+        if (std.mem.eql(u8, name, "UTC")) return "UTC";
+        host_time_zone.prepare();
+        return std.heap.page_allocator.dupe(u8, name) catch "UTC";
+    }
     var canonical_buffer: [256]u8 = undefined;
     const canonical = canonicalHostTimeZone(raw, &canonical_buffer) orelse return "UTC";
     if (std.mem.eql(u8, canonical, "UTC")) return "UTC";
@@ -57637,6 +57648,12 @@ fn parseTimeZoneBare(self: *Interpreter, s: []const u8) EvalError!TimeZone {
 }
 
 fn timeZoneOffsetAtEpoch(name: []const u8, epoch_ns: i128, fallback: i64) i64 {
+    // Without the tables the only named zones are UTC and the process zone.
+    if (comptime !has_zone_tables and host_time_zone.supported) {
+        if (std.mem.eql(u8, name, "UTC")) return 0;
+        const epoch_s = std.math.cast(i64, @divFloor(epoch_ns, 1_000_000_000)) orelse return fallback;
+        return (host_time_zone.offsetAt(epoch_s) orelse return fallback) * 1_000_000_000;
+    }
     const canonical_name = canonicalTimeZoneName(name);
     if (!std.mem.eql(u8, canonical_name, name)) return timeZoneOffsetAtEpoch(canonical_name, epoch_ns, fallback);
     // Authoritative: the generated tzdata transition table (DST-aware). Covers

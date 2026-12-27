@@ -116,6 +116,7 @@ test {
     // Pull in every module so `zig build test` runs their inline tests.
     _ = @import("value.zig");
     _ = @import("shape.zig");
+    _ = @import("host_time_zone.zig");
     _ = @import("shared_buffer.zig");
     _ = @import("agent.zig");
     _ = @import("structured_clone.zig");

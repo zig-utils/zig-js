@@ -95,6 +95,11 @@ jobs:
             cmd: zig build test-c-api -Dhome-tool="$GITHUB_WORKSPACE/Home/lang/zig-out/bin/home-tool"
           - name: slim build profile
             cmd: zig build -Dslim=true
+          # The slim engine has no IANA tables, so `Date` asks libc for the zone.
+          - name: local time (default and slim)
+            cmd: |
+              zig build test-local-time
+              zig build test-local-time -Dslim=true
           - name: runtime-thread-audit
             cmd: zig build runtime-thread-audit
           - name: release-compatibility-check
