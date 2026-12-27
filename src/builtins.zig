@@ -1044,8 +1044,10 @@ fn enumerableOwnProperties(self: *Interpreter, arg0: Value, kind: EnumKind) Host
             if (arrayIndexOf(k)) |idx| if (idx < Interpreter.utf16LenOfValue(o.boxedPrimitive().?))
                 break :blk true;
             break :blk try self.enumerableOwnPropertyResult(o, k);
-        } else if (((o.is_array and !o.is_arguments) or o.typedArray() != null) and std.mem.eql(u8, k, "length"))
-            // An Array's / TypedArray's "length" is a non-enumerable own property.
+        } else if (o.is_array and !o.is_arguments and std.mem.eql(u8, k, "length"))
+            // An Array's "length" is a non-enumerable own property (#118: TypedArray
+            // "length" is an accessor on %TypedArray%.prototype, so any own "length"
+            // installed on a TypedArray keeps its own enumerable attribute).
             false
         else
             try self.enumerableOwnPropertyResult(o, k);
@@ -1155,7 +1157,7 @@ pub fn objectAssign(ctx: *anyopaque, this: Value, args: []const Value) HostError
                 if (arrayIndexOf(k)) |idx| if (idx < Interpreter.utf16LenOfValue(from.boxedPrimitive().?))
                     break :blk true;
                 break :blk try self.enumerableOwnPropertyResult(from, k);
-            } else if (((from.is_array and !from.is_arguments) or from.typedArray() != null) and std.mem.eql(u8, k, "length"))
+            } else if (from.is_array and !from.is_arguments and std.mem.eql(u8, k, "length"))
                 false
             else
                 try self.enumerableOwnPropertyResult(from, k);
@@ -1611,13 +1613,18 @@ fn arrayFromAsyncImpl(self: *Interpreter, out_promise: Value, C: Value, items: V
 
     if (has_method) {
         // ECMA-262 §23.1.2.2 steps 3.f-h: GetIteratorFromMethod (validate object
-        // + cache `next`) BEFORE Construct(C).
+        // + cache `next`) BEFORE Construct(C). For sync iterators, wrap via
+        // CreateAsyncFromSyncIterator so `done: true` `.value` getters/Promises
+        // and AsyncIteratorClose on abrupt completion follow the spec (#119).
         slots[7] = try self.callValueWithThis(slots[5], &.{}, slots[2]);
         if (!isRealObject(slots[7])) return self.throwError("TypeError", "Array.fromAsync: iterator method did not return an object");
         slots[8] = try self.getProperty(slots[7], "next");
+        if (!is_async) {
+            slots[7] = try self.makeAsyncFromSyncIterator(slots[7], slots[8]);
+            slots[8] = try self.getProperty(slots[7], "next");
+        }
         slots[6] = if (use_ctor) try self.construct(slots[1], &.{}) else try self.newArray();
-        const mode: u8 = if (is_async) 1 else 0;
-        slots[9] = try createFromAsyncState(self, slots[0], slots[6], slots[7], slots[8], slots[3], slots[4], mode, 0, mapping);
+        slots[9] = try createFromAsyncState(self, slots[0], slots[6], slots[7], slots[8], slots[3], slots[4], 1, 0, mapping);
         try fromAsyncPumpNext(self, slots[9]);
         return .scheduled;
     }

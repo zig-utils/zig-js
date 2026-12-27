@@ -17470,7 +17470,10 @@ pub const Interpreter = struct {
             if (index <= units) return i;
             const seq_len = jsStringSeqLen(s, i);
             const seq_units = utf16LenOfSeq(s, i);
-            if (index < units + seq_units) return i + seq_len;
+            // ECMA-262 22.2.7.2 (RegExpBuiltinExec / GetStringIndex): in `u`/`v`
+            // mode, a `lastIndex` pointing at the trailing surrogate of an astral
+            // pair backs up to the high surrogate's byte offset (#134).
+            if (index < units + seq_units) return i;
             units += seq_units;
             i += seq_len;
         }
@@ -18139,8 +18142,12 @@ pub const Interpreter = struct {
         // Fast path for a plain built-in RegExp: precompute the search input and
         // its length ONCE and share a conversion cursor, so the whole scan is O(n)
         // instead of O(n^2) (each RegExpExec otherwise re-scans/re-allocates).
+        // Pass internal `[[OriginalFlags]]` (`regexFlags()`) rather than observable
+        // `.flags` into `regexBuiltinExecWith` (#132).
         const fast = self.regexpHasBuiltinExec(roots.slot(0).*);
-        const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
+        const orig_flags = if (fast) roots.slot(0).*.asObj().regexFlags() else "";
+        const orig_unicode = fast and (std.mem.indexOfScalar(u8, orig_flags, 'u') != null or std.mem.indexOfScalar(u8, orig_flags, 'v') != null);
+        const search_input = if (fast) try self.regexpSearchInput(s, orig_unicode) else "";
         const exec_input = try Value.strAlloc(self.arena, s);
         const exec_input_root = try self.pushTempRoot(exec_input);
         defer self.restoreTempRoots(exec_input_root);
@@ -18157,7 +18164,7 @@ pub const Interpreter = struct {
             const cur_input = self.tempRoot(exec_input_root, exec_input);
             const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const result = if (fast)
-                try self.regexBuiltinExecWith(roots.slot(0).*.asObj(), s, cur_input, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
+                try self.regexBuiltinExecWith(roots.slot(0).*.asObj(), s, cur_input, legacy_input, search_input, orig_flags, input_u16, &cursor, &input_cursor)
             else
                 try self.regexpExecGenericValue(roots.slot(0).*, cur_input);
             if (result.isNull()) return if (roots.slot(2).*.asObj().elementsLen() == 0) Value.nul() else roots.slot(2).*;
@@ -18215,9 +18222,12 @@ pub const Interpreter = struct {
 
         // Fast path for a plain built-in RegExp: hoist the per-exec O(n) setup out
         // of the match-collection loop (see regexBuiltinExecWith), so it is O(n).
+        // Pass internal `[[OriginalFlags]]` (`regexFlags()`) rather than observable
+        // `.flags` (#132).
         const fast = self.regexpHasBuiltinExec(replace_roots_buf[4]);
-        const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
-        const search_input = if (fast) try self.regexpSearchInput(s, unicode) else "";
+        const orig_flags = if (fast) replace_roots_buf[4].asObj().regexFlags() else "";
+        const orig_unicode = fast and (std.mem.indexOfScalar(u8, orig_flags, 'u') != null or std.mem.indexOfScalar(u8, orig_flags, 'v') != null);
+        const search_input = if (fast) try self.regexpSearchInput(s, orig_unicode) else "";
         // One string value serves every generic exec and every replacer call's
         // `string` argument (#971).
         const exec_input = try Value.strAlloc(self.arena, s);
@@ -18244,7 +18254,7 @@ pub const Interpreter = struct {
             const cur_input = self.tempRoot(exec_input_root, exec_input);
             const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const result = if (fast)
-                try self.regexBuiltinExecWith(replace_roots_buf[4].asObj(), s, cur_input, legacy_input, search_input, flags, input_u16, &cursor, &input_cursor)
+                try self.regexBuiltinExecWith(replace_roots_buf[4].asObj(), s, cur_input, legacy_input, search_input, orig_flags, input_u16, &cursor, &input_cursor)
             else
                 try self.regexpExecGenericValue(replace_roots_buf[4], cur_input);
             if (result.isNull()) break;
@@ -18484,8 +18494,12 @@ pub const Interpreter = struct {
 
         // Fast path for a plain built-in splitter: precompute once, share cursors
         // (one for exec conversions, one for the output segment slices) → O(n).
+        // Pass internal `[[OriginalFlags]]` (`regexFlags()`) of the constructed
+        // splitter rather than observable `splitter_flags` (#132).
         const fast = self.regexpHasBuiltinExec(roots.slot(3).*);
-        const search_input = if (fast) try self.regexpSearchInput(s, full_unicode) else "";
+        const splitter_orig_flags = if (fast) roots.slot(3).*.asObj().regexFlags() else "";
+        const splitter_orig_unicode = fast and (std.mem.indexOfScalar(u8, splitter_orig_flags, 'u') != null or std.mem.indexOfScalar(u8, splitter_orig_flags, 'v') != null);
+        const search_input = if (fast) try self.regexpSearchInput(s, splitter_orig_unicode) else "";
         const exec_input = try Value.strAlloc(self.arena, s);
         const exec_input_root = try self.pushTempRoot(exec_input);
         defer self.restoreTempRoots(exec_input_root);
@@ -18504,7 +18518,7 @@ pub const Interpreter = struct {
             const cur_input = self.tempRoot(exec_input_root, exec_input);
             const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const z = if (fast)
-                try self.regexBuiltinExecWith(roots.slot(3).*.asObj(), s, cur_input, legacy_input, search_input, splitter_flags, input_u16, &exec_cursor, &input_cursor)
+                try self.regexBuiltinExecWith(roots.slot(3).*.asObj(), s, cur_input, legacy_input, search_input, splitter_orig_flags, input_u16, &exec_cursor, &input_cursor)
             else
                 try self.regexpExecGenericValue(roots.slot(3).*, cur_input);
             if (z.isNull()) {
@@ -18539,7 +18553,7 @@ pub const Interpreter = struct {
     }
 
     fn regexpToString(self: *Interpreter, this: Value) EvalError!Value {
-        if (!this.isObject()) return self.throwError("TypeError", "RegExp.prototype.toString called on a non-object");
+        if (!builtins.isRealObject(this)) return self.throwError("TypeError", "RegExp.prototype.toString called on a non-object");
         var roots: OperandFrame(3) = .{};
         roots.enter(self);
         defer roots.leave(self);
@@ -19862,7 +19876,20 @@ pub const Interpreter = struct {
         if (proto.getAccessor("next") != null) return false;
         const next = proto.getOwn("next") orelse return false;
         if (!next.isObject()) return false;
-        return (next.asObj().native orelse return false) == &cursorIterNext;
+        if ((next.asObj().native orelse return false) != &cursorIterNext) return false;
+        // Gate the intrinsic fast path on the absence of any `.return` along
+        // `%SetIterProto%` -> `%Iterator.prototype%` -> `Object.prototype` so
+        // early-exit Set operations still invoke user-installed `IteratorClose` (#120).
+        var cur: ?*value.Object = proto;
+        var hops: usize = 0;
+        while (cur) |p| : (hops += 1) {
+            if (hops >= 64) return false;
+            if (p.proxyHandler() != null or p.proxy_revoked) return false;
+            if (p.restrictionOwner() != 0 or p.hostClassHooks() != null) return false;
+            if (p.getAccessor("return") != null or p.getOwn("return") != null) return false;
+            cur = p.protoAtomic();
+        }
+        return true;
     }
 
     fn getSetRecord(self: *Interpreter, v: Value, method: []const u8) EvalError!SetRecord {
@@ -23556,19 +23583,20 @@ pub const Interpreter = struct {
         }
     }
 
-    fn makeAsyncFromSyncIterator(self: *Interpreter, sync_iter: Value, next_method: Value) EvalError!Value {
+    pub fn makeAsyncFromSyncIterator(self: *Interpreter, sync_iter: Value, next_method: Value) EvalError!Value {
         const sync_root = try self.pushTempRoot(sync_iter);
         defer self.restoreTempRoots(sync_root);
         const next_root = try self.pushTempRoot(next_method);
         defer self.restoreTempRoots(next_root);
+        // ECMA-262 27.1.4.1: inherit from %AsyncFromSyncIteratorPrototype% and
+        // store [[SyncIteratorRecord]] in hidden internal slots (#126).
         const iterator = try self.newObject();
         const iterator_root = try self.pushTempRoot(iterator);
         defer self.restoreTempRoots(iterator_root);
-        try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__sync", self.tempRoot(sync_root, sync_iter));
-        try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__next", self.tempRoot(next_root, next_method));
-        try setNative(self.arena, self.root_shape, self.tempRoot(iterator_root, iterator).asObj(), "next", 1, asyncFromSyncNextFn);
-        try setNative(self.arena, self.root_shape, self.tempRoot(iterator_root, iterator).asObj(), "return", 1, asyncFromSyncReturnFn);
-        try setNative(self.arena, self.root_shape, self.tempRoot(iterator_root, iterator).asObj(), "throw", 1, asyncFromSyncThrowFn);
+        if (self.env.get("\x00AsyncFromSyncIterProto")) |p| if (p.isObject())
+            self.tempRoot(iterator_root, iterator).asObj().setProtoAtomic(p.asObj());
+        try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "\x00afs_sync", self.tempRoot(sync_root, sync_iter));
+        try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "\x00afs_next", self.tempRoot(next_root, next_method));
         return self.tempRoot(iterator_root, iterator);
     }
 
@@ -26866,19 +26894,26 @@ pub const Interpreter = struct {
             repl_call_roots.slot(2).* = if (is_func and match_positions.len != 0) try Value.strAlloc(self.arena, s) else Value.undef();
             for (match_positions) |compact_position| {
                 const position: usize = compact_position;
+                // Guard string growth against `max_string_bytes` (#136).
+                if (position > end_of_last_match) try self.ensureStringAppend(&buf, position - end_of_last_match);
                 try appendUtf16SliceFrom(&buf, out_alloc, s, &slice_cursor, end_of_last_match, position);
+                if (buf.items.len > max_string_bytes) return self.throwError("RangeError", "Invalid string length");
                 if (is_func) {
                     const r = try self.callValue(
                         repl_call_roots.slot(0).*,
                         &.{ repl_call_roots.slot(1).*, Value.num(@floatFromInt(position)), repl_call_roots.slot(2).* },
                     );
-                    try buf.appendSlice(out_alloc, try self.toStringWtf8Rooted(r, &str_repl_roots_buf[2]));
+                    const repl_s = try self.toStringWtf8Rooted(r, &str_repl_roots_buf[2]);
+                    try self.appendStringSlice(&buf, out_alloc, repl_s);
                 } else {
                     try self.getSubstitutionValues(&buf, out_alloc, template, pat, s, position, &.{}, Value.undef());
+                    if (buf.items.len > max_string_bytes) return self.throwError("RangeError", "Invalid string length");
                 }
                 end_of_last_match = position + pat_len;
             }
+            if (s_len > end_of_last_match) try self.ensureStringAppend(&buf, s_len - end_of_last_match);
             try appendUtf16SliceFrom(&buf, out_alloc, s, &slice_cursor, end_of_last_match, s_len);
+            if (buf.items.len > max_string_bytes) return self.throwError("RangeError", "Invalid string length");
             return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
         }
         if (eq(name, "codePointAt")) {
@@ -28875,7 +28910,7 @@ fn promiseRejectAbrupt(self: *Interpreter, err: value.HostError) value.HostError
 
 fn asyncFromSyncUnderlying(self: *Interpreter, this: Value) value.HostError!Value {
     if (!this.isObject()) return self.throwError("TypeError", "Async-from-Sync iterator method called on a non-object");
-    return this.asObj().getOwn("__sync") orelse self.throwError("TypeError", "Async-from-Sync iterator missing underlying iterator");
+    return this.asObj().getOwn("\x00afs_sync") orelse self.throwError("TypeError", "Async-from-Sync iterator missing underlying iterator");
 }
 
 const AsyncFromSyncData = struct {
@@ -29003,7 +29038,7 @@ fn asyncFromSyncNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const sync_iter = asyncFromSyncUnderlying(self, this) catch |err| return promiseRejectAbrupt(self, err);
     const iter_root = try self.pushTempRoot(sync_iter);
     defer self.restoreTempRoots(iter_root);
-    const next = this.asObj().getOwn("__next") orelse return promiseRejectValue(self, try self.makeError("TypeError", "Async-from-Sync iterator missing next method"));
+    const next = this.asObj().getOwn("\x00afs_next") orelse return promiseRejectValue(self, try self.makeError("TypeError", "Async-from-Sync iterator missing next method"));
     const call_args = if (args.len > 0) args[0..1] else args[0..0];
     const result = self.callValueWithThis(next, call_args, self.tempRoot(iter_root, sync_iter)) catch |err| return promiseRejectAbrupt(self, err);
     return asyncFromSyncContinuation(self, self.tempRoot(iter_root, sync_iter), result, true);
@@ -33367,10 +33402,11 @@ fn iterHelperReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     }
     const was_done = h0.done;
     h0.done = true;
-    const run_during_close = !was_done and switch (h0.kind) {
-        .zip, .zip_keyed => h0.started,
-        else => true,
-    };
+    // ECMA-262 27.1.3.1: when `!h0.started` ("suspended-start"), transition to
+    // "completed" (`done = true`) without setting `running = true` so a
+    // re-entrant `.next()`/`.return()` from `underlying.return()` returns
+    // `{ value: undefined, done: true }` instead of throwing TypeError (#127).
+    const run_during_close = !was_done and h0.started;
     h0.running = run_during_close;
     h0.unlockState();
     defer if (run_during_close) {
@@ -33429,34 +33465,38 @@ fn iterHelperReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
 
 // --- the lazy helper methods on %Iterator.prototype% -----------------
 
+/// Close `iter` with a pending throw completion of `(err_name, msg)` without
+/// swallowing `error.OutOfMemory` or emitting spurious debugger exceptions (#129).
+fn throwAfterIteratorClose(self: *Interpreter, iter: Value, comptime err_name: []const u8, msg: []const u8) EvalError {
+    var iter_root: OperandFrame(1) = .{};
+    iter_root.enter(self);
+    defer iter_root.leave(self);
+    iter_root.slot(0).* = iter;
+    const err_obj = try self.makeError(err_name, msg);
+    self.exception = err_obj;
+    self.iteratorCloseKeepingThrow(iter_root.slot(0).*);
+    return error.Throw;
+}
+
 fn iterMapFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.map called on a non-object");
     const f = if (args.len > 0) args[0] else Value.undef();
-    if (!f.isCallable()) {
-        self.iteratorClose(this) catch {};
-        return self.throwError("TypeError", "Iterator.prototype.map callback must be a function.");
-    }
+    if (!f.isCallable()) return throwAfterIteratorClose(self, this, "TypeError", "Iterator.prototype.map callback must be a function.");
     return makeIterHelper(self, this, .map, f, 0);
 }
 fn iterFilterFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.filter called on a non-object");
     const f = if (args.len > 0) args[0] else Value.undef();
-    if (!f.isCallable()) {
-        self.iteratorClose(this) catch {};
-        return self.throwError("TypeError", "Iterator.prototype.filter callback must be a function.");
-    }
+    if (!f.isCallable()) return throwAfterIteratorClose(self, this, "TypeError", "Iterator.prototype.filter callback must be a function.");
     return makeIterHelper(self, this, .filter, f, 0);
 }
 fn iterFlatMapFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!builtins.isRealObject(this)) return self.throwError("TypeError", "Iterator.prototype.flatMap called on a non-object");
     const f = if (args.len > 0) args[0] else Value.undef();
-    if (!f.isCallable()) {
-        self.iteratorClose(this) catch {};
-        return self.throwError("TypeError", "Iterator.prototype.flatMap callback must be a function.");
-    }
+    if (!f.isCallable()) return throwAfterIteratorClose(self, this, "TypeError", "Iterator.prototype.flatMap callback must be a function.");
     return makeIterHelper(self, this, .flat_map, f, 0);
 }
 /// Validate the `limit`/`count` argument of take/drop: ToNumber (closing `this`
@@ -33468,15 +33508,9 @@ fn iterLimitArg(self: *Interpreter, this_slot: *const Value, arg_v: Value, compt
         if (e == error.Throw) self.iteratorCloseKeepingThrow(this_slot.*);
         return e;
     };
-    if (std.math.isNan(n)) {
-        self.iteratorClose(this_slot.*) catch {};
-        return self.throwError("RangeError", who ++ " argument must not be NaN.");
-    }
+    if (std.math.isNan(n)) return throwAfterIteratorClose(self, this_slot.*, "RangeError", who ++ " argument must not be NaN.");
     const lim = @trunc(n); // ToIntegerOrInfinity (-0.5 → -0, which is not < 0)
-    if (lim < 0) {
-        self.iteratorClose(this_slot.*) catch {};
-        return self.throwError("RangeError", who ++ " argument must be non-negative.");
-    }
+    if (lim < 0) return throwAfterIteratorClose(self, this_slot.*, "RangeError", who ++ " argument must be non-negative.");
     return lim;
 }
 fn iterTakeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -33561,8 +33595,7 @@ fn iterForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     roots.slot(0).* = this;
     roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
     if (!roots.slot(1).*.isCallable()) {
-        self.iteratorClose(roots.slot(0).*) catch {};
-        return self.throwError("TypeError", "Iterator.prototype.forEach requires the callback argument to be callable.");
+        return throwAfterIteratorClose(self, roots.slot(0).*, "TypeError", "Iterator.prototype.forEach requires the callback argument to be callable.");
     }
     roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
     var i: f64 = 0;
@@ -33588,8 +33621,7 @@ fn iterReduceFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
     roots.slot(3).* = if (args.len > 1) args[1] else Value.undef();
     if (!roots.slot(1).*.isCallable()) {
-        self.iteratorClose(roots.slot(0).*) catch {};
-        return self.throwError("TypeError", "Iterator.prototype.reduce reducer argument must be a function.");
+        return throwAfterIteratorClose(self, roots.slot(0).*, "TypeError", "Iterator.prototype.reduce reducer argument must be a function.");
     }
     roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
     var i: f64 = 0;
@@ -33624,8 +33656,7 @@ fn iterSomeEveryFindFn(comptime which: enum { some, every, find }) value.NativeF
             if (!roots.slot(1).*.isCallable()) {
                 // IteratorClose(O, ThrowCompletion): a non-callable predicate
                 // closes the underlying iterator before the TypeError propagates.
-                self.iteratorClose(roots.slot(0).*) catch {};
-                return self.throwErrorFmt("TypeError", "Iterator.prototype.{s} callback must be a function.", .{@tagName(which)});
+                return throwAfterIteratorClose(self, roots.slot(0).*, "TypeError", "Iterator.prototype." ++ @tagName(which) ++ " callback must be a function.");
             }
             roots.slot(2).* = try self.getProperty(roots.slot(0).*, "next");
             var i: f64 = 0;
@@ -33684,8 +33715,26 @@ fn iterProtoDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     return Value.undef();
 }
 
-/// %AsyncIteratorPrototype%[@@asyncDispose]: a promise that calls (and awaits)
-/// `this.return()` if present, then fulfills with undefined.
+fn asyncIterDisposeFulfillFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const out_p_val = if (args.len > 1) args[1] else Value.undef();
+    if (promise.promiseOf(out_p_val)) |out_p| try promise.resolve(self, out_p, Value.undef());
+    return Value.undef();
+}
+
+fn asyncIterDisposeRejectFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const reason = if (args.len > 0) args[0] else Value.undef();
+    const out_p_val = if (args.len > 1) args[1] else Value.undef();
+    if (promise.promiseOf(out_p_val)) |out_p| try promise.reject(self, out_p, reason);
+    return Value.undef();
+}
+
+/// %AsyncIteratorPrototype%[@@asyncDispose]: a promise that calls `this.return()`
+/// if present and chains PromiseResolve(result) without synchronously draining
+/// unrelated microtasks (#130).
 fn asyncIterProtoDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
@@ -33718,13 +33767,32 @@ fn asyncIterProtoDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) va
             try promise.reject(self, self.tempPromiseRoot(p_root, p), reason);
             return self.tempRoot(pobj_root, Value.obj(pobj));
         };
-        _ = self.awaitValue(r) catch |err| {
+        const resolved = promiseResolveValue(self, r) catch |err| {
             if (err != error.Throw) return err;
             const reason = self.exception;
             self.exception = Value.undef();
             try promise.reject(self, self.tempPromiseRoot(p_root, p), reason);
             return self.tempRoot(pobj_root, Value.obj(pobj));
         };
+        const resolved_root = try self.pushTempRoot(resolved);
+        defer self.restoreTempRoots(resolved_root);
+        const on_f = try gc_mod.allocObj(self.arena);
+        on_f.* = .{ .native = asyncIterDisposeFulfillFn };
+        const on_f_root = try self.pushTempRoot(Value.obj(on_f));
+        defer self.restoreTempRoots(on_f_root);
+        const on_r = try gc_mod.allocObj(self.arena);
+        on_r.* = .{ .native = asyncIterDisposeRejectFn };
+        const on_r_root = try self.pushTempRoot(Value.obj(on_r));
+        defer self.restoreTempRoots(on_r_root);
+        const res_p = promise.promiseOf(self.tempRoot(resolved_root, resolved)).?;
+        try promise.performThenDetached(
+            self,
+            res_p,
+            self.tempRoot(on_f_root, Value.obj(on_f)),
+            self.tempRoot(on_r_root, Value.obj(on_r)),
+            self.tempRoot(pobj_root, Value.obj(pobj)),
+        );
+        return self.tempRoot(pobj_root, Value.obj(pobj));
     }
     try promise.resolve(self, self.tempPromiseRoot(p_root, p), Value.undef());
     return self.tempRoot(pobj_root, Value.obj(pobj));
@@ -33973,7 +34041,10 @@ fn iteratorZipKeyedFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         };
         roots.slot(6).* = sub.iterator;
         roots.slot(7).* = sub.next_method;
-        roots.slot(8).* = try Value.strAlloc(self.arena, key);
+        // Store the decoded JS property key value (Symbol or plain String) so
+        // `iterHelperNextFn` and padding lookup do not double-encode Symbol or
+        // NUL-prefixed keys (#128).
+        roots.slot(8).* = try self.keyToValue(key);
         try roots.slot(2).*.asObj().appendInternalElement(self.arena, roots.slot(8).*);
         try roots.slot(3).*.asObj().appendInternalElement(self.arena, roots.slot(6).*);
         try roots.slot(4).*.asObj().appendInternalElement(self.arena, roots.slot(7).*);
@@ -33990,9 +34061,7 @@ fn iteratorZipKeyedFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         while (ki < key_count) : (ki += 1) {
             if (roots.slot(1).*.isObject()) {
                 const kv = roots.slot(2).*.asObj().elementAt(ki) orelse Value.undef();
-                const key = kv.asWtf8(key_scratch.allocator()) catch |err| {
-                    return err;
-                };
+                const key = try self.keyOfIn(key_scratch.allocator(), kv);
                 roots.slot(10).* = self.getProperty(roots.slot(1).*, key) catch |err| {
                     if (err == error.Throw) closeArrayListKeepingThrow(self, roots.slot(3));
                     return err;
@@ -34899,6 +34968,17 @@ fn installAsyncIterator(env: *Environment, rs: *Shape, object_proto: *value.Obje
     }) |m| try setNative(a, rs, proto, m[0], 1, m[1]);
     try env.put("\x00AsyncIterProto", Value.obj(proto));
 
+    // %AsyncFromSyncIteratorPrototype% (ECMA-262 27.1.4.2): inherits from
+    // %AsyncIteratorPrototype% and owns next/return/throw (#126).
+    {
+        const afsi_proto = try gc_mod.allocObj(a);
+        afsi_proto.* = .{ .proto = proto };
+        try setNative(a, rs, afsi_proto, "next", 1, asyncFromSyncNextFn);
+        try setNative(a, rs, afsi_proto, "return", 1, asyncFromSyncReturnFn);
+        try setNative(a, rs, afsi_proto, "throw", 1, asyncFromSyncThrowFn);
+        try env.put("\x00AsyncFromSyncIterProto", Value.obj(afsi_proto));
+    }
+
     // %AsyncGeneratorPrototype% (proto %AsyncIteratorPrototype%): the shared
     // prototype of every async-generator instance — next/return/throw own
     // methods and a @@toStringTag of "AsyncGenerator".
@@ -35608,6 +35688,123 @@ fn dispDisposeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     return Value.undef();
 }
 
+const DA_OUT_PROMISE = 0;
+const DA_ENTRIES = 1;
+const DA_INDEX = 2;
+const DA_HAS_ERR = 3;
+const DA_ERR = 4;
+const DA_ON_F = 5;
+const DA_ON_R = 6;
+
+fn dispAsyncRecordError(self: *Interpreter, state_v: Value, reason: Value) EvalError!void {
+    var slots = [_]Value{ state_v, reason };
+    var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    const st = slots[0].asObj();
+    const has_err = (st.elementAt(DA_HAS_ERR) orelse Value.boolVal(false)).toBoolean();
+    if (has_err) {
+        const prev = st.elementAt(DA_ERR) orelse Value.undef();
+        const sup = try makeSuppressed(self, slots[1], prev);
+        _ = slots[0].asObj().setElementAt(DA_ERR, sup);
+    } else {
+        _ = st.setElementAt(DA_HAS_ERR, Value.boolVal(true));
+        _ = st.setElementAt(DA_ERR, slots[1]);
+    }
+}
+
+fn dispAsyncPump(self: *Interpreter, state_v: Value) EvalError!void {
+    var slots = [_]Value{ state_v, Value.undef(), Value.undef() };
+    var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    while (true) {
+        const st = slots[0].asObj();
+        const idx: usize = @intFromFloat((st.elementAt(DA_INDEX) orelse Value.num(0)).toNumber());
+        if (idx == 0) {
+            const out_p = promise.promiseOf(st.elementAt(DA_OUT_PROMISE) orelse return) orelse return;
+            const has_err = (st.elementAt(DA_HAS_ERR) orelse Value.boolVal(false)).toBoolean();
+            if (has_err) {
+                const err_v = st.elementAt(DA_ERR) orelse Value.undef();
+                try promise.reject(self, out_p, err_v);
+            } else {
+                try promise.resolve(self, out_p, Value.undef());
+            }
+            return;
+        }
+        const next_idx = idx - 1;
+        _ = st.setElementAt(DA_INDEX, Value.num(@floatFromInt(next_idx)));
+        const entries_arr = (st.elementAt(DA_ENTRIES) orelse return).asObj();
+        const entry_v = entries_arr.elementAt(next_idx) orelse continue;
+        slots[1] = entry_v;
+        const entry = slots[1].asObj();
+        const v = entry.elementAt(0) orelse Value.undef();
+        const f = entry.elementAt(1) orelse Value.undef();
+        const kind = @as(u8, @intFromFloat((entry.elementAt(2) orelse Value.num(0)).asNum()));
+
+        // Kind 3 (null/undefined async sentinel): await PromiseResolve(undefined).
+        // Kind 4 (sync @@dispose fallback in AsyncDisposableStack): invoke
+        // synchronously, discard return value, then await PromiseResolve(undefined)
+        // for the spec-mandated microtask tick (#130).
+        const awaited_val: Value = blk: {
+            if (kind == 3) break :blk Value.undef();
+            const call_res = switch (kind) {
+                1 => self.callValueWithThis(f, &.{v}, Value.undef()),
+                2 => self.callValueWithThis(f, &.{}, Value.undef()),
+                4 => self.callValueWithThis(f, &.{}, v),
+                else => self.callValueWithThis(f, &.{}, v),
+            };
+            const r = call_res catch |err| {
+                if (err != error.Throw) return err;
+                const exc = self.exception;
+                self.exception = Value.undef();
+                try dispAsyncRecordError(self, slots[0], exc);
+                continue;
+            };
+            break :blk if (kind == 4) Value.undef() else r;
+        };
+        slots[2] = awaited_val;
+        const resolved = promiseResolveValue(self, slots[2]) catch |err| {
+            if (err != error.Throw) return err;
+            const exc = self.exception;
+            self.exception = Value.undef();
+            try dispAsyncRecordError(self, slots[0], exc);
+            continue;
+        };
+        slots[2] = resolved;
+        const st2 = slots[0].asObj();
+        const on_f = st2.elementAt(DA_ON_F) orelse Value.undef();
+        const on_r = st2.elementAt(DA_ON_R) orelse Value.undef();
+        try promise.performThenDetached(self, promise.promiseOf(slots[2]).?, on_f, on_r, slots[0]);
+        return;
+    }
+}
+
+fn dispAsyncFulfillFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const state_v = if (args.len > 1) args[1] else Value.undef();
+    if (!state_v.isObject()) return Value.undef();
+    try dispAsyncPump(self, state_v);
+    return Value.undef();
+}
+
+fn dispAsyncRejectFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const reason = if (args.len > 0) args[0] else Value.undef();
+    const state_v = if (args.len > 1) args[1] else Value.undef();
+    if (!state_v.isObject()) return Value.undef();
+    var slots = [_]Value{ state_v, reason };
+    var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+    try dispAsyncRecordError(self, slots[0], slots[1]);
+    try dispAsyncPump(self, slots[0]);
+    return Value.undef();
+}
+
 fn dispDisposeAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
@@ -35619,15 +35816,43 @@ fn dispDisposeAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         return promiseRejectValue(self, exc);
     }) orelse return promiseResolveValue(self, Value.undef());
     defer start.deinit();
-    const r = dispRunAll(self, start.entries, true) catch |e| {
-        if (e != error.Throw) return e;
-        const exc = self.exception;
-        self.exception = Value.undef();
-        return promiseRejectValue(self, exc);
+    if (start.entries.len == 0) return promiseResolveValue(self, Value.undef());
+
+    // Chain disposal via Promise `.then` continuations instead of synchronously
+    // calling `awaitValue` (which would drain unrelated microtasks) (#130).
+    var entries_roots = OperandRoots{ .values = start.entries, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &entries_roots;
+    defer self.gc_operand_roots = entries_roots.previous;
+
+    var slots = [_]Value{ Value.undef(), Value.undef(), Value.undef(), Value.undef(), Value.undef() };
+    var roots = OperandRoots{ .values = &slots, .previous = self.gc_operand_roots };
+    self.gc_operand_roots = &roots;
+    defer self.gc_operand_roots = roots.previous;
+
+    slots[0] = Value.obj(try promise.newPromise(self));
+    slots[1] = try self.newArray();
+    for (start.entries) |entry_v| try slots[1].asObj().appendInternalElement(self.arena, entry_v);
+    const on_f = try gc_mod.allocObj(self.arena);
+    on_f.* = .{ .native = dispAsyncFulfillFn };
+    slots[2] = Value.obj(on_f);
+    const on_r = try gc_mod.allocObj(self.arena);
+    on_r.* = .{ .native = dispAsyncRejectFn };
+    slots[3] = Value.obj(on_r);
+    const state = try gc_mod.allocObj(self.arena);
+    state.* = .{};
+    slots[4] = Value.obj(state);
+    const init_items = [_]Value{
+        slots[0],
+        slots[1],
+        Value.num(@floatFromInt(start.entries.len)),
+        Value.boolVal(false),
+        Value.undef(),
+        slots[2],
+        slots[3],
     };
-    if (r) |err| return promiseRejectValue(self, err);
-    if (start.needs_tick) return promiseResolveAfterTick(self, Value.undef());
-    return promiseResolveValue(self, Value.undef());
+    for (init_items) |item| try slots[4].asObj().appendInternalElement(self.arena, item);
+    try dispAsyncPump(self, slots[4]);
+    return slots[0];
 }
 
 fn dispDisposedGetter(comptime is_async: bool) value.NativeFn {
@@ -36540,7 +36765,7 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
         }
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            const el = try self.taLoad(tr_roots.slot(0).*.asObj().typedArray().?, len - 1 - i);
+            const el = try self.taLoadIdx(tr_roots.slot(0).*.asObj().typedArray().?, len - 1 - i);
             try self.taStore(tr_roots.slot(1).*.asObj().typedArray().?, i, el);
         }
         return tr_roots.slot(1).*;
@@ -36715,11 +36940,56 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
 
 /// Sort a TypedArray snapshot when a user comparator is supplied. The default
 /// comparator has raw numeric fast paths in `taSortDefault`.
+fn taSortDefaultOneByte(src: *const value.TypedArrayData, dst: *value.TypedArrayData, len: usize) bool {
+    const is_signed = switch (src.kind) {
+        .u8, .u8_clamped => false,
+        .i8 => true,
+        else => return false,
+    };
+    if (len < 128) return false;
+    const src_buf = src.buffer.arrayBuffer().?;
+    const dst_buf = dst.buffer.arrayBuffer().?;
+    if (src_buf.shared != null or dst_buf.shared != null) return false;
+    var counts: [256]usize = @splat(0);
+    {
+        const locked = src_buf.needsElementLock();
+        if (locked) src_buf.lockBuffer();
+        defer if (locked) src_buf.unlockBuffer();
+        const cur_len = src.currentLength() orelse return false;
+        const n = @min(len, cur_len);
+        const bytes = src_buf.bytes()[src.byte_offset .. src.byte_offset + n];
+        if (is_signed) {
+            for (bytes) |b| counts[b ^ 0x80] += 1;
+        } else {
+            for (bytes) |b| counts[b] += 1;
+        }
+    }
+    {
+        const locked = dst_buf.needsElementLock();
+        if (locked) dst_buf.lockBuffer();
+        defer if (locked) dst_buf.unlockBuffer();
+        const cur_len = dst.currentLength() orelse return true;
+        const out_len = @min(len, cur_len);
+        const out = dst_buf.bytes()[dst.byte_offset .. dst.byte_offset + out_len];
+        var pos: usize = 0;
+        for (counts, 0..) |c, bucket| {
+            if (c == 0) continue;
+            const take = @min(c, out_len - pos);
+            if (take == 0) break;
+            const val: u8 = if (is_signed) @as(u8, @intCast(bucket)) ^ 0x80 else @intCast(bucket);
+            @memset(out[pos .. pos + take], val);
+            pos += take;
+        }
+    }
+    return true;
+}
+
 fn taSortDefault(self: *Interpreter, src: *const value.TypedArrayData, dst: *value.TypedArrayData, len: usize) EvalError!void {
     if (len < 2) {
         if (len == 1 and dst != src) try self.taStore(dst, 0, try self.taLoad(src, 0));
         return;
     }
+    if (taSortDefaultOneByte(src, dst, len)) return;
     if (try taSortDefaultTwoByte(self, src, dst, len)) return;
     const tmp = gc_mod.temporaryAllocator(self.arena);
     if (src.kind.isBigInt()) {
@@ -37007,7 +37277,7 @@ fn typedArrayFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
         return from_slots[6];
     }
 
-    const len = toLen(try self.toNumberV(try self.getProperty(from_slots[1], "length")));
+    const len = toArrayLikeLen(try self.toNumberV(try self.getProperty(from_slots[1], "length")));
     from_slots[6] = try typedArrayCreateLen(self, from_slots[0], len);
     var i: usize = 0;
     while (i < len) : (i += 1) {
@@ -37377,6 +37647,8 @@ fn uint8FromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     _ = this;
     const sv = arg(args, 0);
     if (!sv.isString()) return self.throwError("TypeError", "Uint8Array.fromHex requires a string argument");
+    // Validate odd length on UTF-16 code-unit length up front (#121).
+    if (Interpreter.utf16LenOfValue(sv) % 2 != 0) return self.throwError("SyntaxError", "invalid hex-encoded string");
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const r = try decodeHex(scratch.allocator(), sv.asStr(), std.math.maxInt(usize));
@@ -37443,9 +37715,11 @@ fn uint8SetFromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value
     const cap = (uint8ArrayBytes(live_o) orelse return self.throwError("TypeError", "Uint8Array buffer is detached")).len;
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const r = try decodeBase64(scratch.allocator(), try roots.slot(1).*.asWtf8(scratch.allocator()), url, lch, cap);
+    const input_wtf8 = try roots.slot(1).*.asWtf8(scratch.allocator());
+    const r = try decodeBase64(scratch.allocator(), input_wtf8, url, lch, cap);
     // Write into the live buffer under the lock so a peer resize()+free can't
     // dangle the target mid-copy (UAF); re-resolve + clamp to the live length.
+    var written: usize = 0;
     {
         const live_o2 = roots.slot(0).*.asObj();
         const buf = live_o2.typedArray().?.buffer.arrayBuffer().?;
@@ -37455,10 +37729,15 @@ fn uint8SetFromBase64Fn(ctx: *anyopaque, this: Value, args: []const Value) value
         if (uint8ArrayBytes(live_o2)) |target| {
             const n = @min(r.bytes.len, target.len);
             value.writeArrayBufferBytes(buf, target, 0, r.bytes[0..n]);
+            written = n;
         }
     }
     if (r.err) return self.throwError("SyntaxError", "invalid base64-encoded string");
-    return try self.readWrittenResult(r.read, r.bytes.len);
+    const reported_read = if (written == r.bytes.len)
+        r.read
+    else
+        (try decodeBase64(scratch.allocator(), input_wtf8, url, lch, written)).read;
+    return try self.readWrittenResult(reported_read, written);
 }
 
 fn uint8SetFromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -37467,6 +37746,9 @@ fn uint8SetFromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     if (o.typedArray().?.buffer.arrayBuffer().?.immutable) return self.throwError("TypeError", "Cannot write to a Uint8Array backed by an immutable ArrayBuffer");
     const sv = arg(args, 0);
     if (!sv.isString()) return self.throwError("TypeError", "setFromHex requires a string argument");
+    // Validate odd length on UTF-16 code-unit length BEFORE decoding/mutating
+    // the target buffer (#121).
+    if (Interpreter.utf16LenOfValue(sv) % 2 != 0) return self.throwError("SyntaxError", "invalid hex-encoded string");
     // Bound the decode by the current writable length (racy read, re-clamped
     // under the lock below); `decodeHex` allocates `r.bytes` OUTSIDE the lock.
     const cap = (uint8ArrayBytes(o) orelse return self.throwError("TypeError", "Uint8Array buffer is detached")).len;
@@ -37475,6 +37757,7 @@ fn uint8SetFromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const r = try decodeHex(scratch.allocator(), sv.asStr(), cap);
     // Write into the live buffer under the lock so a peer resize()+free can't
     // dangle the target mid-copy (UAF); re-resolve + clamp to the live length.
+    var written: usize = 0;
     {
         const buf = o.typedArray().?.buffer.arrayBuffer().?;
         const locked = buf.needsElementLock();
@@ -37483,10 +37766,12 @@ fn uint8SetFromHexFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
         if (uint8ArrayBytes(o)) |target| {
             const n = @min(r.bytes.len, target.len);
             value.writeArrayBufferBytes(buf, target, 0, r.bytes[0..n]);
+            written = n;
         }
     }
     if (r.err) return self.throwError("SyntaxError", "invalid hex-encoded string");
-    return try self.readWrittenResult(r.read, r.bytes.len);
+    const reported_read = if (written == r.bytes.len) r.read else written * 2;
+    return try self.readWrittenResult(reported_read, written);
 }
 
 fn lastChunkFromName(s: []const u8) LastChunkHandling {
@@ -49231,7 +49516,7 @@ fn escapeRegexSource(a: std.mem.Allocator, src: []const u8) ![]const u8 {
                 },
                 '\r' => {
                     try buf.appendSlice(a, "\\r");
-                    i += if (i + 2 < src.len and src[i + 2] == '\n') 3 else 2;
+                    i += 2;
                     continue;
                 },
                 0xE2 => if (i + 3 < src.len and src[i + 2] == 0x80) {
@@ -49695,13 +49980,18 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
         left_context = try canonicalUtf16SliceFromSearchSpan(self.arena, canonical, input, 0, s);
         right_context = try canonicalUtf16SliceFromSearchSpan(self.arena, canonical, input, e, input.len);
         for (0..m.captures.len) |i| {
-            if (i < m.captures_present.len and !m.captures_present[i]) continue;
+            if (i < m.captures_present.len and !m.captures_present[i]) {
+                // Legacy RegExp["$+"] is ALWAYS the final capturing group
+                // (empty string if unmatched) (#133).
+                last_paren = "";
+                continue;
+            }
             const cap: []const u8 = if (i < m.capture_spans.len)
                 try canonicalUtf16SliceFromSearchSpan(self.arena, canonical, input, @min(m.capture_spans[i][0], input.len), @min(m.capture_spans[i][1], input.len))
             else
                 try self.arena.dupe(u8, m.captures[i]);
             if (i < groups.len) groups[i] = cap;
-            if (cap.len > 0) last_paren = cap;
+            last_paren = cap;
         }
     } else {
         raw = if (use_flat) subject.asStr() else input;
@@ -49711,14 +50001,17 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
         left_context = raw[0..s];
         right_context = raw[e..];
         for (0..m.captures.len) |i| {
-            if (i < m.captures_present.len and !m.captures_present[i]) continue;
+            if (i < m.captures_present.len and !m.captures_present[i]) {
+                last_paren = "";
+                continue;
+            }
             const cap: []const u8 = if (i < m.capture_spans.len) span: {
                 const lo = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][0]) else @min(m.capture_spans[i][0], input.len);
                 const hi = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][1]) else @min(m.capture_spans[i][1], input.len);
                 break :span if (lo < hi) raw[lo..hi] else "";
             } else try self.arena.dupe(u8, m.captures[i]);
             if (i < groups.len) groups[i] = cap;
-            if (cap.len > 0) last_paren = cap;
+            last_paren = cap;
         }
     }
     // Nothing above can fail after this point, so the statics change as one.
