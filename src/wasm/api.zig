@@ -2052,16 +2052,16 @@ fn jsImportCall(raw: *anyopaque, args: []const u64, results: []u64, _: *types.Di
         results[0] = coerceGlobalBits(self, bridge.function_type.results[0], result) catch |err| return importCallError(err);
     } else if (bridge.function_type.results.len > 1) {
         const result_root = self.pushTempRoot(result) catch |err| return importCallError(err);
-        var values: std.ArrayListUnmanaged(Value) = .empty;
-        self.spreadInto(&values, self.tempRoot(result_root, result)) catch |err| return importCallError(err);
-        if (values.items.len != bridge.function_type.results.len) {
+        var values_buf: Interpreter.RootedArgBuffer = .{};
+        defer values_buf.deinit(self);
+        self.spreadInto(&values_buf, self.tempRoot(result_root, result)) catch |err| return importCallError(err);
+        const values = values_buf.slice();
+        if (values.len != bridge.function_type.results.len) {
             _ = self.throwError("TypeError", "WebAssembly multi-value import returned the wrong number of values") catch {};
             return error.Host;
         }
-        const values_mark = self.pushTempRootSlice(values.items) catch |err| return importCallError(err);
         for (bridge.function_type.results, 0..) |kind, i| {
-            const item = if (self.gc != null) self.gc_temp_roots.items[values_mark + i] else values.items[i];
-            results[i] = coerceGlobalBits(self, kind, item) catch |err| return importCallError(err);
+            results[i] = coerceGlobalBits(self, kind, values_buf.slice()[i]) catch |err| return importCallError(err);
         }
     }
 }
@@ -2086,13 +2086,14 @@ fn jsImportCallSlots(raw: *anyopaque, args: []const exec.ValueSlot, results: []e
     }
 
     const result_root = self.pushTempRoot(result) catch |err| return importCallError(err);
-    var values: std.ArrayListUnmanaged(Value) = .empty;
-    self.spreadInto(&values, self.tempRoot(result_root, result)) catch |err| return importCallError(err);
-    if (values.items.len != bridge.function_type.results.len) {
+    var values_buf: Interpreter.RootedArgBuffer = .{};
+    defer values_buf.deinit(self);
+    self.spreadInto(&values_buf, self.tempRoot(result_root, result)) catch |err| return importCallError(err);
+    const values = values_buf.slice();
+    if (values.len != bridge.function_type.results.len) {
         _ = self.throwError("TypeError", "WebAssembly multi-value import returned the wrong number of values") catch {};
         return error.Host;
     }
-    const values_mark = self.pushTempRootSlice(values.items) catch |err| return importCallError(err);
     var result_roots: value.WasmExecutionRoots = .{
         .stack = results[0..0],
         .locals = &.{},
@@ -2101,8 +2102,7 @@ fn jsImportCallSlots(raw: *anyopaque, args: []const exec.ValueSlot, results: []e
     self.pushWasmRoots(&result_roots) catch return error.OutOfMemory;
     defer self.popWasmRoots(&result_roots);
     for (bridge.function_type.results, 0..) |kind, i| {
-        const item = if (self.gc != null) self.gc_temp_roots.items[values_mark + i] else values.items[i];
-        results[i] = jsToWasmSlot(self, bridge.store, bridge.inst, kind, item) catch |err| return importCallError(err);
+        results[i] = jsToWasmSlot(self, bridge.store, bridge.inst, kind, values_buf.slice()[i]) catch |err| return importCallError(err);
         result_roots.stack = results[0 .. i + 1];
     }
 }

@@ -3730,6 +3730,8 @@ pub const TreeCallRoots = struct {
     caller_home: ?*value.Object,
     caller_super: ?*value.Object,
     caller_new_target: Value,
+    callee_this: Value = Value.undef(),
+    callee_new_target: Value = Value.undef(),
     caller_global: ?*value.Object,
     caller_import_meta: ?*value.Object,
     caller_this_cell: ?*ThisCell,
@@ -5637,19 +5639,54 @@ pub const Interpreter = struct {
         try o.addPrivateBrand(self.arena, name);
     }
 
-    pub fn addPrivateMethodOrAccessorChecked(self: *Interpreter, o: *value.Object, home: ?*value.Object, name: []const u8) EvalError!void {
-        try self.addPrivateBrandChecked(o, name);
-        const h = home orelse return;
-        if (h.getPrivateElement(name)) |elem| switch (elem) {
-            .accessor => |acc| try o.setPrivateAccessor(self.arena, name, acc.get, acc.set),
-            .method => |v| try o.setPrivateMethod(self.arena, name, v),
-            .field => |v| try o.setPrivateField(self.arena, name, v),
-        };
+    pub fn addPrivateMethodOrAccessorChecked(self: *Interpreter, o_in: *value.Object, home_in: ?*value.Object, name: []const u8) EvalError!void {
+        var frame = OperandFrame(2).init(.{
+            Value.obj(o_in),
+            if (home_in) |h| Value.obj(h) else Value.undef(),
+        });
+        frame.enter(self);
+        defer frame.leave(self);
+        try self.addPrivateBrandChecked(frame.values[0].asObj(), name);
+        const h = if (home_in != null) frame.values[1].asObj() else return;
+        if (h.getPrivateElement(name)) |elem| {
+            const cur_o = frame.values[0].asObj();
+            switch (elem) {
+                .accessor => |acc| {
+                    var acc_frame = OperandFrame(2).init(.{
+                        acc.get orelse Value.undef(),
+                        acc.set orelse Value.undef(),
+                    });
+                    acc_frame.enter(self);
+                    defer acc_frame.leave(self);
+                    try cur_o.setPrivateAccessor(
+                        self.arena,
+                        name,
+                        if (acc.get != null) acc_frame.values[0] else null,
+                        if (acc.set != null) acc_frame.values[1] else null,
+                    );
+                },
+                .method => |v| {
+                    var v_frame = OperandFrame(1).init(.{v});
+                    v_frame.enter(self);
+                    defer v_frame.leave(self);
+                    try cur_o.setPrivateMethod(self.arena, name, v_frame.values[0]);
+                },
+                .field => |v| {
+                    var v_frame = OperandFrame(1).init(.{v});
+                    v_frame.enter(self);
+                    defer v_frame.leave(self);
+                    try cur_o.setPrivateField(self.arena, name, v_frame.values[0]);
+                },
+            }
+        }
     }
 
-    pub fn initializePrivateClassField(self: *Interpreter, o: *value.Object, name: []const u8, field_value: Value) EvalError!void {
-        try self.addPrivateBrandChecked(o, name);
-        try o.setPrivateField(self.arena, name, field_value);
+    pub fn initializePrivateClassField(self: *Interpreter, o_in: *value.Object, name: []const u8, field_value: Value) EvalError!void {
+        var frame = OperandFrame(2).init(.{ Value.obj(o_in), field_value });
+        frame.enter(self);
+        defer frame.leave(self);
+        try self.addPrivateBrandChecked(frame.values[0].asObj(), name);
+        try frame.values[0].asObj().setPrivateField(self.arena, name, frame.values[1]);
     }
 
     pub fn initializePublicClassField(self: *Interpreter, receiver: Value, key: []const u8, field_value: Value) EvalError!void {
@@ -5781,11 +5818,18 @@ pub const Interpreter = struct {
             .object => if (v.asObj().is_symbol) "Symbol" else if (v.asObj().is_bigint) "BigInt" else unreachable,
             else => unreachable,
         };
+        var frame = OperandFrame(3).init(.{ v, Value.undef(), Value.undef() });
+        frame.enter(self);
+        defer frame.leave(self);
+        const proto = try self.primitiveWrapperProto(ctor_name);
+        if (proto) |p| frame.values[1] = Value.obj(p);
         const o = try gc_mod.allocObj(self.arena);
         o.* = .{};
-        try o.setBoxedPrimitive(self.arena, v);
-        if (try self.primitiveWrapperProto(ctor_name)) |proto| o.setProtoAtomic(proto);
-        return o;
+        frame.values[2] = Value.obj(o);
+        try o.setBoxedPrimitive(self.arena, frame.values[0]);
+        const cur_o = frame.values[2].asObj();
+        if (proto != null) cur_o.setProtoAtomic(frame.values[1].asObj());
+        return cur_o;
     }
 
     /// The [[Prototype]] `toObject` gives the wrapper of a primitive whose
@@ -7499,15 +7543,18 @@ pub const Interpreter = struct {
                         ),
                         else => try self.eval(dx),
                     };
+                    var v_frame = OperandFrame(1).init(.{v});
+                    v_frame.enter(self);
+                    defer v_frame.leave(self);
                     if (e.default_name.len > 0) {
-                        try self.env.put(e.default_name, v);
-                    } else if (v.isObject()) {
+                        try self.env.put(e.default_name, v_frame.values[0]);
+                    } else if (v_frame.values[0].isObject()) {
                         // `export default function(){}` / `class{}` / arrow / other
                         // anonymous AssignmentExpression: NamedEvaluation names it
                         // "default".
-                        try self.maybeNameAnon(v, dx, "default");
+                        try self.maybeNameAnon(v_frame.values[0], dx, "default");
                     }
-                    try self.env.put("*default*", v);
+                    try self.env.put("*default*", v_frame.values[0]);
                     break :blk Value.undef();
                 }
                 break :blk Value.undef(); // `export { … }` / `export * …`: no runtime effect
@@ -8125,7 +8172,8 @@ pub const Interpreter = struct {
             const object = self.tempRoot(current_root, current).asObj();
             try self.checkRestricted(object);
             if (object.proxyHandler() != null or object.proxy_revoked or moduleNsOf(object) != null) {
-                const descriptor = try builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ self.tempRoot(current_root, current), try self.keyToValue(key) });
+                const key_val = try self.keyToValue(key);
+                const descriptor = try builtins.objectGetOwnPropertyDescriptor(@ptrCast(self), Value.undef(), &.{ self.tempRoot(current_root, current), key_val });
                 if (descriptor.isObject()) return if (descriptor.asObj().getOwn("enumerable")) |enumerable| enumerable.toBoolean() else false;
             } else if (objectHasOwn(object, key)) {
                 return self.propertyIsEnumerableResult(object, key);
@@ -8494,18 +8542,24 @@ pub const Interpreter = struct {
     /// A fresh per-iteration environment for a `for (let …; …; …)` loop: a child
     /// of `outer` holding each lexical binding, value-copied from `prev`.
     fn perIterEnv(self: *Interpreter, outer: *Environment, names: []const []const u8, prev: *Environment) EvalError!*Environment {
+        const outer_root = try self.pushTempEnvRoot(outer);
+        defer self.restoreTempEnvRoots(outer_root);
+        const prev_root = try self.pushTempEnvRoot(prev);
         const e = try gc_mod.allocEnv(self.arena);
-        self.initEnvironment(e, outer, false);
+        self.initEnvironment(e, self.tempEnvRoot(outer_root, outer), false);
+        const e_root = try self.pushTempEnvRoot(e);
         for (names) |n| {
-            const v = prev.get(n) orelse Value.undef();
+            const cur_prev = self.tempEnvRoot(prev_root, prev);
+            const cur_e = self.tempEnvRoot(e_root, e);
+            const v = cur_prev.get(n) orelse Value.undef();
             // Preserve const-ness across the per-iteration copy so a `const`
             // loop binding stays immutable — `for (const i = 0; …; i++)` is a
             // TypeError at the update, not a silent reassignment.
-            if (prev.isConst(n)) |is_const| {
-                if (is_const) try e.putConst(n, v) else try e.put(n, v);
-            } else try e.put(n, v);
+            if (cur_prev.isConst(n)) |is_const| {
+                if (is_const) try cur_e.putConst(n, v) else try cur_e.put(n, v);
+            } else try cur_e.put(n, v);
         }
-        return e;
+        return self.tempEnvRoot(e_root, e);
     }
 
     /// Per-iteration binding-env state for a `for-of`/`for-in` loop, threaded
@@ -8539,12 +8593,18 @@ pub const Interpreter = struct {
             state.reuse_root = null;
             state.disabled = true;
         }
+        const outer_root = try self.pushTempEnvRoot(outer);
+        var keep_reuse_slot = false;
+        defer if (!keep_reuse_slot) self.restoreTempEnvRoots(outer_root);
         const e = try gc_mod.allocEnv(self.arena);
-        self.initEnvironment(e, outer, false);
+        self.initEnvironment(e, self.tempEnvRoot(outer_root, outer), false);
         if (allow_reuse and !state.disabled) {
             state.reuse = e;
-            state.reuse_root = self.gc_env_roots.items.len;
-            try self.gc_env_roots.append(self.gcRootAllocator(), e); // root across iterations (shrunk at loop exit)
+            if (self.gc != null) {
+                self.setTempEnvRoot(outer_root, e);
+                state.reuse_root = outer_root;
+                keep_reuse_slot = true;
+            }
         }
         return e;
     }
@@ -9169,8 +9229,11 @@ pub const Interpreter = struct {
                         else => null,
                     };
                     if (fv) |v| {
-                        if (e.default_name.len > 0) try self.globalDefine(e.default_name, v) else try self.maybeNameAnon(v, dx, "default");
-                        try self.env.put("*default*", v);
+                        var v_frame = OperandFrame(1).init(.{v});
+                        v_frame.enter(self);
+                        defer v_frame.leave(self);
+                        if (e.default_name.len > 0) try self.globalDefine(e.default_name, v_frame.values[0]) else try self.maybeNameAnon(v_frame.values[0], dx, "default");
+                        try self.env.put("*default*", v_frame.values[0]);
                     }
                 }
             },
@@ -9194,6 +9257,8 @@ pub const Interpreter = struct {
             for (stmts) |s| try self.predeclareStatementLexicals(s, tdz, mark_global);
         }
         var last: Value = Value.undef();
+        const last_root = try self.pushTempRoot(last);
+        defer self.restoreTempRoots(last_root);
         var seen_value = false; // any non-empty completion accumulated yet
         for (stmts) |s| {
             if (try self.evalHoistedFunctionDecl(s)) continue; // lexical function was hoisted above; Annex B update runs now
@@ -9216,20 +9281,22 @@ pub const Interpreter = struct {
             if (self.signal != .none) {
                 if (!abruptCompletionEmpty(s) and !self.stmtCompletionEmpty(s)) {
                     last = r;
+                    self.setTempRoot(last_root, last);
                     seen_value = true;
                 }
                 self.completion_empty = !seen_value;
-                return last;
+                return self.tempRoot(last_root, last);
             }
             // UpdateEmpty: a declaration / empty statement / empty block does not
             // replace the statement list's value.
             if (!self.stmtCompletionEmpty(s)) {
                 last = r;
+                self.setTempRoot(last_root, last);
                 seen_value = true;
             }
         }
         self.completion_empty = !seen_value;
-        return last;
+        return self.tempRoot(last_root, last);
     }
 
     fn checkRestrictedGlobalLexicalNode(self: *Interpreter, node: *Node) EvalError!void {
@@ -9791,19 +9858,23 @@ pub const Interpreter = struct {
     /// `Object.getOwnPropertyNames` — sees the property that a bare access would
     /// materialize. No-op for arrows/methods/plain-async (no prototype slot) and
     /// for a function whose prototype already exists.
-    pub fn materializeFunctionPrototype(self: *Interpreter, o: *value.Object) EvalError!void {
-        if (o.jsFunction() == null or !jsFunctionHasOwnPrototypeSlot(o)) return;
-        if (o.getOwn("prototype") != null or o.getAccessor("prototype") != null) return;
-        const f = funcOf(Value.obj(o)) orelse return;
+    pub fn materializeFunctionPrototype(self: *Interpreter, o_in: *value.Object) EvalError!void {
+        if (o_in.jsFunction() == null or !jsFunctionHasOwnPrototypeSlot(o_in)) return;
+        if (o_in.getOwn("prototype") != null or o_in.getAccessor("prototype") != null) return;
+        const f = funcOf(Value.obj(o_in)) orelse return;
+        var frame = OperandFrame(2).init(.{ Value.obj(o_in), Value.undef() });
+        frame.enter(self);
+        defer frame.leave(self);
         if (f.is_generator) {
-            _ = try self.genProtoObject(o, f.is_async);
+            _ = try self.genProtoObject(frame.values[0].asObj(), f.is_async);
             return;
         }
         if (!f.is_arrow) {
-            const proto = try self.protoObject(o);
-            try o.setAttr(self.arena, "prototype", .{ .writable = true, .enumerable = false, .configurable = false });
-            try self.setProp(proto, "constructor", Value.obj(o));
-            try proto.setAttr(self.arena, "constructor", .{ .writable = true, .enumerable = false, .configurable = true });
+            const proto = try self.protoObject(frame.values[0].asObj());
+            frame.values[1] = Value.obj(proto);
+            try frame.values[0].asObj().setAttr(self.arena, "prototype", .{ .writable = true, .enumerable = false, .configurable = false });
+            try self.setProp(frame.values[1].asObj(), "constructor", frame.values[0]);
+            try frame.values[1].asObj().setAttr(self.arena, "constructor", .{ .writable = true, .enumerable = false, .configurable = true });
         }
     }
 
@@ -9871,9 +9942,8 @@ pub const Interpreter = struct {
         const name_bytes = existing_nm orelse formatted.?;
         const name_val = try Value.strAlloc(self.arena, name_bytes);
         const name_root = try self.pushTempRoot(name_val);
-        const rooted_fnv = self.tempRoot(fn_root, fnv);
-        try rooted_fnv.asObj().setOwn(self.arena, self.root_shape, "name", name_val);
-        try rooted_fnv.asObj().setAttr(self.arena, "name", .{ .writable = false, .enumerable = false, .configurable = true });
+        try self.tempRoot(fn_root, fnv).asObj().setOwn(self.arena, self.root_shape, "name", self.tempRoot(name_root, name_val));
+        try self.tempRoot(fn_root, fnv).asObj().setAttr(self.arena, "name", .{ .writable = false, .enumerable = false, .configurable = true });
         const final_fnv = self.tempRoot(fn_root, fnv);
         const final_name = self.tempRoot(name_root, name_val);
         if (funcOf(final_fnv)) |f| {
@@ -10007,9 +10077,8 @@ pub const Interpreter = struct {
         // arena), so deleting `fn.name` leaves `f.name` valid until `fn` dies.
         const name_val = try Value.strAlloc(self.arena, name);
         const name_root = try self.pushTempRoot(name_val);
-        const o = self.tempRoot(val_root, val).asObj();
-        try o.setOwn(self.arena, self.root_shape, "name", name_val);
-        try o.setAttr(self.arena, "name", .{ .writable = false, .enumerable = false, .configurable = true });
+        try self.tempRoot(val_root, val).asObj().setOwn(self.arena, self.root_shape, "name", self.tempRoot(name_root, name_val));
+        try self.tempRoot(val_root, val).asObj().setAttr(self.arena, "name", .{ .writable = false, .enumerable = false, .configurable = true });
         const final_val = self.tempRoot(val_root, val);
         const final_name = self.tempRoot(name_root, name_val);
         if (funcOf(final_val)) |f| {
@@ -10931,7 +11000,8 @@ pub const Interpreter = struct {
         else
             null;
         const publish_stable_desugaring = stable_desugaring and reused_constructor == null and
-            desugaring != null and desugaring.?.load() == 0 and self.mayAnnotateSyntax();
+            desugaring != null and desugaring.?.load() == 0 and self.mayAnnotateSyntax() and
+            self.call_state.current_code_owner == null;
         const needs_owned_code = (!stable_desugaring or (reused_constructor == null and !publish_stable_desugaring)) and
             gc_mod.allocationsAreManaged();
 
@@ -11183,6 +11253,7 @@ pub const Interpreter = struct {
                 if (!m.is_private or m.static_block != null) continue;
                 if (m.is_field and !m.is_auto_accessor) continue; // plain fields brand at their initializer
                 if (m.is_static) {
+                    class_obj = self.tempRoot(class_root, class_val).asObj();
                     try class_obj.addPrivateBrand(self.arena, m.key);
                 } else {
                     // A `get #x` / `set #x` pair shares one private name, so the
@@ -11195,7 +11266,9 @@ pub const Interpreter = struct {
                     if (!dup) try brand_names.append(code_alloc, m.key);
                 }
             }
-            cf.private_brand_names = brand_names.items;
+            if (funcOf(self.tempRoot(class_root, class_val))) |live_cf| {
+                live_cf.private_brand_names = brand_names.items;
+            }
         }
 
         // ClassDefinitionEvaluation splits into two source-order passes. Pass 1
@@ -11362,7 +11435,11 @@ pub const Interpreter = struct {
                             .absent, .deleted, .removed_continue => {},
                             .blocked => return self.throwError("TypeError", "Cannot redefine class element"),
                         }
-                        try self.setProp(home, key, cur_fv);
+                        class_val = self.tempRoot(class_root, class_val);
+                        class_obj = class_val.asObj();
+                        proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+                        home = if (m.is_static) class_obj else proto;
+                        try self.setProp(home, key, self.tempRoot(fv_root, fv));
                     }
                 },
                 .get => {
@@ -11377,7 +11454,11 @@ pub const Interpreter = struct {
                     } else {
                         if (!(try home.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, key)))
                             return self.throwError("TypeError", "Cannot redefine class element");
-                        try self.defineAccessor(home, key, cur_fv, null);
+                        class_val = self.tempRoot(class_root, class_val);
+                        class_obj = class_val.asObj();
+                        proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+                        home = if (m.is_static) class_obj else proto;
+                        try self.defineAccessor(home, key, self.tempRoot(fv_root, fv), null);
                     }
                 },
                 .set => {
@@ -11392,7 +11473,11 @@ pub const Interpreter = struct {
                     } else {
                         if (!(try home.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, key)))
                             return self.throwError("TypeError", "Cannot redefine class element");
-                        try self.defineAccessor(home, key, null, cur_fv);
+                        class_val = self.tempRoot(class_root, class_val);
+                        class_obj = class_val.asObj();
+                        proto = self.tempRoot(proto_root, Value.obj(proto)).asObj();
+                        home = if (m.is_static) class_obj else proto;
+                        try self.defineAccessor(home, key, null, self.tempRoot(fv_root, fv));
                     }
                 },
             }
@@ -11571,16 +11656,21 @@ pub const Interpreter = struct {
             // DefineField order: evaluate the initializer FIRST, then
             // PrivateFieldAdd / CreateDataPropertyOrThrow.
             const fv2 = if (m.field_init) |init_node| try self.evalNamed(init_node, name_str) else Value.undef();
+            var fv2_frame = OperandFrame(1).init(.{fv2});
+            fv2_frame.enter(self);
+            defer fv2_frame.leave(self);
             class_obj = self.tempRoot(class_root, class_val).asObj();
             if (m.is_auto_accessor) {
                 const storage_key = auto_storage_keys[i];
                 try self.addPrivateBrandChecked(class_obj, storage_key);
-                try class_obj.setPrivateField(self.arena, storage_key, fv2);
+                class_obj = self.tempRoot(class_root, class_val).asObj();
+                try class_obj.setPrivateField(self.arena, storage_key, fv2_frame.values[0]);
             } else if (value.isPrivateKey(key)) {
                 try self.addPrivateBrandChecked(class_obj, key);
-                try class_obj.setPrivateField(self.arena, key, fv2);
+                class_obj = self.tempRoot(class_root, class_val).asObj();
+                try class_obj.setPrivateField(self.arena, key, fv2_frame.values[0]);
             } else {
-                try builtins.defineDescriptor(self, class_obj, key, .data(fv2));
+                try builtins.defineDescriptor(self, class_obj, key, .data(fv2_frame.values[0]));
             }
         }
         return self.tempRoot(class_root, class_val);
@@ -11649,14 +11739,33 @@ pub const Interpreter = struct {
                 buf.roots.values = buf.stack[0 .. idx + 1];
                 return;
             }
+            var item_frame = OperandFrame(1).init(.{v});
+            item_frame.enter(self);
+            defer item_frame.leave(self);
             const alloc = buf.heap_alloc orelse blk: {
                 const a = gc_mod.temporaryAllocator(self.arena);
-                try buf.heap.ensureTotalCapacity(a, buf.roots.values.len + 1);
-                buf.heap.appendSliceAssumeCapacity(buf.roots.values);
+                const init_cap = @max(buf.roots.values.len + 1, 16);
+                const init_mem = try a.alloc(Value, init_cap);
+                const cur_stack = buf.roots.values;
+                @memcpy(init_mem[0..cur_stack.len], cur_stack);
+                buf.heap = .{ .items = init_mem[0..cur_stack.len], .capacity = init_cap };
                 buf.heap_alloc = a;
+                buf.roots.values = buf.heap.items;
                 break :blk a;
             };
-            try buf.heap.append(alloc, v);
+            if (buf.heap.items.len == buf.heap.capacity) {
+                const new_cap = @max(buf.heap.capacity * 2, 16);
+                const new_mem = try alloc.alloc(Value, new_cap);
+                const old_items = buf.heap.items;
+                const old_cap = buf.heap.capacity;
+                @memcpy(new_mem[0..old_items.len], old_items);
+                new_mem[old_items.len] = item_frame.values[0];
+                buf.heap = .{ .items = new_mem[0 .. old_items.len + 1], .capacity = new_cap };
+                buf.roots.values = buf.heap.items;
+                if (old_cap > 0) alloc.free(old_items.ptr[0..old_cap]);
+                return;
+            }
+            buf.heap.appendAssumeCapacity(item_frame.values[0]);
             buf.roots.values = buf.heap.items;
         }
 
@@ -11725,37 +11834,32 @@ pub const Interpreter = struct {
         }
         const RootedSink = struct {
             buf: *RootedArgBuffer,
-            allocator: std.mem.Allocator,
-            fn add(sink: @This(), _: *Interpreter, item: Value) EvalError!void {
-                try sink.buf.heap.append(sink.allocator, item);
-                sink.buf.roots.values = sink.buf.heap.items;
+            fn add(sink: @This(), interpreter: *Interpreter, item: Value) EvalError!void {
+                try sink.buf.append(interpreter, item);
             }
         };
         for (arg_nodes) |an| {
             if (an.* == .spread) {
-                try self.spreadEach(try self.eval(an.spread), RootedSink{ .buf = buf, .allocator = alloc });
+                try self.spreadEach(try self.eval(an.spread), RootedSink{ .buf = buf });
             } else {
-                try buf.heap.append(alloc, try self.eval(an));
-                buf.roots.values = buf.heap.items;
+                try buf.append(self, try self.eval(an));
             }
         }
         return buf.roots.values;
     }
 
-    /// Expand an iterable into `list` for `...spread`. The full iterator protocol
+    /// Expand an iterable into `buf` for `...spread`. The full iterator protocol
     /// is required even for packed arrays: `%ArrayIteratorPrototype%.next` is an
     /// observable mutable property, so a direct element-copy shortcut would skip
     /// both its lookup and calls.
-    /// Appends what `v` iterates to `list`, a list the caller owns (an argument list).
-    pub fn spreadInto(self: *Interpreter, list: *std.ArrayListUnmanaged(Value), v: Value) EvalError!void {
-        const ListSink = struct {
-            list: *std.ArrayListUnmanaged(Value),
-            allocator: std.mem.Allocator,
-            fn add(sink: @This(), _: *Interpreter, item: Value) EvalError!void {
-                try sink.list.append(sink.allocator, item);
+    pub fn spreadInto(self: *Interpreter, buf: *RootedArgBuffer, v: Value) EvalError!void {
+        const RootedSink = struct {
+            buf: *RootedArgBuffer,
+            fn add(sink: @This(), interpreter: *Interpreter, item: Value) EvalError!void {
+                try sink.buf.append(interpreter, item);
             }
         };
-        try self.spreadEach(v, ListSink{ .list = list, .allocator = self.arena });
+        try self.spreadEach(v, RootedSink{ .buf = buf });
     }
 
     /// Appends what `v` iterates to the array literal `target`. Each value goes
@@ -12187,10 +12291,9 @@ pub const Interpreter = struct {
             try self.tempRoot(raw_root, raw_val).asObj().appendElement(self.arena, elem);
         }
         try freezeTemplateArray(self, self.tempRoot(raw_root, raw_val).asObj());
-        const cur_s = self.tempRoot(s_root, s_val).asObj();
-        try cur_s.setOwn(self.arena, self.root_shape, "raw", self.tempRoot(raw_root, raw_val));
-        try cur_s.setAttr(self.arena, "raw", .{ .writable = false, .enumerable = false, .configurable = false });
-        try freezeTemplateArray(self, cur_s);
+        try self.tempRoot(s_root, s_val).asObj().setOwn(self.arena, self.root_shape, "raw", self.tempRoot(raw_root, raw_val));
+        try self.tempRoot(s_root, s_val).asObj().setAttr(self.arena, "raw", .{ .writable = false, .enumerable = false, .configurable = false });
+        try freezeTemplateArray(self, self.tempRoot(s_root, s_val).asObj());
         // A peer thread may have published this site meanwhile; every
         // evaluation must observe the one object the realm kept.
         return (try self.publishLiteral(.template, site, self.tempRoot(s_root, s_val))).asObj();
@@ -12325,15 +12428,18 @@ pub const Interpreter = struct {
         );
     }
 
-    fn freezeTemplateArray(self: *Interpreter, obj: *value.Object) EvalError!void {
+    fn freezeTemplateArray(self: *Interpreter, obj_in: *value.Object) EvalError!void {
+        var obj_frame = OperandFrame(1).init(.{Value.obj(obj_in)});
+        obj_frame.enter(self);
+        defer obj_frame.leave(self);
         var i: usize = 0;
-        while (i < obj.elementsLen()) : (i += 1) {
+        while (i < obj_frame.values[0].asObj().elementsLen()) : (i += 1) {
             var buf: [24]u8 = undefined;
             const key = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
-            try obj.setAttr(self.arena, key, .{ .writable = false, .enumerable = true, .configurable = false });
+            try obj_frame.values[0].asObj().setAttr(self.arena, key, .{ .writable = false, .enumerable = true, .configurable = false });
         }
-        try obj.setAttr(self.arena, "length", .{ .writable = false, .enumerable = false, .configurable = false });
-        obj.setExtensible(false);
+        try obj_frame.values[0].asObj().setAttr(self.arena, "length", .{ .writable = false, .enumerable = false, .configurable = false });
+        obj_frame.values[0].asObj().setExtensible(false);
     }
 
     /// Invoke a callable value with `this = undefined`.
@@ -12494,9 +12600,19 @@ pub const Interpreter = struct {
         defer self.depth -= 1;
         // Expose the callee object to the native (it isn't a parameter), so
         // closures-over-data like Promise resolve/reject can find their slot.
-        const saved_native = self.active_native;
+        // Root both saved_native and saved_nt across the native call so moving
+        // GC never leaves stale pointers on deferred restore.
+        var saved_roots = OperandFrame(2).init(.{
+            if (self.active_native) |n| Value.obj(n) else Value.undef(),
+            self.new_target,
+        });
+        saved_roots.enter(self);
         self.active_native = obj;
-        defer self.active_native = saved_native;
+        defer {
+            self.active_native = if (saved_roots.values[0].isObject()) saved_roots.values[0].asObj() else null;
+            self.new_target = saved_roots.values[1];
+            saved_roots.leave(self);
+        }
         if (obj.hostCallback() != null) self.recordExecutionTier(.host_callbacks);
         // A plain [[Call]] has new.target = undefined; without this reset a
         // native that guards construction (e.g. `Symbol`, `BigInt`) called from
@@ -12505,9 +12621,7 @@ pub const Interpreter = struct {
         // exception: it runs its code in the caller's context, so `new.target`
         // inside `eval(...)` inherits the caller's (an indirect eval still gets
         // undefined via the general reset).
-        const saved_nt = self.new_target;
         if (!self.direct_eval_call) self.new_target = Value.undef();
-        defer self.new_target = saved_nt;
         // A native may move `steps` or `step_budget` (a host lowering the
         // budget expects exhaustion at the very next bytecode instruction).
         defer self.step_limit = 0;
@@ -12694,9 +12808,8 @@ pub const Interpreter = struct {
         // SetFunctionLength precedes Get(target, "name"). Besides the proxy
         // access order, preserve the failure boundary: an OOM while publishing
         // length must not run a user-defined name getter.
-        const cur_obj = self.tempRoot(obj_root, Value.obj(obj)).asObj();
-        try cur_obj.setOwn(self.arena, self.root_shape, "length", Value.num(bound_len));
-        try cur_obj.setAttr(self.arena, "length", ro_attr);
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setOwn(self.arena, self.root_shape, "length", Value.num(bound_len));
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setAttr(self.arena, "length", ro_attr);
         const tgt_name = try self.getProperty(self.tempRoot(target_root, Value.obj(target)), "name");
         // The observable Get above stays eager. The resulting String is a flat
         // slice over shared prepend storage, so repeated bind() calls retain
@@ -12705,9 +12818,8 @@ pub const Interpreter = struct {
         const bname = try Value.boundName(self.arena, base_name);
         const bname_root = try self.pushTempRoot(bname);
         defer self.restoreTempRoots(bname_root);
-        const final_obj = self.tempRoot(obj_root, Value.obj(obj)).asObj();
-        try final_obj.setOwn(self.arena, self.root_shape, "name", self.tempRoot(bname_root, bname));
-        try final_obj.setAttr(self.arena, "name", ro_attr);
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setOwn(self.arena, self.root_shape, "name", self.tempRoot(bname_root, bname));
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setAttr(self.arena, "name", ro_attr);
         return self.tempRoot(obj_root, Value.obj(obj));
     }
 
@@ -12764,19 +12876,20 @@ pub const Interpreter = struct {
         } else "";
         if (has_msg) {
             const message_value = try Value.strAlloc(self.arena, msg);
-            const rooted_error = self.tempRoot(err_root, err).asObj();
-            try self.setProp(rooted_error, "message", message_value);
-            try rooted_error.setAttr(self.arena, "message", .{ .enumerable = false, .configurable = true, .writable = true });
+            var msg_frame = OperandFrame(1).init(.{message_value});
+            msg_frame.enter(self);
+            defer msg_frame.leave(self);
+            try self.setProp(self.tempRoot(err_root, err).asObj(), "message", msg_frame.values[0]);
+            try self.tempRoot(err_root, err).asObj().setAttr(self.arena, "message", .{ .enumerable = false, .configurable = true, .writable = true });
         }
 
         if (suppressed) {
             // SuppressedError(error, suppressed, message): the first two arguments
             // become non-enumerable own `error` / `suppressed` properties.
-            const rooted_error = self.tempRoot(err_root, err).asObj();
-            try self.setProp(rooted_error, "error", self.errorArgument(args, args_root, 0));
-            try rooted_error.setAttr(self.arena, "error", .{ .enumerable = false, .configurable = true, .writable = true });
-            try self.setProp(rooted_error, "suppressed", self.errorArgument(args, args_root, 1));
-            try rooted_error.setAttr(self.arena, "suppressed", .{ .enumerable = false, .configurable = true, .writable = true });
+            try self.setProp(self.tempRoot(err_root, err).asObj(), "error", self.errorArgument(args, args_root, 0));
+            try self.tempRoot(err_root, err).asObj().setAttr(self.arena, "error", .{ .enumerable = false, .configurable = true, .writable = true });
+            try self.setProp(self.tempRoot(err_root, err).asObj(), "suppressed", self.errorArgument(args, args_root, 1));
+            try self.tempRoot(err_root, err).asObj().setAttr(self.arena, "suppressed", .{ .enumerable = false, .configurable = true, .writable = true });
         }
 
         // ES2022 `cause` option: `new Error(msg, { cause })` installs a
@@ -12789,18 +12902,22 @@ pub const Interpreter = struct {
         if (!suppressed and builtins.isRealObject(options)) {
             if (try self.inOperator(Value.str("cause"), options)) {
                 const cause = try self.getProperty(self.errorArgument(args, args_root, opt_i), "cause");
-                const rooted_error = self.tempRoot(err_root, err).asObj();
-                try self.setProp(rooted_error, "cause", cause);
-                try rooted_error.setAttr(self.arena, "cause", .{ .enumerable = false, .configurable = true, .writable = true });
+                var cause_frame = OperandFrame(1).init(.{cause});
+                cause_frame.enter(self);
+                defer cause_frame.leave(self);
+                try self.setProp(self.tempRoot(err_root, err).asObj(), "cause", cause_frame.values[0]);
+                try self.tempRoot(err_root, err).asObj().setAttr(self.arena, "cause", .{ .enumerable = false, .configurable = true, .writable = true });
             }
         }
         if (aggregate) {
             // AggregateError: CreateArrayFromList uses the active constructor
             // realm, independently of the outer error's NewTarget prototype.
             const errs = try self.iterableToArray(self.errorArgument(args, args_root, 0));
-            const rooted_error = self.tempRoot(err_root, err).asObj();
-            try self.setProp(rooted_error, "errors", errs);
-            try rooted_error.setAttr(self.arena, "errors", .{ .enumerable = false, .configurable = true, .writable = true });
+            var errs_frame = OperandFrame(1).init(.{errs});
+            errs_frame.enter(self);
+            defer errs_frame.leave(self);
+            try self.setProp(self.tempRoot(err_root, err).asObj(), "errors", errs_frame.values[0]);
+            try self.tempRoot(err_root, err).asObj().setAttr(self.arena, "errors", .{ .enumerable = false, .configurable = true, .writable = true });
         }
         return self.tempRoot(err_root, err);
     }
@@ -12845,13 +12962,14 @@ pub const Interpreter = struct {
         // `Object.jsFunction()`) as a precise root for the call's duration.
         // `lock_microtasks` is true iff `parallel_js` (which the parallel marker requires), so the
         // single-threaded hot path pays nothing.
-        const callee_rooted = self.lock_microtasks and func.obj != null;
+        const callee_rooted = self.lock_microtasks;
         const callee_root_mark = if (callee_rooted) mark: {
-            const m = try self.pushTempRoot(Value.obj(func.obj.?));
+            const initial_callee = if (func.obj) |o| Value.obj(o) else Value.undef();
+            const m = try self.pushTempRoot(initial_callee);
             // Shade the callee now: a concurrent mark may begin before this root is
             // republished at the next safepoint, and the marker would otherwise miss
             // it (idempotent, a no-op when no mark is active).
-            gc_mod.barrierValue(Value.obj(func.obj.?));
+            if (func.obj != null) gc_mod.barrierValue(initial_callee);
             break :mark m;
         } else 0;
         defer if (callee_rooted) self.restoreTempRoots(callee_root_mark);
@@ -12926,6 +13044,11 @@ pub const Interpreter = struct {
             const next_func: *Function = @ptrCast(@alignCast(erased));
             if (next_func.is_generator or next_func.is_async or next_func.is_class_constructor)
                 return self.callValueWithThisAtSite(tail.callee, tail.args, tail.this_value, tail.site);
+            if (callee_rooted) {
+                const next_callee = Value.obj(obj);
+                self.setTempRoot(callee_root_mark, next_callee);
+                gc_mod.barrierValue(next_callee);
+            }
             cur_func = next_func;
             cur_args = tail.args;
             cur_this = tail.this_value;
@@ -13020,6 +13143,8 @@ pub const Interpreter = struct {
             .caller_home = self.call_state.home_object,
             .caller_super = self.call_state.super_ctor,
             .caller_new_target = self.new_target,
+            .callee_this = this_val,
+            .callee_new_target = new_target,
             .caller_global = self.global_object,
             .caller_import_meta = self.call_state.import_meta_obj,
             .caller_this_cell = self.this_cell,
@@ -13031,8 +13156,12 @@ pub const Interpreter = struct {
         defer self.gc_tree_call_roots = roots.previous;
         const args_root = try self.pushTempRootSlice(args);
         defer self.restoreTempRoots(args_root);
+        func = roots.function;
         var call_env = try self.acquireCallEnvironment(func);
+        func = roots.function;
         roots.environment = call_env;
+        var cur_this = roots.callee_this;
+        var cur_new_target = roots.callee_new_target;
         // On normal completion the activation is fully instantiated and safe to
         // clear. Any error can interrupt a binding insertion, so preserve that
         // cell for the GC finalizer rather than caching a potentially partial
@@ -13069,7 +13198,7 @@ pub const Interpreter = struct {
         var debug_call_frame = DebugCallFrame{
             .function_name = func.name,
             .environment = call_env,
-            .this_value = this_val,
+            .this_value = cur_this,
             .strict = func.is_strict,
             .caller = saved_debug_call_frame,
         };
@@ -13078,7 +13207,7 @@ pub const Interpreter = struct {
             .function_identity = @intFromPtr(func.body),
             .definition_location = func.definition_location,
             .code_owner = func.code_owner,
-            .code_type = if (!new_target.isUndefined() or func.is_class_constructor) .constructor else .function,
+            .code_type = if (!cur_new_target.isUndefined() or func.is_class_constructor) .constructor else .function,
             .is_async = func.is_async,
             .caller = saved_stack_trace_call_frame,
         };
@@ -13158,7 +13287,7 @@ pub const Interpreter = struct {
         // Async/generator bodies have their own completion wrappers. A prepared
         // call cannot escape through the ordinary synchronous trampoline without
         // bypassing promise/generator completion semantics.
-        self.tree_tail_allowed = func.is_strict and new_target.isUndefined() and
+        self.tree_tail_allowed = func.is_strict and cur_new_target.isUndefined() and
             !func.is_async and !func.is_generator;
         self.tree_tail_call = null;
         self.call_state.import_meta_slot = func.import_meta_slot;
@@ -13177,15 +13306,21 @@ pub const Interpreter = struct {
             // Arrows ignore the provided `this` and use the lexically captured one.
             func.arrow_this
         else if (!func.is_strict) blk: {
-            if (this_val.isNull() or this_val.isUndefined()) {
+            if (cur_this.isNull() or cur_this.isUndefined()) {
                 if (func.realm_global) |global| break :blk Value.obj(global);
                 if (self.env.get("globalThis")) |gt| if (gt.isObject()) break :blk gt;
-                break :blk if (self.global_object) |g| Value.obj(g) else this_val;
+                break :blk if (self.global_object) |g| Value.obj(g) else cur_this;
             }
-            if (!this_val.isObject() or this_val.asObj().is_symbol or this_val.asObj().is_bigint)
-                break :blk Value.obj(try self.toObject(this_val));
-            break :blk this_val;
-        } else this_val;
+            if (!cur_this.isObject() or cur_this.asObj().is_symbol or cur_this.asObj().is_bigint) {
+                const boxed_this = Value.obj(try self.toObject(cur_this));
+                func = roots.function;
+                call_env = roots.environment.?;
+                cur_this = roots.callee_this;
+                cur_new_target = roots.callee_new_target;
+                break :blk boxed_this;
+            }
+            break :blk cur_this;
+        } else cur_this;
         self.call_state.home_object = func.home_object;
         // GetSuperConstructor reads the running constructor's CURRENT [[Prototype]]
         // dynamically (e.g. after `Object.setPrototypeOf(C, …)`), not a value frozen
@@ -13196,7 +13331,7 @@ pub const Interpreter = struct {
             (if (func.obj) |fo| fo.protoAtomic() else func.super_ctor)
         else
             func.super_ctor;
-        self.new_target = if (func.is_arrow) func.arrow_new_target else new_target; // arrows capture lexically at creation
+        self.new_target = if (func.is_arrow) func.arrow_new_target else cur_new_target; // arrows capture lexically at creation
         self.call_state.direct_eval_new_target_allowed = if (func.is_arrow) func.arrow_direct_eval_new_target_allowed else true;
         // A non-arrow function call is a fresh context that is not a field
         // initializer; an arrow carries the field-initializer context LEXICALLY from
@@ -13234,7 +13369,7 @@ pub const Interpreter = struct {
         } else {
             self.this_cell = null;
         }
-        if (func.is_class_constructor and new_target.isUndefined())
+        if (func.is_class_constructor and cur_new_target.isUndefined())
             return throwClassConstructorCallError(self, func);
 
         // Non-arrow functions get an `arguments` array-like over the call args —
@@ -13458,39 +13593,62 @@ pub const Interpreter = struct {
         } });
     }
 
-    fn createArgumentsObjectWithMap(self: *Interpreter, func: *Function, args: []const Value, map_target: ArgumentsMapTarget) EvalError!Value {
+    fn createArgumentsObjectWithMap(self: *Interpreter, initial_func: *Function, args: []const Value, map_target: ArgumentsMapTarget) EvalError!Value {
+        // Root `func.obj` in an inline OperandFrame (zero heap allocation, safe
+        // even for the `.snapshot` pre-reserved-capacity contract) and root
+        // `args`/`call_env` for non-snapshot callers so allocations below cannot
+        // leave stale pointers after a moving GC.
+        var func_frame = OperandFrame(2).init(.{
+            if (initial_func.obj) |fo| Value.obj(fo) else Value.undef(),
+            Value.undef(),
+        });
+        func_frame.enter(self);
+        defer func_frame.leave(self);
+        const args_root = if (map_target != .snapshot) try self.pushTempRootSlice(args) else 0;
+        defer if (map_target != .snapshot) self.restoreTempRoots(args_root);
+        const env_root = switch (map_target) {
+            .environment => |call_env| try self.pushTempEnvRoot(call_env),
+            else => 0,
+        };
+        defer if (map_target == .environment) self.restoreTempEnvRoots(env_root);
+
         const args_obj = try self.newArray();
+        func_frame.values[1] = args_obj;
         // Snapshot inputs occupy reserved precise-root slots. Publish the result
         // into the remaining slot before side-storage allocation can recover
-        // with a collection. This builder has no moving safepoint or JS call.
+        // with a collection.
         const result_root = self.gc_temp_roots.items.len;
         if (map_target == .snapshot and self.gc != null)
             self.gc_temp_roots.appendAssumeCapacity(args_obj);
         defer if (map_target == .snapshot) self.restoreTempRoots(result_root);
-        args_obj.asObj().is_arguments = true;
+        func_frame.values[1].asObj().is_arguments = true;
         // The arguments exotic object's [[Prototype]] is %Object.prototype%
         // (not Array.prototype): it has no inherited array methods, and
         // `arguments.toString()` is Object.prototype.toString -> "[object
         // Arguments]". Index storage and for-of still use the `is_array` path.
-        if (self.objectProto()) |op| args_obj.asObj().proto = op;
+        if (self.objectProto()) |op| func_frame.values[1].asObj().proto = op;
         // It does have an own @@iterator = %Array.prototype.values% (so
         // `arguments[Symbol.iterator]()` yields an Array Iterator).
         if (self.arrayProtoObj()) |ap| if (self.symbolIteratorKey()) |ik| {
             if (ap.getOwn(ik)) |it| {
-                try args_obj.asObj().setOwn(self.arena, self.root_shape, ik, it);
-                try args_obj.asObj().setAttr(self.arena, ik, .{ .writable = true, .enumerable = false, .configurable = true });
+                var it_frame = OperandFrame(1).init(.{it});
+                it_frame.enter(self);
+                defer it_frame.leave(self);
+                try func_frame.values[1].asObj().setOwn(self.arena, self.root_shape, ik, it_frame.values[0]);
+                try func_frame.values[1].asObj().setAttr(self.arena, ik, .{ .writable = true, .enumerable = false, .configurable = true });
             }
         };
-        try args_obj.asObj().setOwn(self.arena, self.root_shape, "length", Value.num(@floatFromInt(args.len)));
-        try args_obj.asObj().setAttr(self.arena, "length", .{ .writable = true, .enumerable = false, .configurable = true });
+        try func_frame.values[1].asObj().setOwn(self.arena, self.root_shape, "length", Value.num(@floatFromInt(args.len)));
+        try func_frame.values[1].asObj().setAttr(self.arena, "length", .{ .writable = true, .enumerable = false, .configurable = true });
         for (args, 0..) |av, index| {
             const captured = switch (map_target) {
                 .snapshot => |root| self.gc_temp_roots.items[root + index],
-                else => av,
+                else => self.tempRoot(args_root + index, av),
             };
-            try args_obj.asObj().appendElement(self.arena, captured);
+            try func_frame.values[1].asObj().appendElement(self.arena, captured);
         }
 
+        var func = if (func_frame.values[0].isObject()) (funcOf(func_frame.values[0]) orelse initial_func) else initial_func;
         // Strict mode's `arguments.callee` is a poison-pill accessor whose get
         // and set are both `%ThrowTypeError%`. Non-simple sloppy formals also
         // use an unmapped arguments object with the poison pill.
@@ -13503,30 +13661,36 @@ pub const Interpreter = struct {
         }
         if (func.is_strict or non_simple_params) {
             if (self.throwTypeError()) |tte| {
-                try args_obj.asObj().setAccessor(self.arena, "callee", Value.obj(tte), Value.obj(tte));
-                try args_obj.asObj().setAttr(self.arena, "callee", .{ .enumerable = false, .configurable = false });
+                var tte_frame = OperandFrame(1).init(.{Value.obj(tte)});
+                tte_frame.enter(self);
+                defer tte_frame.leave(self);
+                try func_frame.values[1].asObj().setAccessor(self.arena, "callee", tte_frame.values[0], tte_frame.values[0]);
+                try func_frame.values[1].asObj().setAttr(self.arena, "callee", .{ .enumerable = false, .configurable = false });
             }
-        } else if (func.obj) |fo| {
+        } else if (func_frame.values[0].isObject()) {
             // A mapped (sloppy, simple-parameter) arguments object's `callee` is
             // an own data property = the callee function itself.
-            try args_obj.asObj().setOwn(self.arena, self.root_shape, "callee", Value.obj(fo));
-            try args_obj.asObj().setAttr(self.arena, "callee", .{ .writable = true, .enumerable = map_target == .snapshot, .configurable = true });
+            try func_frame.values[1].asObj().setOwn(self.arena, self.root_shape, "callee", func_frame.values[0]);
+            try func_frame.values[1].asObj().setAttr(self.arena, "callee", .{ .writable = true, .enumerable = map_target == .snapshot, .configurable = true });
         }
 
+        func = if (func_frame.values[0].isObject()) (funcOf(func_frame.values[0]) orelse initial_func) else initial_func;
         // Mapped arguments [[ParameterMap]]: in sloppy mode with simple
         // parameters, each in-range index aliases its parameter binding.
         if (map_target != .snapshot and !func.is_strict and !non_simple_params and func.params.len > 0) {
             const n = @min(args.len, func.params.len);
-            const cold = try args_obj.asObj().ensureCold(self.arena);
+            const cold = try func_frame.values[1].asObj().ensureCold(self.arena);
+            func = if (func_frame.values[0].isObject()) (funcOf(func_frame.values[0]) orelse initial_func) else initial_func;
             switch (map_target) {
                 .snapshot => unreachable,
                 .environment => |call_env| {
-                    const names_allocator = try args_obj.asObj().argMapNamesAllocator(self.arena);
+                    const names_allocator = try func_frame.values[1].asObj().argMapNamesAllocator(self.arena);
                     const names = try names_allocator.alloc([]const u8, n);
                     errdefer names_allocator.free(names);
-                    const severed_allocator = try args_obj.asObj().argMapSeveredAllocator(self.arena);
+                    const severed_allocator = try func_frame.values[1].asObj().argMapSeveredAllocator(self.arena);
                     const severed = try severed_allocator.alloc(std.atomic.Value(bool), n);
                     errdefer severed_allocator.free(severed);
+                    func = if (func_frame.values[0].isObject()) (funcOf(func_frame.values[0]) orelse initial_func) else initial_func;
                     for (names, 0..) |*nm, i| nm.* = func.params[i].name;
                     for (severed) |*flag| flag.* = .init(false);
                     // A duplicated parameter name maps only its last index.
@@ -13555,19 +13719,21 @@ pub const Interpreter = struct {
                     }
                     // A mapped arguments object may outlive the call and
                     // continues to alias Environment-backed parameters.
-                    call_env.markCaptured();
-                    cold.arg_map_env = @ptrCast(call_env);
-                    cold.arg_map_names = names;
-                    cold.arg_map_names_owned_strings = owned_name_strings;
-                    cold.arg_map_severed = severed;
+                    const cur_call_env = self.tempEnvRoot(env_root, call_env);
+                    cur_call_env.markCaptured();
+                    const cur_cold = func_frame.values[1].asObj().coldState().?;
+                    cur_cold.arg_map_env = @ptrCast(cur_call_env);
+                    cur_cold.arg_map_names = names;
+                    cur_cold.arg_map_names_owned_strings = owned_name_strings;
+                    cur_cold.arg_map_severed = severed;
                 },
                 .frame => |frame| {
                     if (frame.mapped_parameter_indices.len > frame.slot_values.len)
                         return self.throwError("InternalError", "invalid mapped arguments frame layout");
-                    const values_allocator = try args_obj.asObj().argMapValuesAllocator(self.arena);
+                    const values_allocator = try func_frame.values[1].asObj().argMapValuesAllocator(self.arena);
                     const values = try values_allocator.alloc(std.atomic.Value(u64), n);
                     errdefer values_allocator.free(values);
-                    const severed_allocator = try args_obj.asObj().argMapSeveredAllocator(self.arena);
+                    const severed_allocator = try func_frame.values[1].asObj().argMapSeveredAllocator(self.arena);
                     const severed = try severed_allocator.alloc(std.atomic.Value(bool), n);
                     errdefer severed_allocator.free(severed);
                     for (values) |*cell| cell.* = .init(Value.undef().bits);
@@ -13577,12 +13743,13 @@ pub const Interpreter = struct {
                         values[argument_index].store(frame.slot_values[slot].bits, .monotonic);
                         severed[argument_index].store(false, .monotonic);
                     }
-                    cold.arg_map_values = values;
-                    cold.arg_map_severed = severed;
+                    const cur_cold = func_frame.values[1].asObj().coldState() orelse cold;
+                    cur_cold.arg_map_values = values;
+                    cur_cold.arg_map_severed = severed;
                 },
             }
         }
-        return args_obj;
+        return func_frame.values[1];
     }
 
     pub fn bindFunctionParams(self: *Interpreter, func: *Function, args: []const Value) EvalError!void {
@@ -13669,9 +13836,12 @@ pub const Interpreter = struct {
         for (params, 0..) |p, i| {
             if (p.is_rest) {
                 const rest = try self.newArray();
+                const rest_root = try self.pushTempRoot(rest);
+                defer self.restoreTempRoots(rest_root);
                 var j = i;
-                while (j < args.len) : (j += 1) try rest.asObj().appendElement(self.arena, self.tempRoot(args_root + j, args[j]));
-                if (p.pattern) |pat| try self.bindPattern(pat, rest, true) else try self.env.put(p.name, rest);
+                while (j < args.len) : (j += 1) try self.tempRoot(rest_root, rest).asObj().appendElement(self.arena, self.tempRoot(args_root + j, args[j]));
+                const final_rest = self.tempRoot(rest_root, rest);
+                if (p.pattern) |pat| try self.bindPattern(pat, final_rest, true) else try self.env.put(p.name, final_rest);
                 break;
             }
             var v: Value = if (i < args.len) self.tempRoot(args_root + i, args[i]) else Value.undef();
@@ -14213,13 +14383,16 @@ pub const Interpreter = struct {
 
     /// Apply the deletion half of ArraySetLength after writability/coercion
     /// checks. Returns false when a non-configurable element blocks the shrink.
-    pub fn setArrayLength(self: *Interpreter, o: *value.Object, requested_len: usize) EvalError!bool {
-        if (!o.is_arguments and o.attrsMap() == null and o.accessorsMap() == null and !o.has_indexed_property.load(.monotonic)) {
-            try o.truncateDenseElementsAndSetLength(self.arena, requested_len);
+    pub fn setArrayLength(self: *Interpreter, o_in: *value.Object, requested_len: usize) EvalError!bool {
+        var o_frame = OperandFrame(1).init(.{Value.obj(o_in)});
+        o_frame.enter(self);
+        defer o_frame.leave(self);
+        if (!o_in.is_arguments and o_in.attrsMap() == null and o_in.accessorsMap() == null and !o_in.has_indexed_property.load(.monotonic)) {
+            try o_frame.values[0].asObj().truncateDenseElementsAndSetLength(self.arena, requested_len);
             return true;
         }
 
-        const old_len = o.arrayLength();
+        const old_len = o_frame.values[0].asObj().arrayLength();
         var new_len = requested_len;
         var blocked = false;
 
@@ -14229,7 +14402,7 @@ pub const Interpreter = struct {
                 key: []const u8,
             };
             var entries: std.ArrayListUnmanaged(DeleteEntry) = .empty;
-            var key_snapshot = try self.objectOwnKeysList(o);
+            var key_snapshot = try self.objectOwnKeysList(o_frame.values[0].asObj());
             defer key_snapshot.deinit();
             for (key_snapshot.items) |k| {
                 if (arrayElementIndex(k)) |idx| {
@@ -14244,17 +14417,18 @@ pub const Interpreter = struct {
             }.lt);
 
             for (entries.items) |entry| {
-                if (!objectHasOwn(o, entry.key)) continue;
-                if (!o.getAttr(entry.key).configurable) {
+                const cur_o = o_frame.values[0].asObj();
+                if (!objectHasOwn(cur_o, entry.key)) continue;
+                if (!cur_o.getAttr(entry.key).configurable) {
                     new_len = entry.idx + 1;
                     blocked = true;
                     break;
                 }
-                _ = try self.deleteOwn(o, entry.key);
+                _ = try self.deleteOwn(cur_o, entry.key);
             }
         }
 
-        try o.truncateDenseElementsAndSetLength(self.arena, new_len);
+        try o_frame.values[0].asObj().truncateDenseElementsAndSetLength(self.arena, new_len);
         return !blocked;
     }
 
@@ -14285,11 +14459,23 @@ pub const Interpreter = struct {
             const prim = try self.toPrimitive(k, .string);
             if (prim.isObject() and prim.asObj().is_symbol) return try self.registerSymbol(prim.asObj());
             // Property keys are canonical WTF-8 (compared by bytes, read by JSON /
-            // enumeration), so re-encode a flat-latin1 string key.
-            if (prim.isString()) return value.encodeStringKey(allocator, try prim.asWtf8(allocator));
+            // enumeration), so re-encode a flat-latin1 string key. Dupe borrowed
+            // StringCell bytes into `allocator` so moving GC cannot invalidate
+            // the returned slice while callers invoke Proxy traps or getters.
+            if (prim.isString()) {
+                const cell = prim.asStringCell();
+                const wtf8 = try prim.asWtf8(allocator);
+                const encoded = try value.encodeStringKey(allocator, wtf8);
+                return if (encoded.len > 0 and encoded.ptr == cell.bytes.ptr) try allocator.dupe(u8, encoded) else encoded;
+            }
             return value.encodeStringKey(allocator, try prim.toString(allocator));
         }
-        if (k.isString()) return value.encodeStringKey(allocator, try k.asWtf8(allocator));
+        if (k.isString()) {
+            const cell = k.asStringCell();
+            const wtf8 = try k.asWtf8(allocator);
+            const encoded = try value.encodeStringKey(allocator, wtf8);
+            return if (encoded.len > 0 and encoded.ptr == cell.bytes.ptr) try allocator.dupe(u8, encoded) else encoded;
+        }
         return value.encodeStringKey(allocator, try k.toString(allocator));
     }
 
@@ -14318,23 +14504,32 @@ pub const Interpreter = struct {
     /// now hold the key, and only the index and the realm registry can turn
     /// that key back into this Symbol. A symbol whose key is never requested
     /// is registered nowhere and is reclaimed like any other value (#1139).
-    pub fn registerSymbol(self: *Interpreter, sym: *value.Object) std.mem.Allocator.Error![]const u8 {
-        const key = sym.symbolKey();
+    pub fn registerSymbol(self: *Interpreter, sym_in: *value.Object) std.mem.Allocator.Error![]const u8 {
+        var sym_frame = OperandFrame(1).init(.{Value.obj(sym_in)});
+        sym_frame.enter(self);
+        defer sym_frame.leave(self);
+        const key = sym_in.symbolKey();
         if (self.cachedSymbol(key) != null) return key;
         // The returned bytes live in the symbol's own sidecar, so they are
         // only handed out once something keeps the symbol alive: a failed
         // registration is an allocation failure for the caller, never a key
         // whose symbol can be collected underneath it.
         if (self.symbolIdentityRegistry()) |symbol_registry| {
+            var reg_frame = OperandFrame(1).init(.{Value.obj(symbol_registry)});
+            reg_frame.enter(self);
+            defer reg_frame.leave(self);
             var snapshot = OwnKeySnapshot.init(self);
             defer snapshot.deinit();
-            const storage_key = try std.fmt.allocPrint(snapshot.arena.allocator(), "\x00r{s}", .{key});
-            if (symbol_registry.getOwn(storage_key) == null) {
-                try symbol_registry.setOwn(self.arena, self.root_shape, storage_key, Value.obj(sym));
+            const cur_sym = sym_frame.values[0].asObj();
+            const storage_key = try std.fmt.allocPrint(snapshot.arena.allocator(), "\x00r{s}", .{cur_sym.symbolKey()});
+            const cur_reg = reg_frame.values[0].asObj();
+            if (cur_reg.getOwn(storage_key) == null) {
+                try cur_reg.setOwn(self.arena, self.root_shape, storage_key, Value.obj(cur_sym));
             }
         }
-        try self.cacheSymbol(key, sym);
-        return key;
+        const final_sym = sym_frame.values[0].asObj();
+        try self.cacheSymbol(final_sym.symbolKey(), final_sym);
+        return sym_frame.values[0].asObj().symbolKey();
     }
 
     fn symbolRegistryStorageKey(_: *Interpreter, allocator: std.mem.Allocator, key: []const u8) EvalError![]const u8 {
@@ -15833,9 +16028,10 @@ pub const Interpreter = struct {
     /// prototype is the in-flight constructor's `.prototype`, so methods,
     /// `instanceof`, and `[object Number|String|Boolean]` all resolve correctly.
     pub fn makeWrapper(self: *Interpreter, p: Value) EvalError!Value {
-        const o = try gc_mod.allocObj(self.arena);
-        o.* = .{};
-        try o.setBoxedPrimitive(self.arena, p);
+        var frame = OperandFrame(3).init(.{ p, Value.undef(), Value.undef() });
+        frame.enter(self);
+        defer frame.leave(self);
+        var has_proto = false;
         if (self.new_target.isObject()) {
             const intrinsic: []const u8 = switch (p.kind()) {
                 .string => "String",
@@ -15843,23 +16039,33 @@ pub const Interpreter = struct {
                 .boolean => "Boolean",
                 else => "Object",
             };
-            o.setProtoAtomic(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), intrinsic));
+            const proto = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), intrinsic);
+            frame.values[1] = Value.obj(proto);
+            has_proto = true;
         }
-        return Value.obj(o);
+        const o = try gc_mod.allocObj(self.arena);
+        o.* = .{};
+        frame.values[2] = Value.obj(o);
+        try o.setBoxedPrimitive(self.arena, frame.values[0]);
+        const cur_o = frame.values[2].asObj();
+        if (has_proto) cur_o.setProtoAtomic(frame.values[1].asObj());
+        return frame.values[2];
     }
 
     /// Create an instance for `new ctor(...)`: a fresh object whose prototype is
     /// GetPrototypeFromConstructor(ctor, %Object.prototype%), not the lazy
     /// prototype installer (which would overwrite a primitive own prototype).
     pub fn newInstance(self: *Interpreter, ctor: *value.Object) EvalError!Value {
-        const target = Value.obj(ctor);
-        const root = try self.pushTempRoot(target);
-        defer self.restoreTempRoots(root);
-        const proto = try self.ctorRealmIntrinsicProto(ctor, "Object");
+        var frame = OperandFrame(3).init(.{ Value.obj(ctor), Value.undef(), Value.undef() });
+        frame.enter(self);
+        defer frame.leave(self);
+        const proto = try self.ctorRealmIntrinsicProto(frame.values[0].asObj(), "Object");
+        frame.values[1] = Value.obj(proto);
         const obj = try gc_mod.allocObj(self.arena);
-        obj.* = .{ .proto = proto };
-        try obj.setCtorRef(self.arena, self.tempRoot(root, target).asObj());
-        return Value.obj(obj);
+        obj.* = .{ .proto = frame.values[1].asObj() };
+        frame.values[2] = Value.obj(obj);
+        try obj.setCtorRef(self.arena, frame.values[0].asObj());
+        return frame.values[2];
     }
 
     /// Allocate a fresh array object.
@@ -15868,8 +16074,12 @@ pub const Interpreter = struct {
     }
 
     fn newArrayWithProto(self: *Interpreter, proto: ?*value.Object) EvalError!Value {
+        var proto_frame = OperandFrame(1).init(.{if (proto) |p| Value.obj(p) else Value.undef()});
+        proto_frame.enter(self);
+        defer proto_frame.leave(self);
         const obj = try gc_mod.allocObj(self.arena);
-        obj.* = .{ .is_array = true, .proto = proto orelse self.arrayProto() };
+        const resolved_proto = if (proto != null) proto_frame.values[0].asObj() else self.arrayProto();
+        obj.* = .{ .is_array = true, .proto = resolved_proto };
         return Value.obj(obj);
     }
 
@@ -16009,7 +16219,10 @@ pub const Interpreter = struct {
                     const current_source = self.tempRoot(source_root, src).asObj();
                     if (!try self.objectProtoPropertyIsEnumerable(current_source, key)) continue;
                     const property_value = try self.getProperty(self.tempRoot(source_root, src), key);
-                    try self.defineLiteralDataProp(self.tempRoot(target_root, target).asObj(), key, property_value);
+                    var prop_frame = OperandFrame(1).init(.{property_value});
+                    prop_frame.enter(self);
+                    defer prop_frame.leave(self);
+                    try self.defineLiteralDataProp(self.tempRoot(target_root, target).asObj(), key, prop_frame.values[0]);
                 }
             },
             .string => {
@@ -16019,7 +16232,10 @@ pub const Interpreter = struct {
                     var idx_buf: [24]u8 = undefined;
                     const idx_key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
                     const ch = try self.stringIndexValueOf(self.tempRoot(source_root, src), i) orelse break;
-                    try self.defineLiteralDataProp(self.tempRoot(target_root, target).asObj(), idx_key, ch);
+                    var ch_frame = OperandFrame(1).init(.{ch});
+                    ch_frame.enter(self);
+                    defer ch_frame.leave(self);
+                    try self.defineLiteralDataProp(self.tempRoot(target_root, target).asObj(), idx_key, ch_frame.values[0]);
                 }
             },
             else => {}, // null/undefined/number/boolean spread → no own enumerable props
@@ -16205,19 +16421,17 @@ pub const Interpreter = struct {
             regex_state.owned = owned_regex;
         }
         try self.setProp(self.tempRoot(o_root, Value.obj(o)).asObj(), "lastIndex", Value.num(0));
-        const live_o = self.tempRoot(o_root, Value.obj(o)).asObj();
-        try live_o.setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
+        try self.tempRoot(o_root, Value.obj(o)).asObj().setAttr(self.arena, "lastIndex", .{ .writable = true, .enumerable = false, .configurable = false });
         if (resolved_proto) |p| {
-            live_o.setProtoAtomic(self.tempRoot(proto_root, Value.obj(p)).asObj());
+            self.tempRoot(o_root, Value.obj(o)).asObj().setProtoAtomic(self.tempRoot(proto_root, Value.obj(p)).asObj());
         } else if (self.realmIntrinsicProto("RegExp")) |default_proto| {
             self.tempRoot(o_root, Value.obj(o)).asObj().setProtoAtomic(default_proto);
         }
         // Eagerly validate even an unused RegExp. Repeated construction may
         // reuse the immutable program, never the freshly allocated JS object.
-        const final_o = self.tempRoot(o_root, Value.obj(o)).asObj();
-        var program = try self.compileRegex(final_o);
+        var program = try self.compileRegex(self.tempRoot(o_root, Value.obj(o)).asObj());
         program.release();
-        return Value.obj(final_o);
+        return self.tempRoot(o_root, Value.obj(o));
     }
 
     /// RegExpCreate and a RegularExpressionLiteral always allocate from the
@@ -20535,17 +20749,22 @@ pub const Interpreter = struct {
         key: []const u8,
         receiver: Value,
     ) EvalError!?Value {
+        var frame = OperandFrame(3).init(.{ Value.obj(object), receiver, Value.undef() });
+        frame.enter(self);
+        defer frame.leave(self);
+        const key_val = try self.keyToValue(key);
+        frame.values[2] = key_val;
         const descriptor = try builtins.objectGetOwnPropertyDescriptor(
             @ptrCast(self),
             Value.undef(),
-            &.{ Value.obj(object), try self.keyToValue(key) },
+            &.{ frame.values[0], frame.values[2] },
         );
         if (!descriptor.isObject()) return null;
         const desc = descriptor.asObj();
         if (desc.getOwn("value")) |result| return result;
         const getter = desc.getOwn("get") orelse Value.undef();
         if (getter.isUndefined()) return Value.undef();
-        return try self.callValueWithThis(getter, &.{}, receiver);
+        return try self.callValueWithThis(getter, &.{}, frame.values[1]);
     }
 
     fn getPropertyWithReceiverFound(
@@ -21001,11 +21220,17 @@ pub const Interpreter = struct {
                 }
                 const key_val = try self.keyToValue(k);
                 const desc = try builtins.objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(source_root, val), key_val });
-                if (!(desc.isObject() and (try self.getProperty(desc, "enumerable")).toBoolean())) continue;
+                var desc_frame = OperandFrame(1).init(.{desc});
+                desc_frame.enter(self);
+                defer desc_frame.leave(self);
+                if (!(desc_frame.values[0].isObject() and (try self.getProperty(desc_frame.values[0], "enumerable")).toBoolean())) continue;
                 // Copy via [[Get]] so an accessor's getter runs (and a data
                 // property's value is read), landing as a plain data prop.
                 const property_value = try self.getProperty(self.tempRoot(source_root, val), k);
-                try self.setProp(self.tempRoot(rest_root, rest_obj).asObj(), k, property_value);
+                var prop_frame = OperandFrame(1).init(.{property_value});
+                prop_frame.enter(self);
+                defer prop_frame.leave(self);
+                try self.setProp(self.tempRoot(rest_root, rest_obj).asObj(), k, prop_frame.values[0]);
             }
         } else if (live_val.isString()) {
             // ToObject(string): a String exotic object whose own *enumerable*
@@ -21022,7 +21247,10 @@ pub const Interpreter = struct {
                     if (std.mem.eql(u8, excluded_key, k)) continue :outer_str;
                 }
                 const ch = try self.stringIndexValueOf(self.tempRoot(source_root, val), i) orelse break;
-                try self.setProp(self.tempRoot(rest_root, rest_obj).asObj(), k, ch);
+                var ch_frame = OperandFrame(1).init(.{ch});
+                ch_frame.enter(self);
+                defer ch_frame.leave(self);
+                try self.setProp(self.tempRoot(rest_root, rest_obj).asObj(), k, ch_frame.values[0]);
             }
         }
         return self.tempRoot(rest_root, rest_obj);
@@ -21538,7 +21766,9 @@ pub const Interpreter = struct {
         const receiver_root = try self.pushTempRoot(Value.obj(o));
         defer self.restoreTempRoots(receiver_root);
         const function_root = try self.pushTempRoot(f);
-        const key = try self.keyOf(key_value);
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        const key = try self.keyOfIn(key_scratch.allocator(), key_value);
         const callable = self.tempRoot(function_root, f);
         try builtins.defineDescriptor(self, self.tempRoot(receiver_root, Value.obj(o)).asObj(), key, .{
             .get = if (getter) callable else null,
@@ -21914,23 +22144,29 @@ pub const Interpreter = struct {
     /// fails because the original receiver is not an Object. Sloppy code ignores
     /// that false result; strict code throws.
     fn setPrimitiveMemberResult(self: *Interpreter, recv: Value, key: []const u8, v: Value) EvalError!bool {
-        const boxed = try self.boxPrimitiveBase(recv);
+        var frame = OperandFrame(3).init(.{ recv, v, Value.undef() });
+        frame.enter(self);
+        defer frame.leave(self);
+        const boxed = try self.boxPrimitiveBase(frame.values[0]);
+        frame.values[2] = Value.obj(boxed);
         var cur: ?*value.Object = boxed;
-        while (cur) |c| {
-            try self.checkRestricted(c);
+        while (cur) |c_in| {
+            frame.values[2] = Value.obj(c_in);
+            try self.checkRestricted(frame.values[2].asObj());
+            const c = frame.values[2].asObj();
             if (c.proxyHandler() != null or c.proxy_revoked)
-                return self.proxySet(c, key, v, recv);
+                return self.proxySet(c, key, frame.values[1], frame.values[0]);
             if (c.getAccessor(key)) |acc| {
                 if (acc.set) |s| {
                     if (!s.isUndefined()) {
-                        _ = try self.callValueWithThis(s, &.{v}, recv);
+                        _ = try self.callValueWithThis(s, &.{frame.values[1]}, frame.values[0]);
                         return true;
                     }
                 }
                 return false;
             }
             if (c.getOwn(key)) |_| return false;
-            cur = self.effectiveProto(c);
+            cur = self.effectiveProto(frame.values[2].asObj());
         }
         return false;
     }
@@ -22031,12 +22267,25 @@ pub const Interpreter = struct {
     }
 
     /// Define an accessor (get/set) on an object via its `setAccessor`.
-    fn defineAccessor(self: *Interpreter, obj: *value.Object, name: []const u8, get: ?Value, set: ?Value) EvalError!void {
+    fn defineAccessor(self: *Interpreter, obj_in: *value.Object, name: []const u8, get_in: ?Value, set_in: ?Value) EvalError!void {
+        var frame = OperandFrame(3).init(.{
+            Value.obj(obj_in),
+            get_in orelse Value.undef(),
+            set_in orelse Value.undef(),
+        });
+        frame.enter(self);
+        defer frame.leave(self);
+        const obj = frame.values[0].asObj();
         if (obj.getOwn(name) != null) {
             if (!try obj.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, name))
                 return self.throwError("TypeError", "Cannot redefine non-configurable data property");
         }
-        try obj.setAccessor(self.arena, name, get, set);
+        try frame.values[0].asObj().setAccessor(
+            self.arena,
+            name,
+            if (get_in != null) frame.values[1] else null,
+            if (set_in != null) frame.values[2] else null,
+        );
     }
 
     fn autoAccessorGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -22066,6 +22315,10 @@ pub const Interpreter = struct {
         const set_name = try std.fmt.allocPrint(scratch, "set {s}", .{display});
         defer scratch.free(set_name);
 
+        var fn_roots = OperandFrame(2).init(.{ Value.undef(), Value.undef() });
+        fn_roots.enter(self);
+        defer fn_roots.leave(self);
+
         const getter = try gc_mod.allocObj(self.arena);
         const rooted_key_for_get = self.tempRoot(key_root, key_val);
         getter.* = .{
@@ -22074,8 +22327,8 @@ pub const Interpreter = struct {
             .private_data_tag = .auto_accessor_key,
         };
         gc_mod.barrierValueFromManaged(getter, rooted_key_for_get);
-        const getter_root = try self.pushTempRoot(Value.obj(getter));
-        try installNativeProps(self.arena, self.root_shape, getter, get_name, 0);
+        fn_roots.values[0] = Value.obj(getter);
+        try installNativeProps(self.arena, self.root_shape, fn_roots.values[0].asObj(), get_name, 0);
 
         const setter = try gc_mod.allocObj(self.arena);
         const rooted_key_for_set = self.tempRoot(key_root, key_val);
@@ -22085,17 +22338,15 @@ pub const Interpreter = struct {
             .private_data_tag = .auto_accessor_key,
         };
         gc_mod.barrierValueFromManaged(setter, rooted_key_for_set);
-        const setter_root = try self.pushTempRoot(Value.obj(setter));
-        try installNativeProps(self.arena, self.root_shape, setter, set_name, 1);
+        fn_roots.values[1] = Value.obj(setter);
+        try installNativeProps(self.arena, self.root_shape, fn_roots.values[1].asObj(), set_name, 1);
 
         const target = self.tempRoot(obj_root, Value.obj(obj)).asObj();
-        const rooted_getter = self.tempRoot(getter_root, Value.obj(getter));
-        const rooted_setter = self.tempRoot(setter_root, Value.obj(setter));
         if (value.isPrivateKey(name)) {
-            try target.setPrivateAccessor(self.arena, name, rooted_getter, rooted_setter);
+            try target.setPrivateAccessor(self.arena, name, fn_roots.values[0], fn_roots.values[1]);
         } else {
             _ = try target.deleteNamedDataOwnPreserveOrder(self.arena, self.root_shape, name);
-            try target.setAccessor(self.arena, name, rooted_getter, rooted_setter);
+            try self.tempRoot(obj_root, Value.obj(obj)).asObj().setAccessor(self.arena, name, fn_roots.values[0], fn_roots.values[1]);
         }
     }
 
@@ -27887,8 +28138,13 @@ pub const Interpreter = struct {
             }
             if (objectHasOwn(c, key)) return true;
             if (c.hostClassHooks()) |hooks| if (hooks.has) |has| {
+                var has_frame = OperandFrame(1).init(.{Value.obj(c)});
+                has_frame.enter(self);
+                defer has_frame.leave(self);
                 self.recordExecutionTier(.host_callbacks);
                 if (try has(@ptrCast(self), c, key)) return true;
+                cur = self.effectiveProto(has_frame.values[0].asObj());
+                continue;
             };
             cur = self.effectiveProto(c);
         }
@@ -27898,15 +28154,16 @@ pub const Interpreter = struct {
     pub fn inOperator(self: *Interpreter, l: Value, r: Value) EvalError!bool {
         if (!builtins.isRealObject(r)) return self.throwError("TypeError", "cannot use 'in' on a non-object");
         // ToPropertyKey(l) can run user code that relocates the target, so the
-        // target is read back from its published slot afterwards. The key's
-        // bytes are copied into the arena and need no root.
+        // target is read back from its published slot afterwards.
         var operands = [1]Value{r};
         var roots = OperandRoots{ .previous = self.gc_operand_roots, .values = &operands };
         if (self.gc != null) self.gc_operand_roots = &roots;
         defer if (self.gc != null) {
             self.gc_operand_roots = roots.previous;
         };
-        const key = try self.keyOf(l);
+        var key_scratch = self.stringScratch();
+        defer key_scratch.deinit();
+        const key = try self.keyOfIn(key_scratch.allocator(), l);
         if (try self.hasPropertyResult(operands[0].asObj(), key)) return true;
         return false;
     }

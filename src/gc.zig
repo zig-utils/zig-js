@@ -3523,6 +3523,8 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
         markValue(v, call.caller_return);
         markValue(v, call.caller_this);
         markValue(v, call.caller_new_target);
+        markValue(v, call.callee_this);
+        markValue(v, call.callee_new_target);
         v.mark(call.caller_home);
         v.mark(call.caller_super);
         v.mark(call.caller_global);
@@ -3700,6 +3702,8 @@ fn relocateInterpreterRootsWithContext(machine: *interp.Interpreter, v: anytype,
         gc_relocation.rewriteValueSlot(v, &call.caller_return);
         gc_relocation.rewriteValueSlot(v, &call.caller_this);
         gc_relocation.rewriteValueSlot(v, &call.caller_new_target);
+        gc_relocation.rewriteValueSlot(v, &call.callee_this);
+        gc_relocation.rewriteValueSlot(v, &call.callee_new_target);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_home);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_super);
         gc_relocation.rewriteOptionalSlot(v, Object, &call.caller_global);
