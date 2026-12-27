@@ -82,7 +82,9 @@ pub const EncodedValue = enum(i64) {
     }
 
     pub inline fn isInt32(self: EncodedValue) bool {
-        return self.rawBits() & NUMBER_TAG == NUMBER_TAG;
+        // Require the exact upper 32-bit Int32 tag (`0xfffe_0000_xxxx_xxxx`) so
+        // corrupt upper words like `0xffff_...` or `0xfffe_0001_...` are rejected (#360).
+        return (self.rawBits() & 0xffff_ffff_0000_0000) == NUMBER_TAG;
     }
 
     pub inline fn isNumber(self: EncodedValue) bool {

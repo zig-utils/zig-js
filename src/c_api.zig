@@ -4703,13 +4703,29 @@ fn privateCreateFFIFunction(
 
     const boxed = privateBoxedFrom(encoded) orelse return .empty;
     const context = boxed.owner;
-    const object = boxed.value.asObj();
-    const pointer_bits: u64 = @intFromPtr(callback);
-    object.setOwn(context.arena(), context.root_shape, "ptr", Value.num(@bitCast(pointer_bits))) catch {
+    // Scope active GC context/arena and root `object` across `ptr` installation (#358).
+    const gc_saved = gc_mod.setActiveContext(context);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(context.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch {
         privateSetPendingOutOfMemory(context);
         return .empty;
     };
-    object.setAttr(context.arena(), "ptr", .{
+    defer context.popActiveInterpreter(&machine);
+    const obj_val = boxed.value;
+    const obj_root = machine.pushTempRoot(obj_val) catch {
+        privateSetPendingOutOfMemory(context);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(obj_root);
+    const pointer_bits: u64 = @intFromPtr(callback);
+    machine.tempRoot(obj_root, obj_val).asObj().setOwn(context.arena(), context.root_shape, "ptr", Value.num(@bitCast(pointer_bits))) catch {
+        privateSetPendingOutOfMemory(context);
+        return .empty;
+    };
+    machine.tempRoot(obj_root, obj_val).asObj().setAttr(context.arena(), "ptr", .{
         .writable = false,
         .enumerable = true,
         .configurable = true,
@@ -5566,6 +5582,7 @@ export fn Bun__WTFStringImpl__deref(impl: ?*PrivateWTFStringImpl) callconv(.c) v
 /// destroy path only after they brought the count to zero themselves.
 export fn Bun__WTFStringImpl__destroy(impl: ?*PrivateWTFStringImpl) callconv(.c) void {
     const string = impl orelse return;
+    if (string.private_magic != private_wtf_magic) return;
     if (@atomicLoad(u32, &string.m_ref_count, .acquire) != 0) return;
     privateDestroyWTFStringImpl(string);
 }
@@ -5789,7 +5806,7 @@ fn privateUTF8PrefixAsWTF8(
         return allocator.dupe(u8, bytes);
     }
     const limit = max_utf16_units.?;
-    const capacity = std.math.add(usize, bytes.len, 3) catch return error.OutOfMemory;
+    const capacity = std.math.add(usize, @min(bytes.len, limit *| 3), 3) catch return error.OutOfMemory;
     const out = try allocator.alloc(u8, capacity);
     errdefer allocator.free(out);
     var input: usize = 0;
@@ -6159,6 +6176,9 @@ export fn ZigString__toExternalU16(
     // allocation and therefore installs no finalizer for the zero-length case.
     if (len == 0) {
         const context = ctxForHandleInspection(global) orelse return .empty;
+        const opaque_group = context.c_api_group orelse return .empty;
+        const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+        if (group.pending_exception != null) return .empty;
         return privateEncodedFromValue(context, Value.staticStr(""));
     }
     const string = PrivateZigString{
@@ -6172,19 +6192,21 @@ export fn ZigString__to16BitValue(
     string: *const PrivateZigString,
     global: JSContextRef,
 ) callconv(.c) EncodedValue {
+    const context = ctxForHandleInspection(global) orelse return .empty;
+    const opaque_group = context.c_api_group orelse return .empty;
+    const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+    if (group.pending_exception != null) return .empty;
     if (string.len == 0) {
         const empty: PrivateZigString = .{};
         return privateZigStringToCopiedValue(&empty, global);
     }
     const address = string.tagged_ptr & ((@as(usize, 1) << 53) - 1);
     if (address == 0) {
-        const context = ctxForHandleInspection(global) orelse return .empty;
         privatePublishBunStringError(context, error.InvalidString);
         return .empty;
     }
     const raw: [*]const u8 = @ptrFromInt(address);
     if (!std.unicode.utf8ValidateSlice(raw[0..string.len])) {
-        const context = ctxForHandleInspection(global) orelse return .empty;
         privatePublishBunStringError(context, error.InvalidString);
         return .empty;
     }
@@ -7523,13 +7545,14 @@ export fn Yarr__RegularExpression__searchRev(
         // at `start`, so continue advancing across non-matching positions.
         while (start <= input.units.len) : (start += 1) {
             if (privateRegularExpressionFind(expression, &input, start)) |found| {
-                if (last == null or found.position + found.length > last.?.position + last.?.length)
+                if (last == null or found.position > last.?.position)
                     last = found;
             }
         }
     } else {
         while (privateRegularExpressionFind(expression, &input, start)) |found| {
-            if (last == null or found.position + found.length > last.?.position + last.?.length)
+            // Track rightmost match start position per Yarr::searchRev (#363).
+            if (last == null or found.position > last.?.position)
                 last = found;
             start = found.position + 1;
         }
@@ -7574,9 +7597,11 @@ fn privateES5DateInteger(input: []const u8, index: *usize, minimum: i64, maximum
         ' ', '\t', '\n', '\r', 0x0b, 0x0c => true,
         else => false,
     }) index.* += 1;
-    if (index.* < input.len and input[index.*] == '+') index.* += 1;
     var negative = false;
-    if (index.* < input.len and input[index.*] == '-') {
+    // Accept at most one leading sign (`+-` is invalid) (#362).
+    if (index.* < input.len and input[index.*] == '+') {
+        index.* += 1;
+    } else if (index.* < input.len and input[index.*] == '-') {
         negative = true;
         index.* += 1;
     }
@@ -7612,7 +7637,13 @@ fn privateES5DaysFromCivil(year_input: i64, month: i64, day: i64) i64 {
 fn privateParseES5Date(input: []const u8) f64 {
     const nan = std.math.nan(f64);
     var index: usize = 0;
-    const negative_year = input.len != 0 and input[0] == '-';
+    // Skip leading whitespace before inspecting the year sign so `" -000000-01-01"`
+    // is properly rejected as negative zero year (#362).
+    while (index < input.len and switch (input[index]) {
+        ' ', '\t', '\n', '\r', 0x0b, 0x0c => true,
+        else => false,
+    }) index += 1;
+    const negative_year = index < input.len and input[index] == '-';
     const year = privateES5DateInteger(input, &index, std.math.minInt(i32), std.math.maxInt(i32)) orelse return nan;
     if (year == 0 and negative_year) return nan;
 
@@ -7665,10 +7696,17 @@ fn privateParseES5Date(input: []const u8) f64 {
             if (index < input.len and input[index] == '.') {
                 index += 1;
                 if (index >= input.len or !std.ascii.isDigit(input[index])) return nan;
-                const fraction_start = index;
-                const fraction = privateES5DateInteger(input, &index, std.math.minInt(i64), std.math.maxInt(i64)) orelse return nan;
-                const fraction_digits: i32 = @intCast(index - fraction_start);
-                milliseconds = @as(f64, @floatFromInt(fraction)) * std.math.pow(f64, 10, @as(f64, @floatFromInt(3 - fraction_digits)));
+                // Parse at most 3 fractional-second digits into milliseconds and
+                // consume trailing digits without overflowing i64 (#362).
+                var ms_int: i64 = 0;
+                var scale: i64 = 100;
+                while (index < input.len and std.ascii.isDigit(input[index])) : (index += 1) {
+                    if (scale > 0) {
+                        ms_int += @as(i64, input[index] - '0') * scale;
+                        scale = @divTrunc(scale, 10);
+                    }
+                }
+                milliseconds = @floatFromInt(ms_int);
             }
         }
 
@@ -8949,13 +8987,32 @@ export fn JSC__JSGlobalObject__createAggregateErrorWithArray(
 }
 
 export fn JSC__JSValue__getErrorsProperty(encoded: EncodedValue, global: JSContextRef) callconv(.c) EncodedValue {
-    const context = ctxForHandleInspection(global) orelse return .empty;
-    const opaque_group = context.c_api_group orelse return .empty;
-    const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
+    const context = ctxForEvaluation(global) orelse return .empty;
+    const group = privatePropertyBoundaryGroup(context) orelse return .empty;
     if (group.pending_exception != null) return .empty;
     const internal = privateValueFrom(global, encoded) orelse return .empty;
     if (!internal.isObject()) return .undefined;
-    return privateEncodedFromValue(context, internal.asObj().getOwn("errors") orelse Value.undef());
+    // Use full [[Get]] so getters, prototypes, and Proxies are honored (#366).
+    const gc_saved = gc_mod.setActiveContext(context);
+    defer gc_mod.restoreActiveContext(gc_saved);
+    const sa_saved = strcell.setActiveArena(context.arena());
+    defer _ = strcell.setActiveArena(sa_saved);
+    var machine = context.interpreter();
+    context.pushActiveInterpreter(&machine) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer context.popActiveInterpreter(&machine);
+    const recv_root = machine.pushTempRoot(internal) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    defer machine.restoreTempRoots(recv_root);
+    const result = machine.getProperty(machine.tempRoot(recv_root, internal), "errors") catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return .empty;
+    };
+    return privateEncodeResult(context, &machine, result);
 }
 
 fn privatePropertyBoundaryGroup(context: *Context) ?*CContextGroup {
@@ -9023,19 +9080,28 @@ fn privateGetBeforeObjectPrototype(
     target: *Object,
     key: []const u8,
 ) !?Value {
-    const receiver = Value.obj(target);
+    // Root `receiver` and `current` across property getters and forward
+    // `receiver` through intermediate Proxy prototypes (#361).
+    const roots = try machine.pushTempRootSlice(&.{ Value.obj(target), Value.obj(target) });
+    defer machine.restoreTempRoots(roots);
     const cutoff = machine.objectProto();
-    var current: ?*Object = target;
-    while (current) |object| {
+    var has_current = true;
+    while (has_current) {
+        const cur_val = machine.tempRoot(roots + 1, Value.undef());
+        const object = cur_val.asObj();
+        const recv = machine.tempRoot(roots, Value.undef());
         // JSC's Proxy getOwnPropertySlot with a Get slot resolves through the
-        // proxy's ordinary [[Get]] path.  Treat even `undefined` as a produced
-        // slot, and let a missing trap forward through the target normally.
+        // proxy's ordinary [[Get]] path with the original receiver.
         if (object.proxyHandler() != null or object.proxy_revoked)
-            return try machine.getProperty(Value.obj(object), key);
-        if (try machine.getOwnPropertyValue(object, key, receiver)) |result| return result;
-        const next = machine.effectiveProto(object);
-        if (next != null and next.? == cutoff) return null;
-        current = next;
+            return try machine.getPropertyWithReceiver(cur_val, key, recv);
+        if (try machine.getOwnPropertyValue(object, key, recv)) |result| return result;
+        const live_object = machine.tempRoot(roots + 1, Value.undef()).asObj();
+        const next = machine.effectiveProto(live_object);
+        if (next == null or next.? == cutoff) {
+            has_current = false;
+        } else {
+            machine.setTempRoot(roots + 1, Value.obj(next.?));
+        }
     }
     return null;
 }
@@ -16357,7 +16423,7 @@ export fn ZJSContextStartCPUProfile(ctx: JSContextRef, interval_us: u32) callcon
 export fn ZJSContextStopCPUProfile(ctx: JSContextRef) callconv(.c) JSStringRef {
     const global = ctx orelse return null;
     const group = privateGroupFromVM(JSC__JSGlobalObject__vm(global)) orelse return null;
-    group.primary.assertOwnerThread();
+    if (!group.primary.isOwnerThread()) return null;
     const profiler = &group.cpu_profiler;
     if (!profiler.running.swap(false, .acq_rel)) return null;
     privateCPUProfilerSetHooks(group, false);
@@ -16400,7 +16466,7 @@ export fn Bun__stopCPUProfiler(
     if (out_json) |slot| slot.* = privateEmptyHeapProfilerString();
     if (out_text) |slot| slot.* = privateEmptyHeapProfilerString();
     const group = privateGroupFromVM(vm_ref) orelse return;
-    group.primary.assertOwnerThread();
+    if (!group.primary.isOwnerThread()) return;
     const profiler = &group.cpu_profiler;
     if (!profiler.running.swap(false, .acq_rel)) return;
     privateCPUProfilerSetHooks(group, false);
@@ -16695,13 +16761,13 @@ export fn JSGlobalObject__setTimeZone(global: JSContextRef, time_zone: ?*const P
         null;
     if (group != null and group.?.pending_exception != null) return false;
     const string_ref = time_zone orelse return false;
-    const decoded = privateZigStringValue(context, string_ref) catch {
-        // Conversion failures (dead strings, OOM) surface only as the pinned
-        // false return; clear only the transient boundary exception we caused.
-        if (group) |g| g.setPendingException(null);
-        return false;
+    // Decode into non-GC scratch instead of allocating an unrooted GC StringCell (#367).
+    const bun_string = PrivateBunString{
+        .tag = .zig_string,
+        .value = .{ .zig_string = string_ref.* },
     };
-    const bytes = privateCanonicalStringBytes(context, decoded) catch return false;
+    const bytes = privateBunStringWTF8Alloc(gpa, &bun_string) catch return false;
+    defer gpa.free(bytes);
     if (bytes.len == 0) return interp.setTimeZoneOverride(gpa, null);
     var buf: [128]u8 = undefined;
     const canonical = interp.validCanonicalTimeZoneName(bytes, &buf) orelse return false;
@@ -16952,6 +17018,8 @@ export fn JSC__VM__setExecutionTimeLimit(vm_ref: ?*anyopaque, timeout: f64) call
 /// Disarming never clears an already-requested termination, matching JSC.
 export fn JSC__VM__clearExecutionTimeLimit(vm_ref: ?*anyopaque) callconv(.c) void {
     const group = privateGroupFromVM(vm_ref) orelse return;
+    while (!group.watchdog_lock.tryLock()) std.atomic.spinLoopHint();
+    defer group.watchdog_lock.unlock();
     group.execution_deadline_ns.store(0, .release);
     group.watchdog_fired_ns.store(0, .release);
 }
@@ -17039,11 +17107,25 @@ fn privateVMDrainMicrotasks(group: *CContextGroup) void {
     if (group.pending_exception != null) return;
     privateDrainMicrotasks(group.primary);
     if (group.pending_exception != null) return;
+    // Snapshot and retain sibling contexts before draining so microtasks
+    // creating or releasing contexts cannot reallocate `group.contexts` (#355).
+    const count = group.contexts.items.len;
+    if (count == 0) return;
+    var retained = gpa.alloc(*Context, count) catch return;
+    var retained_len: usize = 0;
+    defer {
+        for (retained[0..retained_len]) |ctx| JSGlobalContextRelease(@ptrCast(ctx));
+        gpa.free(retained);
+    }
     for (group.contexts.items) |context| {
-        if (context.c_api_ref_count.load(.acquire) != 0) {
-            privateDrainMicrotasks(context);
-            if (group.pending_exception != null) return;
+        if (context.retainCApiRef()) {
+            retained[retained_len] = context;
+            retained_len += 1;
         }
+    }
+    for (retained[0..retained_len]) |context| {
+        privateDrainMicrotasks(context);
+        if (group.pending_exception != null) return;
     }
 }
 
@@ -17094,10 +17176,18 @@ fn privateQueueProcessNextTick(
     };
     defer context.popActiveInterpreter(&machine);
 
+    // Root decoded callback and arguments across argument decoding and enqueue (#356).
+    const roots = machine.pushTempRootSlice(&.{ Value.undef(), Value.undef(), Value.undef() }) catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return;
+    };
+    defer machine.restoreTempRoots(roots);
+
     const callback = privateDecodeWarningArgument(context, &machine, global, encoded_callback, "nextTick callback") catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
+    machine.setTempRoot(roots, callback);
     if (!callback.isCallable()) {
         const err = machine.throwError("TypeError", "The \"callback\" argument must be a function");
         privateSetPendingAbrupt(context, &machine, err);
@@ -17108,14 +17198,16 @@ fn privateQueueProcessNextTick(
         if ((process_value.asObj().getOwn("_exiting") orelse Value.boolVal(false)).toBoolean()) return;
     }
 
-    var args: [2]Value = undefined;
     for (encoded_args, 0..) |encoded, i| {
-        args[i] = privateDecodeWarningArgument(context, &machine, global, encoded, "nextTick argument") catch |err| {
+        const decoded = privateDecodeWarningArgument(context, &machine, global, encoded, "nextTick argument") catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return;
         };
+        machine.setTempRoot(roots + 1 + i, decoded);
     }
-    promise.enqueueNextTick(&machine, callback, args[0..encoded_args.len]) catch |err|
+    var args: [2]Value = undefined;
+    for (0..encoded_args.len) |i| args[i] = machine.tempRoot(roots + 1 + i, Value.undef());
+    promise.enqueueNextTick(&machine, machine.tempRoot(roots, callback), args[0..encoded_args.len]) catch |err|
         privateSetPendingAbrupt(context, &machine, err);
 }
 
@@ -17201,6 +17293,7 @@ export fn JSC__VM__drainMicrotasks(vm_ref: ?*anyopaque) callconv(.c) void {
 export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) callconv(.c) void {
     const context = ctxForEvaluation(global) orelse return;
     const group = privatePropertyBoundaryGroup(context) orelse return;
+    if (group.pending_exception != null) return;
     const gc_saved = gc_mod.setActiveContext(context);
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
@@ -17226,7 +17319,7 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
             _ = interp.emitProcessEvent(&machine, "unhandledRejection", &event_args) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 machine.exception = Value.undef();
-                continue;
+                break;
             };
             continue;
         }
@@ -17241,12 +17334,13 @@ export fn JSC__JSGlobalObject__handleRejectedPromises(global: JSContextRef) call
             ) catch |err| {
                 privateSetPendingAbrupt(context, &machine, err);
                 machine.exception = Value.undef();
-                continue;
+                break;
             };
         } else if (group.pending_exception == null) {
             // With no installed event hook, preserve the first rejection as the
             // host-visible uncaught completion instead of silently dropping it.
             privateSetPendingValue(context, machine.tempRoot(roots, notification.reason));
+            break;
         }
     }
     while (promise.takeHandledRejection(&machine)) |handled| {
@@ -24393,7 +24487,8 @@ fn privateSharedMemfdHasSize(fd: std.posix.fd_t, total_size: usize) bool {
         else => return false,
     };
     if ((stat.mode & std.posix.S.IFMT) != std.posix.S.IFREG) return false;
-    const file_size: u64 = @bitCast(stat.size);
+    if (stat.size < 0) return false;
+    const file_size: u64 = @intCast(stat.size);
     return std.math.cast(u64, total_size) != null and @as(u64, @intCast(total_size)) <= file_size;
 }
 
