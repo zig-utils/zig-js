@@ -7854,10 +7854,11 @@ test "wasm.exec host relocation callbacks serialize the copied backing" {
         }
 
         fn didGrow(raw: *anyopaque, memory: *MemoryInst) bool {
+            // `on_relocate_lock` already holds `host.mutex` across the copy,
+            // publication, and old-slab free so concurrent writers cannot
+            // touch the old slab before `host.current` is updated.
             const host: *@This() = @ptrCast(@alignCast(raw));
-            acquire(&host.mutex);
             host.current = memory.local_bytes;
-            host.mutex.unlock();
             return true;
         }
 
