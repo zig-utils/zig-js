@@ -1874,7 +1874,7 @@ pub const Parser = struct {
         if (self.cur().escaped_identifier) return false;
         if (!isKeyword(self.cur(), "let")) return false;
         return switch (self.peekKind(1)) {
-            .lbrace => self.noNewlineBefore(1),
+            .lbrace => true,
             .lbracket => true,
             // `let` followed by a BindingIdentifier begins a LexicalDeclaration.
             // The contextual keywords `let`/`yield`/`await` are BindingIdentifiers
@@ -1967,17 +1967,87 @@ pub const Parser = struct {
         return program;
     }
 
+    fn isDirectiveContinuationToken(t: Token) bool {
+        return switch (t.kind) {
+            .dot,
+            .question_dot,
+            .lbracket,
+            .lparen,
+            .template_no_substitution,
+            .template_head,
+            .plus,
+            .minus,
+            .star,
+            .star_star,
+            .slash,
+            .percent,
+            .eq,
+            .eq_strict,
+            .neq,
+            .neq_strict,
+            .lt,
+            .le,
+            .gt,
+            .ge,
+            .shl,
+            .shr,
+            .ushr,
+            .amp,
+            .pipe,
+            .caret,
+            .amp_amp,
+            .pipe_pipe,
+            .qq,
+            .question,
+            .comma,
+            .assign,
+            .plus_eq,
+            .minus_eq,
+            .star_eq,
+            .star_star_eq,
+            .slash_eq,
+            .percent_eq,
+            .shl_eq,
+            .shr_eq,
+            .ushr_eq,
+            .amp_eq,
+            .pipe_eq,
+            .caret_eq,
+            .amp_amp_eq,
+            .pipe_pipe_eq,
+            .qq_eq,
+            => true,
+            .identifier => !t.escaped_identifier and (t.keyword == .in or t.keyword == .instanceof),
+            else => false,
+        };
+    }
+
+    /// Check whether a `.string` token at `idx` is a standalone terminated
+    /// directive `ExpressionStatement` (ECMA-262 11.2.1). Returns the index of
+    /// the next potential directive token, or `null` if this string is part of
+    /// a larger expression (e.g. `"use strict" + 1` or `"use strict".length`).
+    fn nextDirectiveIndex(self: *Parser, idx: usize) ?usize {
+        const next = self.tokenAt(idx + 1);
+        if (next.kind == .semicolon) return idx + 2;
+        if (next.kind == .rbrace or next.kind == .eof) return idx + 1;
+        if (next.line_terminator_before and !isDirectiveContinuationToken(next)) return idx + 1;
+        return null;
+    }
+
     fn parseProgramInner(self: *Parser) ParseError!*Node {
         // A top-level `"use strict"` directive prologue makes the whole program
-        // (and every function in it, by inheritance) strict.
+        // (and every function in it, by inheritance) strict. Require an exact
+        // unescaped string literal (`end - pos == text.len + 2`) and standalone
+        // ExpressionStatement termination (ECMA-262 11.2.1).
         var i: usize = self.pos;
         while (self.tokenAt(i).kind == .string) {
-            if (std.mem.eql(u8, self.tokenAt(i).text, "use strict")) {
+            const t = self.tokenAt(i);
+            const next_i = self.nextDirectiveIndex(i) orelse break;
+            if (std.mem.eql(u8, t.text, "use strict") and t.end - t.pos == t.text.len + 2) {
                 self.strict = true;
                 break;
             }
-            i += 1;
-            if (self.tokenAt(i).kind == .semicolon) i += 1;
+            i = next_i;
         }
         const base = self.node_scratch.items.len;
         defer self.node_scratch.items.len = base;
@@ -2642,6 +2712,59 @@ pub const Parser = struct {
         }
     }
 
+    /// Recursively collect VarDeclaredNames hoisted out of nested statements
+    /// inside a module body (blocks, `if`, loops, `switch`, `try`, labels, etc.)
+    /// without crossing function or class boundaries (ECMA-262 16.2.1.1).
+    fn collectModuleHoistedVarNames(
+        self: *Parser,
+        node: *Node,
+        lexical: *SecureStringMapUnmanaged(void),
+        vars: *SecureStringMapUnmanaged(void),
+    ) ParseError!void {
+        try self.checkNesting();
+        switch (node.*) {
+            .var_decl => |d| if (d.kind == .@"var") try self.addModuleVarName(lexical, vars, d.name),
+            .destructure_decl => |d| if (d.kind == .@"var") {
+                var names: std.ArrayListUnmanaged([]const u8) = .empty;
+                try self.addPatternNames(&names, d.pattern);
+                for (names.items) |name| try self.addModuleVarName(lexical, vars, name);
+            },
+            .decl_group => |group| for (group) |item|
+                try self.collectModuleHoistedVarNames(item, lexical, vars),
+            .block => |stmts| for (stmts) |s|
+                try self.collectModuleHoistedVarNames(s, lexical, vars),
+            .if_stmt => |s| {
+                try self.collectModuleHoistedVarNames(s.consequent, lexical, vars);
+                if (s.alternate) |alt| try self.collectModuleHoistedVarNames(alt, lexical, vars);
+            },
+            .while_stmt => |s| try self.collectModuleHoistedVarNames(s.body, lexical, vars),
+            .do_while_stmt => |s| try self.collectModuleHoistedVarNames(s.body, lexical, vars),
+            .for_stmt => |s| {
+                if (s.init) |init_node| try self.collectModuleHoistedVarNames(init_node, lexical, vars);
+                try self.collectModuleHoistedVarNames(s.body, lexical, vars);
+            },
+            .for_in => |s| {
+                if (s.decl_kind == .@"var") {
+                    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+                    try self.addPatternNames(&names, s.target);
+                    for (names.items) |name| try self.addModuleVarName(lexical, vars, name);
+                }
+                try self.collectModuleHoistedVarNames(s.body, lexical, vars);
+            },
+            .switch_stmt => |s| for (s.cases) |case| {
+                for (case.body) |stmt| try self.collectModuleHoistedVarNames(stmt, lexical, vars);
+            },
+            .try_stmt => |t| {
+                try self.collectModuleHoistedVarNames(t.block, lexical, vars);
+                if (t.catch_block) |cb| try self.collectModuleHoistedVarNames(cb, lexical, vars);
+                if (t.finally_block) |fb| try self.collectModuleHoistedVarNames(fb, lexical, vars);
+            },
+            .labeled_stmt => |s| try self.collectModuleHoistedVarNames(s.body, lexical, vars),
+            .with_stmt => |s| try self.collectModuleHoistedVarNames(s.body, lexical, vars),
+            else => {},
+        }
+    }
+
     fn collectModuleDeclNames(
         self: *Parser,
         node: *Node,
@@ -2691,6 +2814,9 @@ pub const Parser = struct {
                 f.name,
                 if (f.is_async) .async_function_shadows_lexical else .function_shadows_lexical,
             ),
+            .block, .if_stmt, .while_stmt, .do_while_stmt, .for_stmt, .for_in, .switch_stmt, .try_stmt, .labeled_stmt, .with_stmt => {
+                try self.collectModuleHoistedVarNames(node, lexical, vars);
+            },
             else => {},
         }
     }
@@ -2747,7 +2873,7 @@ pub const Parser = struct {
     ) ParseError!void {
         if (node.* != .export_decl) return;
         const e = node.export_decl;
-        if (e.from.len != 0) return;
+        if (e.has_from or e.from.len != 0) return;
         for (e.entries) |entry| {
             if (!lexical.contains(entry.local) and !vars.contains(entry.local))
                 return self.failWithNameAt(.unresolved_export_binding, entry.local, self.cur().pos);
@@ -2872,19 +2998,19 @@ pub const Parser = struct {
             // are expressions, so only treat it as a declaration otherwise.
             if (t.keyword == .import and !self.peekIs(1, .lparen) and !self.peekIs(1, .dot))
                 return self.parseImportDecl();
-            if (t.keyword == .@"export") return self.parseExportDecl(false);
+            if (t.keyword == .@"export") return self.parseExportDecl(&.{});
         }
         // Decorated export (`@dec export class C {}`, `@dec export default class {}`)
         // or decorated class declaration (`@dec class C {}`) at module top level.
         if (t.kind == .at) {
             const start_location = try self.statementLocationAt(t.pos);
-            try self.parseDecorators();
+            const decorators = try self.parseDecorators();
             const after = self.cur();
             if (after.kind == .identifier and !after.escaped_identifier and after.keyword == .@"export") {
-                return self.parseExportDecl(true);
+                return self.parseExportDecl(decorators);
             }
             if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
-            const cls = try self.parseClassExpr();
+            const cls = try self.parseClassExprWithDecorators(decorators);
             if (cls.class_expr.name.len == 0) return self.failWithTokenReason(.expected_token);
             const decl = try self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
             try self.statement_locations.append(self.arena, .{
@@ -2922,12 +3048,12 @@ pub const Parser = struct {
             const name_token = self.advance();
             const name = name_token.text;
             if (self.isForbiddenBindingName(name)) return self.failWithToken(.unexpected_token, name_token);
-            try entries.append(self.arena, .{ .imported = "source", .local = name });
+            try entries.append(self.arena, .{ .imported = "source", .local = name, .phase = .source });
             try self.expectContextual("from");
             const spec = if (self.check(.string)) self.advance().text else return self.failWithTokenReason(.expected_module_specifier);
             const attrs = try self.parseImportAttributesOpt();
             try self.consumeStatementTerminator();
-            return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = attrs.attr_type, .attributes = attrs.attributes }) });
+            return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = attrs.attr_type, .attributes = attrs.attributes, .phase = .source }) });
         }
         // Deferred namespace import: `import defer [no LineTerminator here] * as ns from "m"`.
         // `defer` is a contextual keyword recognized only when followed on the same line
@@ -2956,7 +3082,7 @@ pub const Parser = struct {
                 if (ns_token.kind != .identifier) return self.failWithToken(.expected_import_binding, ns_token);
                 const ns = ns_token.text;
                 if (self.isForbiddenBindingName(ns)) return self.failWithToken(.unexpected_token, ns_token);
-                try entries.append(self.arena, .{ .imported = "*", .local = ns, .namespace = true });
+                try entries.append(self.arena, .{ .imported = "*", .local = ns, .namespace = true, .phase = if (deferred) .defer_phase else .evaluation });
             } else if (self.check(.lbrace)) {
                 try self.parseNamedImports(&entries);
             } else {
@@ -2967,7 +3093,7 @@ pub const Parser = struct {
         const spec = if (self.check(.string)) self.advance().text else return self.failWithTokenReason(.expected_module_specifier);
         const attrs = try self.parseImportAttributesOpt();
         try self.consumeStatementTerminator();
-        return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = attrs.attr_type, .attributes = attrs.attributes, .deferred = deferred }) });
+        return self.alloc(.{ .import_decl = try self.box(ast.ImportDecl{ .specifier = spec, .entries = entries.items, .attr_type = attrs.attr_type, .attributes = attrs.attributes, .deferred = deferred, .phase = if (deferred) .defer_phase else .evaluation }) });
     }
 
     /// Static import attributes: `with { key: "value", ... }` (ECMA-262 16.2.2
@@ -3022,7 +3148,8 @@ pub const Parser = struct {
     }
 
     /// `export` in all its forms.
-    fn parseExportDecl(self: *Parser, has_leading_decorators: bool) ParseError!*Node {
+    fn parseExportDecl(self: *Parser, leading_decorators: []*Node) ParseError!*Node {
+        const has_leading_decorators = leading_decorators.len != 0;
         _ = self.advance(); // `export`
         const node = try self.arena.create(ast.ExportNode);
         node.* = .{};
@@ -3039,6 +3166,7 @@ pub const Parser = struct {
             try self.expectContextual("from");
             if (!self.check(.string)) return self.failWithTokenReason(.expected_token);
             node.from = self.advance().text;
+            node.has_from = true;
             const attrs = try self.parseImportAttributesOpt();
             node.attr_type = attrs.attr_type;
             node.attributes = attrs.attributes;
@@ -3068,6 +3196,7 @@ pub const Parser = struct {
                 _ = self.advance();
                 if (!self.check(.string)) return self.failWithTokenReason(.expected_token);
                 node.from = self.advance().text;
+                node.has_from = true;
                 const attrs = try self.parseImportAttributesOpt();
                 node.attr_type = attrs.attr_type;
                 node.attributes = attrs.attributes;
@@ -3089,16 +3218,16 @@ pub const Parser = struct {
                 // `@dec export default class ...` only; decorators cannot appear
                 // both before `export` and after `export default`, nor on non-classes.
                 if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
-                const cls = try self.parseClassExpr();
+                const cls = try self.parseClassExprWithDecorators(leading_decorators);
                 node.default_expr = cls;
                 node.default_name = cls.class_expr.name;
                 return self.alloc(.{ .export_decl = node });
             }
             // `export default @dec class ...`
             if (self.check(.at)) {
-                try self.parseDecorators();
+                const decorators = try self.parseDecorators();
                 if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
-                const cls = try self.parseClassExpr();
+                const cls = try self.parseClassExprWithDecorators(decorators);
                 node.default_expr = cls;
                 node.default_name = cls.class_expr.name;
                 return self.alloc(.{ .export_decl = node });
@@ -3133,13 +3262,13 @@ pub const Parser = struct {
         const decl_location = try self.statementLocationAt(t.pos);
         const decl: *Node = if (has_leading_decorators) blk: {
             if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
-            const cls = try self.parseClassExpr();
+            const cls = try self.parseClassExprWithDecorators(leading_decorators);
             if (cls.class_expr.name.len == 0) return self.failWithTokenReason(.expected_token);
             break :blk try self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
         } else if (self.check(.at)) blk: {
-            try self.parseDecorators();
+            const decorators = try self.parseDecorators();
             if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
-            const cls = try self.parseClassExpr();
+            const cls = try self.parseClassExprWithDecorators(decorators);
             if (cls.class_expr.name.len == 0) return self.failWithTokenReason(.expected_token);
             break :blk try self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
         } else if (t.kind == .identifier and !t.escaped_identifier) switch (t.keyword) {
@@ -3222,9 +3351,9 @@ pub const Parser = struct {
         }
         // A decorated class declaration: `@dec class C {…}`.
         if (self.check(.at)) {
-            try self.parseDecorators();
+            const decorators = try self.parseDecorators();
             if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
-            const cls = try self.parseClassExpr();
+            const cls = try self.parseClassExprWithDecorators(decorators);
             if (cls.class_expr.name.len == 0)
                 return self.failWithTokenReason(.expected_token);
             return self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
@@ -3637,7 +3766,14 @@ pub const Parser = struct {
                 }
                 break :blk try self.alloc(.{ .identifier = key });
             };
-            const default = if (self.match(.assign)) try self.parseAssignment() else null;
+            const default = if (self.match(.assign)) blk: {
+                // BindingProperty Initializer is always `[+In]`, even inside a
+                // `for`-head `[~In]` destructuring pattern (ECMA-262 14.3.3).
+                const saved_no_in = self.no_in;
+                self.no_in = false;
+                defer self.no_in = saved_no_in;
+                break :blk try self.parseAssignment();
+            } else null;
             try props.append(self.arena, .{ .key = key, .key_expr = key_expr, .target = target, .default = default });
             if (!self.match(.comma)) break;
         }
@@ -3660,7 +3796,13 @@ pub const Parser = struct {
                 break;
             }
             const target = try self.parseBindingTarget(forbidden_reason);
-            const default = if (self.match(.assign)) try self.parseAssignment() else null;
+            const default = if (self.match(.assign)) blk: {
+                // BindingElement Initializer is always `[+In]` (ECMA-262 14.3.3).
+                const saved_no_in = self.no_in;
+                self.no_in = false;
+                defer self.no_in = saved_no_in;
+                break :blk try self.parseAssignment();
+            } else null;
             try elems.append(self.arena, .{ .target = target, .default = default });
             if (!self.match(.comma)) break;
         }
@@ -4160,10 +4302,34 @@ pub const Parser = struct {
                     state.regex_allowed = true;
                     continue;
                 }
-                if (std.ascii.isAlphabetic(c) or c == '_' or c == '$') {
+                if (std.ascii.isAlphabetic(c) or c == '_' or c == '$' or c >= 0x80) {
+                    // Non-ASCII UTF-8 whitespace/line-terminators (NBSP U+00A0, BOM U+FEFF,
+                    // LS U+2028, PS U+2029) do not change `regex_allowed`; all other non-ASCII
+                    // identifier characters end an operand so `/` is division.
+                    if (c >= 0x80) {
+                        const seq_len = utf8SeqLen(self.source, state.offset);
+                        const is_utf8_ws = (seq_len == 2 and c == 0xc2 and self.source[state.offset + 1] == 0xa0) or
+                            (seq_len == 3 and c == 0xef and self.source[state.offset + 1] == 0xbb and self.source[state.offset + 2] == 0xbf) or
+                            (seq_len == 3 and c == 0xe2 and self.source[state.offset + 1] == 0x80 and (self.source[state.offset + 2] == 0xa8 or self.source[state.offset + 2] == 0xa9));
+                        if (is_utf8_ws) {
+                            state.offset += seq_len;
+                            continue;
+                        }
+                    }
                     const word_start = state.offset;
-                    state.offset += 1;
-                    while (state.offset < self.source.len and (std.ascii.isAlphanumeric(self.source[state.offset]) or self.source[state.offset] == '_' or self.source[state.offset] == '$')) state.offset += 1;
+                    while (state.offset < self.source.len) {
+                        const b = self.source[state.offset];
+                        if (std.ascii.isAlphanumeric(b) or b == '_' or b == '$') {
+                            state.offset += 1;
+                        } else if (b >= 0x80) {
+                            const seq_len = utf8SeqLen(self.source, state.offset);
+                            const is_utf8_ws = (seq_len == 2 and b == 0xc2 and self.source[state.offset + 1] == 0xa0) or
+                                (seq_len == 3 and b == 0xef and self.source[state.offset + 1] == 0xbb and self.source[state.offset + 2] == 0xbf) or
+                                (seq_len == 3 and b == 0xe2 and self.source[state.offset + 1] == 0x80 and (self.source[state.offset + 2] == 0xa8 or self.source[state.offset + 2] == 0xa9));
+                            if (is_utf8_ws) break;
+                            state.offset += seq_len;
+                        } else break;
+                    }
                     state.regex_allowed = isRegexPrefixKeyword(self.source[word_start..state.offset]);
                     continue;
                 }
@@ -4300,7 +4466,7 @@ pub const Parser = struct {
         if (!self.hasLineTerminatorBefore(0) and !self.check(.semicolon) and !self.check(.rbrace) and !self.check(.eof)) {
             arg = try self.parseExpression();
         }
-        _ = self.match(.semicolon);
+        try self.consumeStatementTerminator();
         return self.alloc(.{ .return_stmt = arg });
     }
 
@@ -4308,7 +4474,7 @@ pub const Parser = struct {
         const throw_token = self.advance();
         if (self.hasLineTerminatorBefore(0)) return self.failWithReasonAt(.throw_newline, throw_token.pos);
         const arg = try self.parseExpression();
-        _ = self.match(.semicolon);
+        try self.consumeStatementTerminator();
         return self.alloc(.{ .throw_stmt = arg });
     }
 
@@ -4357,8 +4523,31 @@ pub const Parser = struct {
                 }
             },
             .decl_group => |g| for (g) |d2| {
-                if (d2.* == .var_decl and d2.var_decl.kind != .@"var" and bound.contains(d2.var_decl.name))
-                    return self.failWithNameAt(duplicateBindingReason(d2.var_decl.kind), d2.var_decl.name, self.statementStartOffset(s));
+                switch (d2.*) {
+                    .var_decl => |d| if (d.kind != .@"var" and bound.contains(d.name))
+                        return self.failWithNameAt(duplicateBindingReason(d.kind), d.name, self.statementStartOffset(s)),
+                    .destructure_decl => |d| if (d.kind != .@"var") {
+                        var bn: std.ArrayListUnmanaged([]const u8) = .empty;
+                        try self.addPatternNames(&bn, d.pattern);
+                        for (bn.items) |n| {
+                            if (bound.contains(n)) {
+                                const closing: []const u8 = switch (d.pattern.*) {
+                                    .obj_pattern => "}",
+                                    .arr_pattern => "]",
+                                    else => "",
+                                };
+                                return self.failWithDiagnosticAt(
+                                    .duplicate_catch_destructuring,
+                                    .token,
+                                    closing,
+                                    n,
+                                    self.sourceOffsetForSlice(n, self.statementStartOffset(s)),
+                                );
+                            }
+                        }
+                    },
+                    else => {},
+                }
             },
             .func_decl => |fnode| if (fnode.name.len > 0 and bound.contains(fnode.name))
                 return self.failWithNameAt(.catch_function_shadow, fnode.name, self.statementStartOffset(s)),
@@ -4849,14 +5038,14 @@ pub const Parser = struct {
         i += 1;
         while (self.tokenAt(i).kind == .string) {
             const t = self.tokenAt(i);
+            const next_i = self.nextDirectiveIndex(i) orelse break;
             // A "use strict" directive must be the EXACT source `'use strict'` /
             // `"use strict"` — no escapes or line continuations. The decoded text
             // matching isn't enough (`'use \strict'` decodes to "use strict" but
             // is not a directive), so require the raw lexeme to be just the quoted
             // text: end - pos == text.len + 2 (the two quote characters).
             if (std.mem.eql(u8, t.text, "use strict") and t.end - t.pos == t.text.len + 2) return t;
-            i += 1;
-            if (self.tokenAt(i).kind == .semicolon) i += 1;
+            i = next_i;
         }
         return null;
     }
@@ -6237,6 +6426,9 @@ pub const Parser = struct {
         // (`import.meta` parses to `.import_meta`, so `new import.meta.x()` is
         // unaffected.)
         if (!parenthesized_callee and callee.* == .import_call) return self.failWithReasonAt(.new_import, new_token.pos);
+        // `new super(...)` is also a SyntaxError: SuperCall is a CallExpression,
+        // not a valid MemberExpression operand for `new` (ECMA-262 13.3.5).
+        if (!parenthesized_callee and callee.* == .super_call) return self.failWithReasonAt(.unexpected_token, new_token.pos);
         while (true) {
             if (self.match(.dot)) {
                 // `new MemberExpression Arguments` includes private property
@@ -6802,14 +6994,18 @@ pub const Parser = struct {
     /// `class [Name] { members }`. v1: constructor, instance methods, static
     /// methods, computed method names. `extends`/`super`/accessors are deferred
     /// (return a parse error, so such tests simply stay unparsed for now).
-    /// Parse a leading decorator list `@dec @ns.x @call(args) @(expr)` and discard
-    /// it (the syntax is accepted; decorator application is not implemented).
-    fn parseDecorators(self: *Parser) ParseError!void {
+    /// Parse a leading decorator list `@dec @ns.x @call(args) @(expr)` and retain
+    /// the parsed expressions so early errors (undeclared private names, illegal
+    /// `super()`/`arguments`, nesting limits) are validated against them.
+    fn parseDecorators(self: *Parser) ParseError![]*Node {
+        try self.checkNesting();
+        var list: std.ArrayListUnmanaged(*Node) = .empty;
         while (self.check(.at)) {
             const at_token = self.advance();
             if (self.match(.lparen)) {
-                _ = try self.parseExpression();
+                const expr = try self.parseExpression();
                 try self.expect(.rparen);
+                try list.append(self.arena, expr);
             } else {
                 // DecoratorMemberExpression starts with IdentifierReference, never
                 // PrivateIdentifier or a reserved word.
@@ -6821,17 +7017,32 @@ pub const Parser = struct {
                     (self.in_generator and std.mem.eql(u8, id_tok.text, "yield")) or
                     ((self.in_async or self.module) and std.mem.eql(u8, id_tok.text, "await")))
                     return self.failWithToken(.unexpected_token, id_tok);
+                var expr = try self.alloc(.{ .identifier = id_tok.text });
                 while (self.check(.dot)) {
                     _ = self.advance();
                     if (!self.check(.identifier) and !self.check(.private_name)) return ParseError.UnexpectedToken;
-                    _ = self.advance();
+                    const prop_tok = self.advance();
+                    expr = try self.alloc(.{ .member = .{
+                        .object = expr,
+                        .property = prop_tok.text,
+                        .property_offset = @intCast(prop_tok.pos),
+                    } });
                 }
-                if (self.check(.lparen)) _ = try self.parseArgs(); // DecoratorCallExpression
+                if (self.check(.lparen)) {
+                    const args = try self.parseArgs(); // DecoratorCallExpression
+                    expr = try self.alloc(.{ .call = .{ .callee = expr, .args = args } });
+                }
+                try list.append(self.arena, expr);
             }
         }
+        return list.items;
     }
 
     fn parseClassExpr(self: *Parser) ParseError!*Node {
+        return self.parseClassExprWithDecorators(&.{});
+    }
+
+    fn parseClassExprWithDecorators(self: *Parser, class_decorators: []*Node) ParseError!*Node {
         // `class extends class extends …` nests through the heritage clause.
         try self.checkNesting();
         const start = self.pos;
@@ -6872,16 +7083,18 @@ pub const Parser = struct {
         defer member_offsets.deinit(self.scratch_allocator);
         while (!self.check(.rbrace) and !self.check(.eof)) {
             if (self.match(.semicolon)) continue; // stray semicolons allowed
-            // A class element may carry a leading decorator list (parsed and
-            // discarded; decorators precede `static`).
-            const has_decorators = self.check(.at);
-            if (has_decorators) try self.parseDecorators();
+            // A class element may carry a leading decorator list (decorators
+            // precede `static`).
+            const member_decorators = if (self.check(.at)) try self.parseDecorators() else &[_]*Node{};
+            const has_decorators = member_decorators.len != 0;
             try member_offsets.append(self.scratch_allocator, self.cur().pos);
             var is_static = false;
-            // An escaped `static` (`static`) is never the contextual keyword.
+            // An escaped `static` (`static`) is never the contextual keyword;
+            // `@` starts the next decorated element (`static\n@dec\nx = 1;`).
             if (isKeyword(self.cur(), "static") and !self.cur().escaped_identifier and
                 self.peekKind(1) != .semicolon and self.peekKind(1) != .lparen and
-                self.peekKind(1) != .assign and self.peekKind(1) != .rbrace)
+                self.peekKind(1) != .assign and self.peekKind(1) != .rbrace and
+                self.peekKind(1) != .at)
             {
                 is_static = true;
                 _ = self.advance();
@@ -6965,7 +7178,7 @@ pub const Parser = struct {
                 _ = self.advance(); // get/set
                 const apn = try self.parsePropertyName();
                 const func = try self.parseMethodTail(apn.key, false, false, member_start, kind);
-                try members.append(self.arena, .{ .key = apn.key, .key_expr = apn.expr, .func = func, .is_static = is_static, .is_private = apn.is_private, .accessor = kind });
+                try members.append(self.arena, .{ .key = apn.key, .key_expr = apn.expr, .func = func, .is_static = is_static, .is_private = apn.is_private, .accessor = kind, .decorators = member_decorators });
                 continue;
             }
             // `accessor x` auto-accessor field (decorators proposal). `accessor`
@@ -6986,7 +7199,7 @@ pub const Parser = struct {
                 const func = try self.parseMethodTail(pn.key, gen_method, async_method, member_start, .none);
                 const is_ctor = !is_static and !gen_method and !async_method and !pn.is_private and pn.expr == null and std.mem.eql(u8, pn.key, "constructor");
                 if (is_ctor and has_decorators) return self.failWithTokenReason(.unexpected_token);
-                try members.append(self.arena, .{ .key = pn.key, .key_expr = pn.expr, .func = func, .is_static = is_static, .is_ctor = is_ctor, .is_private = pn.is_private });
+                try members.append(self.arena, .{ .key = pn.key, .key_expr = pn.expr, .func = func, .is_static = is_static, .is_ctor = is_ctor, .is_private = pn.is_private, .decorators = member_decorators });
             } else {
                 // `async` and `*` modifiers are valid only on methods, never class fields.
                 if (async_method or gen_method)
@@ -7031,13 +7244,14 @@ pub const Parser = struct {
                     .is_field = true,
                     .is_private = pn.is_private,
                     .is_auto_accessor = saw_auto_accessor and !pn.is_private,
+                    .decorators = member_decorators,
                 });
             }
         }
         try self.expect(.rbrace);
         try self.checkPrivateNames(members.items, member_offsets.items);
         try self.checkClassMemberErrors(members.items, member_offsets.items, superclass != null);
-        return self.alloc(.{ .class_expr = try self.box(ast.ClassExpr{ .name = name, .superclass = superclass, .members = members.items, .source = self.sourceFrom(start) }) });
+        return self.alloc(.{ .class_expr = try self.box(ast.ClassExpr{ .name = name, .superclass = superclass, .members = members.items, .decorators = class_decorators, .source = self.sourceFrom(start) }) });
     }
 
     /// Class element early errors (15.7.1) beyond private-name uniqueness:
@@ -7533,10 +7747,12 @@ pub const Parser = struct {
             },
             .class_expr => |c| {
                 // ECMA-262 8.5.1 Contains and 8.5.2 ComputedPropertyContains:
-                // heritage and computed names belong to the enclosing query,
-                // even when the class's methods/initializers are boundaries.
+                // decorators, heritage, and computed names belong to the enclosing
+                // query, even when the class's methods/initializers are boundaries.
+                for (c.decorators) |dec| try self.scanSuperAndArgs(dec);
                 if (c.superclass) |sc| try self.scanSuperAndArgs(sc);
                 for (c.members) |m| {
+                    for (m.decorators) |dec| try self.scanSuperAndArgs(dec);
                     if (m.key_expr) |key_expr| try self.scanSuperAndArgs(key_expr);
                 }
                 if (self.scan_allow_arguments) return;
@@ -7843,11 +8059,12 @@ pub const Parser = struct {
                 if (i.options) |options| try self.checkPrivateUsesInNode(declared, options);
             },
             .class_expr => |c| {
-                // The heritage (`extends <expr>`) is evaluated in the ENCLOSING
-                // private environment, not the class's own — so a private name
-                // there must already be in scope (`class C extends class { x =
-                // this.#foo; } { #foo; }` is a SyntaxError). The members,
+                // Class decorators and the heritage (`extends <expr>`) are evaluated
+                // in the ENCLOSING private environment, not the class's own — so a
+                // private name there must already be in scope (`class C extends class
+                // { x = this.#foo; } { #foo; }` is a SyntaxError). The members,
                 // conversely, see the class's own private names too.
+                for (c.decorators) |dec| try self.checkPrivateUsesInNode(declared, dec);
                 if (c.superclass) |sc| try self.checkPrivateUsesInNode(declared, sc);
                 try self.checkPrivateNameUses(declared, c.members);
             },
@@ -7950,6 +8167,7 @@ pub const Parser = struct {
             }
         }
         for (members) |member| {
+            for (member.decorators) |dec| try self.checkPrivateUsesInNode(declared, dec);
             if (member.key_expr) |key_expr| try self.checkPrivateUsesInNode(declared, key_expr);
             if (member.func) |func| try self.checkPrivateUsesInNode(declared, func);
             if (member.field_init) |field_init| try self.checkPrivateUsesInNode(declared, field_init);
@@ -8047,9 +8265,9 @@ pub const Parser = struct {
         }
         // A decorated class expression: `@dec class {…}`.
         if (cur_tok.kind == .at) {
-            try self.parseDecorators();
+            const decorators = try self.parseDecorators();
             if (!self.isContextual("class")) return self.failWithTokenReason(.unexpected_token);
-            return self.parseClassExpr();
+            return self.parseClassExprWithDecorators(decorators);
         }
         if (cur_tok.kind == .regex or cur_tok.kind == .slash or cur_tok.kind == .slash_eq) return self.parseRegexLiteralFromSlash();
         if (cur_tok.kind == .lbrace) return self.parseObjectLiteral();

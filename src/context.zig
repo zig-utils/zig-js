@@ -11867,7 +11867,7 @@ pub const Context = struct {
     };
 
     fn isSourceImport(entry: ast.ImportEntry) bool {
-        return std.mem.eql(u8, entry.imported, "source");
+        return entry.phase == .source;
     }
 
     fn isHostModuleSourceSpecifier(specifier: []const u8) bool {

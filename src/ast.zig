@@ -176,6 +176,8 @@ pub const ClassMember = struct {
     /// `static { ... }` initialization block (run at class definition with
     /// `this` = the class).
     static_block: ?*Node = null,
+    /// Leading decorator expressions on this class element (retained for early-error validation).
+    decorators: []*Node = &.{},
 };
 
 /// Accessor flavor of an object-literal property or class member.
@@ -231,6 +233,7 @@ pub const ClassExpr = struct {
     inferred_name: []const u8 = "",
     superclass: ?*Node,
     members: []ClassMember,
+    decorators: []*Node = &.{},
     source: []const u8 = "",
     /// The constructor this class desugars to, once an evaluation has built
     /// one that later evaluations can reuse (#1140). Owned by the
@@ -239,8 +242,9 @@ pub const ClassExpr = struct {
 };
 pub const TaggedTemplate = struct { tag: *Node, cooked: []?[]const u8, raw: [][]const u8, exprs: []*Node, source: []const u8 = "" };
 pub const ForIn = struct { decl_kind: ?DeclKind, target: *Node, var_init: ?*Node = null, iterable: *Node, body: *Node, is_of: bool, is_await: bool = false, dispose: u8 = 0, await_offset: usize = 0 };
+pub const ImportPhase = enum { evaluation, source, defer_phase };
 pub const ImportAttribute = struct { key: []const u8, value: []const u8 };
-pub const ImportDecl = struct { specifier: []const u8, entries: []ImportEntry, attr_type: []const u8 = "", attributes: []ImportAttribute = &.{}, deferred: bool = false };
+pub const ImportDecl = struct { specifier: []const u8, entries: []ImportEntry, attr_type: []const u8 = "", attributes: []ImportAttribute = &.{}, deferred: bool = false, phase: ImportPhase = .evaluation };
 
 pub const Node = union(enum) {
     // expressions
@@ -427,6 +431,7 @@ pub const ImportEntry = struct {
     imported: []const u8,
     local: []const u8,
     namespace: bool = false,
+    phase: ImportPhase = .evaluation,
 };
 
 /// An `export` declaration. Exactly one shape is populated:
@@ -444,6 +449,7 @@ pub const ExportNode = struct {
     default_name: []const u8 = "",
     entries: []ExportEntry = &.{},
     from: []const u8 = "",
+    has_from: bool = false,
     attr_type: []const u8 = "",
     attributes: []ImportAttribute = &.{},
     star: bool = false,

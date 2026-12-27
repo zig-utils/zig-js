@@ -2897,6 +2897,8 @@ pub inline fn isOperandKeywordTag(kw: Keyword) bool {
         .do,
         .@"else",
         .default,
+        .yield,
+        .await,
         => true,
         else => false,
     };
