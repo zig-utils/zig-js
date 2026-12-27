@@ -563,6 +563,10 @@ fn skipPointeeType(s: []const u8, pos: *usize, depth: u8) bool {
             pos.* += 1;
             if (pos.* < s.len and s[pos.*] == '?') {
                 pos.* += 1;
+                // Skip Clang extended block type encodings `@?<...>` (#372).
+                if (pos.* < s.len and s[pos.*] == '<') {
+                    if (!skipBalanced(s, pos, '<', '>', depth + 1)) return false;
+                }
             } else if (pos.* < s.len and s[pos.*] == '"') {
                 if (!skipQuoted(s, pos)) return false;
             }
@@ -705,6 +709,10 @@ fn parseOneType(s: []const u8, pos: *usize, allow_void: bool) ?ParsedType {
             pos.* += 1;
             if (pos.* < s.len and s[pos.*] == '?') {
                 pos.* += 1;
+                // Skip Clang extended block type encodings `@?<...>` (#372).
+                if (pos.* < s.len and s[pos.*] == '<') {
+                    if (!skipBalanced(s, pos, '<', '>', 0)) return null;
+                }
             } else if (pos.* < s.len and s[pos.*] == '"') {
                 if (!skipQuoted(s, pos)) return null;
             }
