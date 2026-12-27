@@ -275,30 +275,22 @@ pub fn reset() void {
     group.mutex.unlock(io);
     wakeAllWaiters();
 
-    // Drain agents under `group.mutex` in a loop so any concurrent `start()`
-    // that appended right before `stopping` was set finishes publishing
-    // `a.thread` before we join and free (#277).
+    // Drain agents one at a time directly from `group.agents` with zero heap
+    // allocation so OOM can never abandon live OS threads (#300).
     while (true) {
-        var batch: std.ArrayListUnmanaged(*Agent) = .empty;
-        defer batch.deinit(alloc);
         group.mutex.lockUncancelable(io);
+        var ready_agent: ?*Agent = null;
         var wait_pending_spawn = false;
-        var i: usize = 0;
-        while (i < group.agents.items.len) {
-            const a = group.agents.items[i];
+        for (group.agents.items, 0..) |a, i| {
             if (a.thread != null or a.done) {
-                batch.append(alloc, a) catch break;
-                _ = group.agents.swapRemove(i);
-            } else {
-                wait_pending_spawn = true;
-                i += 1;
+                ready_agent = group.agents.swapRemove(i);
+                break;
             }
+            wait_pending_spawn = true;
         }
         group.mutex.unlock(io);
-        for (batch.items) |a| {
+        if (ready_agent) |a| {
             if (a.thread != null) _ = a.start_cancellation.cancel();
-        }
-        for (batch.items) |a| {
             if (a.thread) |t| {
                 var blocking = runtime_threads.beginBlocking();
                 defer blocking.end();
@@ -306,11 +298,10 @@ pub fn reset() void {
             }
             alloc.free(a.src);
             alloc.destroy(a);
+            continue;
         }
-        if (batch.items.len == 0 and !wait_pending_spawn) break;
-        if (wait_pending_spawn) {
-            std.Thread.yield() catch {};
-        }
+        if (!wait_pending_spawn) break;
+        std.Thread.yield() catch {};
     }
 
     group.mutex.lockUncancelable(io);

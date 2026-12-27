@@ -14811,6 +14811,25 @@ pub const Interpreter = struct {
         return null;
     }
 
+    pub fn isRealmIntrinsicObject(self: *const Interpreter, o: *const value.Object) bool {
+        const realm = rootEnv(self.env);
+        const locked = realm.lockBindingsForRead();
+        defer realm.unlockBindingsForRead(locked);
+        if (realm.object_proto_intrinsic == o) return true;
+        const intrinsics = realm.realm_intrinsics orelse return false;
+        if (intrinsics.array_constructor == o or intrinsics.array_prototype == o) return true;
+        for (intrinsics.named) |entry| {
+            if (entry.object == o or entry.prototype == o) return true;
+        }
+        for (intrinsics.errors.constructors) |ctor| {
+            if (ctor == o) return true;
+        }
+        for (intrinsics.errors.prototypes) |proto| {
+            if (proto == o) return true;
+        }
+        return false;
+    }
+
     pub fn realmIntrinsicProto(self: *const Interpreter, intrinsic: []const u8) ?*value.Object {
         return envIntrinsicProto(rootEnv(self.env), intrinsic);
     }
@@ -46925,10 +46944,12 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     const cloned = try structured_clone.deserialize(self, bytes);
     const cloned_slot = try self.pushTempRoot(cloned);
     if (transfer.items.len > 0) {
-        // Pre-validate detached state & retirement capacity under buffer locks
-        // in canonical address order so a concurrent detach or OOM cannot
-        // partially detach earlier transferables (#288).
+        // Pre-allocate detach tracking buffers BEFORE acquiring any
+        // `ab.lockBuffer()` spinlocks so OOM cannot leave spinlocks held (#294).
         const ab_ptrs = try operation_allocator.alloc(*value.ArrayBufferData, transfer.items.len);
+        const detached_natives = try operation_allocator.alloc(?*value.NativeArrayBufferHandle, ab_ptrs.len);
+        const detached_externals = try operation_allocator.alloc(?*value.ExternalBufferOwner, ab_ptrs.len);
+        const freed_locals = try operation_allocator.alloc([]u8, ab_ptrs.len);
         for (transfer.items, 0..) |entry, idx| {
             ab_ptrs[idx] = self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?;
         }
@@ -46938,6 +46959,13 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
             }
         }.lt);
         var locked_count: usize = 0;
+        errdefer {
+            var k = locked_count;
+            while (k > 0) {
+                k -= 1;
+                ab_ptrs[k].unlockBuffer();
+            }
+        }
         var detach_err: ?enum { detached, oom } = null;
         for (ab_ptrs) |ab| {
             ab.lockBuffer();
@@ -46958,19 +46986,11 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
             }
         }
         if (detach_err) |err_kind| {
-            var k = locked_count;
-            while (k > 0) {
-                k -= 1;
-                ab_ptrs[k].unlockBuffer();
-            }
             return switch (err_kind) {
                 .detached => self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer"),
                 .oom => error.OutOfMemory,
             };
         }
-        const detached_natives = try operation_allocator.alloc(?*value.NativeArrayBufferHandle, ab_ptrs.len);
-        const detached_externals = try operation_allocator.alloc(?*value.ExternalBufferOwner, ab_ptrs.len);
-        const freed_locals = try operation_allocator.alloc([]u8, ab_ptrs.len);
         for (ab_ptrs, 0..) |ab, i| {
             ab.setDetached(true);
             detached_natives[i] = ab.native_handle.swap(null, .acq_rel);
@@ -47318,20 +47338,32 @@ fn atomicsRMWFn(comptime op: enum { add, sub, and_, or_, xor, exchange }) value.
                 };
                 return jsthread.propRmw(self, prop_op, args);
             }
-            const vd = try atomicsValidate(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef(), true, false, false);
-            const operand = try atomicsCoerceRaw(self, vd.ta, if (args.len > 2) args[2] else Value.undef());
-            try atomicsRevalidate(self, vd.ta, vd.i); // the operand coercion may have detached the buffer
-            // One hardware RMW — agents racing over a SharedArrayBuffer can
-            // never lose an update or observe a torn element.
-            const old_raw = switch (op) {
-                .add => value.taAtomicRmwRaw(.Add, vd.ta, vd.i, operand),
-                .sub => value.taAtomicRmwRaw(.Sub, vd.ta, vd.i, operand),
-                .and_ => value.taAtomicRmwRaw(.And, vd.ta, vd.i, operand),
-                .or_ => value.taAtomicRmwRaw(.Or, vd.ta, vd.i, operand),
-                .xor => value.taAtomicRmwRaw(.Xor, vd.ta, vd.i, operand),
-                .exchange => value.taAtomicRmwRaw(.Xchg, vd.ta, vd.i, operand),
+            var frame: OperandFrame(3) = .{};
+            frame.enter(self);
+            defer frame.leave(self);
+            frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+            frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+            frame.slot(2).* = if (args.len > 2) args[2] else Value.undef();
+            const vd = try atomicsValidate(self, frame.slot(0).*, frame.slot(1).*, true, false, false);
+            const live_ta0 = frame.slot(0).*.asObj().typedArray().?;
+            const operand = try atomicsCoerceRaw(self, live_ta0, frame.slot(2).*);
+            const live_ta = frame.slot(0).*.asObj().typedArray().?;
+            const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+            const lock_local = !ab.is_shared;
+            if (lock_local) ab.lockBuffer();
+            const old_raw = blk: {
+                defer if (lock_local) ab.unlockBuffer();
+                try atomicsRevalidate(self, live_ta, vd.i);
+                break :blk switch (op) {
+                    .add => value.taAtomicRmwRaw(.Add, live_ta, vd.i, operand),
+                    .sub => value.taAtomicRmwRaw(.Sub, live_ta, vd.i, operand),
+                    .and_ => value.taAtomicRmwRaw(.And, live_ta, vd.i, operand),
+                    .or_ => value.taAtomicRmwRaw(.Or, live_ta, vd.i, operand),
+                    .xor => value.taAtomicRmwRaw(.Xor, live_ta, vd.i, operand),
+                    .exchange => value.taAtomicRmwRaw(.Xchg, live_ta, vd.i, operand),
+                };
             };
-            return atomicsRawToValue(self, vd.ta.kind, old_raw);
+            return atomicsRawToValue(self, live_ta.kind, old_raw);
         }
     }.call;
 }
@@ -47340,44 +47372,91 @@ fn atomicsLoadFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len > 0 and jsthread.isPropertyMode(self, args[0])) return jsthread.propLoad(self, args);
-    const vd = try atomicsValidate(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef(), false, false, false);
-    try atomicsRevalidate(self, vd.ta, vd.i); // the index coercion may have detached the buffer
-    return atomicsRawToValue(self, vd.ta.kind, value.taAtomicLoadRaw(vd.ta, vd.i));
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const vd = try atomicsValidate(self, frame.slot(0).*, frame.slot(1).*, false, false, false);
+    const live_ta = frame.slot(0).*.asObj().typedArray().?;
+    const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+    const lock_local = !ab.is_shared;
+    if (lock_local) ab.lockBuffer();
+    const raw = blk: {
+        defer if (lock_local) ab.unlockBuffer();
+        try atomicsRevalidate(self, live_ta, vd.i);
+        break :blk value.taAtomicLoadRaw(live_ta, vd.i);
+    };
+    return atomicsRawToValue(self, live_ta.kind, raw);
 }
 fn atomicsStoreFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len > 0 and jsthread.isPropertyMode(self, args[0])) return jsthread.propStore(self, args);
-    const vd = try atomicsValidate(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef(), true, false, false);
-    const arg_v = if (args.len > 2) args[2] else Value.undef();
-    if (vd.ta.kind.isBigInt()) {
-        const bv = try self.toBigIntValueImpl(arg_v, false);
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    frame.slot(2).* = if (args.len > 2) args[2] else Value.undef();
+    const vd = try atomicsValidate(self, frame.slot(0).*, frame.slot(1).*, true, false, false);
+    const live_ta0 = frame.slot(0).*.asObj().typedArray().?;
+    if (live_ta0.kind.isBigInt()) {
+        const bv = try self.toBigIntValueImpl(frame.slot(2).*, false);
         var bv_root: OperandFrame(1) = .{};
         bv_root.enter(self);
         defer bv_root.leave(self);
         bv_root.slot(0).* = bv;
         const low64 = value.bigIntLow64(bv_root.slot(0).*.asObj());
-        try atomicsRevalidate(self, vd.ta, vd.i); // the value coercion may have detached the buffer
-        value.taAtomicStoreRaw(vd.ta, vd.i, low64);
+        const live_ta = frame.slot(0).*.asObj().typedArray().?;
+        const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+        const lock_local = !ab.is_shared;
+        if (lock_local) ab.lockBuffer();
+        {
+            defer if (lock_local) ab.unlockBuffer();
+            try atomicsRevalidate(self, live_ta, vd.i);
+            value.taAtomicStoreRaw(live_ta, vd.i, low64);
+        }
         return bv_root.slot(0).*;
     }
     // store returns the *integer* value written, un-reduced (ToInteger, not
     // wrapped to the element width).
-    const n = try atomicsCoerce(self, vd.ta, arg_v);
-    try atomicsRevalidate(self, vd.ta, vd.i); // the value coercion may have detached the buffer
-    value.taAtomicStoreRaw(vd.ta, vd.i, value.taNumToRaw(vd.ta.kind, n));
+    const n = try atomicsCoerce(self, live_ta0, frame.slot(2).*);
+    const live_ta = frame.slot(0).*.asObj().typedArray().?;
+    const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+    const lock_local = !ab.is_shared;
+    if (lock_local) ab.lockBuffer();
+    {
+        defer if (lock_local) ab.unlockBuffer();
+        try atomicsRevalidate(self, live_ta, vd.i);
+        value.taAtomicStoreRaw(live_ta, vd.i, value.taNumToRaw(live_ta.kind, n));
+    }
     return Value.num(n);
 }
 fn atomicsCompareExchangeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len > 0 and jsthread.isPropertyMode(self, args[0])) return jsthread.propCompareExchange(self, args);
-    const vd = try atomicsValidate(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef(), true, false, false);
-    const expected = try atomicsCoerceRaw(self, vd.ta, if (args.len > 2) args[2] else Value.undef());
-    const replacement = try atomicsCoerceRaw(self, vd.ta, if (args.len > 3) args[3] else Value.undef());
-    try atomicsRevalidate(self, vd.ta, vd.i); // the operand coercions may have detached the buffer
-    const old_raw = value.taAtomicCasRaw(vd.ta, vd.i, expected, replacement);
-    return atomicsRawToValue(self, vd.ta.kind, old_raw);
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    frame.slot(2).* = if (args.len > 2) args[2] else Value.undef();
+    frame.slot(3).* = if (args.len > 3) args[3] else Value.undef();
+    const vd = try atomicsValidate(self, frame.slot(0).*, frame.slot(1).*, true, false, false);
+    const expected = try atomicsCoerceRaw(self, frame.slot(0).*.asObj().typedArray().?, frame.slot(2).*);
+    const replacement = try atomicsCoerceRaw(self, frame.slot(0).*.asObj().typedArray().?, frame.slot(3).*);
+    const live_ta = frame.slot(0).*.asObj().typedArray().?;
+    const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+    const lock_local = !ab.is_shared;
+    if (lock_local) ab.lockBuffer();
+    const old_raw = blk: {
+        defer if (lock_local) ab.unlockBuffer();
+        try atomicsRevalidate(self, live_ta, vd.i);
+        break :blk value.taAtomicCasRaw(live_ta, vd.i, expected, replacement);
+    };
+    return atomicsRawToValue(self, live_ta.kind, old_raw);
 }
 fn atomicsIsLockFreeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
@@ -47399,10 +47478,17 @@ fn atomicsWaitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     }
     if (args.len > 0 and args[0].isObject() and args[0].asObj().typedArray() != null and self.gil != null and jsthread.currentThreadId(self) != 0)
         return self.throwError("TypeError", "Atomics.wait cannot be called from the current thread.");
-    const vd = try atomicsValidate(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef(), false, true, true);
-    const expected_raw = try atomicsCoerceRaw(self, vd.ta, if (args.len > 2) args[2] else Value.undef());
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    frame.slot(2).* = if (args.len > 2) args[2] else Value.undef();
+    frame.slot(3).* = if (args.len > 3) args[3] else Value.undef();
+    const vd = try atomicsValidate(self, frame.slot(0).*, frame.slot(1).*, false, true, true);
+    const expected_raw = try atomicsCoerceRaw(self, frame.slot(0).*.asObj().typedArray().?, frame.slot(2).*);
     // ToNumber(timeout): NaN → wait forever; negative clamps to 0.
-    const timeout_ms: f64 = if (args.len > 3) try self.toNumberV(args[3]) else std.math.nan(f64);
+    const timeout_ms: f64 = if (args.len > 3) try self.toNumberV(frame.slot(3).*) else std.math.nan(f64);
     const timeout_ns: ?u64 = if (std.math.isNan(timeout_ms) or timeout_ms == std.math.inf(f64))
         null
     else if (timeout_ms <= 0)
@@ -47413,9 +47499,11 @@ fn atomicsWaitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
         @intFromFloat(timeout_ms * std.time.ns_per_ms);
     // AgentCanSuspend check runs after every coercion.
     if (!agent.canBlock(self.main_can_block)) return self.throwError("TypeError", "Atomics.wait cannot block this agent");
-    const ab = vd.ta.buffer.arrayBuffer().?;
+    const live_ta = frame.slot(0).*.asObj().typedArray().?;
+    const ab = live_ta.buffer.arrayBuffer().?;
     const storage = ab.shared orelse return self.throwError("TypeError", "Atomics.wait requires a shared buffer");
-    const offset = vd.ta.byte_offset + vd.i * vd.ta.kind.byteSize();
+    const offset = live_ta.byte_offset + vd.i * live_ta.kind.byteSize();
+    const is_i64 = live_ta.kind == .i64;
     // Always park with GC (`stack_scan.beginPark` + `gc_parked = true`)
     // whenever `self.gil != null` (both GIL and no-GIL modes) so a peer GC or
     // mutator-stop never deadlocks waiting for an `Atomics.wait` blocker (#259).
@@ -47435,7 +47523,7 @@ fn atomicsWaitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
         };
         if (release_gil) self.gil.?.release();
         defer if (release_gil) self.gil.?.acquire();
-        break :wait if (vd.ta.kind == .i64)
+        break :wait if (is_i64)
             agent.waitInterruptible(storage, offset, i64, @bitCast(expected_raw), timeout_ns, interrupt)
         else
             agent.waitInterruptible(storage, offset, i32, @bitCast(@as(u32, @truncate(expected_raw))), timeout_ns, interrupt);
@@ -47466,11 +47554,17 @@ fn atomicsNotifyFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len > 0 and jsthread.isPropertyMode(self, args[0])) return jsthread.propNotify(self, args);
-    const vd = try atomicsValidate(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef(), false, true, false);
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    frame.slot(2).* = if (args.len > 2) args[2] else Value.undef();
+    const vd = try atomicsValidate(self, frame.slot(0).*, frame.slot(1).*, false, true, false);
     // count: ToIntegerOrInfinity, default +∞, negatives clamp to 0.
     var count: usize = std.math.maxInt(usize);
-    if (args.len > 2 and !args[2].isUndefined()) {
-        const n = try self.toNumberV(args[2]);
+    if (args.len > 2 and !frame.slot(2).*.isUndefined()) {
+        const n = try self.toNumberV(frame.slot(2).*);
         if (std.math.isNan(n) or n <= 0) {
             count = 0;
         } else if (n != std.math.inf(f64) and n < 1e18) {
@@ -47479,8 +47573,9 @@ fn atomicsNotifyFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     }
     // Waiters only ever exist on shared buffers; notify on a non-shared
     // integer view validly wakes nobody.
-    const storage = vd.ta.buffer.arrayBuffer().?.shared orelse return Value.num(0);
-    const offset = vd.ta.byte_offset + vd.i * vd.ta.kind.byteSize();
+    const live_ta = frame.slot(0).*.asObj().typedArray().?;
+    const storage = live_ta.buffer.arrayBuffer().?.shared orelse return Value.num(0);
+    const offset = live_ta.byte_offset + vd.i * live_ta.kind.byteSize();
     return Value.num(@floatFromInt(agent.notify(storage, offset, count)));
 }
 
@@ -47494,9 +47589,16 @@ fn atomicsWaitAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     if (args.len > 0 and jsthread.isPropertyMode(self, args[0])) {
         return jsthread.propWaitAsyncFromArgs(self, args);
     }
-    const vd = try atomicsValidate(self, if (args.len > 0) args[0] else Value.undef(), if (args.len > 1) args[1] else Value.undef(), false, true, true);
-    const expected_raw = try atomicsCoerceRaw(self, vd.ta, if (args.len > 2) args[2] else Value.undef());
-    const timeout_ms: f64 = if (args.len > 3) try self.toNumberV(args[3]) else std.math.nan(f64);
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    frame.slot(2).* = if (args.len > 2) args[2] else Value.undef();
+    frame.slot(3).* = if (args.len > 3) args[3] else Value.undef();
+    const vd = try atomicsValidate(self, frame.slot(0).*, frame.slot(1).*, false, true, true);
+    const expected_raw = try atomicsCoerceRaw(self, frame.slot(0).*.asObj().typedArray().?, frame.slot(2).*);
+    const timeout_ms: f64 = if (args.len > 3) try self.toNumberV(frame.slot(3).*) else std.math.nan(f64);
     const timeout_ns: ?u64 = if (std.math.isNan(timeout_ms) or timeout_ms == std.math.inf(f64))
         null
     else if (timeout_ms <= 0)
@@ -47505,8 +47607,8 @@ fn atomicsWaitAsyncFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         null
     else
         @intFromFloat(timeout_ms * std.time.ns_per_ms);
-    // Reload the view after argument coercion may have moved its wrapper.
-    const view = args[0].asObj().typedArray().?;
+    // Reload the view from the rooted slot after argument coercion (#293).
+    const view = frame.slot(0).*.asObj().typedArray().?;
     const storage = view.buffer.arrayBuffer().?.shared orelse return self.throwError("TypeError", "Atomics.waitAsync requires a shared buffer");
     const offset = view.byte_offset + vd.i * view.kind.byteSize();
     const is_bigint = view.kind == .i64;

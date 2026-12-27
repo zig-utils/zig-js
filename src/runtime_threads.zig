@@ -389,6 +389,9 @@ const ThreadState = struct {
 threadlocal var current_thread: ?ThreadState = null;
 threadlocal var internal_work_depth: usize = 0;
 
+var scratch_generation = std.atomic.Value(u64).init(0);
+var scratch_writers = std.atomic.Value(u32).init(0);
+
 fn beginMutation() void {
     _ = mutation_writers.fetchAdd(1, .seq_cst);
 }
@@ -396,6 +399,16 @@ fn beginMutation() void {
 fn finishMutation() void {
     _ = mutation_generation.fetchAdd(1, .seq_cst);
     const previous = mutation_writers.fetchSub(1, .seq_cst);
+    std.debug.assert(previous > 0);
+}
+
+fn beginScratchMutation() void {
+    _ = scratch_writers.fetchAdd(1, .seq_cst);
+}
+
+fn finishScratchMutation() void {
+    _ = scratch_generation.fetchAdd(1, .seq_cst);
+    const previous = scratch_writers.fetchSub(1, .seq_cst);
     std.debug.assert(previous > 0);
 }
 
@@ -423,8 +436,8 @@ fn tryReserveScratch(kind: ScratchKind, bytes: usize) bool {
     const amount = std.math.cast(u64, bytes) orelse return false;
     lockScratchAdmission();
     defer scratch_coordinator.admission_lock.unlock();
-    beginMutation();
-    defer finishMutation();
+    beginScratchMutation();
+    defer finishScratchMutation();
 
     const state = scratchState(kind);
     _ = state.requests.fetchAdd(1, .monotonic);
@@ -454,8 +467,8 @@ fn rollbackScratch(kind: ScratchKind, bytes: usize) void {
     const amount: u64 = @intCast(bytes);
     lockScratchAdmission();
     defer scratch_coordinator.admission_lock.unlock();
-    beginMutation();
-    defer finishMutation();
+    beginScratchMutation();
+    defer finishScratchMutation();
     const state = scratchState(kind);
     const domain_before = state.current_bytes.fetchSub(amount, .monotonic);
     const total_before = scratch_coordinator.current_bytes.fetchSub(amount, .monotonic);
@@ -468,8 +481,8 @@ fn releaseScratch(kind: ScratchKind, bytes: usize) void {
     const amount: u64 = @intCast(bytes);
     lockScratchAdmission();
     defer scratch_coordinator.admission_lock.unlock();
-    beginMutation();
-    defer finishMutation();
+    beginScratchMutation();
+    defer finishScratchMutation();
     const state = scratchState(kind);
     const domain_before = state.current_bytes.fetchSub(amount, .monotonic);
     const total_before = scratch_coordinator.current_bytes.fetchSub(amount, .monotonic);
@@ -1220,15 +1233,35 @@ fn loadScratch() ScratchSnapshot {
     return result;
 }
 
+fn loadScratchCoherent() ScratchSnapshot {
+    var spins: usize = 0;
+    while (true) : (spins += 1) {
+        const gen = scratch_generation.load(.acquire);
+        if (scratch_writers.load(.seq_cst) != 0) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            continue;
+        }
+        const snap = loadScratch();
+        const after_gen = scratch_generation.load(.seq_cst);
+        const after_writers = scratch_writers.load(.seq_cst);
+        const final_gen = scratch_generation.load(.seq_cst);
+        if (after_writers == 0 and gen == after_gen and after_gen == final_gen) return snap;
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+    }
+}
+
 /// Coherent process-wide resource and runnable-slot state. Readers retry only
 /// across short atomic mutation sections; JavaScript execution never holds a
-/// telemetry or coordinator lock.
+/// telemetry or coordinator lock. Scratch telemetry uses a decoupled seqlock
+/// so high-frequency `ScratchAllocator` traffic cannot starve `snapshot()` (#303).
 pub fn snapshot() Snapshot {
     ensureCoordinatorInitialized();
-    while (true) {
+    const scratch_snap = loadScratchCoherent();
+    var spins: usize = 0;
+    while (true) : (spins += 1) {
         const generation = mutation_generation.load(.acquire);
         if (mutation_writers.load(.seq_cst) != 0) {
-            std.atomic.spinLoopHint();
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             continue;
         }
         var result = Snapshot{
@@ -1236,7 +1269,7 @@ pub fn snapshot() Snapshot {
             .scheduler = loadScheduler(),
             .resources = undefined,
             .internal_work = undefined,
-            .scratch = loadScratch(),
+            .scratch = scratch_snap,
         };
         for (&counters, 0..) |*state, index| result.resources[index] = loadResource(state);
         for (&work_counters, 0..) |*state, index| result.internal_work[index] = loadInternalWork(state);
@@ -1245,7 +1278,7 @@ pub fn snapshot() Snapshot {
         const final_generation = mutation_generation.load(.seq_cst);
         if (after_writers == 0 and generation == after_generation and after_generation == final_generation)
             return result;
-        std.atomic.spinLoopHint();
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
     }
 }
 
@@ -1299,8 +1332,8 @@ pub fn setSchedulerLimits(limits: SchedulerLimits) SchedulerLimits {
 pub fn setScratchLimits(limits: ScratchLimits) ScratchLimits {
     lockScratchAdmission();
     defer scratch_coordinator.admission_lock.unlock();
-    beginMutation();
-    defer finishMutation();
+    beginScratchMutation();
+    defer finishScratchMutation();
     var previous = ScratchLimits{
         .max_total_bytes = scratch_coordinator.max_total_bytes.load(.monotonic),
     };

@@ -105,7 +105,7 @@ const Channel = struct {
     }
 
     fn queuedBytes(ch: *const Channel) usize {
-        return ch.inner.queued_bytes;
+        return @constCast(&ch.inner).stats().current_bytes;
     }
 
     /// Takes ownership of `bytes` on both success and failure. A successful
@@ -1018,6 +1018,7 @@ fn serviceInspectorFallbackDetaches(w: *Worker) bool {
         _ = w.inspector_sessions.swapRemove(index);
         backend.release(active.backend_session);
         finishInspectorClient(active.client, "worker inspector session released");
+        active.client.releaseRef();
         serviced = true;
     }
     return serviced;
@@ -1046,10 +1047,12 @@ fn serviceInspectorCommand(w: *Worker, ctx: *Context, block: bool) bool {
                 finishInspectorClient(command.client, "worker inspector attach failed");
                 return true;
             };
+            command.client.retain();
             w.inspector_sessions.append(alloc, .{
                 .client = command.client,
                 .backend_session = session,
             }) catch {
+                command.client.releaseRef();
                 backend.release(session);
                 finishInspectorClient(command.client, "worker inspector attach ran out of memory");
             };
@@ -1065,8 +1068,11 @@ fn serviceInspectorCommand(w: *Worker, ctx: *Context, block: bool) bool {
             if (activeInspectorSessionIndex(w, command.client)) |index| {
                 const session = w.inspector_sessions.swapRemove(index);
                 backend.release(session.backend_session);
+                finishInspectorClient(session.client, "worker inspector session released");
+                session.client.releaseRef();
+            } else {
+                finishInspectorClient(command.client, "worker inspector session released");
             }
-            finishInspectorClient(command.client, "worker inspector session released");
         },
     }
     return true;
@@ -1105,6 +1111,7 @@ fn closeWorkerInspector(w: *Worker) void {
     while (w.inspector_sessions.pop()) |session| {
         if (backend) |implementation| implementation.release(session.backend_session);
         finishInspectorClient(session.client, "worker target closed");
+        session.client.releaseRef();
     }
     w.inspector_context = null;
 }
