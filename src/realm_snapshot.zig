@@ -242,14 +242,86 @@ const StringPoolBuilder = struct {
     }
 };
 
-fn shapeChainHasKey(comptime T: type, shapes: []const T, parent_shape_index: u32, key: []const u8) bool {
-    var cur = parent_shape_index;
-    while (cur != 0) {
-        const tr = shapes[cur - 1];
-        if (std.mem.eql(u8, tr.name, key)) return tr.op == .add;
-        cur = tr.parent_shape_index;
+/// Validate a topologically ordered shape transition tree in O(N) time via
+/// iterative DFS with an ancestor active-key map (preventing O(N^2) DoS on
+/// deep linear chains while enforcing duplicate-add and missing-delete rules).
+fn validateShapeTransitions(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    shapes: []const T,
+) RealmSnapshotError!void {
+    const n = shapes.len;
+    if (n == 0) return;
+
+    const none = std.math.maxInt(u32);
+    const child_head = try allocator.alloc(u32, n + 1);
+    defer allocator.free(child_head);
+    @memset(child_head, none);
+
+    const child_next = try allocator.alloc(u32, n);
+    defer allocator.free(child_next);
+
+    // Build reverse-linked child lists in reverse order so DFS visits children
+    // in topological order.
+    var rev = n;
+    while (rev > 0) {
+        rev -= 1;
+        const parent = shapes[rev].parent_shape_index;
+        if (parent > rev) return error.InvalidShapeParent;
+        child_next[rev] = child_head[parent];
+        child_head[parent] = @intCast(rev);
     }
-    return false;
+
+    const Frame = struct {
+        tr_idx: u32,
+        next_child: u32,
+        had_key: bool,
+        prev_present: bool,
+    };
+    var stack: std.ArrayListUnmanaged(Frame) = .empty;
+    defer stack.deinit(allocator);
+    try stack.ensureTotalCapacity(allocator, @min(n + 1, 256));
+
+    var present_keys = std.StringHashMapUnmanaged(bool).empty;
+    defer present_keys.deinit(allocator);
+
+    try stack.append(allocator, .{
+        .tr_idx = none,
+        .next_child = child_head[0],
+        .had_key = false,
+        .prev_present = false,
+    });
+
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const child = top.next_child;
+        if (child != none) {
+            top.next_child = child_next[child];
+            const tr = shapes[child];
+            const gop = try present_keys.getOrPut(allocator, tr.name);
+            const had_key = gop.found_existing;
+            const prev_present = if (had_key) gop.value_ptr.* else false;
+            if (tr.op == .delete and !prev_present) return error.InvalidDeleteTransition;
+            if (tr.op == .add and prev_present) return error.MalformedSnapshotPayload;
+            gop.value_ptr.* = (tr.op == .add);
+            try stack.append(allocator, .{
+                .tr_idx = child,
+                .next_child = child_head[child + 1],
+                .had_key = had_key,
+                .prev_present = prev_present,
+            });
+        } else {
+            const finished = stack.pop().?;
+            if (finished.tr_idx != none) {
+                const name = shapes[finished.tr_idx].name;
+                if (finished.had_key) {
+                    present_keys.putAssumeCapacity(name, finished.prev_present);
+                } else {
+                    _ = present_keys.remove(name);
+                }
+            }
+        }
+    }
 }
 
 /// Encode immutable realm bootstrap state into a deterministic, SHA-256-protected
@@ -279,12 +351,9 @@ pub fn encodeSnapshot(
     }
 
     // 2. Topologically ordered immutable shape transition DAG
+    try validateShapeTransitions(std.meta.Elem(@TypeOf(view.shapes)), allocator, view.shapes);
     try writeU32(&payload, allocator, std.math.cast(u32, view.shapes.len) orelse return error.ResourceLimitExceeded);
-    for (view.shapes, 0..) |tr, i| {
-        if (tr.parent_shape_index > i) return error.InvalidShapeParent;
-        const present = shapeChainHasKey(@TypeOf(tr), view.shapes, tr.parent_shape_index, tr.name);
-        if (tr.op == .delete and !present) return error.InvalidDeleteTransition;
-        if (tr.op == .add and present) return error.MalformedSnapshotPayload;
+    for (view.shapes) |tr| {
         try writeU32(&payload, allocator, tr.parent_shape_index);
         try writeU32(&payload, allocator, try pool.intern(tr.name));
         try writeU8(&payload, allocator, @intFromEnum(tr.op));
@@ -382,16 +451,13 @@ pub fn decodeSnapshot(
         if (name_idx >= owned_strings.len) return error.InvalidAtomIndex;
         const raw_op = try r.readU8();
         const op = std.enums.fromInt(ShapeTransitionOp, raw_op) orelse return error.InvalidShapeOp;
-        const name = owned_strings[name_idx];
-        const present = shapeChainHasKey(DecodedShapeTransition, shapes[0..i], parent, name);
-        if (op == .delete and !present) return error.InvalidDeleteTransition;
-        if (op == .add and present) return error.MalformedSnapshotPayload;
         shapes[i] = .{
             .parent_shape_index = parent,
-            .name = name,
+            .name = owned_strings[name_idx],
             .op = op,
         };
     }
+    try validateShapeTransitions(DecodedShapeTransition, allocator, shapes);
 
     // 4. Builtin bytecode chunks — validate every embedded ZJSB chunk eagerly!
     const builtin_count = try r.readU32();
@@ -678,14 +744,17 @@ fn cloneTemplateChunkIntoRealm(
     }
 
     std.debug.assert(template.fns.items.len == 0);
+    _ = scratch_allocator;
     if (template.consts.items.len != 0) {
         try chunk.consts.ensureTotalCapacity(realm_arena, template.consts.items.len);
-        var wtf8_scratch = std.heap.ArenaAllocator.init(scratch_allocator);
-        defer wtf8_scratch.deinit();
+        // Use a stack buffer (falling back to realm_arena only for very large
+        // non-ASCII strings) so materializeIntoRealm allocates zero bytes from
+        // `scratch_allocator`.
+        var stack_buf: [2048]u8 = undefined;
         for (template.consts.items) |c| {
             if (c.isString()) {
-                _ = wtf8_scratch.reset(.retain_capacity);
-                const utf8 = try c.asWtf8(wtf8_scratch.allocator());
+                var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+                const utf8 = c.asWtf8(fba.allocator()) catch try c.asWtf8(realm_arena);
                 const mat_val = if (string_materializer) |mat|
                     try mat.materialize(mat.ctx, utf8)
                 else

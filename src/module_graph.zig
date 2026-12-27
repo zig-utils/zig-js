@@ -934,6 +934,15 @@ pub const EvaluationDriver = struct {
                     newly_rejected += 1;
                 }
             }
+            for (cur_mod.eval_parents) |eval_parent| {
+                if (self.states[eval_parent] != .rejected and self.states[eval_parent] != .evaluated) {
+                    self.states[eval_parent] = .rejected;
+                    self.completed_count += 1;
+                    self.reject_queue[tail] = eval_parent;
+                    tail += 1;
+                    newly_rejected += 1;
+                }
+            }
             for (cur_mod.dependents) |dep_parent| {
                 if (self.states[dep_parent] != .rejected and self.states[dep_parent] != .evaluated) {
                     self.states[dep_parent] = .rejected;

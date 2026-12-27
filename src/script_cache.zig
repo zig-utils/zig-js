@@ -745,6 +745,7 @@ pub fn storeWithPolicy(
     const encoded = (encode(gpa, io, source, digest, parsed) catch return) orelse return;
     defer gpa.free(encoded);
     if (encoded.len > policy.max_entry_bytes) return;
+    if (policy.max_total_bytes != 0 and encoded.len > policy.max_total_bytes) return;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = entryPath(&path_buf, dir, digest) orelse return;
     var nonce: [8]u8 = undefined;

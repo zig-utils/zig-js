@@ -473,9 +473,38 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
     if (chunk.debug_local_names.len != 0 and chunk.debug_local_names.len > local_count)
         return error.InvalidSlotMetadata;
 
+    const max_upval_depth: u32 = 1024;
+    var total_env_enters: u32 = 0;
+    var total_class_strict_enters: u32 = 0;
+    var total_handler_pushes: u32 = 0;
+    var total_push_completions: u32 = 0;
+    var has_init_declarations = false;
+    for (chunk.code.items) |inst| {
+        switch (inst.op) {
+            .enter_block => {
+                total_env_enters +|= 1;
+                if ((inst.a & bc.block_environment_class) != 0) total_class_strict_enters +|= 1;
+            },
+            .enter_with => total_env_enters +|= 1,
+            .push_handler, .push_handler_catch, .push_handler_outer => total_handler_pushes +|= 1,
+            .push_completion => total_push_completions +|= 1,
+            .init_declarations => has_init_declarations = true,
+            else => {},
+        }
+    }
+
     for (chunk.binding_reference_plans.items) |plan| {
         if (plan.name_index >= name_len) return error.InvalidOperandIndex;
+        if (plan.environment_depth != bc.delete_name_full_environment_depth and plan.environment_depth > total_env_enters)
+            return error.InvalidOperandIndex;
+        if (plan.direct_eval_frame_depth) |d| {
+            if (d > max_upval_depth) return error.InvalidOperandIndex;
+        }
         switch (plan.fallback.op) {
+            .load_var, .store_var => {
+                if (plan.environment_depth != bc.delete_name_full_environment_depth or plan.fallback.a >= name_len)
+                    return error.InvalidOperandIndex;
+            },
             .load_local,
             .load_local_mapped,
             .load_local_lexical,
@@ -494,6 +523,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
                     plan.fallback.b & ~(@as(u32, 1) << 31)
                 else
                     plan.fallback.b;
+                if (plan.fallback.a > max_upval_depth or slot >= max_chunk_slots) return error.InvalidOperandIndex;
                 // Serialized function-template chunks (e.g. realm snapshots) may
                 // reference enclosing parent frames (`a > 0`); validate depth-0 slots.
                 if (plan.fallback.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
@@ -502,12 +532,18 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
         }
     }
     for (chunk.direct_eval_plans.items) |plan| {
+        if (plan.current_environment_depth > total_env_enters) return error.InvalidSlotMetadata;
         for (plan.scopes) |scope| {
-            if (scope.frame_depth == 0) {
-                for (scope.bindings) |binding| {
-                    if (binding.slot >= local_count) return error.InvalidSlotMetadata;
-                }
+            if (scope.frame_depth > max_upval_depth or scope.environment_depth > total_env_enters)
+                return error.InvalidSlotMetadata;
+            for (scope.bindings) |binding| {
+                if (binding.slot >= max_chunk_slots) return error.InvalidSlotMetadata;
+                if (scope.frame_depth == 0 and binding.slot >= local_count) return error.InvalidSlotMetadata;
             }
+        }
+        for (plan.frame_boundaries) |fb| {
+            if (fb.child_frame_depth > max_upval_depth or fb.environment_depth > total_env_enters)
+                return error.InvalidSlotMetadata;
         }
     }
 
@@ -522,23 +558,6 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
         if (entry.instruction >= code_len) return error.InvalidSiteTable;
         if (i != 0 and chunk.evaluation_sites.items[i - 1].instruction >= entry.instruction)
             return error.InvalidSiteTable;
-    }
-
-    var total_env_enters: u32 = 0;
-    var total_class_strict_enters: u32 = 0;
-    var total_handler_pushes: u32 = 0;
-    var total_push_completions: u32 = 0;
-    for (chunk.code.items) |inst| {
-        switch (inst.op) {
-            .enter_block => {
-                total_env_enters +|= 1;
-                if ((inst.a & bc.block_environment_class) != 0) total_class_strict_enters +|= 1;
-            },
-            .enter_with => total_env_enters +|= 1,
-            .push_handler, .push_handler_catch, .push_handler_outer => total_handler_pushes +|= 1,
-            .push_completion => total_push_completions +|= 1,
-            else => {},
-        }
     }
 
     const handler_none = std.math.maxInt(u32);
@@ -624,7 +643,10 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
 
             .make_regex => if (inst.a >= name_len or inst.b >= name_len) return error.InvalidOperandIndex,
 
-            .copy_annex_b => if (inst.a >= chunk.environment_declarations.annex_b.len) return error.InvalidOperandIndex,
+            .copy_annex_b => {
+                if (!has_init_declarations or inst.a >= chunk.environment_declarations.annex_b.len)
+                    return error.InvalidOperandIndex;
+            },
 
             .resolve_binding_ref,
             .clear_binding_ref,
@@ -674,6 +696,10 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
                     inst.b & ~(@as(u32, 1) << 31)
                 else
                     inst.b;
+                if (chunk.environment_declarations.is_script and local_count == 0)
+                    return error.InvalidOperandIndex;
+                if (inst.a > max_upval_depth or slot >= max_chunk_slots)
+                    return error.InvalidOperandIndex;
                 if (inst.a == 0 and slot >= local_count) return error.InvalidOperandIndex;
             },
 
@@ -756,6 +782,333 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
     }
 }
 
+const StackEffect = struct {
+    required: u32,
+    pops: u32,
+    pushes: u32,
+    falls_through: bool = true,
+};
+
+fn opcodeStackEffect(inst: bc.Inst) BytecodeArtifactError!StackEffect {
+    return switch (inst.op) {
+        .load_const,
+        .load_bigint,
+        .load_undefined,
+        .load_null,
+        .load_true,
+        .load_false,
+        .load_var,
+        .load_var_or_undef,
+        .load_local,
+        .load_local_mapped,
+        .load_local_lexical,
+        .load_upval,
+        .load_upval_mapped,
+        .load_upval_lexical,
+        .load_this,
+        .load_new_target,
+        .load_super_constructor,
+        .load_import_meta,
+        .new_object,
+        .new_array,
+        .super_get,
+        .super_base,
+        .make_regex,
+        .delete_name,
+        .scratch_load,
+        => .{ .required = 0, .pops = 0, .pushes = 1 },
+
+        .load_binding_ref => .{
+            .required = 0,
+            .pops = 0,
+            .pushes = if (inst.b & bc.binding_ref_load_with_base != 0) 2 else 1,
+        },
+
+        .push_completion => .{ .required = 0, .pops = 0, .pushes = 2 },
+
+        .dispose_scope => .{
+            .required = 0,
+            .pops = 0,
+            .pushes = if (inst.a == 1) 2 else 0,
+        },
+
+        .nop,
+        .init_declarations,
+        .copy_annex_b,
+        .resolve_binding_ref,
+        .clear_binding_ref,
+        .init_local_lexical,
+        .enter_field_initializers,
+        .exit_field_initializers,
+        .collect_rest_parameter,
+        .check_super_this,
+        .enter_block,
+        .exit_block,
+        .exit_with,
+        .pop_handler,
+        .push_handler,
+        .push_handler_outer,
+        => .{ .required = 0, .pops = 0, .pushes = 0 },
+
+        .push_handler_catch => .{ .required = 1, .pops = 0, .pushes = 0 },
+
+        .jump, .jump_env => .{ .required = 0, .pops = 0, .pushes = 0, .falls_through = false },
+        .abrupt_break, .abrupt_continue, .ret_undef, .halt, .delete_super, .throw_not_a_reference, .throw_type_error => .{
+            .required = 0,
+            .pops = 0,
+            .pushes = 0,
+            .falls_through = false,
+        },
+
+        .pop,
+        .set_acc,
+        .def_var,
+        .def_lex,
+        .store_binding_ref,
+        .require_object_coercible,
+        .jump_if_false,
+        .enter_with,
+        .register_disposable,
+        .dispose_record_error,
+        .iter_close,
+        .scratch_store,
+        => .{ .required = 1, .pops = 1, .pushes = 0 },
+
+        .ret, .abrupt_return, .throw_op => .{ .required = 1, .pops = 1, .pushes = 0, .falls_through = false },
+
+        .dup => .{ .required = 1, .pops = 0, .pushes = 1 },
+        .swap => .{ .required = 2, .pops = 0, .pushes = 0 },
+
+        .store_var,
+        .store_local,
+        .store_local_mapped,
+        .store_local_lexical,
+        .store_upval,
+        .store_upval_mapped,
+        .store_upval_lexical,
+        .neg,
+        .pos,
+        .not,
+        .typeof_op,
+        .bit_not,
+        .void_op,
+        .to_string,
+        .to_numeric,
+        .inc,
+        .dec,
+        .to_property_key,
+        .name_anon,
+        .jump_if_true_peek,
+        .jump_if_false_peek,
+        .jump_if_nullish_peek,
+        .jump_if_not_nullish_peek,
+        .array_append_hole,
+        .get_prop,
+        .get_private_name,
+        .super_get_index,
+        .super_get_from,
+        .init_private_field,
+        .delete_prop,
+        .private_in,
+        .private_name_in,
+        .super_construct_default,
+        .gen_yield,
+        .await_op,
+        .assert_iter_result,
+        .iter_of,
+        .async_iter_of,
+        => .{ .required = 1, .pops = 1, .pushes = 1 },
+
+        .add,
+        .sub,
+        .mul,
+        .div,
+        .mod,
+        .pow,
+        .lt,
+        .le,
+        .gt,
+        .ge,
+        .eq,
+        .neq,
+        .eq_strict,
+        .neq_strict,
+        .in_op,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr,
+        .ushr,
+        .init_prop,
+        .init_proto,
+        .init_spread,
+        .array_append,
+        .array_spread,
+        .super_get_index_from,
+        .import_call,
+        .get_index,
+        .set_prop,
+        .set_private_name,
+        .init_class_field,
+        .super_set_from,
+        .delete_index,
+        .instance_of,
+        .call_spread,
+        .call_eval_spread,
+        .call_eval_activation_spread,
+        .new_spread,
+        .super_construct_spread,
+        .iter_materialize,
+        => .{ .required = 2, .pops = 2, .pushes = 1 },
+
+        .tail_call_spread, .tail_call_eval_activation_spread => .{ .required = 2, .pops = 2, .pushes = 1, .falls_through = false },
+
+        .init_prop_computed,
+        .init_getter,
+        .init_setter,
+        .set_index,
+        .super_set_index_from,
+        .call_eval_with_this_spread,
+        .call_eval_activation_with_this_spread,
+        .call_with_this_spread,
+        => .{ .required = 3, .pops = 3, .pushes = 1 },
+
+        .tail_call_with_this_spread, .tail_call_eval_activation_with_this_spread => .{
+            .required = 3,
+            .pops = 3,
+            .pushes = 1,
+            .falls_through = false,
+        },
+
+        .object_rest,
+        .call,
+        .call_eval,
+        .call_eval_activation,
+        .new_call,
+        .super_construct,
+        => blk: {
+            if (inst.a >= max_chunk_slots) return error.InvalidOperandIndex;
+            break :blk .{ .required = inst.a + 1, .pops = inst.a + 1, .pushes = 1 };
+        },
+
+        .tail_call, .tail_call_eval, .tail_call_eval_activation => blk: {
+            if (inst.a >= max_chunk_slots) return error.InvalidOperandIndex;
+            break :blk .{ .required = inst.a + 1, .pops = inst.a + 1, .pushes = 1, .falls_through = false };
+        },
+
+        .call_method => blk: {
+            if (inst.b >= max_chunk_slots) return error.InvalidOperandIndex;
+            break :blk .{ .required = inst.b + 1, .pops = inst.b + 1, .pushes = 1 };
+        },
+
+        .tail_call_method => blk: {
+            if (inst.b >= max_chunk_slots) return error.InvalidOperandIndex;
+            break :blk .{ .required = inst.b + 1, .pops = inst.b + 1, .pushes = 1, .falls_through = false };
+        },
+
+        .call_with_this, .call_eval_with_this, .call_eval_activation_with_this => blk: {
+            if (inst.a >= max_chunk_slots) return error.InvalidOperandIndex;
+            break :blk .{ .required = inst.a + 2, .pops = inst.a + 2, .pushes = 1 };
+        },
+
+        .tail_call_with_this, .tail_call_eval_with_this, .tail_call_eval_activation_with_this => blk: {
+            if (inst.a >= max_chunk_slots) return error.InvalidOperandIndex;
+            break :blk .{ .required = inst.a + 2, .pops = inst.a + 2, .pushes = 1, .falls_through = false };
+        },
+
+        .gen_yield_star, .iter_of_record, .async_iter_close, .prepare_class_heritage => .{ .required = 1, .pops = 1, .pushes = 2 },
+        .async_iter_close_completion => .{ .required = 3, .pops = 1, .pushes = 2 },
+        .iter_close_completion => .{ .required = 3, .pops = 1, .pushes = 0 },
+        .iter_step => .{ .required = 2, .pops = 2, .pushes = 3 },
+        .enum_keys => .{ .required = 1, .pops = 1, .pushes = 3 },
+        .enum_next => .{ .required = 3, .pops = 0, .pushes = 3 },
+        .enum_end_completion => .{ .required = 5, .pops = 3, .pushes = 0 },
+        .dispose_scope_completion, .dispose_seed_completion => .{ .required = 2, .pops = 0, .pushes = 0 },
+        .end_finally => .{ .required = 2, .pops = 2, .pushes = 0 },
+
+        .make_closure,
+        .bind_pattern,
+        .eval_class,
+        .prepare_class_private_environment,
+        .template_object,
+        => return error.UnsupportedAstDependency,
+    };
+}
+
+/// Abstract operand-stack depth verification: proves no reachable instruction
+/// can underflow the operand stack (`stack.pop().?` or negative index).
+fn verifyAbstractStack(scratch_allocator: std.mem.Allocator, chunk: *const bc.Chunk) BytecodeArtifactError!void {
+    const code = chunk.code.items;
+    if (code.len == 0) return;
+
+    const min_depth = try scratch_allocator.alloc(?u32, code.len);
+    defer scratch_allocator.free(min_depth);
+    @memset(min_depth, null);
+
+    var worklist: std.ArrayListUnmanaged(u32) = .empty;
+    defer worklist.deinit(scratch_allocator);
+
+    min_depth[0] = 0;
+    try worklist.append(scratch_allocator, 0);
+
+    const handler_none = std.math.maxInt(u32);
+    while (worklist.pop()) |pc| {
+        const cur_depth = min_depth[pc].?;
+        const inst = code[pc];
+        const eff = try opcodeStackEffect(inst);
+        if (cur_depth < eff.required) return error.MalformedBytecodePayload;
+        const after_pop = cur_depth - eff.pops;
+        const next_depth = std.math.add(u32, after_pop, eff.pushes) catch return error.ResourceLimitExceeded;
+        if (next_depth > max_chunk_slots) return error.ResourceLimitExceeded;
+
+        // Helper closure-style target enqueue (monotone decreasing minimum depth).
+        const targets: [3]?struct { target: u32, depth: u32 } = blk: {
+            var list: [3]?struct { target: u32, depth: u32 } = .{ null, null, null };
+            var n: usize = 0;
+            if (eff.falls_through and pc + 1 < code.len) {
+                list[n] = .{ .target = pc + 1, .depth = next_depth };
+                n += 1;
+            }
+            switch (inst.op) {
+                .jump,
+                .jump_env,
+                .jump_if_false,
+                .jump_if_true_peek,
+                .jump_if_false_peek,
+                .jump_if_nullish_peek,
+                .jump_if_not_nullish_peek,
+                => if (inst.a < code.len) {
+                    list[n] = .{ .target = inst.a, .depth = next_depth };
+                    n += 1;
+                },
+                .push_handler, .push_handler_catch, .push_handler_outer => {
+                    const base = cur_depth - @intFromBool(inst.op == .push_handler_catch);
+                    if (inst.a != handler_none and inst.a < code.len) {
+                        list[n] = .{ .target = inst.a, .depth = base + 1 };
+                        n += 1;
+                    }
+                    if (inst.b != handler_none and inst.b < code.len) {
+                        list[n] = .{ .target = inst.b, .depth = base + 2 };
+                        n += 1;
+                    }
+                },
+                else => {},
+            }
+            break :blk list;
+        };
+
+        for (targets) |maybe_edge| {
+            const edge = maybe_edge orelse continue;
+            if (min_depth[edge.target]) |existing| {
+                if (edge.depth >= existing) continue;
+            }
+            min_depth[edge.target] = edge.depth;
+            try worklist.append(scratch_allocator, edge.target);
+        }
+    }
+}
+
 pub const DecodedChunkWithSourceMap = struct {
     chunk: bc.Chunk,
     source_locs: []const artifact_format.SourceLoc,
@@ -807,36 +1160,41 @@ pub fn decodeChunkWithSourceMap(
     const reserved = try r.readU8();
     if (reserved != 0 or (flags & ~@as(u8, 0x1f)) != 0) return error.MalformedBytecodePayload;
 
-    var chunk = bc.Chunk.init(chunk_arena);
-    chunk.inline_calls_safe = (flags & (1 << 0)) != 0;
-    chunk.is_derived_constructor = (flags & (1 << 1)) != 0;
-    chunk.has_non_simple_parameters = (flags & (1 << 2)) != 0;
-    chunk.program_repeats_environments = (flags & (1 << 3)) != 0;
-    chunk.environment_declarations.is_script = (flags & (1 << 4)) != 0;
+    // Decode into a temporary arena first and validate completely BEFORE
+    // materializing arrays or GC StringCells into the caller's live arena.
+    var stage_arena = std.heap.ArenaAllocator.init(scratch_allocator);
+    defer stage_arena.deinit();
+    const stage_alloc = stage_arena.allocator();
 
-    chunk.param_count = try r.readU32();
-    chunk.local_count = try r.readU32();
-    chunk.scratch_count = try r.readU32();
-    chunk.rest_parameter_index = try r.readOptU32();
-    chunk.arguments_slot = try r.readOptU32();
-    chunk.parameter_direct_eval_plan = try r.readOptU32();
+    var staged = bc.Chunk.init(stage_alloc);
+    staged.inline_calls_safe = (flags & (1 << 0)) != 0;
+    staged.is_derived_constructor = (flags & (1 << 1)) != 0;
+    staged.has_non_simple_parameters = (flags & (1 << 2)) != 0;
+    staged.program_repeats_environments = (flags & (1 << 3)) != 0;
+    staged.environment_declarations.is_script = (flags & (1 << 4)) != 0;
+
+    staged.param_count = try r.readU32();
+    staged.local_count = try r.readU32();
+    staged.scratch_count = try r.readU32();
+    staged.rest_parameter_index = try r.readOptU32();
+    staged.arguments_slot = try r.readOptU32();
+    staged.parameter_direct_eval_plan = try r.readOptU32();
 
     const max_slots: usize = 65536;
-    chunk.parameter_slots = try r.readU32Slice(chunk_arena, max_slots);
-    chunk.destructuring_parameter_indices = try r.readU32Slice(chunk_arena, max_slots);
-    chunk.default_parameter_indices = try r.readU32Slice(chunk_arena, max_slots);
-    chunk.mapped_parameter_indices = try r.readU32Slice(chunk_arena, max_slots);
-    chunk.lexical_slots = try r.readU32Slice(chunk_arena, max_slots);
-    chunk.frame_capture_layout = .{ .uncaptured_slots = try r.readU32Slice(chunk_arena, max_slots) };
+    staged.parameter_slots = try r.readU32Slice(stage_alloc, max_slots);
+    staged.destructuring_parameter_indices = try r.readU32Slice(stage_alloc, max_slots);
+    staged.default_parameter_indices = try r.readU32Slice(stage_alloc, max_slots);
+    staged.mapped_parameter_indices = try r.readU32Slice(stage_alloc, max_slots);
+    staged.lexical_slots = try r.readU32Slice(stage_alloc, max_slots);
+    staged.frame_capture_layout = .{ .uncaptured_slots = try r.readU32Slice(stage_alloc, max_slots) };
 
     // Names
     const name_count = try r.readU32();
     if (name_count > limits.max_strings or @as(usize, name_count) * 4 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
-    try chunk.names.ensureTotalCapacity(chunk_arena, name_count);
+    try staged.names.ensureTotalCapacity(stage_alloc, name_count);
     for (0..name_count) |_| {
-        const s = try strAt(decoded.strings, try r.readU32());
-        chunk.names.appendAssumeCapacity(try dupeStr(chunk_arena, s));
+        staged.names.appendAssumeCapacity(try strAt(decoded.strings, try r.readU32()));
     }
 
     // Debug local names
@@ -844,11 +1202,11 @@ pub fn decodeChunkWithSourceMap(
     if (dbg_name_count > max_slots or @as(usize, dbg_name_count) * 4 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
     if (dbg_name_count != 0) {
-        const dbg_names = try chunk_arena.alloc([]const u8, dbg_name_count);
+        const dbg_names = try stage_alloc.alloc([]const u8, dbg_name_count);
         for (dbg_names) |*slot_name| {
-            slot_name.* = try dupeStr(chunk_arena, try strAt(decoded.strings, try r.readU32()));
+            slot_name.* = try strAt(decoded.strings, try r.readU32());
         }
-        chunk.debug_local_names = dbg_names;
+        staged.debug_local_names = dbg_names;
     }
 
     // Environment declarations
@@ -856,50 +1214,50 @@ pub fn decodeChunkWithSourceMap(
     if (lex_count > limits.max_strings or @as(usize, lex_count) * 5 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
     if (lex_count != 0) {
-        const lexs = try chunk_arena.alloc(bc.EnvironmentDeclarations.Lexical, lex_count);
+        const lexs = try stage_alloc.alloc(bc.EnvironmentDeclarations.Lexical, lex_count);
         for (lexs) |*entry| {
             entry.* = .{
-                .name = try dupeStr(chunk_arena, try strAt(decoded.strings, try r.readU32())),
+                .name = try strAt(decoded.strings, try r.readU32()),
                 .immutable = try r.readBool(),
             };
         }
-        chunk.environment_declarations.lexical = lexs;
+        staged.environment_declarations.lexical = lexs;
     }
     const fn_decl_count = try r.readU32();
     if (fn_decl_count > limits.max_strings or @as(usize, fn_decl_count) * 4 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
     if (fn_decl_count != 0) {
-        const fn_decls = try chunk_arena.alloc([]const u8, fn_decl_count);
-        for (fn_decls) |*entry| entry.* = try dupeStr(chunk_arena, try strAt(decoded.strings, try r.readU32()));
-        chunk.environment_declarations.functions = fn_decls;
+        const fn_decls = try stage_alloc.alloc([]const u8, fn_decl_count);
+        for (fn_decls) |*entry| entry.* = try strAt(decoded.strings, try r.readU32());
+        staged.environment_declarations.functions = fn_decls;
     }
     const var_decl_count = try r.readU32();
     if (var_decl_count > limits.max_strings or @as(usize, var_decl_count) * 4 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
     if (var_decl_count != 0) {
-        const var_decls = try chunk_arena.alloc([]const u8, var_decl_count);
-        for (var_decls) |*entry| entry.* = try dupeStr(chunk_arena, try strAt(decoded.strings, try r.readU32()));
-        chunk.environment_declarations.variables = var_decls;
+        const var_decls = try stage_alloc.alloc([]const u8, var_decl_count);
+        for (var_decls) |*entry| entry.* = try strAt(decoded.strings, try r.readU32());
+        staged.environment_declarations.variables = var_decls;
     }
     const ab_count = try r.readU32();
     if (ab_count > limits.max_strings or @as(usize, ab_count) * 5 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
     if (ab_count != 0) {
-        const abs = try chunk_arena.alloc(bc.EnvironmentDeclarations.AnnexB, ab_count);
+        const abs = try stage_alloc.alloc(bc.EnvironmentDeclarations.AnnexB, ab_count);
         for (abs) |*entry| {
             entry.* = .{
-                .name = try dupeStr(chunk_arena, try strAt(decoded.strings, try r.readU32())),
+                .name = try strAt(decoded.strings, try r.readU32()),
                 .create_binding = try r.readBool(),
             };
         }
-        chunk.environment_declarations.annex_b = abs;
+        staged.environment_declarations.annex_b = abs;
     }
 
     // Binding reference plans
     const brp_count = try r.readU32();
     if (brp_count > max_slots or @as(usize, brp_count) * 19 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
-    try chunk.binding_reference_plans.ensureTotalCapacity(chunk_arena, brp_count);
+    try staged.binding_reference_plans.ensureTotalCapacity(stage_alloc, brp_count);
     for (0..brp_count) |_| {
         const name_index = try r.readU32();
         const env_depth = try r.readU32();
@@ -909,7 +1267,7 @@ pub fn decodeChunkWithSourceMap(
             return error.InvalidOpcode;
         const fb_a = try r.readU32();
         const fb_b = try r.readU32();
-        chunk.binding_reference_plans.appendAssumeCapacity(.{
+        staged.binding_reference_plans.appendAssumeCapacity(.{
             .name_index = name_index,
             .environment_depth = env_depth,
             .direct_eval_frame_depth = eval_depth,
@@ -921,13 +1279,13 @@ pub fn decodeChunkWithSourceMap(
     const dep_count = try r.readU32();
     if (dep_count > max_slots or @as(usize, dep_count) * 12 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
-    try chunk.direct_eval_plans.ensureTotalCapacity(chunk_arena, dep_count);
+    try staged.direct_eval_plans.ensureTotalCapacity(stage_alloc, dep_count);
     for (0..dep_count) |_| {
         const cur_env_depth = try r.readU32();
         const scope_count = try r.readU32();
         if (scope_count > max_slots or @as(usize, scope_count) * 14 > r.data.len - r.pos)
             return error.MalformedBytecodePayload;
-        const scopes = try chunk_arena.alloc(bc.DirectEvalScope, scope_count);
+        const scopes = try stage_alloc.alloc(bc.DirectEvalScope, scope_count);
         for (scopes) |*scope| {
             const raw_kind = try r.readU8();
             const kind = std.enums.fromInt(bc.DirectEvalScopeKind, raw_kind) orelse return error.MalformedBytecodePayload;
@@ -938,9 +1296,9 @@ pub fn decodeChunkWithSourceMap(
             const binding_count = try r.readU32();
             if (binding_count > max_slots or @as(usize, binding_count) * 9 > r.data.len - r.pos)
                 return error.MalformedBytecodePayload;
-            const bindings = try chunk_arena.alloc(bc.DirectEvalBinding, binding_count);
+            const bindings = try stage_alloc.alloc(bc.DirectEvalBinding, binding_count);
             for (bindings) |*binding| {
-                const bname = try dupeStr(chunk_arena, try strAt(decoded.strings, try r.readU32()));
+                const bname = try strAt(decoded.strings, try r.readU32());
                 const bslot = try r.readU32();
                 const bflags = try r.readU8();
                 if ((bflags & ~@as(u8, 0x0f)) != 0) return error.MalformedBytecodePayload;
@@ -968,7 +1326,7 @@ pub fn decodeChunkWithSourceMap(
         const boundaries = if (fb_count == 0)
             &[_]bc.DirectEvalFrameBoundary{}
         else blk: {
-            const b = try chunk_arena.alloc(bc.DirectEvalFrameBoundary, fb_count);
+            const b = try stage_alloc.alloc(bc.DirectEvalFrameBoundary, fb_count);
             for (b) |*entry| {
                 entry.* = .{
                     .child_frame_depth = try r.readU32(),
@@ -977,7 +1335,7 @@ pub fn decodeChunkWithSourceMap(
             }
             break :blk b;
         };
-        chunk.direct_eval_plans.appendAssumeCapacity(.{
+        staged.direct_eval_plans.appendAssumeCapacity(.{
             .scopes = scopes,
             .frame_boundaries = boundaries,
             .current_environment_depth = cur_env_depth,
@@ -988,14 +1346,14 @@ pub fn decodeChunkWithSourceMap(
     const cs_count = try r.readU32();
     if (cs_count > limits.max_source_locs or @as(usize, cs_count) * 13 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
-    try chunk.call_sites.ensureTotalCapacity(chunk_arena, cs_count);
+    try staged.call_sites.ensureTotalCapacity(stage_alloc, cs_count);
     for (0..cs_count) |_| {
         const inst_idx = try r.readU32();
-        const text = try dupeStr(chunk_arena, try strAt(decoded.strings, try r.readU32()));
+        const text = try strAt(decoded.strings, try r.readU32());
         const callee_len = try r.readU32();
         const raw_kind = try r.readU8();
         const kind = std.enums.fromInt(bc.CallSiteSpan.Kind, raw_kind) orelse return error.MalformedBytecodePayload;
-        chunk.call_sites.appendAssumeCapacity(.{
+        staged.call_sites.appendAssumeCapacity(.{
             .instruction = inst_idx,
             .span = .{ .text = text, .callee_len = callee_len, .kind = kind },
         });
@@ -1003,11 +1361,11 @@ pub fn decodeChunkWithSourceMap(
     const es_count = try r.readU32();
     if (es_count > limits.max_source_locs or @as(usize, es_count) * 8 > r.data.len - r.pos)
         return error.MalformedBytecodePayload;
-    try chunk.evaluation_sites.ensureTotalCapacity(chunk_arena, es_count);
+    try staged.evaluation_sites.ensureTotalCapacity(stage_alloc, es_count);
     for (0..es_count) |_| {
         const inst_idx = try r.readU32();
-        const text = try dupeStr(chunk_arena, try strAt(decoded.strings, try r.readU32()));
-        chunk.evaluation_sites.appendAssumeCapacity(.{
+        const text = try strAt(decoded.strings, try r.readU32());
+        staged.evaluation_sites.appendAssumeCapacity(.{
             .instruction = inst_idx,
             .span = .{ .text = text },
         });
@@ -1016,17 +1374,146 @@ pub fn decodeChunkWithSourceMap(
     // Instruction stream
     const inst_count = try r.readU32();
     if (@as(usize, inst_count) * 10 != r.data.len - r.pos) return error.MalformedBytecodePayload;
-    try chunk.code.ensureTotalCapacity(chunk_arena, inst_count);
+    try staged.code.ensureTotalCapacity(stage_alloc, inst_count);
     for (0..inst_count) |_| {
         const raw_op = try r.readU16();
         const op = std.enums.fromInt(bc.Op, std.math.cast(u8, raw_op) orelse return error.InvalidOpcode) orelse
             return error.InvalidOpcode;
         const a = try r.readU32();
         const b = try r.readU32();
-        chunk.code.appendAssumeCapacity(.{ .op = op, .a = a, .b = b });
+        staged.code.appendAssumeCapacity(.{ .op = op, .a = a, .b = b });
     }
 
-    // Constants
+    // Validate constant string indices before touching chunk_arena / GC.
+    try staged.consts.ensureTotalCapacity(stage_alloc, decoded.constants.len);
+    for (decoded.constants) |c| {
+        if (c == .string_ref) _ = try strAt(decoded.strings, c.string_ref);
+        staged.consts.appendAssumeCapacity(Value.undef());
+    }
+
+    // Run full validation + abstract stack verification before allocating
+    // anything in the caller's live arena or materializing GC StringCells.
+    try validateChunk(&staged);
+    try verifyAbstractStack(scratch_allocator, &staged);
+    try validateSourceLocs(decoded.source_locs, staged.code.items.len);
+
+    // Validation succeeded: materialize into `chunk_arena`.
+    var chunk = bc.Chunk.init(chunk_arena);
+    chunk.inline_calls_safe = staged.inline_calls_safe;
+    chunk.is_derived_constructor = staged.is_derived_constructor;
+    chunk.has_non_simple_parameters = staged.has_non_simple_parameters;
+    chunk.program_repeats_environments = staged.program_repeats_environments;
+    chunk.environment_declarations.is_script = staged.environment_declarations.is_script;
+    chunk.param_count = staged.param_count;
+    chunk.local_count = staged.local_count;
+    chunk.scratch_count = staged.scratch_count;
+    chunk.rest_parameter_index = staged.rest_parameter_index;
+    chunk.arguments_slot = staged.arguments_slot;
+    chunk.parameter_direct_eval_plan = staged.parameter_direct_eval_plan;
+
+    chunk.parameter_slots = if (staged.parameter_slots.len == 0) &.{} else try chunk_arena.dupe(u32, staged.parameter_slots);
+    chunk.destructuring_parameter_indices = if (staged.destructuring_parameter_indices.len == 0) &.{} else try chunk_arena.dupe(u32, staged.destructuring_parameter_indices);
+    chunk.default_parameter_indices = if (staged.default_parameter_indices.len == 0) &.{} else try chunk_arena.dupe(u32, staged.default_parameter_indices);
+    chunk.mapped_parameter_indices = if (staged.mapped_parameter_indices.len == 0) &.{} else try chunk_arena.dupe(u32, staged.mapped_parameter_indices);
+    chunk.lexical_slots = if (staged.lexical_slots.len == 0) &.{} else try chunk_arena.dupe(u32, staged.lexical_slots);
+    chunk.frame_capture_layout = .{
+        .uncaptured_slots = if (staged.frame_capture_layout.uncaptured_slots.len == 0) &.{} else try chunk_arena.dupe(u32, staged.frame_capture_layout.uncaptured_slots),
+    };
+
+    try chunk.names.ensureTotalCapacity(chunk_arena, staged.names.items.len);
+    for (staged.names.items) |s| chunk.names.appendAssumeCapacity(try dupeStr(chunk_arena, s));
+
+    if (staged.debug_local_names.len != 0) {
+        const dbg_names = try chunk_arena.alloc([]const u8, staged.debug_local_names.len);
+        for (staged.debug_local_names, 0..) |s, idx| dbg_names[idx] = try dupeStr(chunk_arena, s);
+        chunk.debug_local_names = dbg_names;
+    }
+
+    if (staged.environment_declarations.lexical.len != 0) {
+        const lexs = try chunk_arena.alloc(bc.EnvironmentDeclarations.Lexical, staged.environment_declarations.lexical.len);
+        for (staged.environment_declarations.lexical, 0..) |entry, idx| {
+            lexs[idx] = .{ .name = try dupeStr(chunk_arena, entry.name), .immutable = entry.immutable };
+        }
+        chunk.environment_declarations.lexical = lexs;
+    }
+    if (staged.environment_declarations.functions.len != 0) {
+        const fn_decls = try chunk_arena.alloc([]const u8, staged.environment_declarations.functions.len);
+        for (staged.environment_declarations.functions, 0..) |s, idx| fn_decls[idx] = try dupeStr(chunk_arena, s);
+        chunk.environment_declarations.functions = fn_decls;
+    }
+    if (staged.environment_declarations.variables.len != 0) {
+        const var_decls = try chunk_arena.alloc([]const u8, staged.environment_declarations.variables.len);
+        for (staged.environment_declarations.variables, 0..) |s, idx| var_decls[idx] = try dupeStr(chunk_arena, s);
+        chunk.environment_declarations.variables = var_decls;
+    }
+    if (staged.environment_declarations.annex_b.len != 0) {
+        const abs = try chunk_arena.alloc(bc.EnvironmentDeclarations.AnnexB, staged.environment_declarations.annex_b.len);
+        for (staged.environment_declarations.annex_b, 0..) |entry, idx| {
+            abs[idx] = .{ .name = try dupeStr(chunk_arena, entry.name), .create_binding = entry.create_binding };
+        }
+        chunk.environment_declarations.annex_b = abs;
+    }
+
+    try chunk.binding_reference_plans.ensureTotalCapacity(chunk_arena, staged.binding_reference_plans.items.len);
+    chunk.binding_reference_plans.appendSliceAssumeCapacity(staged.binding_reference_plans.items);
+
+    try chunk.direct_eval_plans.ensureTotalCapacity(chunk_arena, staged.direct_eval_plans.items.len);
+    for (staged.direct_eval_plans.items) |plan| {
+        const scopes = try chunk_arena.alloc(bc.DirectEvalScope, plan.scopes.len);
+        for (plan.scopes, 0..) |scope, si| {
+            const bindings = try chunk_arena.alloc(bc.DirectEvalBinding, scope.bindings.len);
+            for (scope.bindings, 0..) |b, bi| {
+                bindings[bi] = .{
+                    .name = try dupeStr(chunk_arena, b.name),
+                    .slot = b.slot,
+                    .lexical = b.lexical,
+                    .immutable = b.immutable,
+                    .tdz_checked = b.tdz_checked,
+                    .mapped_parameter = b.mapped_parameter,
+                };
+            }
+            scopes[si] = .{
+                .bindings = bindings,
+                .kind = scope.kind,
+                .declaration_target = scope.declaration_target,
+                .is_catch_param = scope.is_catch_param,
+                .frame_depth = scope.frame_depth,
+                .environment_depth = scope.environment_depth,
+            };
+        }
+        const boundaries = if (plan.frame_boundaries.len == 0)
+            &[_]bc.DirectEvalFrameBoundary{}
+        else
+            try chunk_arena.dupe(bc.DirectEvalFrameBoundary, plan.frame_boundaries);
+        chunk.direct_eval_plans.appendAssumeCapacity(.{
+            .scopes = scopes,
+            .frame_boundaries = boundaries,
+            .current_environment_depth = plan.current_environment_depth,
+        });
+    }
+
+    try chunk.call_sites.ensureTotalCapacity(chunk_arena, staged.call_sites.items.len);
+    for (staged.call_sites.items) |entry| {
+        chunk.call_sites.appendAssumeCapacity(.{
+            .instruction = entry.instruction,
+            .span = .{
+                .text = try dupeStr(chunk_arena, entry.span.text),
+                .callee_len = entry.span.callee_len,
+                .kind = entry.span.kind,
+            },
+        });
+    }
+    try chunk.evaluation_sites.ensureTotalCapacity(chunk_arena, staged.evaluation_sites.items.len);
+    for (staged.evaluation_sites.items) |entry| {
+        chunk.evaluation_sites.appendAssumeCapacity(.{
+            .instruction = entry.instruction,
+            .span = .{ .text = try dupeStr(chunk_arena, entry.span.text) },
+        });
+    }
+
+    try chunk.code.ensureTotalCapacity(chunk_arena, staged.code.items.len);
+    chunk.code.appendSliceAssumeCapacity(staged.code.items);
+
     try chunk.consts.ensureTotalCapacity(chunk_arena, decoded.constants.len);
     for (decoded.constants) |c| {
         const v: Value = switch (c) {
@@ -1046,8 +1533,6 @@ pub fn decodeChunkWithSourceMap(
         chunk.consts.appendAssumeCapacity(v);
     }
 
-    try validateChunk(&chunk);
-    try validateSourceLocs(decoded.source_locs, chunk.code.items.len);
     const source_locs = if (decoded.source_locs.len == 0)
         &[_]artifact_format.SourceLoc{}
     else

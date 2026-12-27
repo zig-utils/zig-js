@@ -914,10 +914,11 @@ pub fn executeReference(
                 pc += 1;
             },
             .jump => {
+                if (inst.a > code.len) return .{ .status = .invalid_bytecode, .steps = steps, .final_pc = pc };
                 pc = inst.a;
             },
             .jump_if_false => {
-                if (sp == 0) return .{ .status = .invalid_bytecode, .steps = steps, .final_pc = pc };
+                if (sp == 0 or inst.a > code.len) return .{ .status = .invalid_bytecode, .steps = steps, .final_pc = pc };
                 const cond = stack[sp - 1];
                 sp -= 1;
                 pc = if (evalTruthy(cond)) pc + 1 else inst.a;
