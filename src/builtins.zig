@@ -3205,7 +3205,9 @@ pub fn objectGetOwnPropertyDescriptors(ctx: *anyopaque, this: Value, args: []con
         const key_val = try self.keyToValue(k);
         const d = try objectGetOwnPropertyDescriptor(ctx, Value.undef(), &.{ self.tempRoot(object_root, ov), key_val });
         if (d.isUndefined()) continue; // CreateDataPropertyOrThrow only for present descs
-        try self.tempRoot(result_root, result).asObj().setOwn(self.arena, self.root_shape, k, d);
+        const d_root = try self.pushTempRoot(d);
+        defer self.restoreTempRoots(d_root);
+        try self.tempRoot(result_root, result).asObj().setOwn(self.arena, self.root_shape, k, self.tempRoot(d_root, d));
     }
     return self.tempRoot(result_root, result);
 }

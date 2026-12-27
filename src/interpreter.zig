@@ -18567,21 +18567,24 @@ pub const Interpreter = struct {
     /// Private JSC consumers use this lower boundary and intentionally bypass
     /// the ECMAScript Date-constructor TimeClip performed by `makeDate`.
     pub fn makeDateWithRawNumber(self: *Interpreter, t: f64) EvalError!Value {
-        const o = (try self.newObject()).asObj();
-        o.behavior.is_date = true;
-        // Proto from the in-flight constructor's new.target (`new Date`, or a
-        // `class extends Date` subclass), else %Date.prototype% — so
-        // `Date.prototype.isPrototypeOf(d)` and `d.constructor` resolve. Date
-        // methods still dispatch via the `is_date` branch in builtinMethod.
+        // Resolve and root the prototype BEFORE allocating `o` so a moving GC
+        // during `ctorRealmIntrinsicProto` cannot leave `o` unrooted (#104).
+        var proto_root: OperandFrame(1) = .{};
+        proto_root.enter(self);
+        defer proto_root.leave(self);
         if (self.new_target.isObject()) {
-            o.setProtoAtomic(try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "Date"));
+            const proto = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "Date");
+            proto_root.slot(0).* = Value.obj(proto);
         } else if (self.env.get("Date")) |ctor| {
             if (ctor.isObject()) {
                 if (ctor.asObj().getOwn("prototype")) |p| {
-                    if (p.isObject()) o.setProtoAtomic(p.asObj());
+                    if (p.isObject()) proto_root.slot(0).* = p;
                 }
             }
         }
+        const o = (try self.newObject()).asObj();
+        o.behavior.is_date = true;
+        if (proto_root.slot(0).*.isObject()) o.setProtoAtomic(proto_root.slot(0).*.asObj());
         try o.initDateMs(self.arena, t);
         return Value.obj(o);
     }
@@ -18764,12 +18767,17 @@ pub const Interpreter = struct {
             }
             const required: DtfRequired = if (eq(name, "toLocaleDateString")) .date else if (eq(name, "toLocaleTimeString")) .time else .any;
             const defaults: DtfDefaults = if (eq(name, "toLocaleDateString")) .date else if (eq(name, "toLocaleTimeString")) .time else .all;
+            // Root options (`args[1]`) across `rootedLocaleList` (#106).
+            var opts_root: OperandFrame(1) = .{};
+            opts_root.enter(self);
+            defer opts_root.leave(self);
+            opts_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
             const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
             defer self.restoreTempRoots(locs.root);
             const loc = localeListFirstOr(locs.object(), "en");
             var dtf_scratch = self.stringScratch();
             defer dtf_scratch.deinit();
-            const r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), if (args.len > 1) args[1] else Value.undef(), required, defaults);
+            const r = try dtfProcessOptionsKindIn(self, dtf_scratch.allocator(), opts_root.slot(0).*, required, defaults);
             const dtf = try self.newObject();
             const dtf_root = try self.pushTempRoot(dtf);
             defer self.restoreTempRoots(dtf_root);
@@ -18806,8 +18814,11 @@ pub const Interpreter = struct {
             // before any store, including when the date is invalid.
             var converted: [4]Value = @splat(Value.undef());
             const converted_len = @min(args.len, setter_arity);
+            // Root all arguments across sequential `toNumberV` coercions (#105).
+            const args_root = try self.pushTempRootSlice(args[0..converted_len]);
+            defer self.restoreTempRoots(args_root);
             for (args[0..converted_len], 0..) |av, idx|
-                converted[idx] = Value.num(try self.toNumberV(av));
+                converted[idx] = Value.num(try self.toNumberV(self.tempRoot(args_root + idx, av)));
             const a = converted[0..converted_len];
             const dst = obj_root.slot(0).*.asObj();
             // Non-fullyear setters on an invalid date stay invalid (arguments were
@@ -23642,10 +23653,13 @@ pub const Interpreter = struct {
 
     /// The `{ read, written }` record returned by Uint8Array.prototype.setFrom*.
     fn readWrittenResult(self: *Interpreter, read: usize, written: usize) EvalError!Value {
-        const o = (try self.newObject()).asObj();
-        try self.setProp(o, "read", Value.num(@floatFromInt(read)));
-        try self.setProp(o, "written", Value.num(@floatFromInt(written)));
-        return Value.obj(o);
+        var o_root: OperandFrame(1) = .{};
+        o_root.enter(self);
+        defer o_root.leave(self);
+        o_root.slot(0).* = try self.newObject();
+        try self.setProp(o_root.slot(0).*.asObj(), "read", Value.num(@floatFromInt(read)));
+        try self.setProp(o_root.slot(0).*.asObj(), "written", Value.num(@floatFromInt(written)));
+        return o_root.slot(0).*;
     }
 
     /// Pull the next result from iterator `it`, returning `{ done, value }`.
@@ -25907,10 +25921,15 @@ pub const Interpreter = struct {
             if (!engine_options.enable_intl) {
                 return try Value.strAlloc(self.arena, try value.numberToString(self.arena, n));
             }
+            // Root options (`args[1]`) across `rootedLocaleList` (#106).
+            var opts_root: OperandFrame(1) = .{};
+            opts_root.enter(self);
+            defer opts_root.leave(self);
+            opts_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
             const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
             defer self.restoreTempRoots(locs.root);
             const loc = localeListFirstOr(locs.object(), "en");
-            const ro = Value.obj(try nfProcessOptions(self, if (args.len > 1) args[1] else Value.undef()));
+            const ro = Value.obj(try nfProcessOptions(self, opts_root.slot(0).*));
             const ro_root = try self.pushTempRoot(ro);
             defer self.restoreTempRoots(ro_root);
             const formatter = try self.newObject();
@@ -30979,11 +30998,15 @@ fn dateSymbolToPrimitiveFn(ctx: *anyopaque, this: Value, args: []const Value) va
     const string_first = std.mem.eql(u8, hint.asStr(), "string") or std.mem.eql(u8, hint.asStr(), "default");
     if (!string_first and !std.mem.eql(u8, hint.asStr(), "number"))
         return self.throwError("TypeError", "invalid hint for Symbol.toPrimitive");
+    var this_root: OperandFrame(1) = .{};
+    this_root.enter(self);
+    defer this_root.leave(self);
+    this_root.slot(0).* = this;
     const names: [2][]const u8 = if (string_first) .{ "toString", "valueOf" } else .{ "valueOf", "toString" };
     for (names) |m| {
-        const method = try self.getProperty(this, m);
+        const method = try self.getProperty(this_root.slot(0).*, m);
         if (method.isCallable()) {
-            const res = try self.callValueWithThis(method, &.{}, this);
+            const res = try self.callValueWithThis(method, &.{}, this_root.slot(0).*);
             if (!res.isObject() or res.asObj().is_symbol or res.asObj().is_bigint) return res;
         }
     }
@@ -31000,14 +31023,14 @@ fn errorToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    var err_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    var err_roots_buf = [_]Value{ this, Value.undef(), Value.undef() };
     var err_roots = OperandRoots{ .values = &err_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &err_roots;
     defer self.gc_operand_roots = err_roots.previous;
-    const name_v = try self.getProperty(this, "name");
-    const name = if (name_v.isUndefined()) "Error" else try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, name_v, &err_roots_buf[0]));
-    const msg_v = try self.getProperty(this, "message");
-    const msg = if (msg_v.isUndefined()) "" else try self.toStringWtf8RootedIn(tmp, msg_v, &err_roots_buf[1]);
+    const name_v = try self.getProperty(err_roots_buf[0], "name");
+    const name = if (name_v.isUndefined()) "Error" else try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, name_v, &err_roots_buf[1]));
+    const msg_v = try self.getProperty(err_roots_buf[0], "message");
+    const msg = if (msg_v.isUndefined()) "" else try self.toStringWtf8RootedIn(tmp, msg_v, &err_roots_buf[2]);
     if (name.len == 0) return try Value.strAlloc(self.arena, msg);
     if (msg.len == 0) return try Value.strAlloc(self.arena, name);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
@@ -34074,9 +34097,13 @@ fn iteratorConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
         if (self.active_native) |callee| if (self.new_target.asObj() == callee)
             return self.throwError("TypeError", "Abstract class Iterator not directly constructable");
     }
+    var proto_root: OperandFrame(1) = .{};
+    proto_root.enter(self);
+    defer proto_root.leave(self);
     const proto = try self.ctorRealmIntrinsicProto(self.new_target.asObj(), "Iterator");
+    proto_root.slot(0).* = Value.obj(proto);
     const o = (try self.newObject()).asObj();
-    o.setProtoAtomic(proto);
+    o.setProtoAtomic(proto_root.slot(0).*.asObj());
     return Value.obj(o);
 }
 
@@ -34109,11 +34136,7 @@ fn asyncGenProtoMethod(comptime which: enum { next, ret, throw }) value.NativeFn
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!this.isObject() or this.asObj().generator() == null or !vm.asyncGenObj(this.asObj())) {
-                const pobj = try promise.newPromise(self);
-                const p = promise.promiseOf(Value.obj(pobj)).?;
-                const err = try self.makeError("TypeError", "AsyncGenerator method called on an incompatible receiver");
-                try promise.reject(self, p, err);
-                return Value.obj(pobj);
+                return promiseRejectValue(self, try self.makeError("TypeError", "AsyncGenerator method called on an incompatible receiver"));
             }
             const v: Value = if (args.len > 0) args[0] else Value.undef();
             return switch (which) {
@@ -40518,9 +40541,11 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             // already an instance of the service, the new instance is hung off
             // the receiver via %Intl%.[[FallbackSymbol]] and the receiver is
             // returned (ChainNumberFormat / ChainDateTimeFormat / ChainCollator).
-            var chain_root: OperandFrame(2) = .{};
+            // Slot 0: legacy chain target; slot 1: prototype; slot 2: options (`args[1]`) (#112).
+            var chain_root: OperandFrame(3) = .{};
             chain_root.enter(self);
             defer chain_root.leave(self);
+            chain_root.slot(2).* = if (args.len > 1) args[1] else Value.undef();
             const instance_obj = blk: {
                 if (self.new_target.isObject()) {
                     // Reading the prototype can run JavaScript; root proto across
@@ -40569,13 +40594,13 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             // options before publishing one typed native sidecar. No parallel
             // ordinary brand, locale, or raw-options record is authoritative.
             if (comptime std.mem.eql(u8, service, "DateTimeFormat")) {
-                const raw = if (args.len > 1) args[1] else Value.undef();
+                const raw = chain_root.slot(2).*;
                 var dtf_scratch = self.stringScratch();
                 defer dtf_scratch.deinit();
                 const r = try dtfProcessOptionsIn(self, dtf_scratch.allocator(), raw);
                 try dtfStoreOptions(self, self.tempRoot(instance_root, instance).asObj(), resolved, r, false);
             } else if (comptime std.mem.eql(u8, service, "NumberFormat")) {
-                const raw = if (args.len > 1) args[1] else Value.undef();
+                const raw = chain_root.slot(2).*;
                 const ro = Value.obj(try nfProcessOptions(self, raw));
                 const ro_root = try self.pushTempRoot(ro);
                 defer self.restoreTempRoots(ro_root);
@@ -40583,7 +40608,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             } else if (comptime std.mem.eql(u8, service, "RelativeTimeFormat")) {
                 // Read every observable option in InitializeRelativeTimeFormat
                 // order, then publish one immutable native record.
-                const raw_arg = if (args.len > 1) args[1] else Value.undef();
+                const raw_arg = chain_root.slot(2).*;
                 // RelativeTimeFormat uses CoerceOptionsToObject (primitive -> boxed).
                 const raw: Value = if (raw_arg.isUndefined()) Value.undef() else Value.obj(try self.toObject(raw_arg));
                 const raw_root = try self.pushTempRoot(raw);
@@ -40603,7 +40628,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
             } else if (comptime std.mem.eql(u8, service, "ListFormat")) {
                 // Validate in InitializeListFormat order, then publish one
                 // immutable record after every observable option read.
-                const raw = if (args.len > 1) args[1] else Value.undef();
+                const raw = chain_root.slot(2).*;
                 // GetOptionsObject: undefined -> none; a non-Object (incl. Symbol/
                 // BigInt, which are .object-tagged primitives) -> TypeError.
                 if (!raw.isUndefined() and !(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
@@ -40619,7 +40644,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 try installListFormatData(self, self.tempRoot(instance_root, instance).asObj(), resolved, kind, style);
             } else if (comptime std.mem.eql(u8, service, "DisplayNames")) {
                 // options is required; `type` is required. Read in spec order.
-                const raw = if (args.len > 1) args[1] else Value.undef();
+                const raw = chain_root.slot(2).*;
                 if (!(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
                 const raw_root = try self.pushTempRoot(raw);
                 defer self.restoreTempRoots(raw_root);
@@ -40631,7 +40656,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 const ld = (try dtfGetStr(self, self.tempRoot(raw_root, raw), "languageDisplay", &.{ "dialect", "standard" }, "dialect")).?;
                 try installDisplayNamesData(self, self.tempRoot(instance_root, instance).asObj(), resolved, style, typ.?, fallback, ld);
             } else if (comptime std.mem.eql(u8, service, "Segmenter")) {
-                const raw = if (args.len > 1) args[1] else Value.undef();
+                const raw = chain_root.slot(2).*;
                 // GetOptionsObject: undefined -> none; a non-Object (incl. Symbol/
                 // BigInt, which are .object-tagged primitives) -> TypeError.
                 if (!raw.isUndefined() and !(raw.isObject() and !raw.asObj().is_symbol and !raw.asObj().is_bigint)) return self.throwError("TypeError", "options must be an object");
@@ -40644,7 +40669,7 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 }
                 try installSegmenterData(self, self.tempRoot(instance_root, instance).asObj(), resolved, granularity);
             } else if (comptime std.mem.eql(u8, service, "Collator")) {
-                const raw = if (args.len > 1) args[1] else Value.undef();
+                const raw = chain_root.slot(2).*;
                 const collator_options = try self.newObject();
                 const collator_options_root = try self.pushTempRoot(collator_options);
                 defer self.restoreTempRoots(collator_options_root);
@@ -40678,13 +40703,13 @@ fn intlServiceConstructorFn(comptime service: []const u8) value.NativeFn {
                 }
                 try installCollatorData(self, self.tempRoot(instance_root, instance).asObj(), resolved, ro.value().asObj());
             } else if (comptime std.mem.eql(u8, service, "DurationFormat")) {
-                const raw = if (args.len > 1) args[1] else Value.undef();
+                const raw = chain_root.slot(2).*;
                 var df_scratch = self.stringScratch();
                 defer df_scratch.deinit();
                 const options = try durationFormatProcessOptions(self, df_scratch.allocator(), raw);
                 try installDurationFormatData(self, self.tempRoot(instance_root, instance).asObj(), resolved, &options);
             } else if (comptime std.mem.eql(u8, service, "PluralRules")) {
-                const raw = if (args.len > 1) args[1] else Value.undef();
+                const raw = chain_root.slot(2).*;
                 const ro = Value.obj(try prProcessOptions(self, raw));
                 const ro_root = try self.pushTempRoot(ro);
                 defer self.restoreTempRoots(ro_root);
@@ -45843,30 +45868,36 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
                 if (this_recv.isObject() and this_recv.asObj().intlCollatorData() != null) break :blk this_recv;
                 return self.throwError("TypeError", "Intl.Collator.prototype.resolvedOptions on incompatible receiver");
             } else (try unwrapIntlThis(self, this_recv, service)) orelse return self.throwError("TypeError", "Intl." ++ service ++ ".prototype.resolvedOptions on incompatible receiver");
+            // Keep `this` rooted across `newObject()`, `strAlloc()`, and `o.set()` (#113).
+            var this_root: OperandFrame(1) = .{};
+            this_root.enter(self);
+            defer this_root.leave(self);
+            this_root.slot(0).* = this;
             // Every property below is made (strings, arrays) and stored with
             // steps that allocate and can collect: keep the record rooted.
             const record = try self.newObject();
             const record_root = try self.pushTempRoot(record);
             defer self.restoreTempRoots(record_root);
             const o = Interpreter.RootedObject{ .interpreter = self, .root = record_root, .object = record };
+            const live_this_for_loc = this_root.slot(0).*.asObj();
             const loc = if (comptime std.mem.eql(u8, service, "DisplayNames"))
-                try Value.strAlloc(self.arena, this.asObj().intlDisplayNamesData().?.locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlDisplayNamesData().?.locale)
             else if (comptime std.mem.eql(u8, service, "RelativeTimeFormat"))
-                try Value.strAlloc(self.arena, this.asObj().intlRelativeTimeFormatData().?.locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlRelativeTimeFormatData().?.locale)
             else if (comptime std.mem.eql(u8, service, "ListFormat"))
-                try Value.strAlloc(self.arena, this.asObj().intlListFormatData().?.locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlListFormatData().?.locale)
             else if (comptime std.mem.eql(u8, service, "Segmenter"))
-                try Value.strAlloc(self.arena, this.asObj().intlSegmenterData().?.locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlSegmenterData().?.locale)
             else if (comptime std.mem.eql(u8, service, "PluralRules"))
-                try Value.strAlloc(self.arena, this.asObj().intlPluralRulesData().?.locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlPluralRulesData().?.locale)
             else if (comptime std.mem.eql(u8, service, "DurationFormat"))
-                try Value.strAlloc(self.arena, this.asObj().intlDurationFormatData().?.locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlDurationFormatData().?.locale)
             else if (comptime std.mem.eql(u8, service, "Collator"))
-                try Value.strAlloc(self.arena, this.asObj().intlCollatorData().?.locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlCollatorData().?.locale)
             else if (comptime std.mem.eql(u8, service, "NumberFormat"))
-                try Value.strAlloc(self.arena, this.asObj().intlNumberFormatData().?.resolved_locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlNumberFormatData().?.resolved_locale)
             else if (comptime std.mem.eql(u8, service, "DateTimeFormat"))
-                try Value.strAlloc(self.arena, this.asObj().intlDateTimeFormatData().?.resolved_locale)
+                try Value.strAlloc(self.arena, live_this_for_loc.intlDateTimeFormatData().?.resolved_locale)
             else
                 unreachable;
             try o.set("locale", loc);
@@ -45874,7 +45905,7 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
             // service. `numberingSystem` belongs to the number/date/plural
             // services, not Collator/ListFormat.
             if (comptime std.mem.eql(u8, service, "NumberFormat")) {
-                const data = try numberFormatDataFor(self, this.asObj());
+                const data = try numberFormatDataFor(self, this_root.slot(0).*.asObj());
                 try o.set("numberingSystem", try Value.strAlloc(self.arena, data.numbering_system));
                 try o.set("style", intlValidatedChoiceValue(data.style, &.{ "decimal", "percent", "currency", "unit" }));
                 if (data.currency) |c| {
@@ -45917,7 +45948,7 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
                 try o.set("roundingPriority", intlValidatedChoiceValue(data.rounding_priority, &.{ "auto", "morePrecision", "lessPrecision" }));
                 try o.set("trailingZeroDisplay", intlValidatedChoiceValue(data.trailing_zero_display, &.{ "auto", "stripIfInteger" }));
             } else if (comptime std.mem.eql(u8, service, "Collator")) {
-                const data = this.asObj().intlCollatorData().?;
+                const data = this_root.slot(0).*.asObj().intlCollatorData().?;
                 try o.set("usage", data.usage.value());
                 try o.set("sensitivity", data.sensitivity.value());
                 try o.set("ignorePunctuation", Value.boolVal(data.ignore_punctuation));
@@ -45929,7 +45960,7 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
                 // minimumIntegerDigits, then significant-OR-fraction digits,
                 // pluralCategories, rounding*, trailingZeroDisplay. No
                 // numberingSystem.
-                const data = this.asObj().intlPluralRulesData().?;
+                const data = this_root.slot(0).*.asObj().intlPluralRulesData().?;
                 try o.set("type", data.kind.value());
                 try o.set("notation", data.notation.value());
                 // compactDisplay is reported only when notation is "compact".
@@ -45963,7 +45994,7 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
                 try o.set("roundingPriority", data.rounding_priority.value());
                 try o.set("trailingZeroDisplay", data.trailing_zero_display.value());
             } else if (comptime std.mem.eql(u8, service, "DateTimeFormat")) {
-                const data = this.asObj().intlDateTimeFormatData() orelse
+                const data = this_root.slot(0).*.asObj().intlDateTimeFormatData() orelse
                     return self.throwError("TypeError", "Intl.DateTimeFormat has no resolved state");
                 try o.set("calendar", try Value.strAlloc(self.arena, data.calendar));
                 try o.set("numberingSystem", try Value.strAlloc(self.arena, data.numbering_system));
@@ -45995,17 +46026,17 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
                 try put(self, o, "dateStyle", data.date_style);
                 try put(self, o, "timeStyle", data.time_style);
             } else if (comptime std.mem.eql(u8, service, "RelativeTimeFormat")) {
-                const data = this.asObj().intlRelativeTimeFormatData().?;
+                const data = this_root.slot(0).*.asObj().intlRelativeTimeFormatData().?;
                 try o.set("style", data.style.value());
                 try o.set("numeric", data.numeric.value());
                 try o.set("numberingSystem", try Value.strAlloc(self.arena, data.numbering_system));
             } else if (comptime std.mem.eql(u8, service, "ListFormat")) {
-                const data = this.asObj().intlListFormatData().?;
+                const data = this_root.slot(0).*.asObj().intlListFormatData().?;
                 try o.set("type", data.kind.value());
                 try o.set("style", data.style.value());
             } else if (comptime std.mem.eql(u8, service, "DisplayNames")) {
                 // Reflect the immutable normalized record in Table-6 order.
-                const data = this.asObj().intlDisplayNamesData() orelse
+                const data = this_root.slot(0).*.asObj().intlDisplayNamesData() orelse
                     return self.throwError("TypeError", "Intl.DisplayNames has no resolved state");
                 try o.set("style", data.style.value());
                 try o.set("type", data.kind.value());
@@ -46013,10 +46044,10 @@ fn intlResolvedOptionsFn(comptime service: []const u8) value.NativeFn {
                 if (data.kind == .language)
                     try o.set("languageDisplay", data.language_display.value());
             } else if (comptime std.mem.eql(u8, service, "Segmenter")) {
-                const data = this.asObj().intlSegmenterData().?;
+                const data = this_root.slot(0).*.asObj().intlSegmenterData().?;
                 try o.set("granularity", data.granularity.value());
             } else if (comptime std.mem.eql(u8, service, "DurationFormat")) {
-                const data = this.asObj().intlDurationFormatData().?;
+                const data = this_root.slot(0).*.asObj().intlDurationFormatData().?;
                 try o.set("numberingSystem", try Value.strAlloc(self.arena, data.numbering_system));
                 try o.set("style", data.style.value());
                 inline for (duration_units, 0..) |u, i| {
@@ -46039,13 +46070,17 @@ fn intlSupportedLocalesOfFn(comptime service: []const u8) value.NativeFn {
             // CanonicalizeLocaleList(locales) first (throws on a structurally invalid tag).
             // The options read below runs JavaScript, and building the result
             // allocates: keep the requested list and the result rooted.
+            var opts_root: OperandFrame(1) = .{};
+            opts_root.enter(self);
+            defer opts_root.leave(self);
+            opts_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
             const locs = try rootedLocaleList(self, if (args.len > 0) args[0] else Value.undef());
             defer self.restoreTempRoots(locs.root);
             // SupportedLocales: if options is not undefined, ToObject it (TypeError for
             // null) and validate the localeMatcher option (RangeError otherwise).
-            if (args.len > 1 and !args[1].isUndefined()) {
-                const opts: Value = Value.obj(try self.toObject(args[1]));
-                const lm = try self.getProperty(opts, "localeMatcher");
+            if (!opts_root.slot(0).*.isUndefined()) {
+                opts_root.slot(0).* = Value.obj(try self.toObject(opts_root.slot(0).*));
+                const lm = try self.getProperty(opts_root.slot(0).*, "localeMatcher");
                 if (!lm.isUndefined()) {
                     var s_root: OperandFrame(1) = .{};
                     s_root.enter(self);
@@ -51277,8 +51312,9 @@ fn temporalDurationFromFn(ctx: *anyopaque, this: Value, args: []const Value) val
     const a0 = if (args.len > 0) args[0] else Value.undef();
     // From an existing Duration: copy. From a property bag: read each component.
     if (a0.isObject() and !a0.asObj().is_symbol and !a0.asObj().is_bigint and a0.asObj().temporalData() != null and a0.asObj().temporalData().?.kind == .duration) {
+        const dur_copy = a0.asObj().temporalData().?.dur;
         const o = try makeTemporal(self, .duration, "\x00T.Duration");
-        o.temporalData().?.dur = a0.asObj().temporalData().?.dur;
+        o.temporalData().?.dur = dur_copy;
         return Value.obj(o);
     }
     if (builtins.isRealObject(a0)) {
@@ -51453,12 +51489,15 @@ fn temporalPlainDateConstructorFn(ctx: *anyopaque, this: Value, args: []const Va
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Temporal.PlainDate requires 'new'");
-    const y = try temporalIntArg(self, if (args.len > 0) args[0] else Value.undef(), "year");
-    const m = try temporalIntArg(self, if (args.len > 1) args[1] else Value.undef(), "month");
-    const d = try temporalIntArg(self, if (args.len > 2) args[2] else Value.undef(), "day");
+    const args_root = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_root);
+    const y = try temporalIntArg(self, if (args.len > 0) self.tempRoot(args_root + 0, args[0]) else Value.undef(), "year");
+    const m = try temporalIntArg(self, if (args.len > 1) self.tempRoot(args_root + 1, args[1]) else Value.undef(), "month");
+    const d = try temporalIntArg(self, if (args.len > 2) self.tempRoot(args_root + 2, args[2]) else Value.undef(), "day");
     try checkIsoDate(self, y, m, d);
     // Optional 4th argument is the calendar (defaults to iso8601).
-    const cal = if (args.len > 3 and !args[3].isUndefined()) try toCalendarId(self, args[3], false) else "iso8601";
+    const cal_arg = if (args.len > 3) self.tempRoot(args_root + 3, args[3]) else Value.undef();
+    const cal = if (!cal_arg.isUndefined()) try toCalendarId(self, cal_arg, false) else "iso8601";
     const cd = calendarDateFromIso(cal, @intFromFloat(y), @intFromFloat(m), @intFromFloat(d));
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
     o.temporalData().?.year = @intCast(cd.y);
@@ -53739,10 +53778,13 @@ fn temporalPlainTimeConstructorFn(ctx: *anyopaque, this: Value, args: []const Va
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Temporal.PlainTime requires 'new'");
+    const args_root = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_root);
     const fields = [_]struct { max: f64 }{ .{ .max = 23 }, .{ .max = 59 }, .{ .max = 59 }, .{ .max = 999 }, .{ .max = 999 }, .{ .max = 999 } };
     var vals: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
     for (fields, 0..) |fl, i| {
-        const v = if (args.len > i and !args[i].isUndefined()) args[i] else Value.num(0);
+        const raw_arg = if (args.len > i) self.tempRoot(args_root + i, args[i]) else Value.undef();
+        const v = if (!raw_arg.isUndefined()) raw_arg else Value.num(0);
         const n = try temporalIntArg(self, v, "time component");
         if (n < 0 or n > fl.max) return self.throwError("RangeError", "time component out of range");
         vals[i] = n;
@@ -53794,11 +53836,12 @@ fn temporalPlainTimeGetter(comptime f: PlainTimeField) value.NativeFn {
 fn temporalPlainTimeToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_time)) return self.throwError("TypeError", "non-PlainTime");
+    const t_copy = this.asObj().temporalData().?.*;
     const precision = try readTemporalStringPrecision(self, if (args.len > 0) args[0] else Value.undef(), .minute);
     const out_alloc = gc_mod.temporaryAllocator(self.arena);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(out_alloc);
-    _ = try appendIsoTimeStringIn(out_alloc, &buf, this.asObj().temporalData().?, precision);
+    _ = try appendIsoTimeStringIn(out_alloc, &buf, &t_copy, precision);
     return try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc));
 }
 
@@ -53819,19 +53862,23 @@ fn temporalPlainDateTimeConstructorFn(ctx: *anyopaque, this: Value, args: []cons
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Temporal.PlainDateTime requires 'new'");
-    const y = try temporalIntArg(self, if (args.len > 0) args[0] else Value.undef(), "year");
-    const m = try temporalIntArg(self, if (args.len > 1) args[1] else Value.undef(), "month");
-    const d = try temporalIntArg(self, if (args.len > 2) args[2] else Value.undef(), "day");
+    const args_root = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_root);
+    const y = try temporalIntArg(self, if (args.len > 0) self.tempRoot(args_root + 0, args[0]) else Value.undef(), "year");
+    const m = try temporalIntArg(self, if (args.len > 1) self.tempRoot(args_root + 1, args[1]) else Value.undef(), "month");
+    const d = try temporalIntArg(self, if (args.len > 2) self.tempRoot(args_root + 2, args[2]) else Value.undef(), "day");
     try checkIsoDate(self, y, m, d);
     var vals: [6]f64 = .{ 0, 0, 0, 0, 0, 0 };
     const maxes = [_]f64{ 23, 59, 59, 999, 999, 999 };
     for (0..6) |i| {
-        const v = if (args.len > 3 + i and !args[3 + i].isUndefined()) args[3 + i] else Value.num(0);
+        const raw_arg = if (args.len > 3 + i) self.tempRoot(args_root + 3 + i, args[3 + i]) else Value.undef();
+        const v = if (!raw_arg.isUndefined()) raw_arg else Value.num(0);
         const n = try temporalIntArg(self, v, "time component");
         if (n < 0 or n > maxes[i]) return self.throwError("RangeError", "time component out of range");
         vals[i] = n;
     }
-    const cal = if (args.len > 9 and !args[9].isUndefined()) try toCalendarId(self, args[9], false) else "iso8601";
+    const cal_arg = if (args.len > 9) self.tempRoot(args_root + 9, args[9]) else Value.undef();
+    const cal = if (!cal_arg.isUndefined()) try toCalendarId(self, cal_arg, false) else "iso8601";
     const cd = calendarDateFromIso(cal, @intFromFloat(y), @intFromFloat(m), @intFromFloat(d));
     const o = try makeTemporal(self, .plain_date_time, "\x00T.PlainDateTime");
     o.temporalData().?.year = @intCast(cd.y);
@@ -53846,10 +53893,14 @@ fn temporalPlainDateTimeConstructorFn(ctx: *anyopaque, this: Value, args: []cons
 fn temporalPlainDateTimeToStringFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
-    const options = if (args.len > 0) args[0] else Value.undef();
-    const cal = try readCalendarName(self, options);
-    const precision = try readTemporalStringPrecision(self, options, .minute);
-    const t = this.asObj().temporalData().?;
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = this;
+    roots.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    const cal = try readCalendarName(self, roots.slot(1).*);
+    const precision = try readTemporalStringPrecision(self, roots.slot(1).*, .minute);
+    const t = roots.slot(0).*.asObj().temporalData().?;
     const rounded_time = roundNsForString(timeToNs(t), precision);
     try checkPlainDateTimeNs(self, @as(i128, calendarEpochDay(t.calendar, t.year, t.month, t.day)) * 86_400_000_000_000 + rounded_time);
     const day_delta = @divFloor(rounded_time, 86_400_000_000_000);
@@ -54201,11 +54252,15 @@ fn temporalPlainYearMonthConstructorFn(ctx: *anyopaque, this: Value, args: []con
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Temporal.PlainYearMonth requires 'new'");
-    const y = try temporalIntArg(self, if (args.len > 0) args[0] else Value.undef(), "year");
-    const m = try temporalIntArg(self, if (args.len > 1) args[1] else Value.undef(), "month");
+    const args_root = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_root);
+    const y = try temporalIntArg(self, if (args.len > 0) self.tempRoot(args_root + 0, args[0]) else Value.undef(), "year");
+    const m = try temporalIntArg(self, if (args.len > 1) self.tempRoot(args_root + 1, args[1]) else Value.undef(), "month");
     // arg[2] is the calendar (only "iso8601" supported); arg[3] a reference day.
-    const cal = if (args.len > 2 and !args[2].isUndefined()) try toCalendarId(self, args[2], false) else "iso8601";
-    const refd = if (args.len > 3 and !args[3].isUndefined()) try temporalIntArg(self, args[3], "day") else 1;
+    const cal_arg = if (args.len > 2) self.tempRoot(args_root + 2, args[2]) else Value.undef();
+    const cal = if (!cal_arg.isUndefined()) try toCalendarId(self, cal_arg, false) else "iso8601";
+    const day_arg = if (args.len > 3) self.tempRoot(args_root + 3, args[3]) else Value.undef();
+    const refd = if (!day_arg.isUndefined()) try temporalIntArg(self, day_arg, "day") else 1;
     if (m < 1 or m > 12) return self.throwError("RangeError", "month out of range");
     const yi = try temporalBoundedI64(self, y, -271821, 275760, "year out of range");
     const month: u8 = @intFromFloat(m);
@@ -54420,21 +54475,25 @@ fn makeYearMonth(self: *Interpreter, y: i64, m: u8, cal: []const u8, d: u8) Eval
 fn temporalYearMonthFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const input = if (args.len > 0) args[0] else Value.undef();
-    const options = if (args.len > 1) args[1] else Value.undef();
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const input = roots.slot(0).*;
     if (tIsTemporal(input, .plain_year_month)) {
-        _ = try readOverflowReject(self, options);
-        const t = input.asObj().temporalData().?;
+        const t = input.asObj().temporalData().?.*;
+        _ = try readOverflowReject(self, roots.slot(1).*);
         return makeYearMonth(self, t.year, t.month, t.calendar, t.day);
     }
     if (input.isString()) {
         const f = try toYearMonthFields(self, input, true);
-        _ = try readOverflowReject(self, options);
+        _ = try readOverflowReject(self, roots.slot(1).*);
         return makeYearMonth(self, f.y, f.m, f.cal, f.d);
     }
     if (!input.isObject()) return self.throwError("TypeError", "cannot convert to a PlainYearMonth");
     const raw = try readYearMonthBagRaw(self, input);
-    const reject = try readOverflowReject(self, options);
+    const reject = try readOverflowReject(self, roots.slot(1).*);
     const f = try validateYearMonthRaw(self, raw, !reject);
     return makeYearMonth(self, f.y, f.m, f.cal, f.d);
 }
@@ -54541,8 +54600,12 @@ fn temporalYearMonthEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) 
 fn temporalYearMonthCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var b_root: OperandFrame(1) = .{};
+    b_root.enter(self);
+    defer b_root.leave(self);
+    b_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const a = try toYearMonthFields(self, if (args.len > 0) args[0] else Value.undef(), true);
-    const b = try toYearMonthFields(self, if (args.len > 1) args[1] else Value.undef(), true);
+    const b = try toYearMonthFields(self, b_root.slot(0).*, true);
     const ia = calendarDateToIso(a.cal, a.y, a.m, a.d);
     const ib = calendarDateToIso(b.cal, b.y, b.m, b.d);
     const da = tDaysFromCivil(ia.y, ia.m, ia.d);
@@ -54722,11 +54785,15 @@ fn temporalPlainMonthDayConstructorFn(ctx: *anyopaque, this: Value, args: []cons
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Temporal.PlainMonthDay requires 'new'");
-    const m = try temporalIntArg(self, if (args.len > 0) args[0] else Value.undef(), "month");
-    const d = try temporalIntArg(self, if (args.len > 1) args[1] else Value.undef(), "day");
+    const args_root = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_root);
+    const m = try temporalIntArg(self, if (args.len > 0) self.tempRoot(args_root + 0, args[0]) else Value.undef(), "month");
+    const d = try temporalIntArg(self, if (args.len > 1) self.tempRoot(args_root + 1, args[1]) else Value.undef(), "day");
     // arg[2] is the calendar; arg[3] a reference year (default 1972, a leap year).
-    const cal = if (args.len > 2 and !args[2].isUndefined()) try toCalendarId(self, args[2], false) else "iso8601";
-    const refy: f64 = if (args.len > 3 and !args[3].isUndefined()) try temporalIntArg(self, args[3], "year") else 1972;
+    const cal_arg = if (args.len > 2) self.tempRoot(args_root + 2, args[2]) else Value.undef();
+    const cal = if (!cal_arg.isUndefined()) try toCalendarId(self, cal_arg, false) else "iso8601";
+    const year_arg = if (args.len > 3) self.tempRoot(args_root + 3, args[3]) else Value.undef();
+    const refy: f64 = if (!year_arg.isUndefined()) try temporalIntArg(self, year_arg, "year") else 1972;
     if (m < 1 or m > 12) return self.throwError("RangeError", "month out of range");
     const ref_yi = try temporalBoundedI64(self, refy, -271821, 275760, "year out of range");
     const dim = isoDaysInMonth(ref_yi, @intFromFloat(m));
@@ -55896,14 +55963,19 @@ fn temporalInstantUntilFn(comptime sign: f64) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
             if (!tIsTemporal(this, .instant)) return self.throwError("TypeError", "non-Instant");
+            const base_ns = this.asObj().temporalData().?.epoch_ns;
+            var opts_root: OperandFrame(1) = .{};
+            opts_root.enter(self);
+            defer opts_root.leave(self);
+            opts_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
             const other = try toInstantArg(self, if (args.len > 0) args[0] else Value.undef());
-            var opts = try readRoundOpts(self, if (args.len > 1) args[1] else Value.undef(), .{ .largest = .second, .smallest = .nanosecond, .mode = .trunc, .increment = 1 }, false);
+            var opts = try readRoundOpts(self, opts_root.slot(0).*, .{ .largest = .second, .smallest = .nanosecond, .mode = .trunc, .increment = 1 }, false);
             if (@backingInt(opts.largest) < @backingInt(TUnit.hour)) return self.throwError("RangeError", "Instant difference largestUnit must be hour or smaller");
             if (@backingInt(opts.smallest) < @backingInt(TUnit.hour)) return self.throwError("RangeError", "Instant difference smallestUnit must be hour or smaller");
             if (!opts.largest_set and opts.smallest_set and @backingInt(opts.smallest) < @backingInt(TUnit.second))
                 opts.largest = opts.smallest;
             try validateDurationRoundingIncrement(self, opts.smallest, opts.increment);
-            var diff = @as(i128, @intFromFloat(sign)) * (other - this.asObj().temporalData().?.epoch_ns);
+            var diff = @as(i128, @intFromFloat(sign)) * (other - base_ns);
             diff = roundNs(diff, opts.smallest, opts.increment, opts.mode);
             return makeDuration(self, balanceTimeNs(diff, opts.largest));
         }
@@ -55913,28 +55985,34 @@ fn temporalInstantUntilFn(comptime sign: f64) value.NativeFn {
 fn temporalInstantRoundFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .instant)) return self.throwError("TypeError", "non-Instant");
+    const base_ns = this.asObj().temporalData().?.epoch_ns;
     const opts_v = if (args.len > 0) args[0] else Value.undef();
     if (opts_v.isUndefined()) return self.throwError("TypeError", "options must be an object or string");
     const opts = try readRoundOpts(self, opts_v, .{ .largest = .day, .smallest = .nanosecond, .mode = .half_expand, .increment = 1 }, true);
     if (!opts.smallest_set) return self.throwError("RangeError", "smallestUnit is required");
     if (@backingInt(opts.smallest) < @backingInt(TUnit.hour)) return self.throwError("RangeError", "Instant.round smallestUnit must be hour or smaller");
     try validateInstantRoundingIncrement(self, opts.smallest, opts.increment);
-    const o = try makeInstantFromEpochNs(self, roundInstantNs(this.asObj().temporalData().?.epoch_ns, opts.smallest, opts.increment, opts.mode));
+    const o = try makeInstantFromEpochNs(self, roundInstantNs(base_ns, opts.smallest, opts.increment, opts.mode));
     return Value.obj(o);
 }
 
 fn temporalInstantEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .instant)) return self.throwError("TypeError", "non-Instant");
+    const base_ns = this.asObj().temporalData().?.epoch_ns;
     const other = try toInstantArg(self, if (args.len > 0) args[0] else Value.undef());
-    return Value.boolVal(this.asObj().temporalData().?.epoch_ns == other);
+    return Value.boolVal(base_ns == other);
 }
 
 fn temporalInstantCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var b_root: OperandFrame(1) = .{};
+    b_root.enter(self);
+    defer b_root.leave(self);
+    b_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const a = try toInstantArg(self, if (args.len > 0) args[0] else Value.undef());
-    const b = try toInstantArg(self, if (args.len > 1) args[1] else Value.undef());
+    const b = try toInstantArg(self, b_root.slot(0).*);
     return Value.num(if (a < b) -1 else if (a > b) 1 else 0);
 }
 
@@ -56167,19 +56245,23 @@ fn toPlainTimeDataOpt(self: *Interpreter, v: Value, require_any: bool, reject: b
 fn temporalPlainTimeFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const item = if (args.len > 0) args[0] else Value.undef();
-    const options = if (args.len > 1) args[1] else Value.undef();
+    var roots: OperandFrame(2) = .{};
+    roots.enter(self);
+    defer roots.leave(self);
+    roots.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    roots.slot(1).* = if (args.len > 1) args[1] else Value.undef();
+    const item = roots.slot(0).*;
     const t = if (tIsTemporal(item, .plain_time) or tIsTemporal(item, .plain_date_time) or item.isString()) blk: {
         const parsed = try toPlainTimeDataOpt(self, item, true, false);
-        _ = try readOverflowReject(self, options);
+        _ = try readOverflowReject(self, roots.slot(1).*);
         break :blk parsed;
     } else if (item.isObject()) blk: {
         const raw = try readPlainTimeRawFields(self, item, .{ 0, 0, 0, 0, 0, 0 }, true);
-        const reject = try readOverflowReject(self, options);
+        const reject = try readOverflowReject(self, roots.slot(1).*);
         break :blk try regulatePlainTimeRawFields(self, raw, reject);
     } else blk: {
         const parsed = try toPlainTimeDataOpt(self, item, true, false);
-        _ = try readOverflowReject(self, options);
+        _ = try readOverflowReject(self, roots.slot(1).*);
         break :blk parsed;
     };
     const o = try makeTemporal(self, .plain_time, "\x00T.PlainTime");
@@ -56199,8 +56281,12 @@ fn temporalPlainTimeEqualsFn(ctx: *anyopaque, this: Value, args: []const Value) 
 fn temporalPlainTimeCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var b_root: OperandFrame(1) = .{};
+    b_root.enter(self);
+    defer b_root.leave(self);
+    b_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const a = try toPlainTimeData(self, if (args.len > 0) args[0] else Value.undef());
-    const b = try toPlainTimeData(self, if (args.len > 1) args[1] else Value.undef());
+    const b = try toPlainTimeData(self, b_root.slot(0).*);
     const na = timeToNs(&a);
     const nb = timeToNs(&b);
     return Value.num(if (na < nb) -1 else if (na > nb) 1 else 0);
@@ -56639,8 +56725,12 @@ fn temporalPlainDateTimeEqualsFn(ctx: *anyopaque, this: Value, args: []const Val
 fn temporalPlainDateTimeCompareFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var b_root: OperandFrame(1) = .{};
+    b_root.enter(self);
+    defer b_root.leave(self);
+    b_root.slot(0).* = if (args.len > 1) args[1] else Value.undef();
     const a = try toPlainDateTimeData(self, if (args.len > 0) args[0] else Value.undef(), true);
-    const b = try toPlainDateTimeData(self, if (args.len > 1) args[1] else Value.undef(), true);
+    const b = try toPlainDateTimeData(self, b_root.slot(0).*, true);
     const na = dateTimeToNs(&a);
     const nb = dateTimeToNs(&b);
     return Value.num(if (na < nb) -1 else if (na > nb) 1 else 0);
@@ -56650,7 +56740,7 @@ fn temporalDateTimeToPlainDateFn(ctx: *anyopaque, this: Value, args: []const Val
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
-    const t = this.asObj().temporalData().?;
+    const t = this.asObj().temporalData().?.*;
     const o = try makeTemporal(self, .plain_date, "\x00T.PlainDate");
     o.temporalData().?.year = t.year;
     o.temporalData().?.month = t.month;
@@ -56663,7 +56753,7 @@ fn temporalDateTimeToPlainTimeFn(ctx: *anyopaque, this: Value, args: []const Val
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .plain_date_time)) return self.throwError("TypeError", "non-PlainDateTime");
-    const t = this.asObj().temporalData().?;
+    const t = this.asObj().temporalData().?.*;
     const o = try makeTemporal(self, .plain_time, "\x00T.PlainTime");
     o.temporalData().?.hour = t.hour;
     o.temporalData().?.minute = t.minute;
@@ -58000,6 +58090,7 @@ fn timeZoneTransitionEpoch(name: []const u8, epoch_ns: i128, next: bool) ?i128 {
 fn temporalZdtGetTimeZoneTransitionFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!tIsTemporal(this, .zoned_date_time)) return self.throwError("TypeError", "non-ZonedDateTime");
+    const t = this.asObj().temporalData().?.*;
     const d = if (args.len > 0) args[0] else Value.undef();
     if (d.isUndefined()) return self.throwError("TypeError", "getTimeZoneTransition requires a direction");
     const dir: []const u8 = if (d.isString()) d.asStr() else blk: {
@@ -58011,7 +58102,6 @@ fn temporalZdtGetTimeZoneTransitionFn(ctx: *anyopaque, this: Value, args: []cons
         return self.throwError("TypeError", "invalid direction");
     };
     if (!std.mem.eql(u8, dir, "next") and !std.mem.eql(u8, dir, "previous")) return self.throwError("RangeError", "invalid direction");
-    const t = this.asObj().temporalData().?;
     if (isFixedTimeZone(.{ .name = t.tz_name, .offset_ns = t.tz_offset_ns })) return Value.nul();
     const transition = timeZoneTransitionEpoch(t.tz_name, t.epoch_ns, std.mem.eql(u8, dir, "next")) orelse return Value.nul();
     return zdtMakeWithCalendar(self, transition, t.tz_name, t.tz_offset_ns, t.calendar);
@@ -58421,11 +58511,15 @@ fn temporalZonedDateTimeConstructorFn(ctx: *anyopaque, this: Value, args: []cons
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Constructor Temporal.ZonedDateTime requires 'new'");
-    const epoch_ns = try checkedEpochNsFromBigInt(self, if (args.len > 0) args[0] else Value.undef());
-    if (args.len < 2 or args[1].isUndefined()) return self.throwError("TypeError", "ZonedDateTime requires a time zone");
-    if (!args[1].isString()) return self.throwError("TypeError", "time zone must be a string");
-    const tz = try parseTimeZoneBare(self, args[1].asStr());
-    const cal = if (args.len > 2 and !args[2].isUndefined()) try toCalendarId(self, args[2], false) else "iso8601";
+    const args_root = try self.pushTempRootSlice(args);
+    defer self.restoreTempRoots(args_root);
+    const epoch_ns = try checkedEpochNsFromBigInt(self, if (args.len > 0) self.tempRoot(args_root + 0, args[0]) else Value.undef());
+    const tz_arg = if (args.len > 1) self.tempRoot(args_root + 1, args[1]) else Value.undef();
+    if (tz_arg.isUndefined()) return self.throwError("TypeError", "ZonedDateTime requires a time zone");
+    if (!tz_arg.isString()) return self.throwError("TypeError", "time zone must be a string");
+    const tz = try parseTimeZoneBare(self, tz_arg.asStr());
+    const cal_arg = if (args.len > 2) self.tempRoot(args_root + 2, args[2]) else Value.undef();
+    const cal = if (!cal_arg.isUndefined()) try toCalendarId(self, cal_arg, false) else "iso8601";
     const o = try makeTemporal(self, .zoned_date_time, "\x00T.ZonedDateTime");
     o.temporalData().?.epoch_ns = epoch_ns;
     o.temporalData().?.tz_name = tz.name;
@@ -61089,7 +61183,8 @@ fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'URL': Please use the 'new' operator");
-    var url_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    // Root `args[1]` (`base`) before coercing `args[0]` (#117).
+    var url_roots_buf = [_]Value{ Value.undef(), if (args.len > 1) args[1] else Value.undef() };
     var url_roots = OperandRoots{ .values = &url_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &url_roots;
     defer self.gc_operand_roots = url_roots.previous;
@@ -61098,8 +61193,8 @@ fn urlConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
     const scratch_alloc = scratch.allocator();
     const input = try self.toStringWtf8RootedIn(scratch_alloc, if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
     var base: ?UrlParts = null;
-    if (args.len > 1 and !args[1].isUndefined()) {
-        const bs = try self.toStringWtf8RootedIn(scratch_alloc, args[1], &url_roots_buf[1]);
+    if (!url_roots_buf[1].isUndefined()) {
+        const bs = try self.toStringWtf8RootedIn(scratch_alloc, url_roots_buf[1], &url_roots_buf[1]);
         base = (try urlParse(scratch_alloc, bs, null)) orelse return self.throwError("TypeError", "Invalid base URL");
     }
     const parts = (try urlParse(scratch_alloc, input, base)) orelse return self.throwError("TypeError", "Invalid URL");
@@ -61346,7 +61441,8 @@ fn urlSetter(comptime which: []const u8) value.NativeFn {
 fn urlCanParseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    var url_roots_buf = [_]Value{ Value.undef(), Value.undef() };
+    // Root `args[1]` (`base`) before coercing `args[0]` (#117).
+    var url_roots_buf = [_]Value{ Value.undef(), if (args.len > 1) args[1] else Value.undef() };
     var url_roots = OperandRoots{ .values = &url_roots_buf, .previous = self.gc_operand_roots };
     self.gc_operand_roots = &url_roots;
     defer self.gc_operand_roots = url_roots.previous;
@@ -61355,8 +61451,8 @@ fn urlCanParseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     const tmp = scratch.allocator();
     const input = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), &url_roots_buf[0]);
     var base: ?UrlParts = null;
-    if (args.len > 1 and !args[1].isUndefined()) {
-        base = (try urlParse(tmp, try self.toStringWtf8RootedIn(tmp, args[1], &url_roots_buf[1]), null)) orelse return Value.boolVal(false);
+    if (!url_roots_buf[1].isUndefined()) {
+        base = (try urlParse(tmp, try self.toStringWtf8RootedIn(tmp, url_roots_buf[1], &url_roots_buf[1]), null)) orelse return Value.boolVal(false);
     }
     return Value.boolVal((try urlParse(tmp, input, base)) != null);
 }
