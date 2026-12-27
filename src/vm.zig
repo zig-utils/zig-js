@@ -15507,9 +15507,14 @@ fn buildActivation(vm: *Interpreter, func: *Function, fchunk: *Chunk, args: []co
     vm.cur_func_args_needed = func2.uses_arguments or func2.uses_direct_eval;
     vm.call_state.in_derived_ctor = if (func2.is_arrow) func2.arrow_in_derived_ctor else func2.is_derived_constructor;
     vm.call_state.in_default_ctor = !func2.is_arrow and func2.is_default_ctor;
-    vm.active_function = func2.obj;
-    vm.call_state.pending_field_inits = if (func2.is_derived_constructor or (func2.is_arrow and func2.arrow_in_derived_ctor)) func2.field_inits else &.{};
-    vm.call_state.pending_brand_names = if (func2.is_derived_constructor or (func2.is_arrow and func2.arrow_in_derived_ctor)) func2.private_brand_names else &.{};
+    if (!func2.is_arrow) vm.active_function = func2.obj;
+    const derived_source: *interp.Function = if (func2.is_arrow and func2.arrow_in_derived_ctor) blk: {
+        if (func2.derived_constructor) |dc| if (dc.jsFunction()) |erased| break :blk @ptrCast(@alignCast(erased));
+        break :blk func2;
+    } else func2;
+    vm.call_state.pending_field_inits = if (func2.is_derived_constructor or (func2.is_arrow and func2.arrow_in_derived_ctor)) derived_source.field_inits else &.{};
+    vm.call_state.pending_field_env = if (func2.is_derived_constructor or (func2.is_arrow and func2.arrow_in_derived_ctor)) derived_source.class_env else null;
+    vm.call_state.pending_brand_names = if (func2.is_derived_constructor or (func2.is_arrow and func2.arrow_in_derived_ctor)) derived_source.private_brand_names else &.{};
     vm.this_value = try bindThisForCall(vm, func2, this_val);
     const func3 = liveFuncOpt(vm, func_root, func);
     var owned_this_cell: ?*interp.ThisCell = null;

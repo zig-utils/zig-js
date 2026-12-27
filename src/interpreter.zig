@@ -2977,6 +2977,7 @@ pub const ThisCell = struct {
     value_bits: std.atomic.Value(u64),
     /// 0 = uninitialized, 1 = a winning BindThisValue is publishing, 2 = bound.
     state: std.atomic.Value(u8),
+    elements_initialized: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(1),
     gc_owned: bool = false,
     gc_relocate_epoch: u64 = 0,
@@ -3028,6 +3029,10 @@ pub const ThisCell = struct {
         // into an unowned container.
         gc_mod.barrierValue(bound_value);
         return true;
+    }
+
+    pub fn claimInstanceElements(self: *ThisCell) bool {
+        return !self.elements_initialized.swap(true, .acq_rel);
     }
 };
 
@@ -5227,20 +5232,27 @@ pub const Interpreter = struct {
     pub fn globalDefine(self: *Interpreter, name: []const u8, v: Value) EvalError!void {
         const vs = self.env.varScope(); // `var`/function declarations hoist here
         const existed_local = vs.hasOwnBinding(name);
-        try vs.put(name, v);
         if (vs.parent == null) {
             if (self.global_object) |g| {
-                const existed = g.getOwn(name) != null;
+                const existed = objectHasOwn(g, name);
                 // CanDeclareGlobalVar: a new global var binding requires the global
                 // object to be extensible (an existing property may be reused).
                 if (!existed and !g.isExtensible())
                     return self.throwError("TypeError", "cannot declare global variable (global object is not extensible)");
+                if (existed) {
+                    try self.storeCapturedBindingReference(.{ .global_object = g }, name, v);
+                    return;
+                }
+                try vs.put(name, v);
                 try self.setProp(g, name, v);
                 // EvalDeclarationInstantiation makes new global bindings deletable
                 // (configurable); a script's GlobalDeclarationInstantiation does not.
-                if (!existed) try g.setAttr(self.arena, name, .{ .writable = true, .enumerable = true, .configurable = self.eval_decl_deletable });
+                try g.setAttr(self.arena, name, .{ .writable = true, .enumerable = true, .configurable = self.eval_decl_deletable });
+                return;
             }
-        } else if (!existed_local and self.eval_decl_deletable) {
+        }
+        try vs.put(name, v);
+        if (vs.parent != null and !existed_local and self.eval_decl_deletable) {
             // A sloppy direct eval's top-level var/function in a *function* variable
             // environment is a fresh deletable binding (no global object backs it).
             try vs.markDeletable(name);
@@ -5603,8 +5615,10 @@ pub const Interpreter = struct {
                 // (never invoking an inherited setter) with `eval_decl_deletable`.
                 const existed = objectHasOwn(g, name);
                 if (existed) {
-                    try vs.put(name, v);
-                    try self.setProp(g, name, v);
+                    const saved_strict = self.strict;
+                    self.strict = false;
+                    defer self.strict = saved_strict;
+                    try self.storeCapturedBindingReference(.{ .global_object = g }, name, v);
                 } else if (g.isExtensible()) {
                     try vs.put(name, v);
                     try self.defineOwnDataProp(g, name, v, .{ .writable = true, .enumerable = true, .configurable = self.eval_decl_deletable });
@@ -5740,8 +5754,7 @@ pub const Interpreter = struct {
 
     fn checkRestrictedGlobalLexical(self: *Interpreter, name: []const u8) EvalError!void {
         if (self.env.parent != null) return;
-        if (!eq(name, "undefined") and !eq(name, "NaN") and !eq(name, "Infinity")) return;
-        const g = self.global_object orelse return;
+        const g = self.currentGlobalObject() orelse return;
         if (objectHasOwn(g, name) and !g.getAttr(name).configurable)
             return self.throwError("SyntaxError", "Cannot declare restricted global property");
     }
@@ -5836,9 +5849,7 @@ pub const Interpreter = struct {
     /// constructor is named `ctor_name`; null when that constructor is not
     /// reachable as an object.
     fn primitiveWrapperProto(self: *Interpreter, ctor_name: []const u8) EvalError!?*value.Object {
-        const ctor = self.env.get(ctor_name) orelse return null;
-        if (!ctor.isObject()) return null;
-        return try self.protoObject(ctor.asObj());
+        return self.realmIntrinsicProto(ctor_name);
     }
 
     /// ToObject for property references whose base is a primitive.
@@ -6053,7 +6064,8 @@ pub const Interpreter = struct {
             const owns = owns_var or owns_alias;
             const deletable = owns and record.deletable.contains(context, name);
             const root_object_binding = owns_var and !owns_alias and e.parent == null and
-                !record.lexicals.contains(context, name) and name.len != 0 and name[0] != 0;
+                !record.lexicals.contains(context, name) and !record.consts.contains(context, name) and
+                name.len != 0 and name[0] != 0;
             record.unlockBindingsForRead(locked);
             if (owns) {
                 if (root_object_binding) if (self.currentGlobalObject()) |global| {
@@ -6141,6 +6153,7 @@ pub const Interpreter = struct {
             const locked = self.env.lockBindingsForWrite(); // traceEnv reads disposables; serialize the append
             defer self.env.unlockBindingsForWrite(locked);
             try self.env.disposables.append(self.env.bindingAllocator(), .{ .value = Value.undef(), .method = Value.undef(), .is_async = true, .await_result = false });
+            self.tree_tail_allowed = false;
             return;
         }
         if (!builtins.isRealObject(val)) return self.throwError("TypeError", "a 'using' declaration value must be an object or null/undefined");
@@ -6167,6 +6180,7 @@ pub const Interpreter = struct {
         const locked = self.env.lockBindingsForWrite(); // traceEnv reads disposables; serialize the append
         defer self.env.unlockBindingsForWrite(locked);
         try self.env.disposables.append(self.env.bindingAllocator(), .{ .value = rooted_val, .method = rooted_method, .is_async = is_async, .await_result = await_result });
+        self.tree_tail_allowed = false;
     }
 
     /// Dispose a scope's `using` resources in reverse declaration order, threading
@@ -6227,8 +6241,26 @@ pub const Interpreter = struct {
                 }
             } else |e| {
                 if (e != error.Throw) return e;
-                dispose_err = self.exception;
+                const sync_err = self.exception;
                 self.exception = Value.undef();
+                if (d.is_async and !d.await_result) {
+                    // ECMA-262 7.5.4 CreateDisposableResource: sync fallback
+                    // throws reject the wrapper async closure, suspending for
+                    // one microtask tick when awaited.
+                    has_awaited = true;
+                    needs_await = false;
+                    var sync_err_frame = OperandFrame(1).init(.{sync_err});
+                    sync_err_frame.enter(self);
+                    defer sync_err_frame.leave(self);
+                    const rej = try promiseRejectValue(self, sync_err_frame.values[0]);
+                    _ = self.awaitValue(rej) catch |ae| {
+                        if (ae != error.Throw) return ae;
+                        dispose_err = self.exception;
+                        self.exception = Value.undef();
+                    };
+                } else {
+                    dispose_err = sync_err;
+                }
             }
             if (dispose_err) |this_err| {
                 const err_root = try self.pushTempRoot(this_err);
@@ -6250,8 +6282,7 @@ pub const Interpreter = struct {
             }
         }
         if (needs_await and !has_awaited) {
-            const tick = try promiseResolveAfterTick(self, Value.undef());
-            _ = self.awaitValue(tick) catch |e| {
+            _ = self.awaitValue(Value.undef()) catch |e| {
                 if (e != error.Throw) return e;
                 const this_err = self.exception;
                 self.exception = Value.undef();
@@ -6325,8 +6356,19 @@ pub const Interpreter = struct {
                 }
             } else |e| {
                 if (e != error.Throw) return e;
-                dispose_err = self.exception;
+                const sync_err = self.exception;
                 self.exception = Value.undef();
+                if (d.is_async and !d.await_result) {
+                    var sync_err_frame = OperandFrame(1).init(.{sync_err});
+                    sync_err_frame.enter(self);
+                    defer sync_err_frame.leave(self);
+                    const post_env = self.tempEnvRoot(env_root, env);
+                    post_env.dispose_has_awaited = true;
+                    post_env.dispose_needs_await = false;
+                    post_env.setDisposePending(if (has_pending) self.tempRoot(pending_root, pending_val) else null);
+                    return try promiseRejectValue(self, sync_err_frame.values[0]);
+                }
+                dispose_err = sync_err;
             }
             if (dispose_err) |this_err| {
                 const err_root = try self.pushTempRoot(this_err);
@@ -6529,14 +6571,11 @@ pub const Interpreter = struct {
         // a distinct `fn_body` environment only when it owns lexical declarations;
         // its call environment is already the variable-scope marker otherwise.
         if (!blockNeedsOwnScope(stmts)) {
-            // A binding-free function body can execute directly in its call
-            // environment. That environment is already the variable scope, so
-            // evalStatements still performs function-top hoisting and Annex B
-            // analysis for nested constructs without allocating an empty body
-            // cell on every invocation.
             if (self.mark_fn_body) self.mark_fn_body = false;
             return self.evalStatements(stmts);
         }
+        const saved_tree_tail_allowed = self.tree_tail_allowed;
+        defer self.tree_tail_allowed = saved_tree_tail_allowed;
         const saved_env = self.env;
         const saved_env_root = try self.pushTempEnvRoot(saved_env);
         defer self.restoreTempEnvRoots(saved_env_root);
@@ -7327,15 +7366,18 @@ pub const Interpreter = struct {
                 // its private names and runs its field initializers now, once
                 // `super()` has returned and `this` exists. Clear the pending sets
                 // so they apply exactly once.
+                const run_elements = if (self.this_cell) |c| c.claimInstanceElements() else true;
                 const bns = self.call_state.pending_brand_names;
                 self.call_state.pending_brand_names = &.{};
-                if (self.this_value.isObject())
-                    for (bns) |bn| try self.addPrivateMethodOrAccessorChecked(self.this_value.asObj(), self.call_state.home_object, bn);
                 const fis = self.call_state.pending_field_inits;
                 const fenv = self.call_state.pending_field_env;
                 self.call_state.pending_field_inits = &.{};
                 self.call_state.pending_field_env = null;
-                try self.evalInstanceFieldInits(fis, fenv);
+                if (run_elements) {
+                    if (self.this_value.isObject())
+                        for (bns) |bn| try self.addPrivateMethodOrAccessorChecked(self.this_value.asObj(), self.call_state.home_object, bn);
+                    try self.evalInstanceFieldInits(fis, fenv);
+                }
                 // SuperCall evaluates to the new `this` (BindThisValue's result),
                 // so `value = super()` observes the bound object.
                 break :blk self.this_value;
@@ -7893,6 +7935,9 @@ pub const Interpreter = struct {
     /// indices of arrays). Each iteration binds the loop variable then runs the
     /// body, honoring break/continue/return.
     fn evalForInOf(self: *Interpreter, decl_kind: ?ast.DeclKind, target: *Node, var_init: ?*Node, iterable: *Node, body: *Node, is_of: bool, is_await: bool, dispose: u8) EvalError!Value {
+        const saved_tree_tail_allowed = self.tree_tail_allowed;
+        self.tree_tail_allowed = false;
+        defer self.tree_tail_allowed = saved_tree_tail_allowed;
         const my_labels = self.takeLabels();
         // A `let`/`const` loop binding gets a fresh declarative environment per
         // iteration, so a closure created in the head or body captures *that*
@@ -7902,8 +7947,21 @@ pub const Interpreter = struct {
         const outer_env_root = try self.pushTempEnvRoot(outer_env);
         defer self.restoreTempEnvRoots(outer_env_root);
         if (var_init) |ini| {
-            const init_value = try self.eval(ini);
-            try self.bindLoopTarget(decl_kind, target, init_value, .assignment);
+            if (target.* == .identifier) {
+                const name = target.identifier;
+                const reference = try self.captureBindingReference(name, null);
+                const reference_root = try self.pushTempBindingReferenceRoot(reference);
+                defer self.restoreTempBindingReferenceRoots(reference_root);
+                const init_value = try self.evalNamed(ini, name);
+                try self.storeCapturedBindingReference(
+                    self.tempBindingReferenceRoot(reference_root, reference),
+                    name,
+                    init_value,
+                );
+            } else {
+                const init_value = try self.eval(ini);
+                try self.bindLoopTarget(decl_kind, target, init_value, .assignment);
+            }
         }
         // Head evaluation: per spec the loop bindings are declared (in their TDZ)
         // in a fresh environment while the iterable expression runs, so a closure
@@ -8031,21 +8089,25 @@ pub const Interpreter = struct {
                 // swallowed.
                 if (self.loopSignal(my_labels)) |stop| if (stop) {
                     const ss = self.signal;
+                    const sl = self.signal_label;
                     const sr = self.ret_value;
                     const sr_root = try self.pushTempRoot(sr);
                     defer self.restoreTempRoots(sr_root);
                     self.signal = .none;
+                    self.signal_label = null;
                     const cur_iter = self.tempRoot(iter_root, iter_obj);
                     if (is_await) try self.asyncIteratorClose(cur_iter) else try self.iteratorClose(cur_iter);
                     self.signal = ss;
+                    self.signal_label = sl;
                     self.ret_value = self.tempRoot(sr_root, sr);
                     break;
                 };
             }
             last = self.tempRoot(last_root, last);
         } else {
-            // for-in: enumerate keys (skip null/undefined per spec, ToObject any
-            // other primitive — e.g. a string's character indices).
+            // for-in: enumerate keys lazily one prototype-chain level at a time
+            // (ECMA-262 14.7.5.9 EnumerateObjectProperties), skipping null/undefined
+            // and boxing any other primitive via ToObject.
             switch (iter.kind()) {
                 .undefined, .null => {}, // iterating null/undefined is a no-op
                 else => {
@@ -8055,33 +8117,117 @@ pub const Interpreter = struct {
                     var ienv: IterEnvState = .{};
                     const iter_env_mark = self.gc_env_roots.items.len;
                     defer self.gc_env_roots.shrinkRetainingCapacity(iter_env_mark);
-                    // EnumerateObjectProperties: own + inherited enumerable string
-                    // keys with prototype-chain shadowing (see forInKeyList).
-                    var key_snapshot = try self.forInKeyList(self.tempRoot(receiver_root, receiver).asObj());
-                    defer key_snapshot.deinit();
-                    for (key_snapshot.items) |k| {
-                        // A property deleted (or made non-enumerable) before it is
-                        // reached must not be visited: the key list is a snapshot,
-                        // so re-check the property still exists on the chain.
-                        if (!try self.forInCandidateIsEnumerable(self.tempRoot(receiver_root, receiver), k)) continue;
-                        const saved_env = self.tempEnvRoot(outer_env_root, outer_env);
-                        defer self.env = self.tempEnvRoot(outer_env_root, outer_env);
-                        // for-in has no per-iteration `using` resource, so the
-                        // binding env is always reusable while uncaptured.
-                        if (lexical) {
-                            self.env = try self.iterBindingEnv(&ienv, saved_env, true);
-                            if (self.tdz_marker != null) try self.tdzBindPattern(target, self.tdzVal());
+                    const scratch = self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena);
+                    var seen_arena = std.heap.ArenaAllocator.init(scratch);
+                    defer seen_arena.deinit();
+                    var visited: SecureStringMembership = .{};
+                    defer visited.deinit(scratch);
+                    var cur_proto = self.tempRoot(receiver_root, receiver);
+                    const cur_proto_root = try self.pushTempRoot(cur_proto);
+                    defer self.restoreTempRoots(cur_proto_root);
+                    var stopped = false;
+                    while (!stopped and self.tempRoot(cur_proto_root, cur_proto).isObject()) {
+                        var level_keys: std.ArrayListUnmanaged([]const u8) = .empty;
+                        defer level_keys.deinit(scratch);
+                        try self.forInOwnKeysInto(
+                            self.tempRoot(cur_proto_root, cur_proto).asObj(),
+                            &visited,
+                            seen_arena.allocator(),
+                            scratch,
+                            &level_keys,
+                        );
+                        for (level_keys.items) |k| {
+                            // A property deleted (or made non-enumerable) before it is
+                            // reached must not be visited: re-check on the live chain.
+                            if (!try self.forInCandidateIsEnumerable(self.tempRoot(receiver_root, receiver), k)) continue;
+                            const saved_env = self.tempEnvRoot(outer_env_root, outer_env);
+                            defer self.env = self.tempEnvRoot(outer_env_root, outer_env);
+                            // for-in has no per-iteration `using` resource, so the
+                            // binding env is always reusable while uncaptured.
+                            if (lexical) {
+                                self.env = try self.iterBindingEnv(&ienv, saved_env, true);
+                                if (self.tdz_marker != null) try self.tdzBindPattern(target, self.tdzVal());
+                            }
+                            try self.bindLoopTarget(decl_kind, target, try Value.strAlloc(self.arena, value.decodeStringKey(k)), .for_in);
+                            last = try self.eval(body);
+                            self.setTempRoot(last_root, last);
+                            if (self.loopSignal(my_labels)) |stop| if (stop) {
+                                stopped = true;
+                                break;
+                            };
                         }
-                        try self.bindLoopTarget(decl_kind, target, try Value.strAlloc(self.arena, value.decodeStringKey(k)), .for_in);
-                        last = try self.eval(body);
-                        self.setTempRoot(last_root, last);
-                        if (self.loopSignal(my_labels)) |stop| if (stop) break;
+                        if (!stopped) {
+                            cur_proto = try self.getPrototypeOfObject(self.tempRoot(cur_proto_root, cur_proto).asObj());
+                            self.setTempRoot(cur_proto_root, cur_proto);
+                        }
                     }
                 },
             }
             last = self.tempRoot(last_root, last);
         }
         return last;
+    }
+
+    fn forInOwnKeysInto(
+        self: *Interpreter,
+        object: *value.Object,
+        visited: *SecureStringMembership,
+        key_arena: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged([]const u8),
+    ) EvalError!void {
+        const roots = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(roots);
+        const current = Value.obj(object);
+        const current_root = try self.pushTempRoot(current);
+        var o = self.tempRoot(current_root, current).asObj();
+        // A String wrapper's own enumerable character indices "0".."len-1".
+        if (o.boxedPrimitive()) |p| if (p.isString()) {
+            const plen = utf16LenOfValue(p);
+            var i: usize = 0;
+            while (i < plen) : (i += 1) {
+                const key = try std.fmt.allocPrint(key_arena, "{d}", .{i});
+                if (try visited.getOrPutSecure(self, scratch, key)) continue;
+                try out.append(scratch, key);
+            }
+        };
+        const dense_len = o.elementsLen();
+        if (o.is_array or dense_len != 0) {
+            var i: usize = 0;
+            while (i < dense_len) : (i += 1) {
+                if (!o.denseElementPresent(i)) continue;
+                const key = try std.fmt.allocPrint(key_arena, "{d}", .{i});
+                // Accessor at this index comes from ownKeys below.
+                if (o.getAccessor(key) != null) continue;
+                if (try visited.getOrPutSecure(self, scratch, key)) continue;
+                if (o.getAttr(key).enumerable) try out.append(scratch, key);
+            }
+        }
+        // A TypedArray's integer-indexed elements are own enumerable keys
+        // (outside the shape); enumerate the current length (which a resizable
+        // backing buffer may have shrunk or grown).
+        if (o.typedArray()) |ta| {
+            var i: usize = 0;
+            const len = ta.currentLength() orelse 0;
+            while (i < len) : (i += 1) {
+                const key = try std.fmt.allocPrint(key_arena, "{d}", .{i});
+                if (try visited.getOrPutSecure(self, scratch, key)) continue;
+                try out.append(scratch, key);
+            }
+        }
+        const own_keys = if (o.proxyHandler() != null or o.proxy_revoked or o.moduleNs() != null)
+            try self.objectOwnKeysInto(o, key_arena)
+        else
+            try o.ownKeysWithScratch(key_arena, scratch);
+        for (own_keys) |k| {
+            o = self.tempRoot(current_root, current).asObj();
+            if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
+            if (try visited.getOrPutSecure(self, scratch, k)) continue;
+            // Exotic descriptors are observable and must run only when
+            // this candidate is reached, after preceding loop bodies.
+            if (o.proxyHandler() != null or o.proxy_revoked or moduleNsOf(o) != null or
+                try self.propertyIsEnumerableResult(o, k)) try out.append(scratch, k);
+        }
     }
 
     /// EnumerateObjectProperties: the ordered string keys visited by `for-in`,
@@ -8291,6 +8437,8 @@ pub const Interpreter = struct {
             switch_needs_env = true;
             break;
         };
+        const saved_tree_tail_allowed = self.tree_tail_allowed;
+        defer self.tree_tail_allowed = saved_tree_tail_allowed;
         const saved_env = self.env;
         const saved_env_root = try self.pushTempEnvRoot(saved_env);
         defer self.restoreTempEnvRoots(saved_env_root);
@@ -8312,16 +8460,7 @@ pub const Interpreter = struct {
             };
             if (self.tdz_marker) |_| {
                 const tdz = self.tdzVal();
-                for (cases) |c| for (c.body) |s| switch (s.*) {
-                    .var_decl => |d| if (d.kind != .@"var") try self.env.put(d.name, tdz),
-                    .decl_group => |g| for (g) |gs| switch (gs.*) {
-                        .var_decl => |d| if (d.kind != .@"var") try self.env.put(d.name, tdz),
-                        else => {},
-                    },
-                    .destructure_decl => |d| if (d.kind != .@"var") try self.tdzBindPattern(d.pattern, tdz),
-                    .class_expr => |c2| if (c2.name.len > 0) try self.env.put(c2.name, tdz),
-                    else => {},
-                };
+                for (cases) |c| for (c.body) |s| try self.predeclareStatementLexicals(s, tdz, false);
             }
         }
         var start: ?usize = null;
@@ -8417,6 +8556,8 @@ pub const Interpreter = struct {
     }
 
     fn evalFor(self: *Interpreter, init_node: ?*Node, cond: ?*Node, update: ?*Node, body: *Node) EvalError!Value {
+        const saved_tree_tail_allowed = self.tree_tail_allowed;
+        defer self.tree_tail_allowed = saved_tree_tail_allowed;
         const my_labels = self.takeLabels();
         // Collect the lexical (`let`/`const`) binding names declared in the init,
         // if any. They get a fresh, value-copied environment each iteration so a
@@ -9326,6 +9467,10 @@ pub const Interpreter = struct {
                 if (e.declaration) |d| {
                     try self.predeclareStatementLexicals(d, tdz, mark_global);
                 } else if (e.default_expr) |dx| {
+                    const is_hoisted_fn = (dx.* == .func_decl) or (dx.* == .function and dx.function.is_default_export_decl);
+                    if (!is_hoisted_fn) {
+                        try self.env.put("*default*", tdz);
+                    }
                     if (dx.* == .class_expr and e.default_name.len > 0) {
                         try self.env.put(e.default_name, tdz);
                         if (mark_global) try self.env.markLexical(e.default_name);
@@ -9352,7 +9497,7 @@ pub const Interpreter = struct {
 
     fn stmtCompletionEmpty(self: *Interpreter, s: *Node) bool {
         return switch (s.*) {
-            .var_decl, .decl_group, .destructure_decl, .debugger_stmt => true,
+            .var_decl, .decl_group, .destructure_decl, .debugger_stmt, .break_stmt, .continue_stmt, .func_decl => true,
             .class_expr => true, // a class *declaration* statement
             .block, .labeled_stmt => self.completion_empty,
             else => false,
@@ -11608,6 +11753,8 @@ pub const Interpreter = struct {
             const saved_this = self.this_value;
             const saved_this_root = try self.pushTempRoot(saved_this);
             defer self.restoreTempRoots(saved_this_root);
+            const saved_nt = self.new_target;
+            const saved_nt_root = try self.pushTempRoot(saved_nt);
             const saved_this_initialized = self.this_initialized;
             const saved_this_cell = self.this_cell;
             const saved_home = self.call_state.home_object;
@@ -11624,6 +11771,7 @@ pub const Interpreter = struct {
             defer self.restoreTempEnvRoots(saved_env_root);
             defer {
                 self.this_value = self.tempRoot(saved_this_root, saved_this);
+                self.new_target = self.tempRoot(saved_nt_root, saved_nt);
                 self.this_initialized = saved_this_initialized;
                 self.this_cell = saved_this_cell;
                 const home_value = self.tempRoot(saved_home_root, saved_home_value);
@@ -11637,6 +11785,7 @@ pub const Interpreter = struct {
                 self.env = self.tempEnvRoot(saved_env_root, saved_env);
             }
             self.this_value = class_val;
+            self.new_target = Value.undef();
             self.this_initialized = true;
             self.this_cell = null;
             self.call_state.home_object = class_obj;
@@ -13270,11 +13419,17 @@ pub const Interpreter = struct {
             self.call_state.pending_brand_names = saved_pbn;
         }
         // A derived constructor's field initializers + private brands wait for its
-        // SuperCall.
-        self.call_state.pending_field_inits = func.field_inits;
-        self.call_state.pending_field_env = func.class_env;
+        // SuperCall. For an arrow captured inside a derived constructor, pull
+        // them from `func.derived_constructor` when present so `super()` invoked
+        // via an arrow always installs private brands and instance fields.
+        const derived_source: *Function = if (func.is_arrow and func.arrow_in_derived_ctor) blk: {
+            if (func.derived_constructor) |dc| if (dc.jsFunction()) |erased| break :blk @ptrCast(@alignCast(erased));
+            break :blk func;
+        } else func;
+        self.call_state.pending_field_inits = derived_source.field_inits;
+        self.call_state.pending_field_env = derived_source.class_env;
         self.call_state.pending_brand_names = if (func.is_derived_constructor or (func.is_arrow and func.arrow_in_derived_ctor))
-            func.private_brand_names
+            derived_source.private_brand_names
         else
             &.{};
         self.env = call_env;
@@ -14012,6 +14167,10 @@ pub const Interpreter = struct {
         if (obj.errorCtor()) |name| return self.callErrorConstructor(obj, name, cur_args, cur_new_target);
         if (obj.hostClassHooks()) |hooks| if (hooks.construct) |construct_callback| {
             if (hooks.is_constructor != null and hooks.is_constructor.?(obj)) {
+                try self.stackGuard();
+                self.depth += 1;
+                defer self.depth -= 1;
+                defer self.step_limit = 0;
                 self.recordExecutionTier(.host_callbacks);
                 return construct_callback(@ptrCast(self), obj, cur_args);
             }
@@ -14019,6 +14178,10 @@ pub const Interpreter = struct {
         if (obj.native) |nf| {
             // Most built-ins aren't constructors; only flagged ones are `new`-able.
             if (!obj.native_ctor) return throwNotAConstructor(self, callee, site);
+            try self.stackGuard();
+            self.depth += 1;
+            defer self.depth -= 1;
+            defer self.step_limit = 0;
             // Signal [[Construct]] to the native via `new_target` (restored after),
             // so e.g. `new Number(x)` boxes a wrapper object while `Number(x)`
             // returns a primitive. Root saved values across the native call so
@@ -14537,7 +14700,8 @@ pub const Interpreter = struct {
     }
 
     fn symbolIdentityRegistry(self: *Interpreter) ?*value.Object {
-        const symbol_namespace = self.env.get("Symbol") orelse return null;
+        const root = rootEnv(self.env);
+        const symbol_namespace = root.get("\x00SymbolIntrinsic") orelse root.get("Symbol") orelse return null;
         if (!symbol_namespace.isObject()) return null;
         if (symbol_namespace.asObj().getOwn("\x00registry")) |shared| {
             if (shared.isObject()) return shared.asObj();
@@ -15731,7 +15895,14 @@ pub const Interpreter = struct {
         switch (data.hook(data.hook_ctx, self, data.referrer, data.specifier, data.phase, data.module_type, &out, data.promise)) {
             .success => try promise.resolve(self, data.promise, out),
             .pending => {},
-            .failure => try promise.reject(self, data.promise, self.exception),
+            .failure => {
+                const reason = self.exception;
+                self.exception = Value.undef();
+                var reason_frame = OperandFrame(1).init(.{reason});
+                reason_frame.enter(self);
+                defer reason_frame.leave(self);
+                try promise.reject(self, data.promise, reason_frame.values[0]);
+            },
         }
         return Value.undef();
     }
@@ -15754,8 +15925,13 @@ pub const Interpreter = struct {
         defer spec_buf.leave(self);
         const spec_owned = self.toStringWtf8Rooted(self.tempRoot(spec_root, specv), spec_buf.slot(0)) catch |err| {
             if (err != error.Throw) return err;
+            const reason = self.exception;
+            self.exception = Value.undef();
+            var reason_frame = OperandFrame(1).init(.{reason});
+            reason_frame.enter(self);
+            defer reason_frame.leave(self);
             const p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
-            try promise.reject(self, p, self.exception);
+            try promise.reject(self, p, reason_frame.values[0]);
             return self.tempRoot(pobj_root, Value.obj(pobj));
         };
         const spec_copy = try scratch.dupe(u8, spec_owned);
@@ -15766,8 +15942,13 @@ pub const Interpreter = struct {
         // (Attributes are otherwise ignored — every module is the host's source.)
         const module_type_val = self.validateImportOptions(self.tempRoot(options_root, optionsv), scratch) catch |err| {
             if (err != error.Throw) return err;
+            const reason = self.exception;
+            self.exception = Value.undef();
+            var reason_frame = OperandFrame(1).init(.{reason});
+            reason_frame.enter(self);
+            defer reason_frame.leave(self);
             const p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
-            try promise.reject(self, p, self.exception);
+            try promise.reject(self, p, reason_frame.values[0]);
             return self.tempRoot(pobj_root, Value.obj(pobj));
         };
         defer if (module_type_val.len > 0) scratch.free(module_type_val);
@@ -19858,7 +20039,8 @@ pub const Interpreter = struct {
             // whose key wasn't registered via `keyOf` this evaluation — find the
             // canonical Symbol object on the global `Symbol` so identity holds
             // (e.g. getOwnPropertySymbols/Reflect.ownKeys surfacing @@toStringTag).
-            if (self.env.get("Symbol")) |symv| if (symv.isObject()) {
+            const root_env = rootEnv(self.env);
+            if (root_env.get("\x00SymbolIntrinsic") orelse root_env.get("Symbol")) |symv| if (symv.isObject()) {
                 var snapshot = OwnKeySnapshot.init(self);
                 defer snapshot.deinit();
                 const ks = symv.asObj().ownKeysWithScratch(snapshot.arena.allocator(), self.scratch_allocator orelse self.arena) catch &.{};
@@ -23322,9 +23504,9 @@ pub const Interpreter = struct {
         if (is_strong_collection) {
             try self.tempRoot(iterator_root, iterator).asObj().initCollectionIterator(self.arena, self.tempRoot(src_root, src), kind);
         } else {
-            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__src", self.tempRoot(src_root, src));
-            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__i", Value.num(0));
-            try self.setProp(self.tempRoot(iterator_root, iterator).asObj(), "__kind", Value.num(@floatFromInt(kind)));
+            try self.tempRoot(iterator_root, iterator).asObj().setOwn(self.arena, self.root_shape, "\x00__src", self.tempRoot(src_root, src));
+            try self.tempRoot(iterator_root, iterator).asObj().setOwn(self.arena, self.root_shape, "\x00__i", Value.num(0));
+            try self.tempRoot(iterator_root, iterator).asObj().setOwn(self.arena, self.root_shape, "\x00__kind", Value.num(@floatFromInt(kind)));
         }
         // Inherit the per-kind built-in iterator prototype (%ArrayIteratorPrototype%
         // etc.) — which carries `next`, the @@toStringTag, and (via
@@ -28378,6 +28560,9 @@ fn sourceOnlyEmptyBlocks(source: []const u8) bool {
 fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const is_direct = self.direct_eval_call;
+    self.direct_eval_call = false;
+    defer self.direct_eval_call = is_direct;
     if (args.len == 0) return Value.undef();
     if (!args[0].isString()) return args[0]; // eval of a non-string is the identity
     const src_arg_root = try self.pushTempRoot(args[0]);
@@ -28387,7 +28572,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     // code arena so unreachable evals are reclaimed instead of growing the
     // Context execution arena (#1143).
     const eval_code_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
-        try self.allocDynamicSourceCodeArena(if (self.direct_eval_call) self.call_state.current_code_owner else null)
+        try self.allocDynamicSourceCodeArena(if (is_direct) self.call_state.current_code_owner else null)
     else
         null;
     const eval_code_owner_root = if (eval_code_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
@@ -28402,7 +28587,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     // out so the calling function's own binding survives.
     const saved_eval_new_target = self.call_state.direct_eval_new_target_allowed;
     defer self.call_state.direct_eval_new_target_allowed = saved_eval_new_target;
-    if (!self.direct_eval_call) self.call_state.direct_eval_new_target_allowed = false;
+    if (!is_direct) self.call_state.direct_eval_new_target_allowed = false;
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
     var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
@@ -28410,12 +28595,12 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     // Direct eval inherits the caller's strictness for early errors; indirect
     // eval is global code in the eval function's realm and only becomes strict
     // from its own directive prologue.
-    if (self.direct_eval_call and self.strict) parser.strict = true;
-    if (self.direct_eval_call and self.call_state.direct_eval_new_target_allowed) parser.new_target_depth = 1;
+    if (is_direct and self.strict) parser.strict = true;
+    if (is_direct and self.call_state.direct_eval_new_target_allowed) parser.new_target_depth = 1;
     // A direct eval inside a class element may reference the class's private names
     // (`eval("this.#x")`): validate against that exact private environment before
     // executing any code, then rewrite them below to the class's storage keys.
-    if (self.direct_eval_call and self.call_state.current_private_map != null) {
+    if (is_direct and self.call_state.current_private_map != null) {
         parser.in_class = true;
         parser.eval_private_names = self.call_state.current_private_map;
     }
@@ -28427,11 +28612,11 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     try self.registerParsedDynamicDebugScript(
         live_eval_code_owner,
         src,
-        if (self.direct_eval_call) "direct-eval" else "indirect-eval",
+        if (is_direct) "direct-eval" else "indirect-eval",
         1,
         &parser,
     );
-    if (self.direct_eval_call) if (self.call_state.current_private_map) |pm|
+    if (is_direct) if (self.call_state.current_private_map) |pm|
         try self.rewritePrivateNamesInNode(prog, @constCast(pm));
 
     // Eval inherits the caller's syntactic restrictions as *early errors* — they
@@ -28444,7 +28629,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     // not nested ordinary functions/classes), so `super` legitimately inside a
     // nested class/method is unaffected.
     if (prog.* == .program) {
-        if (!self.direct_eval_call) {
+        if (!is_direct) {
             parser.scanEvalContext(prog.program, true, true) catch |err|
                 return self.evalScanFailed(err, "eval: 'super' is only valid inside a method", &parser);
         } else if (self.call_state.in_field_initializer) {
@@ -28460,7 +28645,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         // A direct eval in a non-arrow function's parameter scope may not declare
         // `arguments` (the parameter environment already binds the arguments
         // object) — an early error before any eval'd code runs.
-        if (self.direct_eval_call and self.call_state.in_param_expr) {
+        if (is_direct and self.call_state.in_param_expr) {
             const declares_arguments = parser.evalDeclaresArguments(prog.program) catch |err| switch (err) {
                 error.StackExhausted => return self.throwUncatchableError("RangeError", "Maximum call stack size exceeded."),
                 error.OutOfMemory => return error.OutOfMemory,
@@ -28471,7 +28656,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         }
     }
 
-    if (self.direct_eval_call) if (self.direct_eval_environment_hook) |hook| {
+    if (is_direct) if (self.direct_eval_environment_hook) |hook| {
         const hook_ctx = self.direct_eval_environment_hook_ctx orelse
             return self.throwError("InternalError", "direct-eval activation hook has no context");
         // Consume before invoking the hook or running eval code. A nested eval
@@ -28522,7 +28707,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         const restored_super = self.tempRoot(saved_call_objs_root + 1, saved_super_val);
         self.call_state.super_ctor = if (restored_super.isObject()) restored_super.asObj() else null;
     }
-    if (!self.direct_eval_call) {
+    if (!is_direct) {
         // PerformEval gives indirect eval a null PrivateEnvironment and global
         // execution context: isolate `this_cell`, `this_initialized`, and all
         // caller call-state flags so indirect eval inside a derived constructor
@@ -28547,7 +28732,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     }
     self.call_state.current_code_owner = if (eval_code_owner_root) |root|
         self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj()
-    else if (!self.direct_eval_call)
+    else if (!is_direct)
         null
     else
         self.call_state.current_code_owner;
@@ -31560,7 +31745,8 @@ fn makeChildRealm(self: *Interpreter) EvalError!*Environment {
     const gobj = try gc_mod.allocObj(a);
     gobj.* = .{};
     genv.realm_global = gobj;
-    const parent_symbol: ?*value.Object = if (self.env.get("Symbol")) |sv| (if (sv.isObject()) sv.asObj() else null) else null;
+    const parent_root = rootEnv(self.env);
+    const parent_symbol: ?*value.Object = if (parent_root.get("\x00SymbolIntrinsic") orelse parent_root.get("Symbol")) |sv| (if (sv.isObject()) sv.asObj() else null) else null;
     const parent_symbol_registry = try symbolRegistry(self);
     try installGlobalsInner(genv, self.root_shape, parent_symbol);
     if (parent_symbol_registry) |reg| {
@@ -47569,6 +47755,7 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
         try array_proto.setAttr(a, usk.asObj().symbolKey(), .{ .writable = false, .enumerable = false, .configurable = true });
     };
     try env.put("Symbol", Value.obj(symbol_ns));
+    try env.put("\x00SymbolIntrinsic", Value.obj(symbol_ns));
 
     // `Math`/`JSON` are ordinary objects with [[Prototype]] %Object.prototype%.
     // Wired here, once Object.prototype exists.
@@ -48377,17 +48564,17 @@ pub fn builtinCursorIterator(it: Value, next_method: Value) ?*value.Object {
 /// One step of the shared cursor `next` for a non-collection iterator: the
 /// produced value, or null once done (see `builtinCursorIterStep`).
 fn cursorIterStep(self: *Interpreter, o: *value.Object) EvalError!?Value {
-    // Brand check: a genuine Array/Map/Set/String iterator carries its `__src`
-    // cursor slot as an OWN property. A bare object, a boxed primitive, the
-    // iterator *prototype* itself, or `Object.create(anIterator)` (which only
-    // inherits the slot) has none — `next` must throw, not yield {done:true}.
-    const src = o.getOwn("__src") orelse
+    // Brand check: a genuine Array/Map/Set/String iterator carries its internal
+    // cursor slot as an OWN hidden property (`\x00__src`). A bare object, a boxed
+    // primitive, the iterator *prototype* itself, or `Object.create(anIterator)`
+    // (which only inherits the slot) has none — `next` must throw.
+    const src = o.getOwn("\x00__src") orelse
         return self.throwError("TypeError", "next called on an incompatible receiver");
-    if (o.getOwn("__done")) |d| {
+    if (o.getOwn("\x00__done")) |d| {
         if (d.toBoolean()) return null;
     }
-    const i = toLen((o.getOwn("__i") orelse Value.num(0)).asNum());
-    const kind = if (o.getOwn("__kind")) |k| if (k.isNumber()) toLen(k.asNum()) else 0 else 0;
+    const i = toLen((o.getOwn("\x00__i") orelse Value.num(0)).asNum());
+    const kind = if (o.getOwn("\x00__kind")) |k| if (k.isNumber()) toLen(k.asNum()) else 0 else 0;
     var done = true;
     var val: Value = Value.undef();
     var advance: usize = 1;
@@ -48519,10 +48706,10 @@ fn cursorIterStep(self: *Interpreter, o: *value.Object) EvalError!?Value {
         else => {},
     }
     if (done) {
-        try self.setProp(o, "__done", Value.boolVal(true));
+        try o.setOwn(self.arena, self.root_shape, "\x00__done", Value.boolVal(true));
         return null;
     }
-    try self.setProp(o, "__i", Value.num(@floatFromInt(i + advance)));
+    try o.setOwn(self.arena, self.root_shape, "\x00__i", Value.num(@floatFromInt(i + advance)));
     return val;
 }
 
@@ -67594,7 +67781,8 @@ fn symbolRegistry(self: *Interpreter) EvalError!?*value.Object {
 /// `Gil.symbol_registry_lock` (when threads are on). Non-recursive, so a
 /// critical section that also does the key lookup calls this, not `symbolRegistry`.
 fn symbolRegistryLocked(self: *Interpreter) EvalError!?*value.Object {
-    const sym = self.env.get("Symbol") orelse return null;
+    const root = rootEnv(self.env);
+    const sym = root.get("\x00SymbolIntrinsic") orelse root.get("Symbol") orelse return null;
     if (!sym.isObject()) return null;
     if (sym.asObj().getOwn("\x00registry")) |r| {
         if (r.isObject()) return r.asObj();
