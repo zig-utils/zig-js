@@ -8127,9 +8127,8 @@ pub const Interpreter = struct {
             }
             last = self.tempRoot(last_root, last);
         } else {
-            // for-in: enumerate keys lazily one prototype-chain level at a time
-            // (ECMA-262 14.7.5.9 EnumerateObjectProperties), skipping null/undefined
-            // and boxing any other primitive via ToObject.
+            // for-in: enumerate keys (skip null/undefined per spec, ToObject any
+            // other primitive — e.g. a string's character indices).
             switch (iter.kind()) {
                 .undefined, .null => {}, // iterating null/undefined is a no-op
                 else => {
@@ -8139,117 +8138,34 @@ pub const Interpreter = struct {
                     var ienv: IterEnvState = .{};
                     const iter_env_mark = self.gc_env_roots.items.len;
                     defer self.gc_env_roots.shrinkRetainingCapacity(iter_env_mark);
-                    const scratch = self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena);
-                    var seen_arena = std.heap.ArenaAllocator.init(scratch);
-                    defer seen_arena.deinit();
-                    var visited: SecureStringMembership = .{};
-                    defer visited.deinit(scratch);
-                    var cur_proto = self.tempRoot(receiver_root, receiver);
-                    const cur_proto_root = try self.pushTempRoot(cur_proto);
-                    defer self.restoreTempRoots(cur_proto_root);
-                    var stopped = false;
-                    while (!stopped and self.tempRoot(cur_proto_root, cur_proto).isObject()) {
-                        var level_keys: std.ArrayListUnmanaged([]const u8) = .empty;
-                        defer level_keys.deinit(scratch);
-                        try self.forInOwnKeysInto(
-                            self.tempRoot(cur_proto_root, cur_proto).asObj(),
-                            &visited,
-                            seen_arena.allocator(),
-                            scratch,
-                            &level_keys,
-                        );
-                        for (level_keys.items) |k| {
-                            // A property deleted (or made non-enumerable) before it is
-                            // reached must not be visited: re-check on the live chain.
-                            if (!try self.forInCandidateIsEnumerable(self.tempRoot(receiver_root, receiver), k)) continue;
-                            const saved_env = self.tempEnvRoot(outer_env_root, outer_env);
-                            defer self.env = self.tempEnvRoot(outer_env_root, outer_env);
-                            // for-in has no per-iteration `using` resource, so the
-                            // binding env is always reusable while uncaptured.
-                            if (lexical) {
-                                self.env = try self.iterBindingEnv(&ienv, saved_env, true);
-                                if (self.tdz_marker != null) try self.tdzBindPattern(target, self.tdzVal());
-                            }
-                            try self.bindLoopTarget(decl_kind, target, try Value.strAlloc(self.arena, value.decodeStringKey(k)), .for_in);
-                            last = try self.eval(body);
-                            self.setTempRoot(last_root, last);
-                            if (self.loopSignal(my_labels)) |stop| if (stop) {
-                                stopped = true;
-                                break;
-                            };
+                    // EnumerateObjectProperties: own + inherited enumerable string
+                    // keys with prototype-chain shadowing (see forInKeyList).
+                    // Matches prepareForIn / V8 / JSC observable trap ordering.
+                    var key_snapshot = try self.forInKeyList(self.tempRoot(receiver_root, receiver).asObj());
+                    defer key_snapshot.deinit();
+                    for (key_snapshot.items) |k| {
+                        // A property deleted (or made non-enumerable) before it is
+                        // reached must not be visited: the key list is a snapshot,
+                        // so re-check the property still exists on the chain.
+                        if (!try self.forInCandidateIsEnumerable(self.tempRoot(receiver_root, receiver), k)) continue;
+                        const saved_env = self.tempEnvRoot(outer_env_root, outer_env);
+                        defer self.env = self.tempEnvRoot(outer_env_root, outer_env);
+                        // for-in has no per-iteration `using` resource, so the
+                        // binding env is always reusable while uncaptured.
+                        if (lexical) {
+                            self.env = try self.iterBindingEnv(&ienv, saved_env, true);
+                            if (self.tdz_marker != null) try self.tdzBindPattern(target, self.tdzVal());
                         }
-                        if (!stopped) {
-                            cur_proto = try self.getPrototypeOfObject(self.tempRoot(cur_proto_root, cur_proto).asObj());
-                            self.setTempRoot(cur_proto_root, cur_proto);
-                        }
+                        try self.bindLoopTarget(decl_kind, target, try Value.strAlloc(self.arena, value.decodeStringKey(k)), .for_in);
+                        last = try self.eval(body);
+                        self.setTempRoot(last_root, last);
+                        if (self.loopSignal(my_labels)) |stop| if (stop) break;
                     }
                 },
             }
             last = self.tempRoot(last_root, last);
         }
         return last;
-    }
-
-    fn forInOwnKeysInto(
-        self: *Interpreter,
-        object: *value.Object,
-        visited: *SecureStringMembership,
-        key_arena: std.mem.Allocator,
-        scratch: std.mem.Allocator,
-        out: *std.ArrayListUnmanaged([]const u8),
-    ) EvalError!void {
-        const roots = self.gc_temp_roots.items.len;
-        defer self.restoreTempRoots(roots);
-        const current = Value.obj(object);
-        const current_root = try self.pushTempRoot(current);
-        var o = self.tempRoot(current_root, current).asObj();
-        // A String wrapper's own enumerable character indices "0".."len-1".
-        if (o.boxedPrimitive()) |p| if (p.isString()) {
-            const plen = utf16LenOfValue(p);
-            var i: usize = 0;
-            while (i < plen) : (i += 1) {
-                const key = try std.fmt.allocPrint(key_arena, "{d}", .{i});
-                if (try visited.getOrPutSecure(self, scratch, key)) continue;
-                try out.append(scratch, key);
-            }
-        };
-        const dense_len = o.elementsLen();
-        if (o.is_array or dense_len != 0) {
-            var i: usize = 0;
-            while (i < dense_len) : (i += 1) {
-                if (!o.denseElementPresent(i)) continue;
-                const key = try std.fmt.allocPrint(key_arena, "{d}", .{i});
-                // Accessor at this index comes from ownKeys below.
-                if (o.getAccessor(key) != null) continue;
-                if (try visited.getOrPutSecure(self, scratch, key)) continue;
-                if (o.getAttr(key).enumerable) try out.append(scratch, key);
-            }
-        }
-        // A TypedArray's integer-indexed elements are own enumerable keys
-        // (outside the shape); enumerate the current length (which a resizable
-        // backing buffer may have shrunk or grown).
-        if (o.typedArray()) |ta| {
-            var i: usize = 0;
-            const len = ta.currentLength() orelse 0;
-            while (i < len) : (i += 1) {
-                const key = try std.fmt.allocPrint(key_arena, "{d}", .{i});
-                if (try visited.getOrPutSecure(self, scratch, key)) continue;
-                try out.append(scratch, key);
-            }
-        }
-        const own_keys = if (o.proxyHandler() != null or o.proxy_revoked or o.moduleNs() != null)
-            try self.objectOwnKeysInto(o, key_arena)
-        else
-            try o.ownKeysWithScratch(key_arena, scratch);
-        for (own_keys) |k| {
-            o = self.tempRoot(current_root, current).asObj();
-            if (value.isRealSymbolKey(k) or value.isHiddenInternalKey(k) or value.isPrivateKey(k)) continue;
-            if (try visited.getOrPutSecure(self, scratch, k)) continue;
-            // Exotic descriptors are observable and must run only when
-            // this candidate is reached, after preceding loop bodies.
-            if (o.proxyHandler() != null or o.proxy_revoked or moduleNsOf(o) != null or
-                try self.propertyIsEnumerableResult(o, k)) try out.append(scratch, k);
-        }
     }
 
     /// EnumerateObjectProperties: the ordered string keys visited by `for-in`,

@@ -224,17 +224,13 @@ const Reader = struct {
     fn readMemArg(self: *Reader) DecodeError!types.Instr.MemArg {
         const flags_off = self.offset();
         const flags = try self.readU32Leb();
-        var align_ = flags;
-        var memory_index: u32 = 0;
-        if (self.features.multi_memory) {
-            if (flags >= 0x80) return self.failAt(flags_off, "malformed memop flags", .{});
-            if (flags & 0x40 != 0) {
-                align_ = flags - 0x40;
-                memory_index = try self.readU32Leb();
-            }
-        }
+        if (flags >= 0x80) return self.failAt(flags_off, "malformed memop flags", .{});
+        const has_memory_index = flags & 0x40 != 0;
+        if (has_memory_index and !self.features.multi_memory)
+            return self.unsupportedFeature(flags_off, .multi_memory);
+        const memory_index = if (has_memory_index) try self.readU32Leb() else 0;
         return .{
-            .align_ = align_,
+            .align_ = if (has_memory_index) flags - 0x40 else flags,
             // Without memory64 no memory can be 64-bit, so the offset is a u32
             // field and its encoding must satisfy the u32 constraints here:
             // `assert_malformed` requires a DECODE failure, which deferring the
