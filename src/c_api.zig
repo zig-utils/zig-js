@@ -9086,25 +9086,28 @@ fn privateGetBeforeObjectPrototype(
 ) !?Value {
     // Root `receiver` and `current` across property getters and forward
     // `receiver` through intermediate Proxy prototypes (#361).
-    const roots = try machine.pushTempRootSlice(&.{ Value.obj(target), Value.obj(target) });
+    const initial_recv = Value.obj(target);
+    var current_fallback = Value.obj(target);
+    const roots = try machine.pushTempRootSlice(&.{ initial_recv, current_fallback });
     defer machine.restoreTempRoots(roots);
     const cutoff = machine.objectProto();
     var has_current = true;
     while (has_current) {
-        const cur_val = machine.tempRoot(roots + 1, Value.undef());
+        const cur_val = machine.tempRoot(roots + 1, current_fallback);
         const object = cur_val.asObj();
-        const recv = machine.tempRoot(roots, Value.undef());
+        const recv = machine.tempRoot(roots, initial_recv);
         // JSC's Proxy getOwnPropertySlot with a Get slot resolves through the
         // proxy's ordinary [[Get]] path with the original receiver.
         if (object.proxyHandler() != null or object.proxy_revoked)
             return try machine.getPropertyWithReceiver(cur_val, key, recv);
         if (try machine.getOwnPropertyValue(object, key, recv)) |result| return result;
-        const live_object = machine.tempRoot(roots + 1, Value.undef()).asObj();
+        const live_object = machine.tempRoot(roots + 1, current_fallback).asObj();
         const next = machine.effectiveProto(live_object);
         if (next == null or next.? == cutoff) {
             has_current = false;
         } else {
-            machine.setTempRoot(roots + 1, Value.obj(next.?));
+            current_fallback = Value.obj(next.?);
+            machine.setTempRoot(roots + 1, current_fallback);
         }
     }
     return null;
@@ -17202,15 +17205,17 @@ fn privateQueueProcessNextTick(
         if ((process_value.asObj().getOwn("_exiting") orelse Value.boolVal(false)).toBoolean()) return;
     }
 
+    var decoded_args: [2]Value = .{ Value.undef(), Value.undef() };
     for (encoded_args, 0..) |encoded, i| {
         const decoded = privateDecodeWarningArgument(context, &machine, global, encoded, "nextTick argument") catch |err| {
             privateSetPendingAbrupt(context, &machine, err);
             return;
         };
+        decoded_args[i] = decoded;
         machine.setTempRoot(roots + 1 + i, decoded);
     }
     var args: [2]Value = undefined;
-    for (0..encoded_args.len) |i| args[i] = machine.tempRoot(roots + 1 + i, Value.undef());
+    for (0..encoded_args.len) |i| args[i] = machine.tempRoot(roots + 1 + i, decoded_args[i]);
     promise.enqueueNextTick(&machine, machine.tempRoot(roots, callback), args[0..encoded_args.len]) catch |err|
         privateSetPendingAbrupt(context, &machine, err);
 }
