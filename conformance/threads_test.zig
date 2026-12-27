@@ -704,6 +704,21 @@ fn requiresProcessIsolation(name: []const u8) bool {
     return std.mem.eql(u8, name, "cve/mc-dos-waiter-table-storm.js");
 }
 
+const IsolatedCaseResult = struct {
+    passed: bool,
+    optimizer_publications: u64 = 0,
+    optimizer_invalidations: u64 = 0,
+};
+
+fn parseIsolatedOptimizerCount(stderr: []const u8, needle: []const u8) u64 {
+    const start = std.mem.indexOf(u8, stderr, needle) orelse return 0;
+    const digits_start = start + needle.len;
+    var end = digits_start;
+    while (end < stderr.len and std.ascii.isDigit(stderr[end])) : (end += 1) {}
+    if (end == digits_start) return 0;
+    return std.fmt.parseInt(u64, stderr[digits_start..end], 10) catch 0;
+}
+
 fn runIsolatedCase(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -712,7 +727,7 @@ fn runIsolatedCase(
     require_bytecode: bool,
     runnable_slots: ?u64,
     name: []const u8,
-) !bool {
+) !IsolatedCaseResult {
     const exe = try std.process.executablePathAlloc(io, gpa);
     defer gpa.free(exe);
 
@@ -751,7 +766,7 @@ fn runIsolatedCase(
         .timeout = isolated_case_timeout,
     }) catch |err| {
         std.debug.print("  FAIL  {s}: isolated worker {s}\n", .{ name, @errorName(err) });
-        return false;
+        return .{ .passed = false };
     };
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
@@ -764,9 +779,14 @@ fn runIsolatedCase(
         std.debug.print("  FAIL  {s}: isolated worker failed\n", .{name});
         if (res.stdout.len != 0) std.debug.print("{s}", .{res.stdout});
         if (res.stderr.len != 0) std.debug.print("{s}", .{res.stderr});
-        return false;
+        return .{ .passed = false };
     }
-    return true;
+    // Propagate optimizer counts printed by the isolated worker (#389).
+    return .{
+        .passed = true,
+        .optimizer_publications = parseIsolatedOptimizerCount(res.stderr, "optimizer: publications="),
+        .optimizer_invalidations = parseIsolatedOptimizerCount(res.stderr, " invalidations="),
+    };
 }
 
 fn asyncDrainPolls(name: []const u8) usize {
@@ -832,65 +852,79 @@ fn inventoryBuildMode() []const u8 {
 /// so ordinary runs stay byte-identical. Keys are sorted per record so a diff
 /// between two runs shows behavior changes rather than field reordering.
 fn writeExecutionInventory(
+    gpa: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
     records: []const ExecutionRecord,
     parallel_js: bool,
 ) !void {
-    const gpa = std.heap.page_allocator;
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(gpa);
-    const Emit = struct {
-        fn print(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
-            const chunk = try std.fmt.allocPrint(a, fmt, args);
-            defer a.free(chunk);
-            try out.appendSlice(a, chunk);
-        }
+    const JsonRecord = struct {
+        @"case": []const u8,
+        mode: []const u8,
+        ms: u64,
+        optimizer_invalidations: u64,
+        optimizer_publications: u64,
+        result: []const u8,
+    };
+    const JsonSummary = struct {
+        cases: usize,
+        cases_reaching_optimizer: usize,
+        passed: usize,
+        failed: usize,
+        skipped: usize,
+        total_ms: u64,
+    };
+    const JsonInventory = struct {
+        schema_version: u32,
+        build_mode: []const u8,
+        mode: []const u8,
+        summary: JsonSummary,
+        cases: []const JsonRecord,
     };
     var passed: usize = 0;
     var failed: usize = 0;
     var skipped: usize = 0;
     var cases_reaching_optimizer: usize = 0;
     var total_ms: u64 = 0;
-    for (records) |record| {
+    const json_cases = try gpa.alloc(JsonRecord, records.len);
+    defer gpa.free(json_cases);
+    for (records, 0..) |record, i| {
         total_ms += record.ms;
         if (std.mem.eql(u8, record.result, "pass")) passed += 1;
         if (std.mem.eql(u8, record.result, "fail")) failed += 1;
         if (std.mem.eql(u8, record.result, "skip")) skipped += 1;
         if (record.optimizer_publications != 0) cases_reaching_optimizer += 1;
+        json_cases[i] = .{
+            .@"case" = record.name,
+            .mode = record.mode,
+            .ms = record.ms,
+            .optimizer_invalidations = record.optimizer_invalidations,
+            .optimizer_publications = record.optimizer_publications,
+            .result = record.result,
+        };
     }
-    try Emit.print(
-        &buffer,
-        gpa,
-        "{{\n  \"schema_version\": 2,\n  \"build_mode\": \"{s}\",\n  \"mode\": \"{s}\",\n  \"summary\": {{ \"cases\": {d}, \"cases_reaching_optimizer\": {d}, \"passed\": {d}, \"failed\": {d}, \"skipped\": {d}, \"total_ms\": {d} }},\n  \"cases\": [\n",
-        .{
-            inventoryBuildMode(),
-            if (parallel_js) "parallel-js" else "serialized",
-            records.len,
-            cases_reaching_optimizer,
-            passed,
-            failed,
-            skipped,
-            total_ms,
+    // Serialize with std.json.Stringify + caller gpa so case names are escaped
+    // properly and no per-line page_allocator allocations occur (#389).
+    const payload = JsonInventory{
+        .schema_version = 2,
+        .build_mode = inventoryBuildMode(),
+        .mode = if (parallel_js) "parallel-js" else "serialized",
+        .summary = .{
+            .cases = records.len,
+            .cases_reaching_optimizer = cases_reaching_optimizer,
+            .passed = passed,
+            .failed = failed,
+            .skipped = skipped,
+            .total_ms = total_ms,
         },
-    );
-    for (records, 0..) |record, index| {
-        try Emit.print(
-            &buffer,
-            gpa,
-            "    {{ \"case\": \"{s}\", \"mode\": \"{s}\", \"ms\": {d}, \"optimizer_invalidations\": {d}, \"optimizer_publications\": {d}, \"result\": \"{s}\" }}{s}\n",
-            .{
-                record.name,                               record.mode,
-                record.ms,                                 record.optimizer_invalidations,
-                record.optimizer_publications,             record.result,
-                if (index + 1 == records.len) "" else ",",
-            },
-        );
-    }
-    try buffer.appendSlice(gpa, "  ]\n}\n");
+        .cases = json_cases,
+    };
+    const encoded = try std.json.Stringify.valueAlloc(gpa, payload, .{ .whitespace = .indent_2 });
+    defer gpa.free(encoded);
     var file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
-    try file.writeStreamingAll(io, buffer.items);
+    try file.writeStreamingAll(io, encoded);
+    try file.writeStreamingAll(io, "\n");
 }
 
 /// Describe an exception without running JavaScript and without allocating.
@@ -1167,6 +1201,7 @@ pub fn main(init: std.process.Init) !void {
     var force_no_jit = false;
     var require_bytecode = false;
     var sweep = false;
+    var allow_failures = false;
     var list_mode = false;
     var one: ?[]const u8 = null;
     var inventory_path: ?[]const u8 = null;
@@ -1178,31 +1213,51 @@ pub fn main(init: std.process.Init) !void {
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "parallel-js")) {
             parallel_js = true;
-            continue;
-        }
-        if (std.mem.eql(u8, a, "no-jit")) {
+        } else if (std.mem.eql(u8, a, "no-jit")) {
             force_no_jit = true;
-            continue;
-        }
-        if (std.mem.eql(u8, a, "required-bytecode")) {
+        } else if (std.mem.eql(u8, a, "required-bytecode")) {
             require_bytecode = true;
-            continue;
-        }
-        if (std.mem.eql(u8, a, "sweep")) sweep = true;
-        if (std.mem.eql(u8, a, "list")) list_mode = true;
-        if (std.mem.eql(u8, a, "one")) one = args.next();
-        if (std.mem.eql(u8, a, "inventory")) inventory_path = args.next();
-        if (std.mem.eql(u8, a, "runnable-slots")) {
+        } else if (std.mem.eql(u8, a, "sweep")) {
+            sweep = true;
+        } else if (std.mem.eql(u8, a, "allow-failures")) {
+            allow_failures = true;
+        } else if (std.mem.eql(u8, a, "list")) {
+            list_mode = true;
+        } else if (std.mem.eql(u8, a, "one")) {
+            const val = args.next() orelse {
+                std.debug.print("threads-test: 'one' requires <case-path>\n", .{});
+                return error.InvalidArgs;
+            };
+            if (val.len == 0) {
+                std.debug.print("threads-test: 'one' requires a non-empty <case-path>\n", .{});
+                return error.InvalidArgs;
+            }
+            one = val;
+        } else if (std.mem.eql(u8, a, "inventory")) {
+            const val = args.next() orelse {
+                std.debug.print("threads-test: 'inventory' requires <path>\n", .{});
+                return error.InvalidArgs;
+            };
+            if (val.len == 0) {
+                std.debug.print("threads-test: 'inventory' requires a non-empty <path>\n", .{});
+                return error.InvalidArgs;
+            }
+            inventory_path = val;
+        } else if (std.mem.eql(u8, a, "runnable-slots")) {
             const raw = args.next() orelse {
                 std.debug.print("threads-test: runnable-slots requires <count>\n", .{});
                 return error.InvalidRunnableSlots;
             };
-            runnable_slots = std.fmt.parseInt(u64, raw, 10) catch {
+            const parsed = std.fmt.parseInt(u64, raw, 10) catch {
                 std.debug.print("threads-test: invalid runnable slot count '{s}'\n", .{raw});
                 return error.InvalidRunnableSlots;
             };
-        }
-        if (std.mem.eql(u8, a, "shard")) {
+            if (parsed == 0) {
+                std.debug.print("threads-test: runnable-slots must be >= 1\n", .{});
+                return error.InvalidRunnableSlots;
+            }
+            runnable_slots = parsed;
+        } else if (std.mem.eql(u8, a, "shard")) {
             const raw_index = args.next() orelse {
                 std.debug.print("threads-test: shard requires <index> <count>\n", .{});
                 return error.InvalidShard;
@@ -1219,6 +1274,9 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("threads-test: invalid shard count '{s}'\n", .{raw_count});
                 return error.InvalidShard;
             };
+        } else {
+            std.debug.print("threads-test: unknown argument '{s}'\n", .{a});
+            return error.InvalidArgs;
         }
     }
     const shard_n = shard_count orelse 1;
@@ -1329,6 +1387,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (selected_total == 0) {
+        std.debug.print("threads-test: 0 corpus cases selected\n", .{});
+        return error.NoSelectedCases;
+    }
+
     var failed: usize = 0;
     var skipped: usize = 0;
     var completed: usize = 0;
@@ -1389,10 +1452,12 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
         if (!explicit_one and !sweep and requiresProcessIsolation(name)) {
-            const passed = try runIsolatedCase(gpa, io, parallel_js, force_no_jit, require_bytecode, runnable_slots, name);
+            const iso = try runIsolatedCase(gpa, io, parallel_js, force_no_jit, require_bytecode, runnable_slots, name);
             const case_ms = elapsedMs(case_started_ns, nowNs(io));
             recordSlowCase(&slowest, name, case_ms);
-            if (passed) {
+            case_optimizer_publications = iso.optimizer_publications;
+            case_optimizer_invalidations = iso.optimizer_invalidations;
+            if (iso.passed) {
                 std.debug.print("  PASS  {s} ({d} ms)\n", .{ name, case_ms });
             } else {
                 failed += 1;
@@ -1680,7 +1745,23 @@ pub fn main(init: std.process.Init) !void {
                 }
                 if (ctx.exception) |e| {
                     if (e.isString() and std.mem.eql(u8, e.asStr(), "__zigjs_threads_quit__")) {
-                        std.debug.print("  PASS  {s} ({d} ms)\n", .{ name, case_ms });
+                        // Even on quit(), verify async-completion balance and
+                        // required optimizer evidence gates (#389).
+                        const async_ok_val = ctx.evaluate("globalThis.__asyncExpected === null || globalThis.__asyncPassed >= globalThis.__asyncExpected") catch js.Value.boolVal(false);
+                        const async_ok = async_ok_val.isBoolean() and async_ok_val.asBool();
+                        const owner = ctx.shared_jit_owner orelse &ctx.jit_owner;
+                        const opt_pub_ok = !requiresOptimizerPublicationEvidence(name) or owner.optimizerPublications() != 0;
+                        const opt_inv_ok = !requiresInvalidatingOptimizerEvidence(name, parallel_js) or
+                            (owner.optimizerPublications() != 0 and
+                                owner.invalidation_generation.load(.acquire) != 0 and
+                                owner.stats().reclaimed_artifacts != 0);
+                        printOptimizerEvidence(ctx, &case_optimizer_publications, &case_optimizer_invalidations);
+                        if (async_ok and opt_pub_ok and opt_inv_ok) {
+                            std.debug.print("  PASS  {s} ({d} ms)\n", .{ name, case_ms });
+                        } else {
+                            failed += 1;
+                            std.debug.print("  FAIL  {s} ({d} ms): quit() bypassed async or optimizer evidence gate\n", .{ name, case_ms });
+                        }
                         continue;
                     }
                 }
@@ -1738,7 +1819,7 @@ pub fn main(init: std.process.Init) !void {
         return error.OutOfMemory;
     }
     if (inventory_path) |path| {
-        writeExecutionInventory(io, path, execution_records.items, parallel_js) catch |err| {
+        writeExecutionInventory(gpa, io, path, execution_records.items, parallel_js) catch |err| {
             std.debug.print("threads-test: could not write execution inventory to {s}: {s}\n", .{ path, @errorName(err) });
             return err;
         };
@@ -1747,5 +1828,5 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("------------------------\n{d}/{d} corpus files passed", .{ selected_total - failed - skipped, selected_total });
     if (skipped != 0) std.debug.print(" ({d} skipped)", .{skipped});
     std.debug.print("\n", .{});
-    if (failed != 0 and !sweep) return error.CorpusFailures;
+    if (failed != 0 and !allow_failures) return error.CorpusFailures;
 }

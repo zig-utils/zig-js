@@ -309,7 +309,7 @@ fn flagsRegion(front: []const u8, fi: usize) []const u8 {
     const line = front[fi..line_end];
     if (std.mem.indexOfScalar(u8, line, '[') != null) {
         const flags_end = if (std.mem.indexOfScalar(u8, line, ']') == null)
-            (std.mem.indexOfScalarPos(u8, front, line_end, ']') orelse line_end) + 1
+            (if (std.mem.indexOfScalarPos(u8, front, line_end, ']')) |close| close + 1 else front.len)
         else
             line_end;
         return front[fi..flags_end];
@@ -1397,7 +1397,11 @@ fn runSubtreeDriver(gpa: std.mem.Allocator, io: std.Io, root: []const u8, sub: [
     driveSubtree(gpa, io, root, exe, sub, &stats);
     emitStats(std.Io.File.stdout(), io, stats);
 
-    if (stats.fail_parse != 0 or
+    // Fail closed on zero executed tests so a missing/empty subtree never
+    // reports a silent pass (#386).
+    const executed = stats.validTotal() + stats.negTotal() + stats.skip;
+    if (executed == 0 or
+        stats.fail_parse != 0 or
         stats.fail_runtime != 0 or
         stats.fail_other != 0 or
         stats.fail_negative != 0 or
@@ -1787,7 +1791,9 @@ fn pathPrefixMatches(sub: []const u8, path: []const u8, base_sub: []const u8, pr
 }
 
 fn emit(out: std.Io.File, io: std.Io, buf: []u8, idx: usize, o: Outcome) void {
-    const line = std.fmt.bufPrint(buf, "{d}:{c}\n", .{ idx, outcomeChar(o) }) catch return;
+    // Prefix structured outcome lines with `RES\t` so arbitrary test output on
+    // stdout cannot spoof outcomes or jump `max_idx` (#385).
+    const line = std.fmt.bufPrint(buf, "RES\t{d}:{c}\n", .{ idx, outcomeChar(o) }) catch return;
     out.writeStreamingAll(io, line) catch {};
 }
 
@@ -1803,19 +1809,25 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, root: []const u8) !void {
 
     var total: Stats = .{};
     var any_dir = false;
+    var missing_subtrees: usize = 0;
     for (subtrees) |sub| {
         const scan_sub = subtreePath(sub);
-        const path = resolveUnderRoot(gpa, root, scan_sub) orelse continue;
+        const path = resolveUnderRoot(gpa, root, scan_sub) orelse {
+            missing_subtrees += 1;
+            continue;
+        };
         defer gpa.free(path);
         if (std.mem.endsWith(u8, scan_sub, ".js")) {
             var probe = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
                 std.debug.print("  (missing: {s})\n", .{sub});
+                missing_subtrees += 1;
                 continue;
             };
             probe.close(io);
         } else {
             var probe = std.Io.Dir.cwd().openDir(io, path, .{}) catch {
                 std.debug.print("  (missing: {s})\n", .{sub});
+                missing_subtrees += 1;
                 continue;
             };
             probe.close(io);
@@ -1849,6 +1861,10 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, root: []const u8) !void {
         total.pass_negative, total.negTotal(), Stats.pct(total.pass_negative, total.negTotal()),
     });
     std.debug.print("skipped (unsupported harness/path metadata): {d}\n", .{total.skip});
+    if (missing_subtrees != 0) {
+        std.debug.print("test262: {d} configured subtree(s) missing under '{s}'\n", .{ missing_subtrees, root });
+        return error.Test262Failures;
+    }
     if (total.fail_parse != 0 or
         total.fail_runtime != 0 or
         total.fail_other != 0 or
@@ -2004,6 +2020,7 @@ fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []con
         defer gpa.free(res.stderr);
 
         var max_idx: ?usize = null;
+        var expected_idx: usize = next;
         var done = false;
         var more = false;
         var lines = std.mem.splitScalar(u8, res.stdout, '\n');
@@ -2021,14 +2038,18 @@ fn driveSubtree(gpa: std.mem.Allocator, io: std.Io, root: []const u8, exe: []con
                 std.debug.print("{s}\n", .{line});
                 continue;
             }
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-            if (colon + 1 >= line.len) continue;
-            const idx = std.fmt.parseInt(usize, line[0..colon], 10) catch continue;
-            const o = charOutcome(line[colon + 1]) orelse continue;
-            if (idx >= next) {
-                stats.add(o);
-                max_idx = idx;
-            }
+            // Require structured `RES\t<idx>:<char>` with exact length and
+            // monotonic index so test stdout cannot spoof outcomes (#385).
+            if (!std.mem.startsWith(u8, line, "RES\t")) continue;
+            const payload = line[4..];
+            const colon = std.mem.indexOfScalar(u8, payload, ':') orelse continue;
+            if (colon + 2 != payload.len) continue;
+            const idx = std.fmt.parseInt(usize, payload[0..colon], 10) catch continue;
+            if (idx != expected_idx) continue;
+            const o = charOutcome(payload[colon + 1]) orelse continue;
+            stats.add(o);
+            max_idx = idx;
+            expected_idx = idx + 1;
         }
         if (done) {
             if (!res.term.success()) {

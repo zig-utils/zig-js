@@ -74,7 +74,7 @@ fn flagsRegion(front: []const u8, fi: usize) []const u8 {
     const line = front[fi..line_end];
     if (std.mem.indexOfScalar(u8, line, '[') != null) {
         const flags_end = if (std.mem.indexOfScalar(u8, line, ']') == null)
-            (std.mem.indexOfScalarPos(u8, front, line_end, ']') orelse line_end) + 1
+            (if (std.mem.indexOfScalarPos(u8, front, line_end, ']')) |close| close + 1 else front.len)
         else
             line_end;
         return front[fi..flags_end];

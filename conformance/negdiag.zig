@@ -15,9 +15,25 @@ const Parser = js.Parser;
 const Meta = struct {
     negative_parse: bool = false,
     only_strict: bool = false,
+    no_strict: bool = false,
     module: bool = false,
     neg_type: []const u8 = "",
 };
+
+fn negativeRegion(front: []const u8, ni: usize) []const u8 {
+    const line_end = std.mem.indexOfScalarPos(u8, front, ni, '\n') orelse front.len;
+    var end = line_end;
+    var pos = if (line_end < front.len) line_end + 1 else front.len;
+    while (pos < front.len) {
+        const next = std.mem.indexOfScalarPos(u8, front, pos, '\n') orelse front.len;
+        const line = front[pos..next];
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len > 0 and line[0] != ' ' and line[0] != '\t') break;
+        end = next;
+        pos = if (next < front.len) next + 1 else front.len;
+    }
+    return front[ni..end];
+}
 
 fn parseMeta(src: []const u8) Meta {
     var m: Meta = .{};
@@ -27,13 +43,16 @@ fn parseMeta(src: []const u8) Meta {
     if (std.mem.indexOf(u8, front, "flags:")) |fi| {
         const flags = flagsRegion(front, fi); // handles both `[a, b]` and multi-line `- a` forms
         if (std.mem.indexOf(u8, flags, "onlyStrict") != null) m.only_strict = true;
+        if (std.mem.indexOf(u8, flags, "noStrict") != null) m.no_strict = true;
         if (std.mem.indexOf(u8, flags, "module") != null) m.module = true;
     }
-    if (std.mem.indexOf(u8, front, "negative:") != null) {
-        if (std.mem.indexOf(u8, front, "phase: parse") != null or
-            std.mem.indexOf(u8, front, "phase:parse") != null) m.negative_parse = true;
-        if (std.mem.indexOf(u8, front, "type:")) |ti| {
-            const after = front[ti + "type:".len ..];
+    // Scope `phase:` and `type:` scanning strictly to the `negative:` YAML block (#390).
+    if (std.mem.indexOf(u8, front, "negative:")) |ni| {
+        const neg = negativeRegion(front, ni);
+        if (std.mem.indexOf(u8, neg, "phase: parse") != null or
+            std.mem.indexOf(u8, neg, "phase:parse") != null) m.negative_parse = true;
+        if (std.mem.indexOf(u8, neg, "type:")) |ti| {
+            const after = neg[ti + "type:".len ..];
             const le = std.mem.indexOfScalar(u8, after, '\n') orelse after.len;
             m.neg_type = std.mem.trim(u8, after[0..le], " \t\r");
         }
@@ -48,7 +67,7 @@ fn flagsRegion(front: []const u8, fi: usize) []const u8 {
     const line = front[fi..line_end];
     if (std.mem.indexOfScalar(u8, line, '[') != null) {
         const flags_end = if (std.mem.indexOfScalar(u8, line, ']') == null)
-            (std.mem.indexOfScalarPos(u8, front, line_end, ']') orelse line_end) + 1
+            (if (std.mem.indexOfScalarPos(u8, front, line_end, ']')) |close| close + 1 else front.len)
         else
             line_end;
         return front[fi..flags_end];
@@ -107,7 +126,7 @@ pub fn main(init: std.process.Init) !void {
 
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch {
         std.debug.print("missing {s}\n", .{path});
-        return;
+        return error.MissingSubtree;
     };
     defer dir.close(io);
 
@@ -129,17 +148,36 @@ pub fn main(init: std.process.Init) !void {
         if (!m.negative_parse) continue;
         total += 1;
 
-        // A phase:parse test must fail to parse in the mode the runner uses.
-        // Default & noStrict → reject sloppy; onlyStrict → reject strict. If the
-        // required mode parses clean, the early error is missing.
-        if (parsesClean(gpa, src, m.only_strict, m.module)) {
-            missing += 1;
-            const line = std.fmt.bufPrint(&wbuf, "{s}\t{s}\t{s}\n", .{
-                if (m.neg_type.len > 0) m.neg_type else "?",
-                if (m.module) "module" else if (m.only_strict) "strict" else "sloppy",
-                entry.path,
-            }) catch continue;
-            out.writeStreamingAll(io, line) catch {};
+        // Align with test262.zig: module runs as module; onlyStrict runs strict;
+        // noStrict runs sloppy; default runs BOTH sloppy and strict (#390).
+        if (m.module) {
+            if (parsesClean(gpa, src, false, true)) {
+                missing += 1;
+                const line = std.fmt.bufPrint(&wbuf, "{s}\tmodule\t{s}\n", .{
+                    if (m.neg_type.len > 0) m.neg_type else "?",
+                    entry.path,
+                }) catch continue;
+                out.writeStreamingAll(io, line) catch {};
+            }
+        } else {
+            const check_sloppy = !m.only_strict;
+            const check_strict = m.only_strict or !m.no_strict;
+            if (check_sloppy and parsesClean(gpa, src, false, false)) {
+                missing += 1;
+                const line = std.fmt.bufPrint(&wbuf, "{s}\tsloppy\t{s}\n", .{
+                    if (m.neg_type.len > 0) m.neg_type else "?",
+                    entry.path,
+                }) catch continue;
+                out.writeStreamingAll(io, line) catch {};
+            }
+            if (check_strict and parsesClean(gpa, src, true, false)) {
+                missing += 1;
+                const line = std.fmt.bufPrint(&wbuf, "{s}\tstrict\t{s}\n", .{
+                    if (m.neg_type.len > 0) m.neg_type else "?",
+                    entry.path,
+                }) catch continue;
+                out.writeStreamingAll(io, line) catch {};
+            }
         }
     }
     var sbuf: [160]u8 = undefined;

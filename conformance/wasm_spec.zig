@@ -1008,6 +1008,7 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, init: std.process.Init, spec_di
         std.debug.print("wasm-spec: could not clone the environment map.\n", .{});
         return 2;
     };
+    defer env_map.deinit();
 
     std.debug.print(
         "zig-js WebAssembly wg-1.0 spec suite (subprocess-isolated)\n==========================================================\n",
@@ -1023,6 +1024,7 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, init: std.process.Init, spec_di
     });
 
     var reports: std.ArrayListUnmanaged(FileReport) = .empty;
+    defer reports.deinit(gpa);
     var totals: Totals = .{};
 
     for (artifacts.manifest.files) |file| {
@@ -1100,6 +1102,7 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, init: std.process.Init, spec_di
         .totals = totals,
     };
     const inventory_json = try std.json.Stringify.valueAlloc(gpa, inventory, .{});
+    defer gpa.free(inventory_json);
     std.Io.File.stdout().writeStreamingAll(io, inventory_json) catch {};
     std.Io.File.stdout().writeStreamingAll(io, "\n") catch {};
 
@@ -1111,8 +1114,8 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, init: std.process.Init, spec_di
         std.debug.print("inventory written to {s}\n", .{out_path});
     }
 
-    if (totals.files == 0) {
-        std.debug.print("wasm-spec: 0 test files matched (filter='{s}', dir='{s}')\n", .{ filter, spec_dir });
+    if (totals.files == 0 or totals.pass == 0) {
+        std.debug.print("wasm-spec: 0 passing tests executed (files={d}, pass={d}, filter='{s}', dir='{s}')\n", .{ totals.files, totals.pass, filter, spec_dir });
         return 2;
     }
     return if (totals.fail == 0 and totals.crash == 0) 0 else 1;
@@ -1121,17 +1124,19 @@ fn runParent(gpa: std.mem.Allocator, io: std.Io, init: std.process.Init, spec_di
 // ---------------------------------------------------------------------------
 
 pub fn main(init: std.process.Init) !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    const gpa = arena.allocator();
     const io = init.io;
 
     const spec_dir = init.environ_map.get("WASM_SPEC_DIR") orelse spec_dir_default;
 
     if (init.environ_map.get("WASM_SPEC_WORKER")) |target_file| {
-        try runWorker(gpa, io, spec_dir, target_file);
+        var worker_arena = std.heap.ArenaAllocator.init(init.gpa);
+        defer worker_arena.deinit();
+        try runWorker(worker_arena.allocator(), io, spec_dir, target_file);
         return;
     }
 
-    const code = try runParent(gpa, io, init, spec_dir);
+    // Use `init.gpa` in the parent so per-worker 64 MiB stdout buffers are freed
+    // between files instead of accumulating in an unbounded page_allocator arena (#390).
+    const code = try runParent(init.gpa, io, init, spec_dir);
     if (code != 0) std.process.exit(code);
 }

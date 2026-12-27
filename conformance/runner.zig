@@ -16,15 +16,24 @@ const js = @import("js");
 const Value = js.Value;
 
 // Single-threaded harness state, reset before each case.
+// Copy assertion messages into a static buffer so `fail_msg` never borrows
+// from `ctx`'s arena after `ctx.destroy()` (#387).
 var failed: bool = false;
+var fail_msg_buf: [256]u8 = undefined;
 var fail_msg: []const u8 = "";
+
+fn setFailMsg(msg: []const u8) void {
+    const n = @min(msg.len, fail_msg_buf.len);
+    @memcpy(fail_msg_buf[0..n], msg[0..n]);
+    fail_msg = fail_msg_buf[0..n];
+}
 
 fn jsAssert(ctx: *anyopaque, this: Value, args: []const Value) js.HostError!Value {
     _ = ctx;
     _ = this;
     if (args.len < 1 or !args[0].toBoolean()) {
         failed = true;
-        fail_msg = if (args.len >= 2 and args[1].isString()) args[1].asStr() else "assertion failed";
+        setFailMsg(if (args.len >= 2 and args[1].isString()) args[1].asStr() else "assertion failed");
     }
     return Value.undef();
 }
@@ -35,7 +44,7 @@ fn jsAssertEq(ctx: *anyopaque, this: Value, args: []const Value) js.HostError!Va
     const ok = args.len >= 2 and js.strictEquals(args[0], args[1]);
     if (!ok) {
         failed = true;
-        fail_msg = "assertEq mismatch";
+        setFailMsg("assertEq mismatch");
     }
     return Value.undef();
 }
