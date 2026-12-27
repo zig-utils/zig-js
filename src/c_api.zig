@@ -2838,6 +2838,9 @@ const CInspectorSession = struct {
     http_server_enabled: std.atomic.Value(bool) = .init(false),
     release_requested: bool = false,
     vm_detached: bool = false,
+    /// Atomically claimed under `private_inspector_sessions_lock` before calling
+    /// `releaseInspectorSessionNow` so two threads can never double-free (#351).
+    destroying: bool = false,
     /// Process-wide broadcasts and capability-dispatched operations retain a
     /// session across arbitrary frontend callbacks. A callback may release this
     /// or a later snapshotted session; destruction waits for every temporary
@@ -19187,7 +19190,8 @@ fn typedArrayTypeFromValue(v: Value) JSTypedArrayType {
     if (!v.isObject()) return .none;
     const obj = v.asObj();
     if (obj.typedArray()) |ta| return typedArrayTypeFromKind(ta.kind);
-    if (obj.arrayBuffer() != null) return .array_buffer;
+    // SharedArrayBuffer is distinct from ArrayBuffer per JSC typed-array API (#344).
+    if (obj.arrayBuffer()) |ab| return if (ab.is_shared) .none else .array_buffer;
     return .none;
 }
 
@@ -19524,7 +19528,14 @@ export fn ZJSGlobalContextCreateThreaded(gil: bool) callconv(.c) JSContextRef {
 /// pointer-free baseline JIT may remain enabled across quiescent movement.
 export fn ZJSGlobalContextCreateGarbageCollected(enable_jit: bool) callconv(.c) JSContextRef {
     const ctx = Context.createWith(gpa, .{ .enable_gc = true, .enable_jit = enable_jit }) catch return null;
-    _ = createContextGroupForPrimary(ctx, gpa) orelse return null;
+    const group_ref = createContextGroupForPrimary(ctx, gpa) orelse return null;
+    // Initialize the pre-allocated C-API OOM handle so OOMs never return NULL
+    // with `*exception == NULL` (#342).
+    initializeCApiOomHandle(ctx) catch {
+        const group: *CContextGroup = @ptrCast(@alignCast(group_ref));
+        group.releaseHostReference();
+        return null;
+    };
     ctx.initCApiRef();
     return @ptrCast(ctx);
 }
@@ -19564,11 +19575,20 @@ export fn ZJSContextCompactGarbage(
     if (moved_cells) |out| out.* = 0;
     if (moved_bytes) |out| out.* = 0;
     const context = ctxFrom(ctx) orelse return .unsupported;
+    const group_opt: ?*CContextGroup = if (context.c_api_group) |opaque_group| @ptrCast(@alignCast(opaque_group)) else null;
+    // Respect GC deferral scopes just like JSGarbageCollect (#343).
+    if (group_opt) |group| {
+        if (group.gc_defer_depth.load(.acquire) != 0) return .no_candidates;
+    }
     const result = context.compactGarbage();
-    if (context.c_api_group) |opaque_group| {
-        const group: *CContextGroup = @ptrCast(@alignCast(opaque_group));
-        if (group.usesPreciseHeap() and result.status != .unsupported)
-            group.reconcilePrivateObjectBoxes();
+    if (group_opt) |group| {
+        if (result.status != .unsupported) {
+            if (group.collection_epoch != std.math.maxInt(u64)) group.collection_epoch += 1;
+            if (group.usesPreciseHeap()) {
+                group.reconcilePrivateObjectBoxes();
+                _ = group.drainRetiringPreciseContexts();
+            }
+        }
     }
     if (moved_cells) |out| out.* = result.moved_cells;
     if (moved_bytes) |out| out.* = result.moved_bytes;
@@ -19764,11 +19784,14 @@ export fn JSGlobalContextCopyName(ctx: JSContextRef) callconv(.c) JSStringRef {
 export fn JSGlobalContextSetName(ctx: JSContextRef, name: JSStringRef) callconv(.c) void {
     const c = ctxFrom(ctx) orelse return;
     if (name == null) {
+        if (c.c_api_name_utf16) |old| c.gpa.free(old);
         c.c_api_name_utf16 = null;
         return;
     }
     const string = strFrom(name) orelse return;
-    c.c_api_name_utf16 = c.arena().dupe(u16, string.utf16Slice() catch return) catch return;
+    const fresh = c.gpa.dupe(u16, string.utf16Slice() catch return) catch return;
+    if (c.c_api_name_utf16) |old| c.gpa.free(old);
+    c.c_api_name_utf16 = fresh;
 }
 
 /// Process-wide JavaScriptCore remote-inspector controls. They configure the
@@ -19941,9 +19964,46 @@ fn snapshotPrivateInspectorSessions() ?[]*CInspectorSession {
     return snapshot;
 }
 
+/// Escape any raw WTF-8 lone surrogates (`ED A0..BF 80..BF`) inside a
+/// JSON-encoded payload into `\uXXXX` so CDP output is valid RFC 8259 UTF-8 (#354).
+fn escapeWtf8LoneSurrogatesForJson(allocator: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]u8 {
+    if (std.unicode.utf8ValidateSlice(raw)) return null;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len + 16);
+    var i: usize = 0;
+    const hex = "0123456789abcdef";
+    while (i < raw.len) {
+        if (raw[i] == 0xED and i + 2 < raw.len and
+            raw[i + 1] >= 0xA0 and raw[i + 1] <= 0xBF and
+            raw[i + 2] >= 0x80 and raw[i + 2] <= 0xBF)
+        {
+            const unit: u16 = (@as(u16, raw[i] & 0x0F) << 12) |
+                (@as(u16, raw[i + 1] & 0x3F) << 6) |
+                @as(u16, raw[i + 2] & 0x3F);
+            try out.appendSlice(allocator, &[_]u8{
+                '\\',
+                'u',
+                hex[(unit >> 12) & 0xF],
+                hex[(unit >> 8) & 0xF],
+                hex[(unit >> 4) & 0xF],
+                hex[unit & 0xF],
+            });
+            i += 3;
+            continue;
+        }
+        try out.append(allocator, raw[i]);
+        i += 1;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 fn sendInspectorJson(session: *CInspectorSession, payload: anytype) bool {
-    const message = std.json.Stringify.valueAlloc(gpa, payload, .{}) catch return false;
-    defer gpa.free(message);
+    const raw_message = std.json.Stringify.valueAlloc(gpa, payload, .{}) catch return false;
+    defer gpa.free(raw_message);
+    const escaped_opt = escapeWtf8LoneSurrogatesForJson(gpa, raw_message) catch return false;
+    defer if (escaped_opt) |buf| gpa.free(buf);
+    const message = escaped_opt orelse raw_message;
     {
         lockPrivateInspectorSessions();
         session.state.callback_depth += 1;
@@ -19963,8 +20023,9 @@ fn releasePrivateInspectorBroadcastRef(session: *CInspectorSession) void {
     lockPrivateInspectorSessions();
     std.debug.assert(session.broadcast_refs > 0);
     session.broadcast_refs -= 1;
-    const destroy = session.broadcast_refs == 0 and session.release_requested and session.vm_detached and
+    const destroy = !session.destroying and session.broadcast_refs == 0 and session.release_requested and session.vm_detached and
         session.state.operation_depth == 0 and session.state.callback_depth == 0;
+    if (destroy) session.destroying = true;
     private_inspector_sessions_lock.unlock();
     if (destroy) _ = releaseInspectorSessionNow(session);
 }
@@ -20562,6 +20623,8 @@ fn sendInspectorError(session: *CInspectorSession, id: i64, code: i64, message: 
 }
 
 fn inspectorHasDebugger(state: *const CInspectorState) bool {
+    lockPrivateInspectorSessions();
+    defer private_inspector_sessions_lock.unlock();
     for (state.sessions.items) |session| {
         if (session.attached and session.debugger_enabled) return true;
     }
@@ -20812,6 +20875,8 @@ fn inspectorSessionCanOwnPause(session: *const CInspectorSession) bool {
 }
 
 fn chooseInspectorPauseOwner(state: *CInspectorState) ?*CInspectorSession {
+    lockPrivateInspectorSessions();
+    defer private_inspector_sessions_lock.unlock();
     if (state.next_pause_owner) |preferred| {
         state.next_pause_owner = null;
         for (state.sessions.items) |session| {
@@ -20952,7 +21017,11 @@ fn resolveInspectorBreakpointForScript(state: *CInspectorState, breakpoint: CIns
 
 fn resolveInspectorBreakpointsForScript(state: *CInspectorState, script_id: u64) void {
     const script = inspectorScript(state, script_id) orelse return;
-    for (state.breakpoints.items) |breakpoint| _ = resolveInspectorBreakpointForScript(state, breakpoint, script);
+    // Snapshot breakpoint IDs before iterating across synchronous frontend
+    // callbacks that may mutate or reallocate `state.breakpoints` (#353).
+    const snapshot = gpa.dupe(CInspectorBreakpoint, state.breakpoints.items) catch return;
+    defer gpa.free(snapshot);
+    for (snapshot) |breakpoint| _ = resolveInspectorBreakpointForScript(state, breakpoint, script);
 }
 
 fn inspectorBreakpointHits(state: *const CInspectorState, location: interp.DebugStatementLocation, hits: *std.ArrayListUnmanaged(u64)) !void {
@@ -20975,8 +21044,8 @@ fn inspectorBreakpointHits(state: *const CInspectorState, location: interp.Debug
 fn inspectorProtocolLocation(location: interp.DebugStatementLocation) InspectorProtocolLocation {
     return .{
         .scriptId = location.script_id,
-        .lineNumber = location.location.line - 1,
-        .columnNumber = location.location.column - 1,
+        .lineNumber = location.location.line -| 1,
+        .columnNumber = location.location.column -| 1,
         .byteOffset = location.location.byte_offset,
     };
 }
@@ -21816,7 +21885,8 @@ fn finishInspectorOperation(state: *CInspectorState) void {
         var to_destroy: ?*CInspectorSession = null;
         if (state.callback_depth == 0) {
             for (state.sessions.items) |session| {
-                if (session.release_requested and session.vm_detached and session.broadcast_refs == 0) {
+                if (!session.destroying and session.release_requested and session.vm_detached and session.broadcast_refs == 0) {
+                    session.destroying = true;
                     to_destroy = session;
                     break;
                 }
@@ -21982,7 +22052,9 @@ export fn ZJSInspectorSessionDispatch(
             .id = id,
             .result = .{ .debuggerId = "zig-js-debugger-0.1" },
         })) return false;
-        for (session.state.scripts.items) |script| {
+        const scripts_snapshot = gpa.dupe(CInspectorScript, session.state.scripts.items) catch return false;
+        defer gpa.free(scripts_snapshot);
+        for (scripts_snapshot) |script| {
             if (!sendInspectorScriptParsed(session, script)) return false;
         }
         return true;
@@ -22138,7 +22210,9 @@ export fn ZJSInspectorSessionDispatch(
         session.state.next_breakpoint_id += 1;
         var locations: std.ArrayListUnmanaged(InspectorProtocolLocation) = .empty;
         defer locations.deinit(gpa);
-        for (session.state.scripts.items) |script| {
+        const scripts_snapshot = gpa.dupe(CInspectorScript, session.state.scripts.items) catch return sendInspectorError(session, id, -32000, "out of memory");
+        defer gpa.free(scripts_snapshot);
+        for (scripts_snapshot) |script| {
             if (resolveInspectorBreakpointForScript(session.state, breakpoint, script)) |location| locations.append(gpa, location) catch return sendInspectorError(session, id, -32000, "out of memory");
         }
         if (by_url) return sendInspectorJson(session, .{
@@ -22322,8 +22396,8 @@ export fn ZJSEvaluateScriptUTF8(
     const bytes: []const u8 = if (length == 0) "" else utf8[0..length];
     if (std.unicode.utf8ValidateSlice(bytes))
         return evaluateScriptBytes(c, bytes, this_object, source_url, starting_line_number, exception);
-    const converted = JsString.create(gpa, bytes) catch {
-        setException(c, exception, "OutOfMemory");
+    const converted = JsString.create(gpa, bytes) catch |err| {
+        setException(c, exception, if (err == error.OutOfMemory) "OutOfMemory" else "SyntaxError: invalid UTF-8 in script");
         return null;
     };
     defer converted.release();
@@ -25564,12 +25638,37 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
     var result_value = Value.undef();
     var thrown_value = Value.undef();
     if (interpreter.tempRoot(roots, Value.obj(obj)).asObj().hostCallback()) |cb| {
+        // Protect caller C handles across the host callback so moving GC inside
+        // `cb` updates their Boxed slots safely (#346).
+        protectCallbackRef(c, function) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        };
+        defer unprotectCallbackRef(c, function);
+        protectCallbackRef(c, this_ref) catch {
+            setException(c, exception, "OutOfMemory");
+            return null;
+        };
+        defer unprotectCallbackRef(c, this_ref);
+        var protected_argc: usize = 0;
+        defer for (0..protected_argc) |i| unprotectCallbackRef(c, argv[i]);
+        for (0..argc) |i| {
+            protectCallbackRef(c, argv[i]) catch {
+                setException(c, exception, "OutOfMemory");
+                return null;
+            };
+            protected_argc += 1;
+        }
         // Preserve the caller's original C handles, including an echoed result.
         c.recordExecutionTier(.host_callbacks);
         result_ref = cb(ctx, function, this_ref, argc, argv, &thrown_ref);
-        if (result_ref) |ref| {
+        // Check `thrown_ref` BEFORE `result_ref` so setting `*exception` while
+        // returning a sentinel (e.g. JSValueMakeUndefined) is never swallowed (#345).
+        if (thrown_ref != null) {
+            result_ref = null;
+        } else if (result_ref) |ref| {
             if (valueArgFrom(c, ref, &thrown_ref)) |v| result_value = v else result_ref = null;
-        } else if (thrown_ref == null) {
+        } else {
             setException(c, &thrown_ref, "TypeError: host callback returned null without exception");
         }
     } else {
@@ -25685,11 +25784,13 @@ fn hostCallbackNative(ctx: *anyopaque, this: Value, args: []const Value) value.H
     defer unprotectCallbackRef(c, this_ref);
     var exception: JSValueRef = null;
     const result = cb(@ptrCast(c), fn_ref, this_ref, args.len, js_args.ptr, &exception);
-    if (result) |ref| return valueFromContext(c, ref) orelse return machine.throwError("TypeError", "host callback returned invalid value");
+    // Check `exception` BEFORE `result` so throwing callbacks returning a
+    // non-null sentinel like `JSValueMakeUndefined` propagate the throw (#345).
     if (exception) |ref| {
         machine.exception = valueFromContext(c, ref) orelse Value.str("TypeError: host callback set invalid exception");
         return error.Throw;
     }
+    if (result) |ref| return valueFromContext(c, ref) orelse return machine.throwError("TypeError", "host callback returned invalid value");
     return machine.throwError("TypeError", "host callback returned null without exception");
 }
 
@@ -26044,10 +26145,10 @@ export fn JSStringIsEqualToUTF8CString(a: JSStringRef, b: [*c]const u8) callconv
         if (!std.unicode.utf8ValidateSlice(slice)) return false;
         return std.mem.eql(u8, left.bytes, slice);
     }
-    const utf16 = std.unicode.utf8ToUtf16LeAlloc(gpa, slice) catch return false;
-    defer gpa.free(utf16);
-    const left_utf16 = left.utf16Slice() catch return false;
-    return std.mem.eql(u16, left_utf16, utf16);
+    // Decode WTF-8 consistently with `JSStringCreateWithUTF8CString` (#349).
+    const right = JsString.create(gpa, slice) catch return false;
+    defer right.release();
+    return left.equals(right);
 }
 
 // ---- JSWorker: embedder worker agents (issue #1 Phase 5) ----------------

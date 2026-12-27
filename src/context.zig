@@ -7223,6 +7223,10 @@ pub const Context = struct {
             if (state.realms.owner == self and !state.realms.ownerCanDestroy())
                 @panic("precise heap owner destroyed before every sibling realm");
         }
+        if (self.c_api_name_utf16) |name| {
+            self.gpa.free(name);
+            self.c_api_name_utf16 = null;
+        }
         std.debug.assert(self.c_api_inspector_state == null);
         if (self.c_api_script_execution_context_unregister) |unregister| {
             self.c_api_script_execution_context_unregister = null;
@@ -7405,6 +7409,10 @@ pub const Context = struct {
     }
 
     fn deinitSharedRealmState(self: *Context) void {
+        if (self.c_api_name_utf16) |name| {
+            self.gpa.free(name);
+            self.c_api_name_utf16 = null;
+        }
         std.debug.assert(self.c_api_inspector_state == null);
         if (self.c_api_script_execution_context_unregister) |unregister| {
             self.c_api_script_execution_context_unregister = null;
