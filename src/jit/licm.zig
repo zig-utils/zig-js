@@ -275,7 +275,7 @@ pub const LicmPlan = struct {
             if (stride_val != sr.stride) return error.InvalidStrengthReduction;
 
             if (sr.stride < 0 and ivMayHitZero(iv)) return error.InvalidStrengthReduction;
-            if (!ivHasLoopExitBound(&cfg, plan, loop, iv)) return error.InvalidStrengthReduction;
+            if (!ivHasLoopExitBound(&cfg, plan, chunk, loop, iv)) return error.InvalidStrengthReduction;
 
             const abs_stride: i64 = if (sr.stride < 0) -sr.stride else sr.stride;
             const expected_max_iv: i64 = if (sr.target_node == sr.mul_node)
@@ -284,7 +284,7 @@ pub const LicmPlan = struct {
                 @divTrunc(@divTrunc(max_safe_int, 2), abs_stride);
             if (sr.max_safe_iv_magnitude != expected_max_iv or expected_max_iv <= 0)
                 return error.InvalidStrengthReduction;
-            if (ivConstantBoundMagnitude(&cfg, plan, loop, iv)) |const_mag| {
+            if (ivConstantBoundMagnitude(&cfg, plan, chunk, loop, iv)) |const_mag| {
                 if (const_mag > expected_max_iv) return error.InvalidStrengthReduction;
             } else if (!sr.requires_trip_count_safe_int_guard) {
                 return error.InvalidStrengthReduction;
@@ -889,6 +889,7 @@ fn ivMayHitZero(iv: bounds_check.InductionVar) bool {
 fn ivExitBranchCmp(
     cfg: *const CfgAnalysis,
     plan: *const optimizer.Plan,
+    chunk: *const bc.Chunk,
     loop: *const NaturalLoop,
     iv: bounds_check.InductionVar,
 ) ?struct {
@@ -932,12 +933,19 @@ fn ivExitBranchCmp(
         if (iv_on_lhs == iv_on_rhs) continue;
         const other_id = if (iv_on_lhs) r else l;
         if (other_id >= nodes.len) continue;
-        // Require `other_id` to be loop-invariant (defined outside the loop or a
-        // pure leaf), otherwise a moving limit can prevent termination.
-        const other_node = nodes[other_id];
-        if (other_node.block != optimizer.Block.none and other_node.block < plan.blocks.len and loop.contains(other_node.block)) {
-            continue;
-        }
+        // Require `other_id` to resolve to a loop-invariant origin (outside the
+        // loop, including invariant header phis, or an invariant `.length` read),
+        // otherwise a moving limit can prevent termination.
+        const other_origin = cfg.inv_origin[other_id];
+        const other_node = nodes[other_origin];
+        const other_is_invariant = if (other_node.block == optimizer.Block.none or other_node.block >= plan.blocks.len or !loop.contains(other_node.block))
+            true
+        else if (isLengthPropertyRead(other_node, chunk) and other_node.lhs < nodes.len) blk: {
+            const recv_origin = cfg.inv_origin[other_node.lhs];
+            const recv_node = nodes[recv_origin];
+            break :blk recv_node.block == optimizer.Block.none or recv_node.block >= plan.blocks.len or !loop.contains(recv_node.block);
+        } else false;
+        if (!other_is_invariant) continue;
 
         // Normalize operator to `iv <op> other` for the STAY-IN-LOOP condition.
         var op = pred.kind;
@@ -990,13 +998,13 @@ fn ivExitBranchCmp(
     return null;
 }
 
-fn ivHasLoopExitBound(cfg: *const CfgAnalysis, plan: *const optimizer.Plan, loop: *const NaturalLoop, iv: bounds_check.InductionVar) bool {
-    return ivExitBranchCmp(cfg, plan, loop, iv) != null;
+fn ivHasLoopExitBound(cfg: *const CfgAnalysis, plan: *const optimizer.Plan, chunk: *const bc.Chunk, loop: *const NaturalLoop, iv: bounds_check.InductionVar) bool {
+    return ivExitBranchCmp(cfg, plan, chunk, loop, iv) != null;
 }
 
-fn ivConstantBoundMagnitude(cfg: *const CfgAnalysis, plan: *const optimizer.Plan, loop: *const NaturalLoop, iv: bounds_check.InductionVar) ?i64 {
+fn ivConstantBoundMagnitude(cfg: *const CfgAnalysis, plan: *const optimizer.Plan, chunk: *const bc.Chunk, loop: *const NaturalLoop, iv: bounds_check.InductionVar) ?i64 {
     if (iv.init_kind != .constant_int) return null;
-    const hit = ivExitBranchCmp(cfg, plan, loop, iv) orelse return null;
+    const hit = ivExitBranchCmp(cfg, plan, chunk, loop, iv) orelse return null;
     const bound = constantSafeInt(plan.graph.nodes, hit.other_id) orelse return null;
     const init_abs: i64 = if (iv.init_const < 0) -iv.init_const else iv.init_const;
     const bound_abs: i64 = if (bound < 0) -bound else bound;
@@ -1242,12 +1250,12 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
             // produces `-0.0` in IEEE-754 whereas an integer-stepped recurrence loses `-0.0`.
             if (stride < 0 and ivMayHitZero(iv)) continue;
             // Reject loops with no exit bound on `iv` to prevent IEEE-754 precision stall at 2^53 (#165).
-            if (!ivHasLoopExitBound(&cfg, plan, loop, iv)) continue;
+            if (!ivHasLoopExitBound(&cfg, plan, chunk, loop, iv)) continue;
 
             const raw_delta = std.math.mul(i64, @as(i64, iv.step), stride) catch continue;
             if (raw_delta > max_safe_int or raw_delta < -max_safe_int) continue;
             const abs_stride: i64 = if (stride < 0) -stride else stride;
-            const const_bound_mag = ivConstantBoundMagnitude(&cfg, plan, loop, iv);
+            const const_bound_mag = ivConstantBoundMagnitude(&cfg, plan, chunk, loop, iv);
 
             const init_mul_const: ?i64 = if (iv.init_kind == .constant_int) blk: {
                 const prod = std.math.mul(i64, iv.init_const, stride) catch continue;

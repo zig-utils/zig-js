@@ -587,8 +587,10 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                     continue;
                 }
                 if (nodes[cid].kind == .new_array) {
-                    states[cid] = .global_escape;
-                    scalar_ok[cid] = false;
+                    if (use_node.kind == .set_prop) {
+                        states[cid] = .global_escape;
+                        scalar_ok[cid] = false;
+                    }
                     continue;
                 }
                 if (nodes[cid].kind != .new_object) continue;

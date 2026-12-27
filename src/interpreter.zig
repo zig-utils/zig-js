@@ -1407,7 +1407,7 @@ pub const RealmIntrinsics = struct {
     // Bootstrap-only names; runtime lookup reads these identity slots, never
     // the writable global object or a constructor's mutable public properties.
     pub const names = [_][]const u8{
-        "Object",               "Function",               "Boolean",                  "Number",                  "BigInt",                   "String",                  "Date",                    "RegExp",
+        "Object",               "Function",               "Boolean",                  "Number",                  "BigInt",                   "String",                  "Symbol",                  "Date",                    "RegExp",
         "Map",                  "Set",                    "WeakMap",                  "WeakSet",                 "ArrayBuffer",              "SharedArrayBuffer",       "DataView",
         "Int8Array",            "Uint8Array",             "Uint8ClampedArray",        "Int16Array",              "Uint16Array",              "Int32Array",              "Uint32Array",
         "Float16Array",         "Float32Array",           "Float64Array",             "BigInt64Array",           "BigUint64Array",           "Promise",                 "Iterator",
@@ -1415,7 +1415,7 @@ pub const RealmIntrinsics = struct {
         "Intl.DateTimeFormat",  "Intl.Collator",          "Intl.PluralRules",         "Intl.RelativeTimeFormat", "Intl.ListFormat",          "Intl.DisplayNames",       "Intl.Segmenter",
         "Intl.DurationFormat",  "Temporal.Duration",      "Temporal.PlainDate",       "Temporal.PlainTime",      "Temporal.PlainDateTime",   "Temporal.PlainYearMonth", "Temporal.PlainMonthDay",
         "Temporal.Instant",     "Temporal.ZonedDateTime", "WebAssembly.Module",       "WebAssembly.Instance",    "WebAssembly.Memory",       "WebAssembly.Table",       "WebAssembly.Global",
-        "WebAssembly.Tag",      "WebAssembly.Exception",  "WebAssembly.CompileError", "WebAssembly.LinkError",   "WebAssembly.RuntimeError", "Headers",                "\x00GenProto",            "\x00AsyncGenProto",
+        "WebAssembly.Tag",      "WebAssembly.Exception",  "WebAssembly.CompileError", "WebAssembly.LinkError",   "WebAssembly.RuntimeError", "Headers",                 "DOMException",            "\x00GenProto",            "\x00AsyncGenProto",
         "\x00GenFuncProto",     "\x00AsyncFuncProto",     "\x00AsyncGenFuncProto",    "\x00T.Duration",          "\x00T.PlainDate",          "\x00T.PlainTime",         "\x00T.PlainDateTime",
         "\x00T.PlainYearMonth", "\x00T.PlainMonthDay",    "\x00T.Instant",            "\x00T.ZonedDateTime",
     };
@@ -14652,14 +14652,14 @@ pub const Interpreter = struct {
             const prim = try self.toPrimitive(k, .string);
             if (prim.isObject() and prim.asObj().is_symbol) return try self.registerSymbol(prim.asObj());
             // Property keys are canonical WTF-8 (compared by bytes, read by JSON /
-            // enumeration), so re-encode a flat-latin1 string key. Dupe borrowed
-            // StringCell bytes into `allocator` so moving GC cannot invalidate
-            // the returned slice while callers invoke Proxy traps or getters.
+            // enumeration), so re-encode a flat-latin1 string key. When writing into
+            // a transient scratch allocator (not the uncollected ContextArena), copy
+            // borrowed StringCell bytes so moving GC cannot invalidate the slice.
             if (prim.isString()) {
                 const cell = prim.asStringCell();
                 const wtf8 = try prim.asWtf8(allocator);
                 const encoded = try value.encodeStringKey(allocator, wtf8);
-                return if (encoded.len > 0 and encoded.ptr == cell.bytes.ptr) try allocator.dupe(u8, encoded) else encoded;
+                return if (allocator.ptr != self.arena.ptr and encoded.len > 0 and encoded.ptr == cell.bytes.ptr) try allocator.dupe(u8, encoded) else encoded;
             }
             return value.encodeStringKey(allocator, try prim.toString(allocator));
         }
@@ -14667,7 +14667,7 @@ pub const Interpreter = struct {
             const cell = k.asStringCell();
             const wtf8 = try k.asWtf8(allocator);
             const encoded = try value.encodeStringKey(allocator, wtf8);
-            return if (encoded.len > 0 and encoded.ptr == cell.bytes.ptr) try allocator.dupe(u8, encoded) else encoded;
+            return if (allocator.ptr != self.arena.ptr and encoded.len > 0 and encoded.ptr == cell.bytes.ptr) try allocator.dupe(u8, encoded) else encoded;
         }
         return value.encodeStringKey(allocator, try k.toString(allocator));
     }
@@ -15718,23 +15718,9 @@ pub const Interpreter = struct {
             }
             const par_request = if (self.gc_par_request) |par_word| par_word.load(.acquire) else 0;
             const owns_par = if (self.gc_par_collector) |collector| collector.load(.acquire) == self else false;
-            if (par_request != 0 and !owns_par) {
-                if (self.gc_cooperative_enabled) {
-                    self.gc_published_gen.store(par_request, .release);
-                    self.unlockGcRoots();
-
-                    const par_word = self.gc_par_request orelse unreachable;
-                    var blocking = runtime_threads.beginBlocking();
-                    defer blocking.end();
-                    var spins: usize = 0;
-                    while (par_word.load(.acquire) == par_request) : (spins += 1) {
-                        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
-                    }
-                    continue;
-                } else if (self.gc_published_gen.load(.acquire) != par_request) {
-                    gc_mod.publishInterpreterRoots(self, par_request);
-                    self.gc_published_gen.store(par_request, .release);
-                }
+            if (par_request != 0 and !owns_par and !self.gc_cooperative_enabled and self.gc_published_gen.load(.acquire) != par_request) {
+                gc_mod.publishInterpreterRoots(self, par_request);
+                self.gc_published_gen.store(par_request, .release);
             }
             self.gc_parked_mid_operation.store(false, .release);
             self.gc_moving_parked.store(false, .monotonic);
@@ -60368,6 +60354,15 @@ fn installDOMException(env: *Environment, rs: *Shape, object_proto: *value.Objec
         try proto.setAttr(a, ec.constant, attr);
     }
     try env.put("DOMException", Value.obj(ctor));
+    const root = rootEnv(env);
+    if (root.realm_intrinsics != null) {
+        const idx = comptime RealmIntrinsics.index("DOMException").?;
+        gc_mod.barrierCellFrom(root, @ptrCast(ctor));
+        gc_mod.barrierCellFrom(root, @ptrCast(proto));
+        const locked = root.lockBindingsForWrite();
+        root.realm_intrinsics.?.named[idx] = .{ .object = ctor, .prototype = proto };
+        root.unlockBindingsForWrite(locked);
+    }
 }
 
 // ===== TextEncoder (Encoding standard) ================================

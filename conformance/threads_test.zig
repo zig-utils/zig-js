@@ -1562,6 +1562,7 @@ pub fn main(init: std.process.Init) !void {
                 .main_can_block = !std.mem.endsWith(u8, name, "blocking-gate.js"),
                 .max_js_threads = if (std.mem.endsWith(u8, name, "thread-id-bounds.js")) 4 else null,
                 .enable_shared_array_buffer = std.mem.indexOf(u8, directive, "--useSharedArrayBuffer=0") == null,
+                .wasm_features = .{ .threads = true },
                 .heap_limit_bytes = heap_limit_bytes,
             };
             const expect_termination = std.mem.endsWith(u8, name, "-termination.js") or

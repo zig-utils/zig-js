@@ -3068,12 +3068,14 @@ fn optimizeValueGraph(
     // metadata so the per-node fold loop checks in O(1) instead of O(N*(F+E)).
     var effect_metadata_sites = std.AutoHashMapUnmanaged(u64, void).empty;
     defer effect_metadata_sites.deinit(allocator);
-    try effect_metadata_sites.ensureTotalCapacity(allocator, @intCast(builder.frame_states.items.len + builder.exceptional_targets.items.len));
-    for (builder.frame_states.items) |state| {
-        effect_metadata_sites.putAssumeCapacity((@as(u64, state.block) << 32) | state.origin, {});
-    }
-    for (builder.exceptional_targets.items) |target| {
-        effect_metadata_sites.putAssumeCapacity((@as(u64, target.block) << 32) | target.origin, {});
+    if (rpo.items.len > 1) {
+        try effect_metadata_sites.ensureTotalCapacity(allocator, @intCast(builder.frame_states.items.len + builder.exceptional_targets.items.len));
+        for (builder.frame_states.items) |state| {
+            effect_metadata_sites.putAssumeCapacity((@as(u64, state.block) << 32) | state.origin, {});
+        }
+        for (builder.exceptional_targets.items) |target| {
+            effect_metadata_sites.putAssumeCapacity((@as(u64, target.block) << 32) | target.origin, {});
+        }
     }
     var any_replaced = false;
 

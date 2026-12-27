@@ -185,24 +185,12 @@ pub const BoundsCheckPlan = struct {
                 if (stride != 1 and stride != -1) return error.InvalidVectorStride;
             }
 
-            // Confirm `acc.iv_node` is a discovered induction variable of `acc.loop_header`.
-            var found_iv: ?InductionVar = null;
-            for (self.induction_vars) |iv| {
-                if (iv.header == acc.loop_header and iv.phi_id == acc.iv_node) {
-                    found_iv = iv;
-                    break;
-                }
-            }
-            const verified_iv = found_iv orelse return error.MissingIvNode;
-            if (acc.vectorizable_stride) |stride| {
-                if (verified_iv.step != stride) return error.InvalidVectorStride;
-            }
-
             // Reject loop headers that are also exception-handler targets (an
             // exceptional edge can enter the loop header with an unverified IV).
             if (isExceptionalTarget(graph, acc.loop_header)) return error.EliminatedInTaintedLoop;
 
-            // Independently confirm the loop body contains no tainting or unsafe effect nodes.
+            // Independently confirm the loop body contains no tainting or unsafe effect nodes
+            // before checking discovered induction variables (tainted loops abort before IV discovery).
             const members = try collectLoopMembers(&dom_ctx, plan, acc.loop_header, self.allocator);
             defer self.allocator.free(members);
             if (!members[node.block]) return error.LoopNotDominatingAccess;
@@ -214,6 +202,19 @@ pub const BoundsCheckPlan = struct {
                 if (n.block < n_blocks and members[n.block] and nodeTaintsLoop(n.kind)) {
                     return error.EliminatedInTaintedLoop;
                 }
+            }
+
+            // Confirm `acc.iv_node` is a discovered induction variable of `acc.loop_header`.
+            var found_iv: ?InductionVar = null;
+            for (self.induction_vars) |iv| {
+                if (iv.header == acc.loop_header and iv.phi_id == acc.iv_node) {
+                    found_iv = iv;
+                    break;
+                }
+            }
+            const verified_iv = found_iv orelse return error.MissingIvNode;
+            if (acc.vectorizable_stride) |stride| {
+                if (verified_iv.step != stride) return error.InvalidVectorStride;
             }
             const recv_canon = resolveAlias(plan, members, acc.loop_header, acc.receiver);
             const hdr_guard = extractHeaderGuard(plan, members, acc.loop_header, &.{verified_iv});

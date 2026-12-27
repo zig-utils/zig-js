@@ -10390,16 +10390,11 @@ pub const Context = struct {
         for (self.active_interpreters.items) |machine| {
             if (machine == me) continue;
             if (!machine.gc_parked.load(.acquire)) return false;
-            if (machine.gc_published_gen.load(.acquire) == request) continue;
-            // A peer parked in a long native wait holds `gc_parked == true`;
-            // synchronize under `gc_root_lock` with `leaveGcPark` so the peer
-            // either stays parked until `gc_par_request != request` or has
-            // already unparked (returning false so we wait for its safepoint).
-            machine.lockGcRoots();
-            const still_parked = machine.gc_parked.load(.acquire);
-            if (still_parked) machine.gc_published_gen.store(request, .release);
-            machine.unlockGcRoots();
-            if (!still_parked) return false;
+            // Require every peer to have explicitly published `request` inside
+            // `joinCooperativeGcRequest` (after `stack_scan.beginPark()`) so
+            // `stack_scan.scanRecord` has a strict happens-before edge and
+            // cannot race with a peer waking in `leaveGcPark`.
+            if (machine.gc_published_gen.load(.acquire) != request) return false;
         }
         return true;
     }
