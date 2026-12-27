@@ -7603,10 +7603,10 @@ pub const Context = struct {
     }
 
     pub fn retainCApiRef(self: *Context) bool {
-        var current = self.c_api_ref_count.load(.monotonic);
+        var current = self.c_api_ref_count.load(.acquire);
         while (true) {
-            if (current == std.math.maxInt(usize)) return false;
-            if (self.c_api_ref_count.cmpxchgWeak(current, current + 1, .monotonic, .monotonic)) |observed| {
+            if (current == 0 or current == std.math.maxInt(usize)) return false;
+            if (self.c_api_ref_count.cmpxchgWeak(current, current + 1, .acq_rel, .acquire)) |observed| {
                 current = observed;
                 continue;
             }
