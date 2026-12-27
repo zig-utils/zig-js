@@ -7047,6 +7047,10 @@ pub const Interpreter = struct {
                 if (self.cachedLiteral(.string, node)) |cached| break :blk cached;
                 break :blk try self.publishLiteral(.string, node, try Value.strAlloc(self.arena, s));
             },
+            .directive => |d| blk: {
+                if (self.cachedLiteral(.string, node)) |cached| break :blk cached;
+                break :blk try self.publishLiteral(.string, node, try Value.strAlloc(self.arena, d.text));
+            },
             .boolean => |b| Value.boolVal(b),
             .null_lit => Value.nul(),
             .undefined_lit => Value.undef(),
@@ -10690,7 +10694,7 @@ pub const Interpreter = struct {
                 try self.rewritePrivateNamesInNode(ic.specifier, map);
                 if (ic.options) |o| try self.rewritePrivateNamesInNode(o, map);
             },
-            .number, .bigint_lit, .string, .boolean, .null_lit, .undefined_lit, .elision, .this_expr, .new_target_expr, .regex_literal, .break_stmt, .continue_stmt, .debugger_stmt, .import_decl, .import_meta => {},
+            .number, .bigint_lit, .string, .directive, .boolean, .null_lit, .undefined_lit, .elision, .this_expr, .new_target_expr, .regex_literal, .break_stmt, .continue_stmt, .debugger_stmt, .import_decl, .import_meta => {},
         }
     }
 
@@ -10792,7 +10796,7 @@ pub const Interpreter = struct {
         if (ast.isChainLink(node)) return self.deepCopyChainInto(alloc, node);
         const n = try alloc.create(Node);
         n.* = switch (node.*) {
-            .number, .bigint_lit, .string, .boolean, .null_lit, .undefined_lit, .elision, .this_expr, .new_target_expr, .regex_literal, .identifier, .private_identifier, .break_stmt, .continue_stmt, .import_decl, .import_meta => node.*,
+            .number, .bigint_lit, .string, .directive, .boolean, .null_lit, .undefined_lit, .elision, .this_expr, .new_target_expr, .regex_literal, .identifier, .private_identifier, .break_stmt, .continue_stmt, .import_decl, .import_meta => node.*,
             .unary => |u| .{ .unary = .{ .op = u.op, .operand = try self.deepCopyNodeInto(alloc, u.operand) } },
             .delete_expr => |x| .{ .delete_expr = try self.deepCopyNodeInto(alloc, x) },
             .update => |u| .{ .update = .{ .inc = u.inc, .prefix = u.prefix, .target = try self.deepCopyNodeInto(alloc, u.target) } },

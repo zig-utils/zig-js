@@ -598,7 +598,9 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
 
             .delete_name => {
                 if (inst.a >= name_len) return error.InvalidOperandIndex;
-                if (inst.b != bc.delete_name_full_environment_depth and inst.b > total_env_enters)
+                if (inst.b != bc.delete_name_full_environment_depth and
+                    (inst.b & bc.delete_name_frame_limit_flag) == 0 and
+                    inst.b > total_env_enters)
                     return error.InvalidOperandIndex;
             },
 

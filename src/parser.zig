@@ -2040,13 +2040,18 @@ pub const Parser = struct {
         // unescaped string literal (`end - pos == text.len + 2`) and standalone
         // ExpressionStatement termination (ECMA-262 11.2.1).
         var i: usize = self.pos;
+        var directive_count: usize = 0;
+        var use_strict_directive_index: ?usize = null;
         while (self.tokenAt(i).kind == .string) {
             const t = self.tokenAt(i);
             const next_i = self.nextDirectiveIndex(i) orelse break;
-            if (std.mem.eql(u8, t.text, "use strict") and t.end - t.pos == t.text.len + 2) {
+            if (use_strict_directive_index == null and
+                std.mem.eql(u8, t.text, "use strict") and t.end - t.pos == t.text.len + 2)
+            {
                 self.strict = true;
-                break;
+                use_strict_directive_index = directive_count;
             }
+            directive_count += 1;
             i = next_i;
         }
         const base = self.node_scratch.items.len;
@@ -2055,6 +2060,18 @@ pub const Parser = struct {
             try self.node_scratch.append(self.token_allocator, try self.parseStatement());
         }
         const stmts = try self.finishNodeSlice(base);
+        // Tag verified leading Directive Prologue nodes so the bytecode compiler
+        // does not re-infer strictness from decoded `.string` nodes.
+        const tag_limit = @min(directive_count, stmts.len);
+        for (0..tag_limit) |d_idx| {
+            if (stmts[d_idx].* == .expr_stmt and stmts[d_idx].expr_stmt.* == .string) {
+                const text = stmts[d_idx].expr_stmt.string;
+                stmts[d_idx].expr_stmt.* = .{ .directive = .{
+                    .text = text,
+                    .is_use_strict = use_strict_directive_index != null and d_idx == use_strict_directive_index.?,
+                } };
+            }
+        }
         // Early error: no duplicate lexically-declared names in a scope.
         var lexical_scope = self.lexicalScope();
         defer lexical_scope.undo.deinit(self.scratch_allocator);

@@ -253,6 +253,10 @@ pub const Node = union(enum) {
     /// too large for the current i128 fast path.
     bigint_lit: *BigIntLit,
     string: []const u8,
+    /// A parser-verified Directive Prologue string literal (ECMA-262 11.2.1).
+    /// Evaluates identically to `.string`, while carrying whether it was an
+    /// unescaped, unparenthesized, terminated `"use strict"` directive.
+    directive: struct { text: []const u8, is_use_strict: bool },
     boolean: bool,
     null_lit,
     undefined_lit,

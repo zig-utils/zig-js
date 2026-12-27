@@ -448,6 +448,7 @@ pub const Handler = struct {
     class_strict_depth: u32 = 0,
     private_map: ?*const PrivateNameMap = null,
     code_owner: ?*value.Object = null,
+    in_field_initializer: bool = false,
 
     pub const none: u32 = std.math.maxInt(u32);
 };
@@ -461,6 +462,7 @@ fn restoreHandlerEnvironment(vm: *Interpreter, gen: ?*Generator, exec: *Exec, ha
     exec.class_strict_depth = handler.class_strict_depth;
     vm.call_state.current_private_map = handler.private_map;
     vm.call_state.current_code_owner = handler.code_owner;
+    vm.call_state.in_field_initializer = handler.in_field_initializer;
     if (gen) |activation| {
         activation.private_map = handler.private_map;
         activation.code_owner = handler.code_owner;
@@ -1882,7 +1884,7 @@ inline fn quickArgumentsStore(vm: *Interpreter, receiver: Value, key: Value, sto
         const name = std.fmt.bufPrint(&buffer, "{d}", .{index}) catch return null;
         if (!object.getAttr(name).writable) return null;
     }
-    if (!object.setDenseElement(index, stored)) return null;
+    if (!object.replaceDenseElement(index, stored)) return null;
     return stored;
 }
 
@@ -2825,8 +2827,12 @@ fn nativeArrayAppendGuard(runtime_context: ?*anyopaque, object_bits: u64, callee
     const object = target.asObj();
     if (!object.is_array or object.is_arguments or object.proxyHandler() != null or object.proxy_revoked or
         object.typedArray() != null or object.accessorsMap() != null or object.attrsMap() != null or
+        object.holesMap() != null or
         object.has_indexed_property.load(.monotonic) or !object.isExtensible() or
         object.restrictionOwner() != 0 or !vm.arrayProtoChainCleanForDenseAppend(object)) return false;
+    const items = object.elementsItems();
+    if (object.arrayLengthFloor() > items.len) return false;
+    if (value_count > std.math.maxInt(u32) or items.len > std.math.maxInt(u32) - value_count) return false;
     if (builtin.is_test) if (object.elementsState()) |elements| {
         if (value_count <= jit.native_direct_append_limit and
             value_count <= elements.list.capacity - elements.list.items.len)
@@ -3077,17 +3083,18 @@ fn nativeEvalClass(
     const name_count: usize = @intFromBool(template.name_from_stack);
     if (inputs.len < heritage_count + name_count) return vm.throwError("InternalError", "class input transport underflow");
     const computed_count = inputs.len - heritage_count - name_count;
+    // Match compileClass and `.eval_class` input order: [name_key?, heritage(2)?, computed_keys...].
+    const name_key = if (template.name_from_stack) inputs[0] else null;
     const heritage: ?Interpreter.PreparedClassHeritage = if (class.superclass != null) .{
-        .constructor = inputs[0],
-        .prototype = inputs[1],
+        .constructor = inputs[name_count],
+        .prototype = inputs[name_count + 1],
     } else null;
-    const name_key = if (template.name_from_stack) inputs[heritage_count] else null;
     return evalClassTemplate(
         vm,
         template,
         exec.frame,
         heritage,
-        inputs[heritage_count + name_count .. heritage_count + name_count + computed_count],
+        inputs[name_count + heritage_count .. name_count + heritage_count + computed_count],
         name_key,
     );
 }
@@ -3133,8 +3140,9 @@ fn setSuperProperty(vm: *Interpreter, home_val: Value, name: []const u8, key: ?V
     const home = vm.tempRoot(home_root, home_val).asObj();
     const parent = home.protoAtomic() orelse return vm.throwError("TypeError", "null is not an object");
     const parent_val = Value.obj(parent);
+    const parent_root = try vm.pushTempRoot(parent_val);
     if (!try vm.setMemberResult(parent_val, property, vm.tempRoot(value_root, stored), vm.tempRoot(receiver_root, receiver)) and strict)
-        return vm.throwSetFailed(parent_val, property);
+        return vm.throwSetFailed(vm.tempRoot(parent_root, parent_val), property);
     return vm.tempRoot(value_root, stored);
 }
 
@@ -4932,8 +4940,8 @@ fn constructSpreadValueAtSite(vm: *Interpreter, callee: Value, args_array: Value
 
 fn tailCallValue(vm: *Interpreter, callee: Value, args: []const Value, this_val: Value, site: interp.CallSite) EvalError!Value {
     if (vm.driver_active) {
-        if (jsChunkFn(callee)) |func| {
-            vm.pending_activation = try buildActivation(vm, func, func.compiledChunk().?, args, this_val, Value.undef());
+        if (try resolveTailChunkFn(vm, callee)) |resolved| {
+            vm.pending_activation = try buildActivation(vm, resolved.function, resolved.chunk.?, args, this_val, Value.undef());
             vm.pending_tail_call = true;
             return Value.undef();
         }
@@ -4960,7 +4968,13 @@ fn tailCallSpreadValue(vm: *Interpreter, callee: Value, args_array: Value, this_
 }
 
 fn tailCallMethodValue(vm: *Interpreter, receiver: Value, name: []const u8, args: []const Value, site: interp.CallSite) EvalError!Value {
-    return tailCallValue(vm, try vm.getProperty(receiver, name), args, receiver, site);
+    const recv_root = try vm.pushTempRoot(receiver);
+    defer vm.restoreTempRoots(recv_root);
+    var arg_buf: Interpreter.RootedArgBuffer = .{};
+    defer arg_buf.deinit(vm);
+    const rooted_args = if (args.len > 0) try arg_buf.copyFrom(vm, args) else args;
+    const callee = try vm.getProperty(vm.tempRoot(recv_root, receiver), name);
+    return tailCallValue(vm, callee, rooted_args, vm.tempRoot(recv_root, receiver), site);
 }
 
 fn literalObjectTarget(vm: *Interpreter, target: Value) EvalError!*value.Object {
@@ -4977,32 +4991,39 @@ fn literalArrayTarget(vm: *Interpreter, target: Value) EvalError!*value.Object {
 
 fn nativeInitProperty(vm: *Interpreter, target: Value, name: []const u8, stored: Value, make_method: bool) EvalError!Value {
     const object = try literalObjectTarget(vm, target);
+    const target_root = try vm.pushTempRoot(target);
+    defer vm.restoreTempRoots(target_root);
     if (make_method) if (Interpreter.funcOf(stored)) |function| {
         function.home_object = object;
         gc_mod.barrierFunctionEdge(function, object);
     };
     try vm.defineLiteralDataProp(object, name, stored);
-    return target;
+    return vm.tempRoot(target_root, target);
 }
 
 fn nativeInitPrototype(vm: *Interpreter, target: Value, prototype: Value) EvalError!Value {
     const object = try literalObjectTarget(vm, target);
-    if (prototype.isObject() and !prototype.asObj().is_symbol and !prototype.asObj().is_bigint)
-        object.setProtoAtomic(prototype.asObj())
-    else if (prototype.isNull())
+    if (prototype.isObject() and !prototype.asObj().is_symbol and !prototype.asObj().is_bigint) {
+        object.setProtoAtomic(prototype.asObj());
+        gc_mod.barrierCellFrom(object, prototype.asObj());
+    } else if (prototype.isNull())
         object.setProtoAtomic(null);
     return target;
 }
 
 fn nativeInitComputedProperty(vm: *Interpreter, target: Value, key: Value, stored: Value, make_method: bool, name_anonymous: bool) EvalError!Value {
-    const object = try literalObjectTarget(vm, target);
-    if (make_method) if (Interpreter.funcOf(stored)) |function| {
+    _ = try literalObjectTarget(vm, target);
+    const roots = try vm.pushTempRootSlice(&.{ target, key, stored });
+    defer vm.restoreTempRoots(roots);
+    if (make_method) if (Interpreter.funcOf(vm.tempRoot(roots + 2, stored))) |function| {
+        const object = vm.tempRoot(roots, target).asObj();
         function.home_object = object;
         gc_mod.barrierFunctionEdge(function, object);
     };
-    if (name_anonymous) try vm.nameAnonValueForKey(stored, key);
-    try vm.defineLiteralDataProp(object, try propKey(vm, key), stored);
-    return target;
+    if (name_anonymous) try vm.nameAnonValueForKey(vm.tempRoot(roots + 2, stored), vm.tempRoot(roots + 1, key));
+    const property = try propKey(vm, vm.tempRoot(roots + 1, key));
+    try vm.defineLiteralDataProp(vm.tempRoot(roots, target).asObj(), property, vm.tempRoot(roots + 2, stored));
+    return vm.tempRoot(roots, target);
 }
 
 fn nativeInitSpread(vm: *Interpreter, target: Value, source: Value) EvalError!Value {
@@ -5015,18 +5036,26 @@ fn nativeInitSpread(vm: *Interpreter, target: Value, source: Value) EvalError!Va
 
 fn nativeInitAccessor(vm: *Interpreter, target: Value, key: Value, function: Value, is_getter: bool) EvalError!Value {
     _ = try literalObjectTarget(vm, target);
+    const target_root = try vm.pushTempRoot(target);
+    defer vm.restoreTempRoots(target_root);
     try vm.vmInitAccessor(target, key, function, is_getter);
-    return target;
+    return vm.tempRoot(target_root, target);
 }
 
 fn nativeArrayAppend(vm: *Interpreter, target: Value, stored: Value) EvalError!Value {
-    try (try literalArrayTarget(vm, target)).appendElement(vm.arena, stored);
-    return target;
+    const arr = try literalArrayTarget(vm, target);
+    const target_root = try vm.pushTempRoot(target);
+    defer vm.restoreTempRoots(target_root);
+    try arr.appendElement(vm.arena, stored);
+    return vm.tempRoot(target_root, target);
 }
 
 fn nativeArrayAppendHole(vm: *Interpreter, target: Value) EvalError!Value {
-    try (try literalArrayTarget(vm, target)).appendArrayHole(vm.arena);
-    return target;
+    const arr = try literalArrayTarget(vm, target);
+    const target_root = try vm.pushTempRoot(target);
+    defer vm.restoreTempRoots(target_root);
+    try arr.appendArrayHole(vm.arena);
+    return vm.tempRoot(target_root, target);
 }
 
 fn nativeArraySpread(vm: *Interpreter, target: Value, iterable: Value) EvalError!Value {
@@ -5138,7 +5167,8 @@ fn nativeDirectNamedWriteIsData(cache: ?*const jit.NativePropertyCache, object_v
     const object = object_value.asObj();
     if (object.is_array or object.is_arguments or object.is_symbol or object.is_bigint or
         object.proxyHandler() != null or object.proxy_revoked or object.accessorsMap() != null or
-        object.attrsMap() != null)
+        object.attrsMap() != null or object.cApiObjectOwner() != null or object.moduleNs() != null or
+        object.typedArray() != null or object.boxedPrimitive() != null)
         return false;
     if (object.shape) |shape| if (shape.lookup(name)) |slot| {
         if (slot < object.slotsItems().len) return true;
@@ -5326,12 +5356,23 @@ fn nativeNumericDataAccess(frame: *jit.NativeFrame, operation_id: u32) callconv(
             .static => static: {
                 const current = active.frame orelse return false;
                 const fallback = plan.fallback;
-                const target = switch (fallback.op) {
-                    .load_local, .load_local_mapped, .load_local_lexical => capturedFrame(current, 0, fallback.a) orelse return false,
-                    .load_upval, .load_upval_mapped, .load_upval_lexical => capturedFrame(current, fallback.a, fallback.b) orelse return false,
+                const immutable_mask: u32 = @as(u32, 1) << 31;
+                const is_lexical = fallback.op == .load_local_lexical or fallback.op == .load_upval_lexical or
+                    fallback.op == .store_local_lexical or fallback.op == .store_upval_lexical;
+                const slot: u32 = switch (fallback.op) {
+                    .load_local, .load_local_mapped, .load_local_lexical, .store_local, .store_local_mapped, .store_local_lexical => fallback.a,
+                    .load_upval, .load_upval_mapped, .store_upval, .store_upval_mapped => fallback.b,
+                    .load_upval_lexical, .store_upval_lexical => fallback.b & ~immutable_mask,
                     else => return false,
                 };
-                break :static target.readSlot(if (fallback.op == .load_local or fallback.op == .load_local_mapped or fallback.op == .load_local_lexical) fallback.a else fallback.b, bc.ic_seqlock_enabled.load(.monotonic));
+                const target = switch (fallback.op) {
+                    .load_local, .load_local_mapped, .load_local_lexical, .store_local, .store_local_mapped, .store_local_lexical => capturedFrame(current, 0, slot) orelse return false,
+                    .load_upval, .load_upval_mapped, .load_upval_lexical, .store_upval, .store_upval_mapped, .store_upval_lexical => capturedFrame(current, fallback.a, slot) orelse return false,
+                    else => return false,
+                };
+                const value_word = target.readSlot(slot, bc.ic_seqlock_enabled.load(.monotonic));
+                if (is_lexical and vm.isTdz(value_word)) return false;
+                break :static value_word;
             },
             else => return false,
         };
@@ -8877,6 +8918,7 @@ fn tryRunNativeDirectCallMode(vm: *Interpreter, func: *Function, args: []const V
     const caller_env = vm.env;
     const caller_global = vm.global_object;
     const caller_strict = vm.strict;
+    const caller_driver_active = vm.driver_active;
     const caller_env_root = try vm.pushTempEnvRoot(caller_env);
     defer vm.restoreTempEnvRoots(caller_env_root);
     const caller_global_root = try vm.pushTempRoot(if (caller_global) |global| Value.obj(global) else Value.undef());
@@ -8884,10 +8926,15 @@ fn tryRunNativeDirectCallMode(vm: *Interpreter, func: *Function, args: []const V
     vm.env = func.closure;
     if (func.realm_global) |global| vm.global_object = global;
     vm.strict = func.is_strict;
+    // Direct native calls are not owned by runDriver; a tail call inside a
+    // linked native callee must execute directly rather than arming an outer
+    // driver's pending_activation and returning undefined to this caller.
+    vm.driver_active = false;
     defer {
         vm.env = vm.tempEnvRoot(caller_env_root, caller_env);
         vm.global_object = if (caller_global) |global| vm.tempRoot(caller_global_root, Value.obj(global)).asObj() else null;
         vm.strict = caller_strict;
+        vm.driver_active = caller_driver_active;
     }
 
     const optimizer_artifact: ?*const jit.CompiledCode = if (baseline_only) null else loadOrCompileOptimizer(
@@ -9426,7 +9473,12 @@ fn executeEnvironmentBinding(
             }
             try vm.instantiateEnvironmentDeclarations(plan, exec.annex_b_enabled[0..plan.annex_b.len]);
         },
-        .copy_annex_b => if (exec.annex_b_enabled[inst.a]) try vm.copyAnnexBEnvironmentBinding(chunk.environment_declarations.annex_b[inst.a].name),
+        .copy_annex_b => {
+            if (inst.a >= exec.annex_b_enabled.len or inst.a >= chunk.environment_declarations.annex_b.len)
+                return vm.throwError("TypeError", "Invalid bytecode annex-b copy index");
+            if (exec.annex_b_enabled[inst.a])
+                try vm.copyAnnexBEnvironmentBinding(chunk.environment_declarations.annex_b[inst.a].name);
+        },
         .resolve_binding_ref => {
             const plan = chunk.binding_reference_plans.items[inst.a];
             const name = chunk.names.items[plan.name_index];
@@ -10581,12 +10633,14 @@ fn runChunk(
                     try vm.addDisposable(resource, inst.a == 1);
                 } else {
                     const current = vm.env;
-                    var target = vm.env;
+                    const current_root = try vm.pushTempEnvRoot(current);
+                    defer vm.restoreTempEnvRoots(current_root);
+                    var target = current;
                     var levels = inst.b;
                     while (levels > 0) : (levels -= 1) target = target.parent orelse
                         return vm.throwError("InternalError", "using registration scope is unavailable");
                     vm.env = target;
-                    defer vm.env = current;
+                    defer vm.env = vm.tempEnvRoot(current_root, current);
                     try vm.addDisposable(resource, inst.a == 1);
                 }
             },
@@ -10759,20 +10813,30 @@ fn runChunk(
             },
             .delete_name => {
                 const name = chunk.names.items[inst.a];
-                const environment_limit: ?u32 = if (inst.b == bc.delete_name_full_environment_depth) null else inst.b;
+                const has_frame_limit = inst.b != bc.delete_name_full_environment_depth and
+                    (inst.b & bc.delete_name_frame_limit_flag) != 0;
+                const stop_frame_depth: ?u32 = if (has_frame_limit) (inst.b & ~bc.delete_name_frame_limit_flag) else null;
+                const environment_limit: ?u32 = if (inst.b == bc.delete_name_full_environment_depth or has_frame_limit) null else inst.b;
                 const deleted = blk: {
                     if (frame) |active_frame| {
                         // Search activation-local block/`with` records first,
                         // then lazily materialized sloppy direct-eval variable
                         // records on the frame chain, before falling back to
-                        // the outer environment chain.
+                        // the outer environment chain. When `stop_frame_depth`
+                        // is set, the name is a non-deletable binding in that
+                        // frame: stop there and return `false` instead of
+                        // walking past it into outer or global bindings.
                         if (environment_limit == null) {
                             const local_ref = try vm.captureBindingReference(name, exec.environment_depth);
                             if (local_ref != .static) {
                                 break :blk try vm.deleteIdentifier(name, vm.strict, exec.environment_depth);
                             }
                             var f_opt: ?*Frame = active_frame;
-                            while (f_opt) |cur_frame| : (f_opt = cur_frame.parent) {
+                            var cur_depth: u32 = 0;
+                            while (f_opt) |cur_frame| : ({
+                                f_opt = cur_frame.parent;
+                                cur_depth += 1;
+                            }) {
                                 const eval_envs = [_]?*Environment{
                                     cur_frame.direct_eval_environment.load(.acquire),
                                     cur_frame.direct_eval_parameter_environment.load(.acquire),
@@ -10789,6 +10853,7 @@ fn runChunk(
                                         }
                                     }
                                 }
+                                if (stop_frame_depth) |limit_depth| if (cur_depth >= limit_depth) break :blk false;
                                 // Walk intervening `with` and declarative environments
                                 // between this frame and its parent before inspecting
                                 // outer frames' direct-eval records.
@@ -10818,6 +10883,7 @@ fn runChunk(
                                     seg_env = next_env;
                                 }
                             }
+                            if (stop_frame_depth != null) break :blk false;
                         }
                     }
                     break :blk try vm.deleteIdentifier(name, vm.strict, environment_limit);
@@ -11419,7 +11485,32 @@ fn runChunk(
                 return try callValue(vm, stack.items[base - 2], stack.items[base..], stack.items[base - 1], vmCallSite(chunk, ip));
             },
             .assert_iter_result => {
-                _ = try executeIteratorEffect(vm, inst.op, stack.items[stack.items.len - 1], Value.undef(), Value.undef());
+                if (inst.a == 1) {
+                    // Completion-aware AsyncIteratorClose: stack is
+                    // [..., cval, ckind, awaited_result]. Skip the Object
+                    // assertion when ckind == .throw so the original throw
+                    // completion is preserved (ECMA-262 7.4.11).
+                    const is_throw = stack.items.len >= 3 and
+                        looksLikeCompletionKind(stack.items[stack.items.len - 2]) and
+                        stack.items[stack.items.len - 2].asNum() == @as(f64, @floatFromInt(@backingInt(Completion.throw)));
+                    if (!is_throw) {
+                        _ = try executeIteratorEffect(vm, inst.op, stack.items[stack.items.len - 1], Value.undef(), Value.undef());
+                    }
+                } else if (inst.a == 2) {
+                    // Catch-handler guard for AsyncIteratorClose await: stack is
+                    // [..., cval, ckind, r, caught_err]. Rethrow caught_err only
+                    // when ckind != .throw; otherwise let the outer completion
+                    // reach `end_finally` intact.
+                    const is_throw = stack.items.len >= 4 and
+                        looksLikeCompletionKind(stack.items[stack.items.len - 3]) and
+                        stack.items[stack.items.len - 3].asNum() == @as(f64, @floatFromInt(@backingInt(Completion.throw)));
+                    if (!is_throw) {
+                        vm.exception = stack.items[stack.items.len - 1];
+                        return error.Throw;
+                    }
+                } else {
+                    _ = try executeIteratorEffect(vm, inst.op, stack.items[stack.items.len - 1], Value.undef(), Value.undef());
+                }
             },
             .iter_of_record => {
                 const record = try vm.iterationRecordFor(stack.items[stack.items.len - 1]);
@@ -11618,6 +11709,7 @@ fn runChunk(
                     .class_strict_depth = exec.class_strict_depth,
                     .private_map = vm.call_state.current_private_map,
                     .code_owner = vm.call_state.current_code_owner,
+                    .in_field_initializer = vm.call_state.in_field_initializer,
                 });
             },
             .pop_handler => _ = exec.handlers.pop(),
@@ -11743,8 +11835,8 @@ fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) 
     try vm.hoistVarNames(func.body.block);
     const cur_be = vm.tempEnvRoot(be_root, be);
     const reloaded_param_env = vm.tempEnvRoot(param_root, param_env);
-    if (cur_be.vars.contains(cur_be.bindingHashContext(), "arguments")) {
-        if (reloaded_param_env.get("arguments")) |av| try cur_be.put("arguments", av);
+    if (!func.is_arrow and cur_be.vars.contains(cur_be.bindingHashContext(), "arguments")) {
+        if (reloaded_param_env.getLocal("arguments")) |av| try cur_be.put("arguments", av);
     }
     // ECMA-262 10.2.11: every body `var` matching a bound parameter (simple,
     // rest, or destructured) inherits that parameter's bound value.
@@ -11760,7 +11852,7 @@ fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) 
     }
     for (param_names.items) |pname| {
         if (cur_be.vars.contains(cur_be.bindingHashContext(), pname)) {
-            if (reloaded_param_env.get(pname)) |pv| try cur_be.put(pname, pv);
+            if (reloaded_param_env.getLocal(pname)) |pv| try cur_be.put(pname, pv);
         }
     }
     return vm.tempEnvRoot(be_root, be);
@@ -13632,11 +13724,71 @@ fn settleAsyncGeneratorDoneReturn(vm: *Interpreter, result: *value.Object, value
     );
 }
 
-/// Once the generator is done, settle every still-queued request: a `next`
-/// yields `{ undefined, done:true }`, a `return` its value, a `throw` rejects.
+fn agDoneQueueReturnFulfill(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const vm: *Interpreter = @ptrCast(@alignCast(ctx));
+    const g: *Generator = @ptrCast(@alignCast(vm.active_native.?.private_data.?));
+    g.retainAsyncAddress();
+    defer g.releaseAsyncAddress();
+    var active_generator_root: interp.ActiveGeneratorRoot = undefined;
+    publishActiveGenerator(vm, g, &active_generator_root);
+    defer unpublishActiveGenerator(vm, &active_generator_root);
+    claimActiveAsyncResume(g, &active_generator_root);
+    defer releaseActiveAsyncResume(vm, g, &active_generator_root);
+    const fulfilled = if (args.len > 0) args[0] else Value.undef();
+    const roots = try vm.pushTempRootSlice(&.{ fulfilled, Value.undef(), Value.undef() });
+    defer vm.restoreTempRoots(roots);
+    const front_req = agFront(g) orelse {
+        try agDrainDone(vm, g);
+        return Value.undef();
+    };
+    vm.setTempRoot(roots + 1, Value.obj(front_req.result));
+    const iterator_result = try makeIterResult(vm, vm.tempRoot(roots, fulfilled), true);
+    vm.setTempRoot(roots + 2, iterator_result);
+    const current_result = vm.tempRoot(roots + 1, Value.obj(front_req.result)).asObj();
+    try promise.resolve(vm, @ptrCast(@alignCast(current_result.promiseData().?)), vm.tempRoot(roots + 2, iterator_result));
+    g.lockRequests();
+    _ = g.popRequest();
+    g.unlockRequests();
+    try agDrainDone(vm, g);
+    return Value.undef();
+}
+
+fn agDoneQueueReturnReject(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const vm: *Interpreter = @ptrCast(@alignCast(ctx));
+    const g: *Generator = @ptrCast(@alignCast(vm.active_native.?.private_data.?));
+    g.retainAsyncAddress();
+    defer g.releaseAsyncAddress();
+    var active_generator_root: interp.ActiveGeneratorRoot = undefined;
+    publishActiveGenerator(vm, g, &active_generator_root);
+    defer unpublishActiveGenerator(vm, &active_generator_root);
+    claimActiveAsyncResume(g, &active_generator_root);
+    defer releaseActiveAsyncResume(vm, g, &active_generator_root);
+    const rejected = if (args.len > 0) args[0] else Value.undef();
+    const roots = try vm.pushTempRootSlice(&.{ rejected, Value.undef() });
+    defer vm.restoreTempRoots(roots);
+    const front_req = agFront(g) orelse {
+        try agDrainDone(vm, g);
+        return Value.undef();
+    };
+    vm.setTempRoot(roots + 1, Value.obj(front_req.result));
+    const current_result = vm.tempRoot(roots + 1, Value.obj(front_req.result)).asObj();
+    try promise.reject(vm, @ptrCast(@alignCast(current_result.promiseData().?)), vm.tempRoot(roots, rejected));
+    g.lockRequests();
+    _ = g.popRequest();
+    g.unlockRequests();
+    try agDrainDone(vm, g);
+    return Value.undef();
+}
+
+/// Once the generator is done, settle queued requests in FIFO order (ECMA-262
+/// 27.6.3.3): a `next` yields `{ undefined, done:true }`, a `throw` rejects,
+/// and a `return` awaits its value at the head of the queue before draining any
+/// subsequent queued request.
 fn agDrainDone(vm: *Interpreter, g: *Generator) EvalError!void {
     std.debug.assert(g.running.load(.acquire));
-    const roots = try vm.pushTempRootSlice(&.{ Value.undef(), Value.undef(), Value.undef() });
+    const roots = try vm.pushTempRootSlice(&.{ Value.undef(), Value.undef(), Value.undef(), Value.undef(), Value.undef() });
     defer vm.restoreTempRoots(roots);
     while (true) {
         g.lockRequests();
@@ -13650,7 +13802,7 @@ fn agDrainDone(vm: *Interpreter, g: *Generator) EvalError!void {
         const kind = front.kind;
         const front_value = front.value;
         const front_result = front.result;
-        _ = g.popRequest();
+        if (kind != .return_) _ = g.popRequest();
         g.unlockRequests();
         switch (kind) {
             .throw_ => {
@@ -13658,11 +13810,36 @@ fn agDrainDone(vm: *Interpreter, g: *Generator) EvalError!void {
                 try promise.reject(vm, @ptrCast(@alignCast(result.promiseData().?)), vm.tempRoot(roots, front_value));
             },
             .return_ => {
-                try settleAsyncGeneratorDoneReturn(
+                // Keep `.return_` at the head of the queue while awaiting its
+                // value so subsequent queued `.next()`/`.return()`/`.throw()`
+                // requests wait in FIFO order.
+                const wrapped = interp.promiseResolveValue(vm, vm.tempRoot(roots, front_value)) catch |err| {
+                    if (err != error.Throw) return err;
+                    const reason = vm.exception;
+                    vm.setTempRoot(roots + 2, reason);
+                    vm.exception = Value.undef();
+                    const result = vm.tempRoot(roots + 1, Value.obj(front_result)).asObj();
+                    try promise.reject(vm, @ptrCast(@alignCast(result.promiseData().?)), vm.tempRoot(roots + 2, reason));
+                    g.lockRequests();
+                    _ = g.popRequest();
+                    g.unlockRequests();
+                    continue;
+                };
+                vm.setTempRoot(roots + 2, wrapped);
+                const onf = try gc_mod.allocObj(vm.arena);
+                onf.* = .{ .native = agDoneQueueReturnFulfill, .private_data = @ptrCast(g) };
+                vm.setTempRoot(roots + 3, Value.obj(onf));
+                const onr = try gc_mod.allocObj(vm.arena);
+                onr.* = .{ .native = agDoneQueueReturnReject, .private_data = @ptrCast(g) };
+                vm.setTempRoot(roots + 4, Value.obj(onr));
+                const wrapped_promise: *promise.Promise = @ptrCast(@alignCast(vm.tempRoot(roots + 2, wrapped).asObj().promiseData().?));
+                _ = try promise.then(
                     vm,
-                    vm.tempRoot(roots + 1, Value.obj(front_result)).asObj(),
-                    vm.tempRoot(roots, front_value),
+                    wrapped_promise,
+                    vm.tempRoot(roots + 3, Value.obj(onf)),
+                    vm.tempRoot(roots + 4, Value.obj(onr)),
                 );
+                return;
             },
             .send => {
                 const iterator_result = try makeIterResult(vm, Value.undef(), true);
@@ -13723,8 +13900,13 @@ fn agReturnReject(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const rejected = if (args.len > 0) args[0] else Value.undef();
     const roots = try vm.pushTempRootSlice(&.{ rejected, Value.undef() });
     defer vm.restoreTempRoots(roots);
+    g.done = true;
     const front_req = agFront(g) orelse return Value.undef();
     vm.setTempRoot(roots + 1, Value.obj(front_req.result));
+    if (g.env.disposables.items.len > 0 or g.env.dispose_pending != null) {
+        try completeAsyncWithDisposal(vm, g, Value.undef(), vm.tempRoot(roots, rejected));
+        return Value.undef();
+    }
     const front = vm.tempRoot(roots + 1, Value.obj(front_req.result)).asObj();
     try promise.reject(vm, @ptrCast(@alignCast(front.promiseData().?)), vm.tempRoot(roots, rejected));
     g.lockRequests();
@@ -13804,7 +13986,8 @@ pub fn traceNativePrivateData(o: *value.Object, v: anytype) void {
     if (nf == asyncOnFulfill or nf == asyncOnReject or
         nf == agOnFulfill or nf == agOnReject or
         nf == agReturnFulfill or nf == agReturnReject or
-        nf == agReturnFinallyFulfill)
+        nf == agReturnFinallyFulfill or
+        nf == agDoneQueueReturnFulfill or nf == agDoneQueueReturnReject)
     {
         const g: *Generator = @ptrCast(@alignCast(pd));
         v.mark(g);
@@ -13836,6 +14019,7 @@ pub fn relocateNativePrivateData(o: *value.Object, v: anytype) void {
         nf == agOnFulfill or nf == agOnReject or
         nf == agReturnFulfill or nf == agReturnReject or
         nf == agReturnFinallyFulfill or
+        nf == agDoneQueueReturnFulfill or nf == agDoneQueueReturnReject or
         nf == agDoneReturnFulfill or nf == agDoneReturnReject)
     {
         gc_relocation.rewriteOptionalSlot(v, anyopaque, &o.private_data);

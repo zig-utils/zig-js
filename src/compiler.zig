@@ -712,6 +712,7 @@ fn compilePlainBody(
     compiled.lexical_slots = scope.lexical_slots.items;
     try sub_c.finalizeFrameCaptureLayout();
     try retainDebugLocalNames(arena, compiled, scope);
+    if (sub_c.has_abrupt_jump and compiled.code.items.len >= (1 << 20)) return error.Rejected;
     try compiled.finalize();
     admission.* = .plain_compiled;
     return compiled;
@@ -1681,7 +1682,7 @@ fn nameRefInClosure(node: *const ast.Node, name: anytype, in_fn: bool, floor: us
     return switch (node.*) {
         .identifier => |id| in_fn and identifierReferenceMatches(name, id),
 
-        .number, .bigint_lit, .string, .boolean, .null_lit, .undefined_lit, .elision, .this_expr, .new_target_expr, .private_identifier, .regex_literal, .import_meta, .import_decl, .break_stmt, .continue_stmt => false,
+        .number, .bigint_lit, .string, .directive, .boolean, .null_lit, .undefined_lit, .elision, .this_expr, .new_target_expr, .private_identifier, .regex_literal, .import_meta, .import_decl, .break_stmt, .continue_stmt => false,
 
         // An explicit pause inside a deferred body can inspect any visible
         // binding, even without a source-level reference. Preserve fresh cells
@@ -2784,8 +2785,8 @@ pub const Compiler = struct {
 
     fn programIsStrict(statements: []*Node) bool {
         for (statements) |statement| {
-            if (statement.* != .expr_stmt or statement.expr_stmt.* != .string) return false;
-            if (std.mem.eql(u8, statement.expr_stmt.string, "use strict")) return true;
+            if (statement.* != .expr_stmt or statement.expr_stmt.* != .directive) return false;
+            if (statement.expr_stmt.directive.is_use_strict) return true;
         }
         return false;
     }
@@ -5698,15 +5699,40 @@ pub const Compiler = struct {
     }
 
     fn emitAsyncIteratorClose(self: *Compiler, completion_aware: bool) CompileError!void {
-        _ = try self.chunk.emit(if (completion_aware) .async_iter_close_completion else .async_iter_close, 0);
+        if (!completion_aware) {
+            _ = try self.chunk.emit(.async_iter_close, 0);
+            const absent = try self.chunk.emit(.jump_if_false, 0);
+            _ = try self.chunk.emit(.await_op, 0);
+            _ = try self.chunk.emit(.assert_iter_result, 0);
+            _ = try self.chunk.emit(.pop, 0);
+            const after = try self.chunk.emit(.jump, 0);
+            self.chunk.patchToHere(absent);
+            _ = try self.chunk.emit(.pop, 0);
+            self.chunk.patchToHere(after);
+            return;
+        }
+        // ECMA-262 7.4.11 AsyncIteratorClose: when a throw completion sits on
+        // the stack beneath the iterator (`[cval, ckind]`), a rejection from
+        // awaiting `return()` or a non-object result must NOT replace the
+        // original throw completion.
+        const none = std.math.maxInt(u32);
+        _ = try self.chunk.emit(.async_iter_close_completion, 0);
         const absent = try self.chunk.emit(.jump_if_false, 0);
+        const guard = try self.emitPushHandler(.push_handler, none, none);
         _ = try self.chunk.emit(.await_op, 0);
-        _ = try self.chunk.emit(.assert_iter_result, 0);
+        _ = try self.chunk.emit(.assert_iter_result, 1);
         _ = try self.chunk.emit(.pop, 0);
+        try self.emitPopHandler();
         const after = try self.chunk.emit(.jump, 0);
+        self.chunk.code.items[guard].a = @intCast(self.chunk.here());
+        _ = try self.chunk.emit(.assert_iter_result, 2);
+        _ = try self.chunk.emit(.pop, 0);
+        _ = try self.chunk.emit(.pop, 0);
+        const after_catch = try self.chunk.emit(.jump, 0);
         self.chunk.patchToHere(absent);
         _ = try self.chunk.emit(.pop, 0);
         self.chunk.patchToHere(after);
+        self.chunk.patchToHere(after_catch);
     }
 
     // ---- activation-local destructuring assignment -------------------------
@@ -6438,7 +6464,7 @@ pub const Compiler = struct {
                             _ = try self.chunk.emitAB(
                                 .delete_name,
                                 try self.chunk.addName(name),
-                                if (eval_may_shadow) bc.delete_name_full_environment_depth else environment_depth,
+                                if (eval_may_shadow) bc.delete_name_frame_limit_flag else environment_depth,
                             );
                     },
                     .upval => |upvalue| {
@@ -6450,7 +6476,7 @@ pub const Compiler = struct {
                             _ = try self.chunk.emitAB(
                                 .delete_name,
                                 try self.chunk.addName(name),
-                                if (eval_may_shadow) bc.delete_name_full_environment_depth else environment_depth,
+                                if (eval_may_shadow) (bc.delete_name_frame_limit_flag | upvalue.depth) else environment_depth,
                             );
                     },
                     // A scratch binding is declarative and nothing shadows it.
@@ -6862,6 +6888,10 @@ pub const Compiler = struct {
             },
             .string => |s| {
                 const ci = try self.chunk.addConst(try Value.strAlloc(self.arena, s));
+                _ = try self.chunk.emit(.load_const, ci);
+            },
+            .directive => |d| {
+                const ci = try self.chunk.addConst(try Value.strAlloc(self.arena, d.text));
                 _ = try self.chunk.emit(.load_const, ci);
             },
             .boolean => |b| _ = try self.chunk.emit(if (b) .load_true else .load_false, 0),
@@ -8200,25 +8230,27 @@ pub const Compiler = struct {
     /// throws whatever accumulated. `dispose_scope 1` itself only throws once
     /// the scope is empty, which the same catch collects.
     fn emitAsyncDisposeRegion(self: *Compiler, count: usize) CompileError!void {
+        _ = count;
         const none = std.math.maxInt(u32);
         _ = try self.chunk.emit(.dispose_seed_completion, 0);
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const guard = try self.emitPushHandler(.push_handler, none, none);
-            // [awaitable, needs_await]: await only when a resource actually
-            // produced something to await, so an `await using` whose declaration
-            // never executed does not add a microtask turn.
-            _ = try self.chunk.emit(.dispose_scope, 1);
-            const no_await = try self.chunk.emit(.jump_if_false, 0);
-            _ = try self.chunk.emit(.await_op, 0);
-            self.chunk.patchToHere(no_await);
-            _ = try self.chunk.emit(.pop, 0);
-            try self.emitPopHandler();
-            const done = try self.chunk.emit(.jump, 0);
-            self.chunk.code.items[guard].a = @intCast(self.chunk.here());
-            _ = try self.chunk.emit(.dispose_record_error, 0);
-            self.chunk.patchToHere(done);
-        }
+        // Loop until `dispose_scope 1` drains the scope's disposables list and
+        // pushes `false`. A throwing sync `using` catches into
+        // `dispose_record_error` and jumps back to `loop_top` so earlier
+        // `await using` resources are never skipped.
+        const loop_top = self.chunk.here();
+        const guard = try self.emitPushHandler(.push_handler, none, none);
+        _ = try self.chunk.emit(.dispose_scope, 1);
+        const done_loop = try self.chunk.emit(.jump_if_false, 0);
+        _ = try self.chunk.emit(.await_op, 0);
+        _ = try self.chunk.emit(.pop, 0);
+        try self.emitPopHandler();
+        _ = try self.chunk.emit(.jump, @intCast(loop_top));
+        self.chunk.code.items[guard].a = @intCast(self.chunk.here());
+        _ = try self.chunk.emit(.dispose_record_error, 0);
+        _ = try self.chunk.emit(.jump, @intCast(loop_top));
+        self.chunk.patchToHere(done_loop);
+        _ = try self.chunk.emit(.pop, 0);
+        try self.emitPopHandler();
         _ = try self.chunk.emit(.dispose_scope, 0);
     }
 

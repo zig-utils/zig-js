@@ -598,8 +598,14 @@ pub const literal_function_anonymous: u32 = 1 << 1;
 
 /// `delete_name` searches the complete Environment chain for name-backed
 /// generator/async/program bindings. Any smaller operand bounds the search
-/// before a statically resolved non-deletable frame/upvalue binding.
+/// before a statically resolved non-deletable frame/upvalue binding. When
+/// `delete_name_frame_limit_flag` is set (and the value is not
+/// `delete_name_full_environment_depth`), the low 31 bits encode the defining
+/// frame depth of a non-deletable frame/upvalue binding: sloppy direct-eval
+/// records up through that frame are searched, and if not found, `delete`
+/// returns `false` without walking past that frame to outer/global bindings.
 pub const delete_name_full_environment_depth: u32 = std.math.maxInt(u32);
+pub const delete_name_frame_limit_flag: u32 = @as(u32, 1) << 31;
 
 /// Static PutValue fallback used when a bounded ResolveBinding walk reaches the
 /// frame boundary without an intervening declarative/`with` Environment Record.
