@@ -5693,17 +5693,21 @@ fn threadRestrictFn(ctx_ptr: *anyopaque, this: Value, args: []const Value) value
     const is_wasm = o.wasmModule() != null or o.wasmInstance() != null or
         o.wasmMemorySnapshot() != null or o.wasmTable() != null or
         o.wasmGlobal() != null or o.wasmTag() != null or
-        o.wasmException() != null or o.wasmFunction() != null;
+        o.wasmException() != null or o.wasmFunction() != null or
+        o.wasmGcReference() != null;
     const has_exotic_behavior = o.behavior.is_date or o.behavior.is_regex or o.behavior.is_error or
         o.behavior.is_htmldda or o.behavior.is_weak_ref or o.behavior.is_finalization_registry or
         o.behavior.is_shadow_realm or o.behavior.is_getter_setter or o.behavior.is_custom_getter_setter or
         o.behavior.is_abort_signal or o.behavior.is_form_data or o.behavior.is_blob or o.behavior.is_file;
-    const has_hidden_host_brand = o.fetchHeaders() != null or
-        o.getOwn("\x00ET") != null or o.getOwn("\x00Etype") != null or
+    const has_hidden_host_brand = o.private_data_tag == .fetch_headers or
+        o.getOwn("\x00etBrand") != null or o.getOwn("\x00Et") != null or
         o.getOwn("\x00ACsig") != null or o.getOwn("\x00Rstatus") != null or
-        o.getOwn("\x00Qurl") != null or o.getOwn("\x00rsState") != null or
-        o.getOwn("\x00urlHref") != null or o.getOwn("\x00uspList") != null or
-        o.getOwn("\x00DOMExName") != null or o.getOwn("\x00Crypto") != null;
+        o.getOwn("\x00Rbody") != null or o.getOwn("\x00Qurl") != null or
+        o.getOwn("\x00Qbody") != null or o.getOwn("\x00rsState") != null or
+        o.getOwn("\x00rrClosed") != null or o.getOwn("\x00rcStream") != null or
+        o.getOwn("\x00Uhh") != null or o.getOwn("\x00usp") != null or
+        o.getOwn("\x00tebrand") != null or o.getOwn("\x00tdenc") != null or
+        o.getOwn("\x00#processBrand\x00runtime") != null or o.getOwn("\x00cryptoBrand") != null;
     const plain = o.jsFunction() == null and o.native == null and o.hostCallback() == null and o.boundFunction() == null and
         o.generator() == null and o.proxyTarget() == null and !o.proxy_revoked and
         !is_global and !is_wasm and !has_exotic_behavior and !has_hidden_host_brand and o.private_data_tag == .none and

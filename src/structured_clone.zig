@@ -98,7 +98,9 @@ fn consumeSharedRefToken(token: SharedRefToken) ?*shared_buffer.SharedBufferStor
     lockSharedRefs();
     defer shared_ref_lock.unlock();
     const removed = shared_ref_map.fetchRemove(token) orelse return null;
-    if (shared_ref_map.count() == 0) {
+    // Retain a small baseline capacity to avoid freeing and reallocating the
+    // map on every single-SAB clone round trip (#310).
+    if (shared_ref_map.count() == 0 and shared_ref_map.capacity() > 64) {
         shared_ref_map.deinit(std.heap.smp_allocator);
         shared_ref_map = .empty;
     }
@@ -442,6 +444,28 @@ const Serializer = struct {
         }
     }
 
+    fn isNonCloneableHostObject(obj: *const value.Object) bool {
+        if (obj.behavior.is_finalization_registry or obj.behavior.is_shadow_realm or
+            obj.behavior.is_abort_signal or obj.behavior.is_form_data)
+            return true;
+        if (obj.wasmModule() != null or obj.wasmInstance() != null or
+            obj.wasmMemorySnapshot() != null or obj.wasmTable() != null or
+            obj.wasmGlobal() != null or obj.wasmTag() != null or
+            obj.wasmException() != null or obj.wasmFunction() != null or
+            obj.wasmGcReference() != null)
+            return true;
+        if (obj.private_data_tag == .fetch_headers) return true;
+        return obj.getOwn("\x00etBrand") != null or obj.getOwn("\x00Et") != null or
+            obj.getOwn("\x00ACsig") != null or obj.getOwn("\x00Rstatus") != null or
+            obj.getOwn("\x00Rbody") != null or obj.getOwn("\x00Qurl") != null or
+            obj.getOwn("\x00Qbody") != null or obj.getOwn("\x00rsState") != null or
+            obj.getOwn("\x00rrClosed") != null or obj.getOwn("\x00rcStream") != null or
+            obj.getOwn("\x00Uhh") != null or obj.getOwn("\x00usp") != null or
+            obj.getOwn("\x00tebrand") != null or obj.getOwn("\x00tdenc") != null or
+            obj.getOwn("\x00#processBrand\x00runtime") != null or
+            obj.getOwn("\x00cryptoBrand") != null;
+    }
+
     fn serObject(s: *Serializer, input: *value.Object, depth: u16) HostError!void {
         const o = try RootedValue.init(s.self, Value.obj(input));
         defer s.self.restoreTempRoots(o.slot);
@@ -463,7 +487,7 @@ const Serializer = struct {
             return;
         }
         // The DataCloneError set: values with behavior or identity that cannot
-        // cross a serialization boundary.
+        // cross a serialization boundary (#304).
         if (o.object(s.self).jsFunction() != null or o.object(s.self).native != null or o.object(s.self).hostCallback() != null or o.object(s.self).boundFunction() != null)
             return s.throwClone("DataCloneError: function objects cannot be cloned");
         if (o.object(s.self).is_symbol) return s.throwClone("DataCloneError: Symbol values cannot be cloned");
@@ -476,6 +500,8 @@ const Serializer = struct {
         if (o.object(s.self).moduleNs() != null) return s.throwClone("DataCloneError: module namespaces cannot be cloned");
         if (o.object(s.self).is_arguments) return s.throwClone("DataCloneError: arguments objects cannot be cloned");
         if (o.object(s.self).behavior.is_htmldda) return s.throwClone("DataCloneError: this object cannot be cloned");
+        if (isNonCloneableHostObject(o.object(s.self)))
+            return s.throwClone("DataCloneError: this object cannot be cloned");
 
         try s.rememberObject(identity);
 
@@ -486,7 +512,6 @@ const Serializer = struct {
                     s.w.limit_exceeded = true;
                     return error.OutOfMemory;
                 }
-                s.w.limit -= @sizeOf(SharedRefToken);
                 const token = try registerSharedRefToken(storage);
                 const token_index = std.math.cast(u32, s.shared_tokens.items.len) orelse {
                     _ = releaseSharedRefToken(token);
@@ -496,6 +521,8 @@ const Serializer = struct {
                     _ = releaseSharedRefToken(token);
                     return error.OutOfMemory;
                 };
+                // Debit message limit only after token registration succeeds (#310).
+                s.w.limit -= @sizeOf(SharedRefToken);
                 try s.w.tag(.shared_array_buffer);
                 try s.w.int(u32, token_index);
                 try s.w.int(u64, if (ab.shared_fixed_byte_length) |len|
@@ -541,10 +568,18 @@ const Serializer = struct {
             try s.writeStr(copied);
             return;
         }
-        if (o.object(s.self).typedArray()) |ta| {
+        if (o.object(s.self).typedArray()) |ta0| {
+            // Serialize the backing buffer first so its exact serialized length
+            // is recorded in `buffer_byte_lens`, then validate bounds against
+            // `@min(live_len, serialized_len)` under `ab.lockBuffer()` (#306).
+            try s.w.tag(.typed_array);
+            try s.w.byte(@backingInt(ta0.kind));
+            try s.serObject(ta0.buffer, try s.childDepth(depth));
+            const ta = o.object(s.self).typedArray() orelse
+                return s.throwClone("DataCloneError: TypedArray is out of bounds");
             if (ta.buffer.arrayBuffer()) |ab| {
                 const buf_identity = value.RuntimeObjectIdentity.init(ta.buffer);
-                const memo_len: ?usize = if (!ab.is_shared)
+                const serialized_len: ?usize = if (!ab.is_shared)
                     if (s.memo_context) |ctx| s.buffer_byte_lens.getContext(buf_identity, ctx) else null
                 else
                     null;
@@ -553,7 +588,7 @@ const Serializer = struct {
                 const live_len = ab.bytes().len;
                 ab.unlockBuffer();
                 if (detached) return s.throwClone("DataCloneError: detached ArrayBuffer cannot be cloned");
-                const byte_len = memo_len orelse live_len;
+                const byte_len = if (serialized_len) |sl| @min(live_len, sl) else live_len;
                 const elem_bytes = ta.kind.byteSize();
                 const view_end = if (ta.track_length)
                     ta.byte_offset
@@ -561,20 +596,22 @@ const Serializer = struct {
                     std.math.add(usize, ta.byte_offset, std.math.mul(usize, ta.length, elem_bytes) catch
                         return s.throwClone("DataCloneError: TypedArray is out of bounds")) catch
                         return s.throwClone("DataCloneError: TypedArray is out of bounds");
-                if (view_end > byte_len) return s.throwClone("DataCloneError: TypedArray is out of bounds");
+                if (ta.byte_offset % elem_bytes != 0 or view_end > byte_len)
+                    return s.throwClone("DataCloneError: TypedArray is out of bounds");
             }
-            try s.w.tag(.typed_array);
-            try s.w.byte(@backingInt(ta.kind));
-            try s.serObject(ta.buffer, try s.childDepth(depth));
             try s.w.int(u64, try s.wireU64(ta.byte_offset, "DataCloneError: TypedArray offset is too large"));
             try s.w.int(u64, if (ta.track_length) 0 else try s.wireU64(ta.length, "DataCloneError: TypedArray length is too large"));
             try s.w.byte(@intFromBool(ta.track_length));
             return;
         }
-        if (o.object(s.self).dataView()) |dv| {
+        if (o.object(s.self).dataView()) |dv0| {
+            try s.w.tag(.data_view);
+            try s.serObject(dv0.buffer, try s.childDepth(depth));
+            const dv = o.object(s.self).dataView() orelse
+                return s.throwClone("DataCloneError: DataView is out of bounds");
             if (dv.buffer.arrayBuffer()) |ab| {
                 const buf_identity = value.RuntimeObjectIdentity.init(dv.buffer);
-                const memo_len: ?usize = if (!ab.is_shared)
+                const serialized_len: ?usize = if (!ab.is_shared)
                     if (s.memo_context) |ctx| s.buffer_byte_lens.getContext(buf_identity, ctx) else null
                 else
                     null;
@@ -583,7 +620,7 @@ const Serializer = struct {
                 const live_len = ab.bytes().len;
                 ab.unlockBuffer();
                 if (detached) return s.throwClone("DataCloneError: detached ArrayBuffer cannot be cloned");
-                const byte_len = memo_len orelse live_len;
+                const byte_len = if (serialized_len) |sl| @min(live_len, sl) else live_len;
                 const view_end = if (dv.track_length)
                     dv.byte_offset
                 else
@@ -591,8 +628,6 @@ const Serializer = struct {
                         return s.throwClone("DataCloneError: DataView is out of bounds");
                 if (view_end > byte_len) return s.throwClone("DataCloneError: DataView is out of bounds");
             }
-            try s.w.tag(.data_view);
-            try s.serObject(dv.buffer, try s.childDepth(depth));
             try s.w.int(u64, try s.wireU64(dv.byte_offset, "DataCloneError: DataView offset is too large"));
             try s.w.int(u64, if (dv.track_length) 0 else try s.wireU64(dv.byte_length, "DataCloneError: DataView length is too large"));
             try s.w.byte(@intFromBool(dv.track_length));
@@ -641,18 +676,13 @@ const Serializer = struct {
             const dom_proto = s.self.realmIntrinsicProto("DOMException");
             const is_dom_exception = o.object(s.self).getOwn("\x00dommsg") != null or
                 (dom_proto != null and o.object(s.self).proto == dom_proto.?);
-            // Preserve custom own data `name` if overridden, else internal errorName (#287).
-            const err_name: []const u8 = blk: {
-                if (!is_dom_exception and o.object(s.self).getAccessor("name") == null) {
-                    if (o.object(s.self).getOwn("name")) |own_name| {
-                        if (!own_name.isUndefined()) break :blk try s.self.toStringV(own_name);
-                    }
-                }
-                break :blk o.object(s.self).errorName();
-            };
-            try s.writeStr(err_name);
+            // Serialize the intrinsic error brand (`errorName()`) rather than
+            // mutable `e.name`, so mutating `e.name = "TypeError"` never changes
+            // the cloned prototype (#305).
+            const intrinsic_name = o.object(s.self).errorName();
+            try s.writeStr(intrinsic_name);
             // HTML StructuredSerializeInternal: read own DATA property `message`
-            // (never invoking an accessor getter) coerced via ToString (#287).
+            // (never invoking an accessor getter); omit if `undefined` (#305).
             if (is_dom_exception) {
                 if (o.object(s.self).getOwn("\x00dommsg")) |dom_msg| {
                     if (dom_msg.isString()) {
@@ -666,9 +696,13 @@ const Serializer = struct {
                 }
             } else if (o.object(s.self).getAccessor("message") == null) {
                 if (o.object(s.self).getOwn("message")) |own_msg| {
-                    const msg_str = try s.self.toStringV(own_msg);
-                    try s.w.byte(1);
-                    try s.writeStr(msg_str);
+                    if (!own_msg.isUndefined()) {
+                        const msg_str = try s.self.toStringV(own_msg);
+                        try s.w.byte(1);
+                        try s.writeStr(msg_str);
+                    } else {
+                        try s.w.byte(0);
+                    }
                 } else {
                     try s.w.byte(0);
                 }
@@ -676,8 +710,8 @@ const Serializer = struct {
                 try s.w.byte(0);
             }
             try s.w.byte(@intFromBool(is_dom_exception));
-            // Preserve AggregateError.errors when present as an own data property (#287).
-            if (!is_dom_exception and std.mem.eql(u8, o.object(s.self).errorName(), "AggregateError") and
+            // Preserve AggregateError.errors when present as an own data property.
+            if (!is_dom_exception and std.mem.eql(u8, intrinsic_name, "AggregateError") and
                 o.object(s.self).getAccessor("errors") == null)
             {
                 if (o.object(s.self).getOwn("errors")) |own_errors| {
@@ -688,6 +722,28 @@ const Serializer = struct {
                     try s.w.byte(0);
                 }
             } else {
+                try s.w.byte(0);
+            }
+            // Preserve SuppressedError.error and SuppressedError.suppressed (#305).
+            if (!is_dom_exception and std.mem.eql(u8, intrinsic_name, "SuppressedError")) {
+                const has_err = o.object(s.self).getOwn("error") != null or o.object(s.self).getAccessor("error") != null;
+                if (has_err) {
+                    const rooted_err = try RootedValue.init(s.self, try s.self.getProperty(o.get(s.self), "error"));
+                    try s.w.byte(1);
+                    try s.ser(rooted_err.get(s.self), try s.childDepth(depth));
+                } else {
+                    try s.w.byte(0);
+                }
+                const has_sup = o.object(s.self).getOwn("suppressed") != null or o.object(s.self).getAccessor("suppressed") != null;
+                if (has_sup) {
+                    const rooted_sup = try RootedValue.init(s.self, try s.self.getProperty(o.get(s.self), "suppressed"));
+                    try s.w.byte(1);
+                    try s.ser(rooted_sup.get(s.self), try s.childDepth(depth));
+                } else {
+                    try s.w.byte(0);
+                }
+            } else {
+                try s.w.byte(0);
                 try s.w.byte(0);
             }
             // HTML structured clone copies an Error's own `cause` when present
@@ -768,18 +824,60 @@ const Serializer = struct {
                 try s.serNamedProps(o.object(s.self), null, depth);
                 return;
             }
-            const root_mark = s.self.gc_temp_roots.items.len;
-            defer s.self.restoreTempRoots(root_mark);
-            const snap = try s.snapshotArrayElements(o.object(s.self));
-            defer s.w.gpa.free(snap.elements);
-            defer s.w.gpa.free(snap.holes);
-            try s.w.int(u64, try s.wireU64(snap.logical_len, "DataCloneError: Array length is too large"));
-            try s.w.int(u32, try s.wireU32(snap.elements.len, "DataCloneError: too many Array elements"));
-            for (snap.elements, snap.holes, 0..) |el, hole, index| {
-                try s.w.byte(@intFromBool(hole));
-                if (!hole) try s.ser(s.self.tempRoot(root_mark + index, el), try s.childDepth(depth));
+            // Read elements live index-by-index instead of pre-snapshotting all
+            // dense elements up front so mutations made by getters nested inside
+            // earlier elements are observed at later indices (#307).
+            const initial = blk: {
+                const obj = o.object(s.self);
+                const locked = obj.lockElements();
+                defer obj.unlockElements(locked);
+                const n = obj.elementsItems().len;
+                break :blk .{ .logical_len = @max(n, obj.arrayLengthFloor()), .dense_n = n };
+            };
+            const holes = try s.w.gpa.alloc(bool, initial.dense_n);
+            defer s.w.gpa.free(holes);
+            try s.w.int(u64, try s.wireU64(initial.logical_len, "DataCloneError: Array length is too large"));
+            try s.w.int(u32, try s.wireU32(initial.dense_n, "DataCloneError: too many Array elements"));
+            const child_depth = if (initial.dense_n == 0) 0 else try s.childDepth(depth);
+            var key_buf: [24]u8 = undefined;
+            for (0..initial.dense_n) |index| {
+                const live_o = o.object(s.self);
+                const idx_key = std.fmt.bufPrint(&key_buf, "{d}", .{index}) catch unreachable;
+                // Check if an earlier element's getter installed an accessor on this index.
+                if (live_o.getAccessor(idx_key) != null) {
+                    const enum_ok = live_o.getAttr(idx_key).enumerable;
+                    if (!enum_ok) {
+                        holes[index] = true;
+                        try s.w.byte(1);
+                    } else {
+                        holes[index] = false;
+                        try s.w.byte(0);
+                        const val = try s.self.getProperty(o.get(s.self), idx_key);
+                        try s.ser(val, child_depth);
+                    }
+                    continue;
+                }
+                const live_elem: ?Value = elem_blk: {
+                    const locked = live_o.lockElements();
+                    defer live_o.unlockElements(locked);
+                    const items = live_o.elementsItems();
+                    if (index >= items.len) break :elem_blk null;
+                    if (live_o.holesMap()) |h| {
+                        if (h.index.containsContext(index, h.hash_context)) break :elem_blk null;
+                    }
+                    if (live_o.attrsMap() != null and !live_o.getAttr(idx_key).enumerable) break :elem_blk null;
+                    break :elem_blk items[index];
+                };
+                if (live_elem) |el| {
+                    holes[index] = false;
+                    try s.w.byte(0);
+                    try s.ser(el, child_depth);
+                } else {
+                    holes[index] = true;
+                    try s.w.byte(1);
+                }
             }
-            try s.serNamedProps(o.object(s.self), snap.holes, depth);
+            try s.serNamedProps(o.object(s.self), holes, depth);
             return;
         }
         // Reject unhandled host / thread / native-state objects instead of
@@ -1132,6 +1230,8 @@ fn skipSerialized(r: *Reader, state: *SkipState, depth: u16) Reader.Error!void {
             if (try r.flag()) _ = try r.str();
             _ = try r.flag(); // is_dom_exception
             if (try r.flag()) try skipSerialized(r, state, try wireChildDepth(depth)); // errors
+            if (try r.flag()) try skipSerialized(r, state, try wireChildDepth(depth)); // SuppressedError.error
+            if (try r.flag()) try skipSerialized(r, state, try wireChildDepth(depth)); // SuppressedError.suppressed
             // A present `cause` is a full serialized value (matches serialize/deser).
             if (try r.flag()) try skipSerialized(r, state, try wireChildDepth(depth));
         },
@@ -1388,6 +1488,16 @@ const Deserializer = struct {
                     const errors_v = try RootedValue.init(d.self, try d.deser(try d.childDepth(depth)));
                     try o.object(d.self).setOwn(a, d.self.root_shape, "errors", errors_v.get(d.self));
                     try o.object(d.self).setAttr(a, "errors", .{ .writable = true, .enumerable = false, .configurable = true });
+                }
+                if (try d.readFlag()) {
+                    const err_v = try RootedValue.init(d.self, try d.deser(try d.childDepth(depth)));
+                    try o.object(d.self).setOwn(a, d.self.root_shape, "error", err_v.get(d.self));
+                    try o.object(d.self).setAttr(a, "error", .{ .writable = true, .enumerable = false, .configurable = true });
+                }
+                if (try d.readFlag()) {
+                    const sup_v = try RootedValue.init(d.self, try d.deser(try d.childDepth(depth)));
+                    try o.object(d.self).setOwn(a, d.self.root_shape, "suppressed", sup_v.get(d.self));
+                    try o.object(d.self).setAttr(a, "suppressed", .{ .writable = true, .enumerable = false, .configurable = true });
                 }
                 if (try d.readFlag()) {
                     const cause = try RootedValue.init(d.self, try d.deser(try d.childDepth(depth)));

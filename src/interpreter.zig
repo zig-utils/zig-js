@@ -6779,14 +6779,27 @@ pub const Interpreter = struct {
     pub fn makeDOMException(self: *Interpreter, name: []const u8, message: []const u8) EvalError!Value {
         const obj = try gc_mod.allocObj(self.arena);
         obj.* = .{ .behavior = .{ .is_error = true } };
-        try obj.setErrorNameOwned(self.arena, name);
-        try self.captureErrorStack(obj);
-        if (self.env.get("DOMException")) |ctor_v| if (ctor_v.isObject()) {
-            if (ctor_v.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
+        const obj_root = try self.pushTempRoot(Value.obj(obj));
+        defer self.restoreTempRoots(obj_root);
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setErrorNameOwned(self.arena, name);
+        try self.captureErrorStack(self.tempRoot(obj_root, Value.obj(obj)).asObj());
+        // Resolve %DOMException.prototype% from immutable realm intrinsics (#334).
+        if (self.realmIntrinsicProto("DOMException")) |p| {
+            self.tempRoot(obj_root, Value.obj(obj)).asObj().setProtoAtomic(p);
+        } else if (self.env.get("DOMException")) |ctor_v| if (ctor_v.isObject()) {
+            if (ctor_v.asObj().getOwn("prototype")) |p| if (p.isObject()) self.tempRoot(obj_root, Value.obj(obj)).asObj().setProtoAtomic(p.asObj());
         };
-        if (message.len > 0)
-            try obj.setOwn(self.arena, self.root_shape, "\x00dommsg", try Value.strAlloc(self.arena, message));
-        return Value.obj(obj);
+        // Always set `\x00dommsg` (even for empty message) so DOMException
+        // instances carry an unambiguous own brand for getters and structuredClone (#305).
+        const msg_val = if (message.len > 0) try Value.strAlloc(self.arena, message) else Value.str("");
+        const msg_root = try self.pushTempRoot(msg_val);
+        try self.tempRoot(obj_root, Value.obj(obj)).asObj().setOwn(
+            self.arena,
+            self.root_shape,
+            "\x00dommsg",
+            self.tempRoot(msg_root, msg_val),
+        );
+        return self.tempRoot(obj_root, Value.obj(obj));
     }
 
     pub fn throwDOMException(self: *Interpreter, name: []const u8, message: []const u8) EvalError {
@@ -46898,7 +46911,8 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     if (!options.isUndefined() and !options.isNull()) {
         if (!options.isObject()) return self.throwError("TypeError", "structuredClone options must be an object");
         const tv = try self.getProperty(options, "transfer");
-        if (!tv.isUndefined() and !tv.isNull()) {
+        // WebIDL sequence<object>: `transfer: null` is NOT omitted and must throw TypeError (#308).
+        if (!tv.isUndefined()) {
             const iter_record = try self.getIteratorRecord(tv);
             const iter_slot = try self.pushTempRoot(iter_record.iterator);
             const next_slot = try self.pushTempRoot(iter_record.next_method);
@@ -46927,17 +46941,22 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     // transferables so serialization errors and getter side effects run first (#288).
     const bytes = try structured_clone.serialize(self, operation_allocator, if (args.len > 0) self.tempRoot(argument_roots, args[0]) else Value.undef());
     defer structured_clone.releaseSerialized(bytes);
-    for (transfer.items, 0..) |entry, idx| {
+    var seen_transfers: std.AutoHashMapUnmanaged(*value.Object, void) = .empty;
+    for (transfer.items) |entry| {
         const live_entry = self.tempRoot(entry.slot, entry.fallback);
         if (!live_entry.isObject() or live_entry.asObj().arrayBuffer() == null)
             return self.throwDOMException("DataCloneError", "only ArrayBuffers are transferable");
-        const ab = live_entry.asObj().arrayBuffer().?;
+        const live_obj = live_entry.asObj();
+        const ab = live_obj.arrayBuffer().?;
         if (ab.is_shared) return self.throwDOMException("DataCloneError", "a SharedArrayBuffer is not transferable");
-        if (ab.isDetached()) return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
+        ab.lockBuffer();
+        const is_detached = ab.isDetached();
+        ab.unlockBuffer();
+        if (is_detached) return self.throwDOMException("DataCloneError", "cannot transfer a detached ArrayBuffer");
         if (ab.immutable) return self.throwDOMException("DataCloneError", "cannot transfer an immutable ArrayBuffer");
         if (ab.is_wasm_memory) return self.throwDOMException("DataCloneError", "cannot transfer a WebAssembly.Memory buffer");
-        for (transfer.items[0..idx]) |seen| if (self.tempRoot(seen.slot, seen.fallback).asObj() == live_entry.asObj())
-            return self.throwDOMException("DataCloneError", "duplicate transferable");
+        const gop = try seen_transfers.getOrPut(operation_allocator, live_obj);
+        if (gop.found_existing) return self.throwDOMException("DataCloneError", "duplicate transferable");
     }
     // Deserialize BEFORE detaching so OOM/error during deserialize leaves
     // source buffers intact (#254).
@@ -67681,6 +67700,7 @@ fn installCrypto(env: *Environment, rs: *Shape, object_proto: *value.Object) Eva
     const a = env.arena;
     const crypto = try gc_mod.allocObj(a);
     crypto.* = .{ .proto = object_proto };
+    try crypto.setOwn(a, rs, "\x00cryptoBrand", Value.boolVal(true));
     try setNative(a, rs, crypto, "getRandomValues", 1, cryptoGetRandomValuesFn);
     try setNative(a, rs, crypto, "randomUUID", 0, cryptoRandomUUIDFn);
     if (env.get("Symbol")) |sym| if (sym.isObject()) {
