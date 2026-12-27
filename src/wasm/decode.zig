@@ -772,9 +772,10 @@ fn parseExportSection(r: *Reader, a: Allocator) DecodeError![]const types.Export
 }
 
 fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
-    // Core 3 refines all function-index shorthands (`elemkind 0x00`, flags
-    // 0..3) to `(ref func)`; earlier profiles decode them as `funcref` (#247).
-    const func_index_elem_type = if (r.features.typed_function_references)
+    // Core 3 refines the active function-index shorthands (flags 0 and 2) to
+    // `(ref func)`. Earlier profiles decode them as `funcref`; the passive and
+    // declarative elemkind forms (flags 1 and 3) remain `funcref`.
+    const active_func_index_type = if (r.features.typed_function_references)
         types.ValType.fromRef(.{ .nullable = false, .heap = .func })
     else
         types.ValType.funcref;
@@ -785,7 +786,7 @@ fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
         const kind = try r.readU32Leb();
         e.* = switch (kind) {
             0 => .{
-                .type = func_index_elem_type,
+                .type = active_func_index_type,
                 .mode = .{ .active = .{ .table = 0, .offset = try r.readConstExpr(a) } },
                 .init = try readFuncElemInit(r, a),
             },
@@ -793,7 +794,7 @@ fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
                 if (!r.features.bulk_memory) return r.unsupportedFeature(kind_off, .bulk_memory);
                 try readElemKind(r);
                 break :blk .{
-                    .type = func_index_elem_type,
+                    .type = .funcref,
                     .mode = .passive,
                     .init = try readFuncElemInit(r, a),
                 };
@@ -804,7 +805,7 @@ fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
                 const offset = try r.readConstExpr(a);
                 try readElemKind(r);
                 break :blk .{
-                    .type = func_index_elem_type,
+                    .type = active_func_index_type,
                     .mode = .{ .active = .{ .table = table, .offset = offset } },
                     .init = try readFuncElemInit(r, a),
                 };
@@ -813,7 +814,7 @@ fn parseElemSection(r: *Reader, a: Allocator) DecodeError![]const types.Elem {
                 if (!r.features.bulk_memory) return r.unsupportedFeature(kind_off, .bulk_memory);
                 try readElemKind(r);
                 break :blk .{
-                    .type = func_index_elem_type,
+                    .type = .funcref,
                     .mode = .declarative,
                     .init = try readFuncElemInit(r, a),
                 };

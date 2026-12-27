@@ -9012,10 +9012,12 @@ export fn JSC__JSValue__getErrorsProperty(encoded: EncodedValue, global: JSConte
         return .empty;
     };
     defer machine.restoreTempRoots(recv_root);
-    const result = machine.getProperty(machine.tempRoot(recv_root, internal), "errors") catch |err| {
+    const live = machine.tempRoot(recv_root, internal);
+    // Read own `errors` property (invoking own getters without consulting Object.prototype).
+    const result = (machine.getOwnPropertyValue(live.asObj(), "errors", live) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return .empty;
-    };
+    }) orelse return .undefined;
     return privateEncodeResult(context, &machine, result);
 }
 

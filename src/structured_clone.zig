@@ -1926,9 +1926,10 @@ test "structured clone SAB release rejects replay and cleans valid trailing toke
 }
 
 test "structured clone wire depth is bounded and rejected manifests clean up" {
-    // Each error_obj cause layer is 9 wire bytes: tag + empty name (u32=0) +
-    // has_message=0 + is_dom_exception=0 + has_errors=0 + has_cause=1.
-    const err_layer = [_]u8{ @backingInt(Tag.error_obj), 0, 0, 0, 0, 0, 0, 0, 1 };
+    // Each error_obj cause layer is 11 wire bytes: tag + empty name (u32=0) +
+    // has_message=0 + is_dom_exception=0 + has_errors=0 + has_suppressed_error=0 +
+    // has_suppressed_suppressed=0 + has_cause=1.
+    const err_layer = [_]u8{ @backingInt(Tag.error_obj), 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     const allowed_layers: usize = max_nesting_depth;
     const allowed_payload = try std.testing.allocator.alloc(u8, allowed_layers * err_layer.len + 1);
     defer std.testing.allocator.free(allowed_payload);

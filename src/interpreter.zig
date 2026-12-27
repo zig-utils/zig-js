@@ -50271,18 +50271,13 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
         left_context = try canonicalUtf16SliceFromSearchSpan(self.arena, canonical, input, 0, s);
         right_context = try canonicalUtf16SliceFromSearchSpan(self.arena, canonical, input, e, input.len);
         for (0..m.captures.len) |i| {
-            if (i < m.captures_present.len and !m.captures_present[i]) {
-                // Legacy RegExp["$+"] is ALWAYS the final capturing group
-                // (empty string if unmatched) (#133).
-                last_paren = "";
-                continue;
-            }
+            if (i < m.captures_present.len and !m.captures_present[i]) continue;
             const cap: []const u8 = if (i < m.capture_spans.len)
                 try canonicalUtf16SliceFromSearchSpan(self.arena, canonical, input, @min(m.capture_spans[i][0], input.len), @min(m.capture_spans[i][1], input.len))
             else
                 try self.arena.dupe(u8, m.captures[i]);
             if (i < groups.len) groups[i] = cap;
-            last_paren = cap;
+            if (cap.len > 0) last_paren = cap;
         }
     } else {
         raw = if (use_flat) subject.asStr() else input;
@@ -50292,17 +50287,14 @@ pub fn recordRegexpLegacyBorrowed(self: *Interpreter, subject: Value, input: []c
         left_context = raw[0..s];
         right_context = raw[e..];
         for (0..m.captures.len) |i| {
-            if (i < m.captures_present.len and !m.captures_present[i]) {
-                last_paren = "";
-                continue;
-            }
+            if (i < m.captures_present.len and !m.captures_present[i]) continue;
             const cap: []const u8 = if (i < m.capture_spans.len) span: {
                 const lo = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][0]) else @min(m.capture_spans[i][0], input.len);
                 const hi = if (use_flat) wtf8OffsetToFlatLatin1(input, m.capture_spans[i][1]) else @min(m.capture_spans[i][1], input.len);
                 break :span if (lo < hi) raw[lo..hi] else "";
             } else try self.arena.dupe(u8, m.captures[i]);
             if (i < groups.len) groups[i] = cap;
-            last_paren = cap;
+            if (cap.len > 0) last_paren = cap;
         }
     }
     // Nothing above can fail after this point, so the statics change as one.
@@ -66706,6 +66698,9 @@ fn rsTeeStreams(self: *Interpreter, stream: *value.Object) EvalError![2]*value.O
     }
     // Propagate asynchronous source errors via reader.closed to idle branches (#330).
     if (rsReaderClosedPromise(frame.slot(1).*.asObj()) != null) {
+        const on_closed_ful = try rsNativeHandler(self, rsReturnUndefinedFn, "ReadableStream tee closed fulfilled");
+        const ful_root = try self.pushTempRoot(on_closed_ful);
+        defer self.restoreTempRoots(ful_root);
         const on_closed_rej = try rsNativeHandler(self, rsTeeClosedRejectedFn, "ReadableStream tee closed rejected");
         const rej_root = try self.pushTempRoot(on_closed_rej);
         defer self.restoreTempRoots(rej_root);
@@ -66714,7 +66709,7 @@ fn rsTeeStreams(self: *Interpreter, stream: *value.Object) EvalError![2]*value.O
                 try promise.performThenDetached(
                     self,
                     closed_p,
-                    Value.undef(),
+                    self.tempRoot(ful_root, on_closed_ful),
                     self.tempRoot(rej_root, on_closed_rej),
                     frame.slot(2).*,
                 );
