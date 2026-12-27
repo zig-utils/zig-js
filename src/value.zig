@@ -3209,6 +3209,10 @@ pub const Object = struct {
     /// implicitly. Once [[SetPrototypeOf]] explicitly sets null, that null must be
     /// observable through [[GetPrototypeOf]] instead of falling back again.
     proto_explicit_null: bool = false,
+    /// Immutable prototype exotic objects (ECMA-262 10.4.7, e.g. %Object.prototype%
+    /// of every realm) reject [[SetPrototypeOf]] to any value other than their
+    /// current prototype even when inspected from another realm.
+    is_immutable_proto: bool = false,
     behavior: ObjectBehaviorFlags = .{},
     /// Accessor metadata lives in the cold sidecar.
     /// The set of private names this object was *branded* with at construction

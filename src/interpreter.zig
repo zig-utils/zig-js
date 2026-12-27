@@ -8363,8 +8363,7 @@ pub const Interpreter = struct {
                 } else try self.enumerableOwnPropertyResult(object, key);
                 if (enumerable) try out.append(result, try result.dupe(u8, key));
             }
-            const next_proto = self.tempRoot(current_root, current).asObj().protoAtomic();
-            current = if (next_proto) |p| Value.obj(p) else Value.nul();
+            current = try self.getPrototypeOfObject(self.tempRoot(current_root, current).asObj());
             self.setTempRoot(current_root, current);
         }
         snapshot.items = out.items;
@@ -8890,17 +8889,19 @@ pub const Interpreter = struct {
             }
         }
 
-        fn key(self: RootedPropertyReference, machine: *Interpreter, buffer: *[24]u8) EvalError![]const u8 {
+        fn key(self: RootedPropertyReference, machine: *Interpreter, buffer: *[24]u8, alloc: std.mem.Allocator) EvalError![]const u8 {
             const original = self.key_value orelse return self.property;
             const current = machine.tempRoot(self.key_root.?, original);
             if (fastNumericIndex(current)) |index|
                 return std.fmt.bufPrint(buffer, "{d}", .{index}) catch unreachable;
-            return machine.keyOf(current);
+            return machine.keyOfIn(alloc, current);
         }
 
         fn get(self: RootedPropertyReference, machine: *Interpreter) EvalError!Value {
             var buffer: [24]u8 = undefined;
-            const property = try self.key(machine, &buffer);
+            var key_scratch = machine.stringScratch();
+            defer key_scratch.deinit();
+            const property = try self.key(machine, &buffer, key_scratch.allocator());
             if (self.is_super) {
                 const home = machine.tempRoot(self.base_root, self.base).asObj();
                 const parent = home.protoAtomic() orelse return machine.throwError("TypeError", "null is not an object");
@@ -8919,7 +8920,9 @@ pub const Interpreter = struct {
                 }
             }
             var buffer: [24]u8 = undefined;
-            const property = try self.key(machine, &buffer);
+            var key_scratch = machine.stringScratch();
+            defer key_scratch.deinit();
+            const property = try self.key(machine, &buffer, key_scratch.allocator());
             if (self.is_super) {
                 // ECMA-262 PutValue on a SuperReference resolves GetSuperBase
                 // (home.[[Prototype]]) AFTER RHS evaluation and ToPropertyKey.
@@ -9115,12 +9118,16 @@ pub const Interpreter = struct {
             const current_recv = self.tempRoot(recv_root, recv);
             if (current_recv.isNull() or current_recv.isUndefined())
                 return throwNotAnObject(self, current_recv, .{ .source = member.source });
-            const key = if (key_value) |kv| try self.keyOf(self.tempRoot(key_root.?, kv)) else member.property;
+            var key_scratch = self.stringScratch();
+            defer key_scratch.deinit();
+            const key = if (key_value) |kv| try self.keyOfIn(key_scratch.allocator(), self.tempRoot(key_root.?, kv)) else member.property;
             const update = try self.prepareNumericUpdate(try self.getPropertyAtSite(self.tempRoot(recv_root, recv), key, .{ .source = member.source }), inc);
             defer update.deinit(self);
             // Re-encode a primitive key after GetValue/ToNumeric: no user coercion is
             // repeated, and neither a moved receiver nor key storage is reused.
-            const store_key = if (key_value) |kv| try self.keyOf(self.tempRoot(key_root.?, kv)) else member.property;
+            var store_key_scratch = self.stringScratch();
+            defer store_key_scratch.deinit();
+            const store_key = if (key_value) |kv| try self.keyOfIn(store_key_scratch.allocator(), self.tempRoot(key_root.?, kv)) else member.property;
             try self.setMemberAtSite(self.tempRoot(recv_root, recv), store_key, update.result(self, true), .{ .source = member.source });
             return update.result(self, prefix);
         }
@@ -14607,6 +14614,7 @@ pub const Interpreter = struct {
         else
             k;
         if (primitive.isObject() and primitive.asObj().is_symbol) return primitive;
+        if (primitive.isString() and !primitive.strIsFlatLatin1()) return primitive;
         var scratch = self.stringScratch();
         defer scratch.deinit();
         if (primitive.isString()) return try Value.strAlloc(self.arena, try primitive.asWtf8(scratch.allocator()));
@@ -16197,8 +16205,10 @@ pub const Interpreter = struct {
                 return self.makeBigInt(@intFromFloat(n));
             },
             .string => {
-                const s = try v.asWtf8(self.arena);
-                return self.makeBigIntText((try canonicalStringToBigInt(self.arena, s)) orelse
+                var scratch = self.stringScratch();
+                defer scratch.deinit();
+                const s = try v.asWtf8(scratch.allocator());
+                return self.makeBigIntText((try canonicalStringToBigInt(scratch.allocator(), s)) orelse
                     return self.throwError("SyntaxError", "Cannot convert string to a BigInt"));
             },
             .null, .undefined => return self.throwError("TypeError", "Cannot convert undefined or null to a BigInt"),
@@ -20082,6 +20092,7 @@ pub const Interpreter = struct {
         defer self.unlockPrototypeGraph();
         const current = try self.ordinaryProtoValue(o);
         if (sameProtoValue(new_proto, current)) return true;
+        if (o.is_immutable_proto) return false;
         if (self.objectProto()) |op| {
             if (o == op) return false;
         }
@@ -20119,6 +20130,8 @@ pub const Interpreter = struct {
     /// or null result, and enforce the non-extensible-target invariant.
     pub fn proxyGetProto(self: *Interpreter, o: *value.Object) EvalError!Value {
         try self.proxyDepth();
+        self.depth += 1;
+        defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Proxy has already been revoked. No more operations are allowed to be performed on it");
         const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'getPrototypeOf' on a revoked proxy");
         const roots = self.gc_temp_roots.items.len;
@@ -20153,6 +20166,8 @@ pub const Interpreter = struct {
     /// the target's own extensibility.
     pub fn proxyIsExtensible(self: *Interpreter, o: *value.Object) EvalError!bool {
         try self.proxyDepth();
+        self.depth += 1;
+        defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Cannot perform 'isExtensible' on a proxy that has been revoked");
         const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'isExtensible' on a proxy that has been revoked");
         const target_root = try self.pushTempRoot(Value.obj(target));
@@ -20172,6 +20187,8 @@ pub const Interpreter = struct {
     /// the target to already be non-extensible.
     pub fn proxyPreventExt(self: *Interpreter, o: *value.Object) EvalError!bool {
         try self.proxyDepth();
+        self.depth += 1;
+        defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Cannot perform 'preventExtensions' on a proxy that has been revoked");
         const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'preventExtensions' on a proxy that has been revoked");
         const target_root = try self.pushTempRoot(Value.obj(target));
@@ -20195,6 +20212,8 @@ pub const Interpreter = struct {
     /// coerce the trap result and enforce the non-extensible target invariant.
     pub fn proxySetProto(self: *Interpreter, o: *value.Object, new_proto: ?*value.Object) EvalError!bool {
         try self.proxyDepth();
+        self.depth += 1;
+        defer self.depth -= 1;
         const target = o.proxyTarget() orelse return self.throwError("TypeError", "Cannot perform 'setPrototypeOf' on a proxy that has been revoked");
         const handler = o.proxyHandler() orelse return self.throwError("TypeError", "Cannot perform 'setPrototypeOf' on a proxy that has been revoked");
         const proto_v: Value = if (new_proto) |p| Value.obj(p) else Value.nul();
@@ -20577,6 +20596,7 @@ pub const Interpreter = struct {
         // below — the spec creates it at that position, but the lazy install
         // appends it at the tail.
         const fn_has_proto = t.jsFunction() != null and Interpreter.jsFunctionHasOwnPrototypeSlot(t);
+        const fn_proto_was_lazy = fn_has_proto and t.getOwn("prototype") == null and t.getAccessor("prototype") == null;
         if (fn_has_proto) {
             const t_root = try self.pushTempRoot(Value.obj(t));
             defer self.restoreTempRoots(t_root);
@@ -20625,21 +20645,33 @@ pub const Interpreter = struct {
             }
         }
         sortUniqueCanonicalIndexKeys(&indices);
-        // Move a function's `prototype` to directly follow `name` (spec creation
-        // order), rather than wherever the lazy install appended it.
-        if (fn_has_proto) {
-            var reordered: std.ArrayListUnmanaged([]const u8) = .empty;
-            var placed = false;
+        // Move a function's lazily-materialized `prototype` to its spec
+        // creation position (after `name`, else after `length`, else first),
+        // rather than wherever the lazy install appended it. Never fabricate
+        // `"prototype"` or reorder a user-configurable `"prototype"`.
+        if (fn_has_proto and (fn_proto_was_lazy or !t.getAttr("prototype").configurable)) {
+            var has_proto = false;
+            var has_name = false;
+            var has_length = false;
             for (strings.items) |s| {
-                if (std.mem.eql(u8, s, "prototype")) continue;
-                try reordered.append(result, s);
-                if (std.mem.eql(u8, s, "name")) {
-                    try reordered.append(result, "prototype");
-                    placed = true;
-                }
+                if (std.mem.eql(u8, s, "prototype")) has_proto = true;
+                if (std.mem.eql(u8, s, "name")) has_name = true;
+                if (std.mem.eql(u8, s, "length")) has_length = true;
             }
-            if (!placed) try reordered.append(result, "prototype");
-            strings = reordered;
+            if (has_proto) {
+                var reordered: std.ArrayListUnmanaged([]const u8) = .empty;
+                if (!has_name and !has_length) try reordered.append(result, "prototype");
+                for (strings.items) |s| {
+                    if (std.mem.eql(u8, s, "prototype")) continue;
+                    try reordered.append(result, s);
+                    if (has_name and std.mem.eql(u8, s, "name")) {
+                        try reordered.append(result, "prototype");
+                    } else if (!has_name and has_length and std.mem.eql(u8, s, "length")) {
+                        try reordered.append(result, "prototype");
+                    }
+                }
+                strings = reordered;
+            }
         }
         var list: std.ArrayListUnmanaged([]const u8) = .empty;
         try list.appendSlice(result, indices.items);
@@ -20702,6 +20734,11 @@ pub const Interpreter = struct {
             return membership.putWithContext(allocator, key, context);
         }
 
+        fn contains(membership: *const @This(), key: []const u8) bool {
+            const context = membership.context orelse return false;
+            return membership.index.containsContext(key, context);
+        }
+
         fn remove(membership: *@This(), key: []const u8) bool {
             const context = membership.context orelse return false;
             return membership.index.removeContext(key, context);
@@ -20734,10 +20771,16 @@ pub const Interpreter = struct {
         if (!builtins.isRealObject(res)) return self.throwError("TypeError", "Proxy handler's 'ownKeys' method must return an object");
         const result_root = try self.pushTempRoot(res);
         const len = toLen(try self.toNumberV(try self.getProperty(res, "length")));
+        const max_proxy_own_keys: usize = 1 << 22;
+        if (len > max_proxy_own_keys)
+            return self.throwError("RangeError", "Proxy ownKeys length exceeds maximum supported size");
         var list: std.ArrayListUnmanaged([]const u8) = .empty;
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            const k = try self.getProperty(self.tempRoot(result_root, res), try std.fmt.allocPrint(result, "{d}", .{i}));
+            if ((i & 1023) == 0) try self.serviceVmTraps();
+            var idx_buf: [24]u8 = undefined;
+            const idx_key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+            const k = try self.getProperty(self.tempRoot(result_root, res), idx_key);
             if (!k.isString() and !(k.isObject() and k.asObj().is_symbol))
                 return self.throwError("TypeError", "Proxy handler's 'ownKeys' method must return an array-like object containing only Strings and Symbols");
             // CreateListFromArrayLike owns each key beyond subsequent getters;
@@ -21014,21 +21057,13 @@ pub const Interpreter = struct {
                         }
                     }
                 }
-                if (o.arrayBuffer()) |ab| {
-                    if (std.mem.eql(u8, key, "byteLength") and o.getOwn(key) == null and o.getAccessor(key) == null)
-                        return Value.num(@floatFromInt(if (ab.isDetached()) 0 else ab.bytes().len));
-                }
                 if (o.typedArray()) |ta| {
-                    const cur = ta.currentLength(); // null when detached / out of bounds
-                    if (std.mem.eql(u8, key, "length") and o.getOwn(key) == null and o.getAccessor(key) == null) return Value.num(@floatFromInt(cur orelse 0));
-                    if (std.mem.eql(u8, key, "byteLength") and o.getOwn(key) == null and o.getAccessor(key) == null) return Value.num(@floatFromInt((cur orelse 0) * ta.kind.byteSize()));
-                    if (std.mem.eql(u8, key, "byteOffset") and o.getOwn(key) == null and o.getAccessor(key) == null) return Value.num(@floatFromInt(if (cur == null) 0 else ta.byte_offset));
-                    if (std.mem.eql(u8, key, "buffer") and o.getOwn(key) == null and o.getAccessor(key) == null) return Value.obj(ta.buffer);
-                    if (std.mem.eql(u8, key, "BYTES_PER_ELEMENT") and o.getOwn(key) == null and o.getAccessor(key) == null) return Value.num(@floatFromInt(ta.kind.byteSize()));
                     if (canonicalNumericIndexString(key)) |n| {
                         return self.integerIndexedElementGet(ta, n, found);
                     }
-                    // other keys (methods, constructor, @@toStringTag) fall through.
+                    // Other keys (length, byteLength, byteOffset, buffer,
+                    // BYTES_PER_ELEMENT, methods, constructor, @@toStringTag)
+                    // resolve through the prototype chain's accessors/properties.
                 }
                 if (o.is_array) {
                     // Arguments length uses ordinary data/accessor/prototype
@@ -21214,7 +21249,7 @@ pub const Interpreter = struct {
         const saved_const = self.binding_const;
         const saved_hoist = self.binding_hoisted;
         self.binding_const = (mode == 2);
-        self.binding_hoisted = false;
+        self.binding_hoisted = (mode == 0);
         defer {
             self.binding_const = saved_const;
             self.binding_hoisted = saved_hoist;
@@ -21387,6 +21422,15 @@ pub const Interpreter = struct {
         const rest_obj = try self.newObject();
         const rest_root = try self.pushTempRoot(rest_obj);
         const live_val = self.tempRoot(source_root, val);
+        const scratch = self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena);
+        var excluded_set: ?SecureStringMembership = null;
+        defer if (excluded_set) |*set| set.deinit(scratch);
+        if (excluded.len > 8) {
+            var set: SecureStringMembership = .{};
+            errdefer set.deinit(scratch);
+            for (excluded) |excluded_key| _ = try set.getOrPutSecure(self, scratch, excluded_key);
+            excluded_set = set;
+        }
         if (builtins.isRealObject(live_val)) {
             // Object rest copies only enumerable own properties, in
             // [[OwnPropertyKeys]] order. That includes dense array indexes and
@@ -21397,8 +21441,12 @@ pub const Interpreter = struct {
             const keys = key_snapshot.items;
             outer: for (keys) |k| {
                 if (value.isPrivateKey(k)) continue;
-                for (excluded) |excluded_key| {
-                    if (std.mem.eql(u8, excluded_key, k)) continue :outer;
+                if (excluded_set) |*set| {
+                    if (set.contains(k)) continue :outer;
+                } else {
+                    for (excluded) |excluded_key| {
+                        if (std.mem.eql(u8, excluded_key, k)) continue :outer;
+                    }
                 }
                 const key_val = try self.keyToValue(k);
                 const desc = try builtins.objectGetOwnPropertyDescriptor(self, Value.undef(), &.{ self.tempRoot(source_root, val), key_val });
@@ -21425,8 +21473,12 @@ pub const Interpreter = struct {
             outer_str: while (i < len) : (i += 1) {
                 var idx_buf: [24]u8 = undefined;
                 const k = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
-                for (excluded) |excluded_key| {
-                    if (std.mem.eql(u8, excluded_key, k)) continue :outer_str;
+                if (excluded_set) |*set| {
+                    if (set.contains(k)) continue :outer_str;
+                } else {
+                    for (excluded) |excluded_key| {
+                        if (std.mem.eql(u8, excluded_key, k)) continue :outer_str;
+                    }
                 }
                 const ch = try self.stringIndexValueOf(self.tempRoot(source_root, val), i) orelse break;
                 var ch_frame = OperandFrame(1).init(.{ch});
@@ -22020,7 +22072,7 @@ pub const Interpreter = struct {
                 // receiver that is a [[DefineOwnProperty]] (false for a bad index,
                 // never an inherited setter); on any other object an ordinary set.
                 if (!isValidIntegerIndex(ta, n)) return true;
-                if (!receiver.isObject()) return true;
+                if (!builtins.isRealObject(receiver)) return false;
                 const rcv = receiver.asObj();
                 try self.checkRestricted(rcv);
                 if (rcv.typedArray()) |rta| {
@@ -22043,16 +22095,7 @@ pub const Interpreter = struct {
                     }
                     return true;
                 }
-                if (rcv.proxyHandler() != null or rcv.proxy_revoked)
-                    return self.defineReceiverDataProperty(receiver, key, v);
-                if (rcv.getAccessor(key) != null) return false;
-                if (rcv.getOwn(key)) |_| {
-                    if (!rcv.getAttr(key).writable) return false;
-                    try self.setProp(rcv, key, v);
-                    return true;
-                }
-                if (!rcv.isExtensible()) return false;
-                return builtins.defineDescriptorResult(self, rcv, key, .data(v));
+                return self.defineReceiverDataProperty(receiver, key, v);
             }
             // non-index keys fall through to ordinary [[Set]].
         }
@@ -22243,6 +22286,29 @@ pub const Interpreter = struct {
             _ = try moduleNsDesc(self, ro, key);
             return false;
         }
+        // Exotic receiver [[DefineOwnProperty]] when receiver != target:
+        // Array `length`, String exotic own indices/length, TypedArray numeric
+        // indices, and Arguments mapped indices must route through their exotic
+        // define/set semantics rather than writing a bogus ordinary shape slot.
+        if (ro.is_array and !ro.is_arguments and std.mem.eql(u8, key, "length")) {
+            var ro_roots = OperandFrame(1).init(.{receiver});
+            ro_roots.enter(self);
+            defer ro_roots.leave(self);
+            const u = try self.arrayLengthFromValue(v);
+            const live_ro = ro_roots.values[0].asObj();
+            if (live_ro.attrsMap() != null and !live_ro.getAttr("length").writable) return false;
+            return try self.setArrayLength(live_ro, u);
+        }
+        if (ro.boxedPrimitive()) |p| if (p.isString()) {
+            if (std.mem.eql(u8, key, "length")) return false;
+            if (arrayIndex(key)) |i| if (i < utf16LenOfValue(p)) return false;
+        };
+        if (ro.typedArray() != null and canonicalNumericIndexString(key) != null) {
+            return self.defineReceiverDataProperty(receiver, key, v);
+        }
+        if (ro.is_arguments and ro != o and arrayElementIndex(key) != null) {
+            return self.defineReceiverDataProperty(receiver, key, v);
+        }
         const plain_named_receiver = arrayElementIndex(key) == null and !isLazyFunctionPrototypeSlot(ro, key);
         // With no published native shape dependency, finish the overwhelmingly
         // common same-receiver ordinary data write in one receiver lock. The
@@ -22329,6 +22395,13 @@ pub const Interpreter = struct {
         var frame = OperandFrame(3).init(.{ recv, v, Value.undef() });
         frame.enter(self);
         defer frame.leave(self);
+        // String exotic own properties ("length" and indices 0..len-1) are
+        // non-writable own data properties; reject immediately before walking
+        // String.prototype setters (ECMA-262 10.4.3.1 / OrdinarySet).
+        if (frame.values[0].isString()) {
+            if (std.mem.eql(u8, key, "length")) return false;
+            if (arrayIndex(key)) |i| if (i < utf16LenOfValue(frame.values[0])) return false;
+        }
         const boxed = try self.boxPrimitiveBase(frame.values[0]);
         frame.values[2] = Value.obj(boxed);
         var cur: ?*value.Object = boxed;
@@ -27741,150 +27814,64 @@ pub const Interpreter = struct {
                 return converted;
             return self.throwError("TypeError", "class conversion callback returned an object");
         };
-        // Honor a *user-defined* valueOf/toString (a JS function found on the
-        // object or its prototype chain — e.g. `{ valueOf() {…} }` or a class
-        // method) in the hint's order; the first primitive result wins. The
-        // engine's built-in `valueOf`/`toString` (native prototype thunks) are
-        // skipped here — falling through to the built-in coercion below — which
-        // also avoids looping back through method dispatch.
+        // ECMA-262 7.1.1.1 OrdinaryToPrimitive: try `toString` then `valueOf`
+        // (for string hint) or `valueOf` then `toString` (for number/default).
+        // Resolve via [[Get]] (honoring prototype Proxies and getters) and fall
+        // through to the second method whenever the first returns an object.
         const names: [2][]const u8 = if (hint == .string) .{ "toString", "valueOf" } else .{ "valueOf", "toString" };
-        var user_tried: u8 = 0;
-        var builtin_wrapper_value_of = false;
-        var builtin_date_value_of = false;
-        var builtin_to_string = false;
-        var builtin_to_string_method: ?Value = null;
-        outer: for (names) |m| {
+        for (names) |m| {
             v = self.tempRoot(input_root, input);
             o = v.asObj();
-            if (moduleNsOf(o) != null) {
-                const method = try self.getProperty(v, m);
-                if (method.isUndefined() or method.isNull() or !method.isCallable()) continue;
-                user_tried += 1;
-                const res = try self.callValueWithThis(method, &.{}, self.tempRoot(input_root, input));
-                if (!res.isObject() or res.asObj().is_bigint or res.asObj().is_symbol) return res;
-                continue;
-            }
-            if (o.proxyHandler() != null or o.proxy_revoked) {
-                const method = try self.getProperty(v, m);
-                if (method.isUndefined() or method.isNull() or !method.isCallable()) continue;
-                user_tried += 1;
-                const res = try self.callValueWithThis(method, &.{}, self.tempRoot(input_root, input));
-                if (!res.isObject() or res.asObj().is_bigint or res.asObj().is_symbol) return res;
-                continue;
-            }
-            // OrdinaryToPrimitive resolves each method via `Get(O, name)`, so an
-            // *accessor* `valueOf`/`toString` getter is run (and its abrupt
-            // completion must propagate — `{ get valueOf() { throw } }`). A data
-            // property that is a JS function is the method directly; the engine's
-            // native prototype thunks / non-callable shadows are left to the
-            // built-in coercion below (calling them would loop through dispatch).
             var method: ?Value = null;
-            var cur: ?*value.Object = o;
-            while (cur) |c| : (cur = c.protoAtomic()) {
-                if (c.getAccessor(m)) |acc| {
-                    if (acc.get) |g| {
-                        if (!g.isUndefined()) method = try self.callValueWithThis(g, &.{}, v);
+            var hit_proxy_or_ns = moduleNsOf(o) != null or o.proxyHandler() != null or o.proxy_revoked;
+            if (!hit_proxy_or_ns) {
+                var cur: ?*value.Object = o;
+                while (cur) |c| : (cur = self.effectiveProto(c)) {
+                    if (c.proxyHandler() != null or c.proxy_revoked or moduleNsOf(c) != null) {
+                        hit_proxy_or_ns = true;
+                        break;
                     }
-                    break;
-                }
-                if (c.getOwn(m)) |fv| {
-                    if (fv.isCallable()) {
-                        const native_fn = if (fv.isObject()) fv.asObj().native else null;
-                        const is_default_value_of = std.mem.eql(u8, m, "valueOf") and native_fn == protoMethod("valueOf");
-                        const is_default_to_string = std.mem.eql(u8, m, "toString") and
-                            (native_fn == objectProtoToStringFn or native_fn == protoMethod("toString"));
-                        if (is_default_value_of) {
-                            if (o.boxedPrimitive() != null and c.boxedPrimitive() != null) {
-                                builtin_wrapper_value_of = true;
-                            } else if (o.behavior.is_date) {
-                                builtin_date_value_of = true;
+                    if (c.getAccessor(m)) |acc| {
+                        if (acc.get) |g| {
+                            if (!g.isUndefined()) method = try self.callValueWithThis(g, &.{}, self.tempRoot(input_root, input));
+                        }
+                        break;
+                    }
+                    if (c.getOwn(m)) |fv| {
+                        if (fv.isCallable()) {
+                            const native_fn = if (fv.isObject()) fv.asObj().native else null;
+                            if (std.mem.eql(u8, m, "valueOf") and native_fn == protoMethod("valueOf")) {
+                                // Object.prototype.valueOf (on an immutable-proto
+                                // Object.prototype of any realm) returns `this` (an
+                                // object), so OrdinaryToPrimitive moves on to the
+                                // second hint method. Built-in primitive wrapper and
+                                // Date prototypes unwrap directly without re-entering.
+                                if (!c.is_immutable_proto) {
+                                    if (o.boxedPrimitive()) |p| return p;
+                                    if (o.behavior.is_date) return Value.num(o.dateMs());
+                                }
+                                break;
                             }
-                            // Plain Object.prototype.valueOf returns `this` (an object),
-                            // so OrdinaryToPrimitive moves on to the next hint method.
-                        } else if (is_default_to_string) {
-                            builtin_to_string = true;
-                            builtin_to_string_method = fv;
-                        } else {
-                            // Any JS function, bound function, callable Proxy, host
-                            // callback, or other native function runs via [[Call]].
                             method = fv;
                         }
+                        break;
                     }
-                    break;
                 }
             }
-            if (builtin_wrapper_value_of or builtin_date_value_of or builtin_to_string) break :outer;
+            if (hit_proxy_or_ns) {
+                const fetched = try self.getProperty(self.tempRoot(input_root, input), m);
+                if (fetched.isCallable()) method = fetched;
+            }
             if (method) |fnv| {
                 if (fnv.isCallable()) {
-                    user_tried += 1;
                     const res = try self.callValueWithThis(fnv, &.{}, self.tempRoot(input_root, input));
-                    // A BigInt or Symbol result is a primitive (it is represented
-                    // as an object internally), so it ends ToPrimitive too.
+                    // A BigInt or Symbol result is a primitive (represented as an
+                    // object internally), so it ends ToPrimitive too.
                     if (!res.isObject() or res.asObj().is_bigint or res.asObj().is_symbol) return res;
                 }
             }
         }
-        v = self.tempRoot(input_root, input);
-        o = v.asObj();
-        // Both `toString` and `valueOf` were user-defined and each returned an
-        // object — there's no built-in to fall back to, so this is the spec's
-        // "No default value" TypeError.
-        if (user_tried == 2) return self.throwError("TypeError", "No default value");
-        // A primitive-wrapper object (`new Number/String/Boolean`) with no user
-        // override unwraps to its boxed primitive — except for a string hint,
-        // where it stringifies (so `new Number(5) + 1 === 6` but `String hint`
-        // gives "5").
-        if (o.boxedPrimitive()) |p| {
-            if (builtin_wrapper_value_of) return p;
-            if (builtin_to_string) {
-                if (builtin_to_string_method) |m| return try self.callValueWithThis(m, &.{}, v);
-                return try Value.strAlloc(self.arena, try p.toString(self.arena));
-            }
-            return self.throwError("TypeError", "No default value");
-        }
-        // A Date with no @@toPrimitive falls back to ordinary conversion only
-        // when the resolved built-in `valueOf` or `toString` is still callable.
-        if (o.behavior.is_date) {
-            if (builtin_date_value_of) return Value.num(o.dateMs());
-            if (builtin_to_string) return (try self.dateMethod(o, "toString", &.{})) orelse Value.str("Invalid Date");
-            return self.throwError("TypeError", "No default value");
-        }
-        // The built-in "[object …]" / array-join / Function / error fallback is
-        // the result of the *built-in* `toString`; it is only reachable when
-        // `toString` still resolves to that built-in. If it is shadowed — by a
-        // non-callable own value (`toString: undefined`) or by a user method
-        // (which, having been tried in the loop above, must have returned an
-        // object, since we're at the fallback) — there is no primitive and no
-        // built-in to fall back to: the spec's "No default value" TypeError.
-        const own_ts = o.getOwn("toString");
-        const ts_shadowed = (own_ts != null and !own_ts.?.isCallable()) or userMethodOf(o, "toString") != null;
-        if (ts_shadowed) return self.throwError("TypeError", "No default value");
-        if (!builtin_to_string) return self.throwError("TypeError", "No default value");
-        if (o.isCallableObject()) return try self.functionToString(o);
-        if (builtin_to_string_method) |m| {
-            const res = try self.callValueWithThis(m, &.{}, v);
-            if (!res.isObject() or res.asObj().is_symbol or res.asObj().is_bigint) return res;
-        }
         return self.throwError("TypeError", "No default value");
-    }
-
-    /// A *user-defined* `name` method on `o`'s own properties or prototype chain
-    /// — a JS function (`js_func`), not one of the engine's native built-in
-    /// prototype thunks (calling those would loop back through dispatch). The
-    /// nearest definition shadows: if it's a native thunk we stop and report
-    /// none, so ToPrimitive uses the built-in coercion instead.
-    fn userMethodOf(o: *value.Object, name: []const u8) ?Value {
-        var cur: ?*value.Object = o;
-        while (cur) |c| : (cur = c.protoAtomic()) {
-            if (c.getOwn(name)) |fv| {
-                if (!fv.isCallable()) return null;
-                const native_fn = if (fv.isObject()) fv.asObj().native else null;
-                if (native_fn == objectProtoToStringFn or native_fn == protoMethod("toString") or native_fn == protoMethod("valueOf"))
-                    return null;
-                return fv;
-            }
-        }
-        return null;
     }
 
     fn patternContainsExpression(node: *const Node) bool {
@@ -27954,7 +27941,14 @@ pub const Interpreter = struct {
                 left.* = try self.toPrimitive(left.*, .default);
                 right.* = try self.toPrimitive(right.*, .default);
             },
-            .sub, .mul, .div, .mod, .pow, .lt, .le, .gt, .ge, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => {
+            .lt, .le, .gt, .ge => {
+                // ECMA-262 7.2.13 IsLessThan runs ToPrimitive(number) on BOTH
+                // operands before checking strings or calling ToNumeric, so a
+                // Symbol LHS must still run RHS's ToPrimitive before throwing.
+                left.* = try self.toPrimitive(left.*, .number);
+                right.* = try self.toPrimitive(right.*, .number);
+            },
+            .sub, .mul, .div, .mod, .pow, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => {
                 // ApplyStringOrNumericBinaryOperator evaluates ToNumeric(lhs)
                 // *completely* — ToPrimitive(number) then the Symbol → TypeError
                 // of ToNumber — before ToNumeric(rhs). So coerce and Symbol-check
@@ -27995,8 +27989,15 @@ pub const Interpreter = struct {
         }
         const l = left.*;
         const r = right.*;
-        // (Symbol operands for the number-hint ops above were already rejected
-        // in-order during their ToNumeric coercion.)
+        // For relational operators, ToNumeric rejects Symbol operands after
+        // both ToPrimitive coercions have completed (and when not comparing
+        // two strings).
+        if ((op == .lt or op == .le or op == .gt or op == .ge) and !(l.isString() and r.isString())) {
+            if (l.isObject() and l.asObj().is_symbol)
+                return self.throwError("TypeError", "Cannot convert a symbol to a number");
+            if (r.isObject() and r.asObj().is_symbol)
+                return self.throwError("TypeError", "Cannot convert a symbol to a number");
+        }
         // BigInt operands. Arithmetic/bitwise require both to be BigInt (mixing
         // with a Number is a TypeError); relational ops compare mathematically;
         // `+` with a string still concatenates.
@@ -28150,9 +28151,28 @@ pub const Interpreter = struct {
         var out = try std.math.big.int.Managed.init(scratch);
         defer out.deinit();
         switch (op) {
-            .add => try out.add(&a, &b),
-            .sub => try out.sub(&a, &b),
-            .mul => try out.mul(&a, &b),
+            .add => {
+                try out.add(&a, &b);
+                if (out.toConst().bitCountAbs() > max_bigint_bits)
+                    return self.throwError("RangeError", "Maximum BigInt size exceeded");
+            },
+            .sub => {
+                try out.sub(&a, &b);
+                if (out.toConst().bitCountAbs() > max_bigint_bits)
+                    return self.throwError("RangeError", "Maximum BigInt size exceeded");
+            },
+            .mul => {
+                const a_bits = a.toConst().bitCountAbs();
+                const b_bits = b.toConst().bitCountAbs();
+                if (a_bits > 0 and b_bits > 0) {
+                    const est_bits = std.math.add(usize, a_bits, b_bits) catch max_bigint_bits + 2;
+                    if (est_bits > max_bigint_bits + 1)
+                        return self.throwError("RangeError", "Maximum BigInt size exceeded");
+                }
+                try out.mul(&a, &b);
+                if (out.toConst().bitCountAbs() > max_bigint_bits)
+                    return self.throwError("RangeError", "Maximum BigInt size exceeded");
+            },
             .div => {
                 if (b.toConst().eqlZero()) return self.throwError("RangeError", "Division by zero");
                 var rem = try std.math.big.int.Managed.init(scratch);
@@ -47470,7 +47490,7 @@ pub fn installGlobalsInner(env: *Environment, root_shape: *Shape, parent_symbol:
     // `Function.prototype.call.bind(...)` resolve — the patterns test262's
     // propertyHelper/verifyProperty (and many built-ins tests) depend on.
     const object_proto = try gc_mod.allocObj(a);
-    object_proto.* = .{};
+    object_proto.* = .{ .is_immutable_proto = true };
     try setConstructor(a, root_shape, object_proto, object_ns);
     const early_ctors = [_][]const u8{ "RegExp", "Map", "Set", "WeakMap", "WeakSet", "Boolean", "Promise" };
     for (early_ctors) |ctor_name| {
