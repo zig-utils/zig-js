@@ -17,3 +17,4 @@ pantry.lock
 
 # transient per-session agent scratch (worktrees, in-flight patches)
 .pending-agent-work
+/zig-pkg
