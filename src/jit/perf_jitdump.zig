@@ -104,18 +104,50 @@ pub const Writer = struct {
     pub const InitError = std.Io.File.OpenError || std.Io.File.Writer.Error ||
         std.posix.MMapError || error{ UnsupportedTarget, UnsupportedArchitecture };
 
-    /// Create `jit-<pid>.dump` with exclusive semantics in `directory`.
-    /// Exclusive creation prevents following a pre-existing symlink.
+    var next_writer_seq: std.atomic.Value(u32) = .init(0);
+
+    /// Create `jit-<pid>.dump` (or `jit-<pid>-<seq>.dump` on collision) with
+    /// exclusive semantics in `directory`. Exclusive creation prevents following
+    /// a pre-existing symlink while supporting multiple/recreated writers in one
+    /// process (#243).
     pub fn init(directory: std.Io.Dir, io: std.Io) InitError!Writer {
+        return initWithSuffix(directory, io, null);
+    }
+
+    pub fn initWithSuffix(directory: std.Io.Dir, io: std.Io, suffix: ?[]const u8) InitError!Writer {
         if (comptime builtin.os.tag != .linux) return error.UnsupportedTarget;
         const pid: u32 = @intCast(std.os.linux.getpid());
-        var name_buffer: [64]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buffer, "jit-{d}.dump", .{pid}) catch unreachable;
-        const file = try directory.createFile(io, name, .{
-            .read = true,
-            .truncate = false,
-            .exclusive = true,
-        });
+        var name_buffer: [96]u8 = undefined;
+        var name: []const u8 = undefined;
+        var file: std.Io.File = undefined;
+        if (suffix) |sfx| {
+            name = std.fmt.bufPrint(&name_buffer, "jit-{d}-{s}.dump", .{ pid, sfx }) catch
+                return error.NameTooLong;
+            file = try directory.createFile(io, name, .{
+                .read = true,
+                .truncate = false,
+                .exclusive = true,
+            });
+        } else {
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                name = if (attempt == 0)
+                    std.fmt.bufPrint(&name_buffer, "jit-{d}.dump", .{pid}) catch unreachable
+                else blk: {
+                    const seq = next_writer_seq.fetchAdd(1, .monotonic) + 1;
+                    break :blk std.fmt.bufPrint(&name_buffer, "jit-{d}-{d}.dump", .{ pid, seq }) catch unreachable;
+                };
+                file = directory.createFile(io, name, .{
+                    .read = true,
+                    .truncate = false,
+                    .exclusive = true,
+                }) catch |err| {
+                    if (err == error.PathAlreadyExists and attempt < 64) continue;
+                    return err;
+                };
+                break;
+            }
+        }
         errdefer file.close(io);
         errdefer directory.deleteFile(io, name) catch {};
 

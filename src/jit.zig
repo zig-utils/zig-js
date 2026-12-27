@@ -546,7 +546,7 @@ pub const NativePropertyCache = extern struct {
 /// one artifact. `environment_token` is the release-published validity word;
 /// generated readers acquire it before consuming the immutable shape/offset.
 pub const NativeGlobalBindingCache = struct {
-    const publishing_token: usize = 1;
+    pub const publishing_token: usize = 1;
 
     environment_token: std.atomic.Value(usize) = .init(0),
     shape_token: usize = 0,
@@ -1800,15 +1800,50 @@ pub const Owner = struct {
 
     /// Whether mutating an object with this shape could invalidate a published
     /// or in-flight assumption. Zero means no object was available and remains
-    /// conservative; active compilations also remain conservative until published.
+    /// conservative; active compilations and in-progress invalidations also
+    /// remain conservative until settled.
     pub fn shapeMayInvalidate(self: *const Owner, token: usize) bool {
-        if (token == 0 or self.active_compilations.load(.acquire) != 0) return true;
+        if (token == 0 or
+            self.active_compilations.load(.acquire) != 0 or
+            self.invalidating.load(.acquire))
+        {
+            return true;
+        }
         const bit = shapeFilterBit(token);
         return (self.watched_shape_filter[bit.word].load(.acquire) & (@as(u64, 1) << bit.mask)) != 0;
     }
 
     fn clearWatchedShapes(self: *Owner) void {
         for (&self.watched_shape_filter) |*word| word.store(0, .release);
+    }
+
+    fn accumulateWatchedShapeToken(filter: *[4]u64, token: usize) void {
+        if (token == 0) return;
+        const bit = shapeFilterBit(token);
+        filter[bit.word] |= @as(u64, 1) << bit.mask;
+    }
+
+    /// Atomically publish the exact survivor watched-shape Bloom filter without
+    /// ever passing through an intermediate all-zero state visible to concurrent
+    /// `parallel_js` mutators (#232).
+    fn rebuildWatchedShapesLocked(self: *Owner) void {
+        var filter: [4]u64 = @splat(0);
+        for (self.codes.items) |code| {
+            const operations = code.native_operations orelse continue;
+            for (operations.property_caches) |cache| {
+                for (cache.shape_tokens) |token| accumulateWatchedShapeToken(&filter, token);
+                accumulateWatchedShapeToken(&filter, cache.inherited_receiver_shape_token);
+                accumulateWatchedShapeToken(&filter, cache.inherited_holder_shape_token);
+            }
+            for (operations.global_binding_caches) |*gcache| {
+                if (gcache.environment_token.load(.acquire) > NativeGlobalBindingCache.publishing_token) {
+                    accumulateWatchedShapeToken(&filter, gcache.shape_token);
+                }
+            }
+        }
+        for (&self.watched_shape_filter, 0..) |*word, idx| {
+            word.store(filter[idx], .release);
+        }
     }
 
     pub const AdoptError = NativeCodePublicationError || error{ Invalidated, NativeArtifactIdExhausted };
@@ -2251,8 +2286,7 @@ pub const Owner = struct {
         self.codes.items.len = survivor_count;
         compactReadyTiers(&self.tiers);
         compactReadyOptimizerTiers(&self.optimizer_tiers);
-        self.clearWatchedShapes();
-        for (self.codes.items) |code| self.watchPublishedShapes(code);
+        self.rebuildWatchedShapesLocked();
 
         old_epoch.codes = retired_codes;
         old_epoch.retired = true;
@@ -2371,8 +2405,7 @@ pub const Owner = struct {
                     _ = self.live_bytes.fetchSub(removed_oom_bytes, .monotonic);
                     _ = self.reclaimed_artifacts.fetchAdd(removed_oom_count, .monotonic);
                     _ = self.reclaimed_bytes.fetchAdd(removed_oom_bytes, .monotonic);
-                    self.clearWatchedShapes();
-                    for (self.codes.items) |code| self.watchPublishedShapes(code);
+                    self.rebuildWatchedShapesLocked();
                 }
                 for (self.initial_execution_epoch.codes.items) |code| {
                     if (code.baseline_tier == baseline_tier) code.baseline_tier = null;
@@ -2438,8 +2471,7 @@ pub const Owner = struct {
             if (removed_count != 0) {
                 _ = self.live_artifacts.fetchSub(removed_count, .monotonic);
                 _ = self.live_bytes.fetchSub(removed_bytes, .monotonic);
-                self.clearWatchedShapes();
-                for (self.codes.items) |code| self.watchPublishedShapes(code);
+                self.rebuildWatchedShapesLocked();
 
                 // `.seq_cst` loads pair with `enterExecution`'s `.seq_cst` increment
                 // so no concurrent reader can observe a scrubbed link after we observe active == 0.
@@ -2787,6 +2819,11 @@ pub const Owner = struct {
             self.watchShapeToken(cache.inherited_receiver_shape_token);
             self.watchShapeToken(cache.inherited_holder_shape_token);
         }
+        for (operations.global_binding_caches) |*gcache| {
+            if (gcache.environment_token.load(.acquire) > NativeGlobalBindingCache.publishing_token) {
+                self.watchShapeToken(gcache.shape_token);
+            }
+        }
     }
 
     fn beginInvalidation(self: *Owner) void {
@@ -2821,6 +2858,13 @@ fn codeWatchesShape(code: *const CompiledCode, shape_token: usize) bool {
         if (cache.inherited_receiver_shape_token == shape_token or
             cache.inherited_holder_shape_token == shape_token)
             return true;
+    }
+    for (operations.global_binding_caches) |*gcache| {
+        if (gcache.environment_token.load(.acquire) > NativeGlobalBindingCache.publishing_token and
+            gcache.shape_token == shape_token)
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -2875,7 +2919,7 @@ fn compileConstantEntryWithPcMap(result_bits: u64, exit_bytecode_offset: ?usize)
     var memory = try CodeMemory.init(32);
     errdefer memory.deinit();
     var assembler = aarch64.Assembler.init(memory.writableBytes());
-    var pc_map = NativePcMapBuilder.init(std.heap.page_allocator, exit_bytecode_offset != null);
+    var pc_map = NativePcMapBuilder.init(std.heap.smp_allocator, exit_bytecode_offset != null);
     defer pc_map.deinit();
     try pc_map.mark(0, 0);
     try assembler.movImmediate64(1, result_bits);
@@ -2884,7 +2928,7 @@ fn compileConstantEntryWithPcMap(result_bits: u64, exit_bytecode_offset: ?usize)
     try assembler.movImmediate32(0, @backingInt(ExitStatus.complete));
     try assembler.ret();
     try memory.publish(assembler.bytes().len);
-    const native_pc_map = try pc_map.finish();
+    const native_pc_map = try pc_map.finishWithAllocator(std.heap.smp_allocator);
     errdefer if (native_pc_map) |metadata| metadata.destroy();
 
     const entry: NativeEntry = @ptrCast(@alignCast(memory.executableBytes().ptr));

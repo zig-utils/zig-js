@@ -12,6 +12,14 @@ const optimizer_x86_64 = @import("optimizer_x86_64.zig");
 const bc = @import("../bytecode.zig");
 const jit = @import("../jit.zig");
 const optimizer = @import("optimizer.zig");
+const representation = @import("representation.zig");
+const escape_analysis = @import("escape_analysis.zig");
+const scalar_replacement = @import("scalar_replacement.zig");
+const load_store_forwarding = @import("load_store_forwarding.zig");
+const bounds_check = @import("bounds_check.zig");
+const licm = @import("licm.zig");
+const regalloc = @import("regalloc.zig");
+const backend_contract = @import("backend_contract.zig");
 const aarch64 = @import("aarch64.zig");
 const Value = @import("../value.zig").Value;
 const Shape = @import("../shape.zig").Shape;
@@ -3654,6 +3662,86 @@ fn resolveAlias(initial: optimizer.ValueId, aliases: [jit.numeric_scratch_capaci
         current = aliases[current];
     }
     return error.UnsupportedChunk;
+}
+
+pub const VerifiedPassSummary = struct {
+    representation_nodes: usize,
+    escape_allocations: usize,
+    scalar_replaced_allocations: usize,
+    forwarded_loads: usize,
+    eliminated_bounds_checks: usize,
+    hoisted_invariants: usize,
+    allocated_intervals: usize,
+};
+
+/// Execute and verify all staged optimizer analysis/transform passes
+/// (`representation`, `escape_analysis`, `scalar_replacement`,
+/// `load_store_forwarding`, `bounds_check`, `licm`, `regalloc`) over `plan`
+/// as a differential verification gate before native lowering (#246).
+pub fn runVerifiedOptimizationPipeline(
+    chunk: *const bc.Chunk,
+    plan: *const optimizer.Plan,
+    allocator: std.mem.Allocator,
+) !VerifiedPassSummary {
+    var rep = try representation.analyze(plan, allocator);
+    defer rep.deinit();
+    try rep.verify(plan);
+
+    var esc = try escape_analysis.analyze(plan, allocator);
+    defer esc.deinit();
+    try esc.verify(plan);
+
+    var sra = try scalar_replacement.analyze(plan, &esc, chunk, allocator);
+    defer sra.deinit();
+    try sra.verify(plan, &esc, chunk);
+
+    var lsf = try load_store_forwarding.analyze(plan, chunk, .conservative_shared, allocator);
+    defer lsf.deinit();
+    try lsf.verify(plan, chunk, allocator);
+
+    var bce = try bounds_check.analyze(plan, chunk, allocator);
+    defer bce.deinit();
+    try bce.verify(plan, chunk);
+
+    var licm_plan = try licm.analyze(plan, chunk, allocator);
+    defer licm_plan.deinit();
+    try licm_plan.verify(plan, chunk);
+
+    const abi = backend_contract.TargetAbi.host() orelse .darwin_arm64;
+    var ra = try regalloc.allocate(plan, &rep, null, &sra, abi, allocator);
+    defer ra.deinit();
+    try ra.verify(plan, &rep, allocator);
+
+    var scalar_replaced_count: usize = 0;
+    for (sra.candidates) |cand| {
+        if (cand.eligible) scalar_replaced_count += 1;
+    }
+    var eliminated_bce: usize = 0;
+    for (bce.accesses) |acc| {
+        if (acc.decision != .keep_in_loop) eliminated_bce += 1;
+    }
+    return .{
+        .representation_nodes = rep.entries.len,
+        .escape_allocations = esc.allocations.len,
+        .scalar_replaced_allocations = scalar_replaced_count,
+        .forwarded_loads = lsf.forwarded_loads.len,
+        .eliminated_bounds_checks = eliminated_bce,
+        .hoisted_invariants = licm_plan.hoisted.len,
+        .allocated_intervals = ra.intervals.len,
+    };
+}
+
+/// Compile `chunk` through the verified optimizer pass pipeline before lowering
+/// and native code generation (#246).
+pub fn compileVerifiedWithAllocator(
+    chunk: *const bc.Chunk,
+    native_observability: bool,
+    scratch_allocator: std.mem.Allocator,
+) !jit.CompiledCode {
+    var plan = try optimizer.build(chunk, scratch_allocator);
+    defer plan.deinit();
+    _ = try runVerifiedOptimizationPipeline(chunk, &plan, scratch_allocator);
+    return compileWithObservability(chunk, native_observability, scratch_allocator);
 }
 
 pub fn compile(chunk: *const bc.Chunk) !jit.CompiledCode {

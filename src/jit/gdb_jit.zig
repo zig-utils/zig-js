@@ -73,7 +73,10 @@ pub fn stats() Stats {
 }
 
 fn lockProtocol() void {
-    while (!protocol_lock.tryLock()) std.atomic.spinLoopHint();
+    var spins: usize = 0;
+    while (!protocol_lock.tryLock()) : (spins += 1) {
+        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+    }
 }
 
 const Registration = struct {
@@ -131,15 +134,22 @@ fn publish(
 const LinuxFrameHooks = struct {
     register: *const fn (*const anyopaque) callconv(.c) void,
     deregister: *const fn (*const anyopaque) callconv(.c) void,
+    /// LLVM `libunwind` expects an FDE pointer whereas GNU `libgcc_s` expects
+    /// the start of the zero-terminated `.eh_frame` (CIE pointer) (#236).
+    expects_fde: bool,
 };
 
 fn resolveLinuxFrameHooks() ?LinuxFrameHooks {
     if (comptime builtin.os.tag != .linux or !builtin.link_libc) return null;
     const raw_reg = std.c.dlsym(null, "__register_frame") orelse return null;
     const raw_dereg = std.c.dlsym(null, "__deregister_frame") orelse return null;
+    const is_gnu_libgcc = std.c.dlsym(null, "__register_frame_info") != null;
+    const is_llvm_libunwind = !is_gnu_libgcc and
+        (std.c.dlsym(null, "__unw_add_dynamic_fde") != null or std.c.dlsym(null, "unw_init_local") != null);
     return .{
         .register = @ptrCast(@alignCast(raw_reg)),
         .deregister = @ptrCast(@alignCast(raw_dereg)),
+        .expects_fde = is_llvm_libunwind,
     };
 }
 
@@ -172,9 +182,7 @@ fn publishElf64(
     lockProtocol();
     defer protocol_lock.unlock();
     if (unwind) |info| {
-        // GNU libgcc_s `__register_frame` on Linux expects the start of the
-        // zero-terminated `.eh_frame` (CIE start), not the FDE pointer (#199).
-        if (hooks) |h| h.register(info.bytes.ptr);
+        if (hooks) |h| h.register(if (h.expects_fde) info.fde() else info.bytes.ptr);
     }
     const entry = &registration.entry;
     entry.next_entry = __jit_debug_descriptor.first_entry;
@@ -260,7 +268,7 @@ fn unpublishElf64(opaque_registration: *anyopaque) void {
     __jit_debug_descriptor.action_flag = .no_action;
     __jit_debug_descriptor.relevant_entry = null;
     if (registration.unwind) |unwind| {
-        if (hooks) |h| h.deregister(unwind.bytes.ptr);
+        if (hooks) |h| h.deregister(if (h.expects_fde) unwind.fde() else unwind.bytes.ptr);
         _ = accounting.live_unwind_bytes.fetchSub(unwind.bytes.len, .release);
     }
     _ = accounting.live_registrations.fetchSub(1, .release);

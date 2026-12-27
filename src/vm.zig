@@ -3245,7 +3245,10 @@ fn publishNativeGlobalBinding(cache: *jit.NativeGlobalBindingCache, vm: *Interpr
     const slot: usize = @intCast(object_cache.slot);
     if (slot >= object_cache.object.slotsItems().len or object_cache.object.slotsState() == null) return;
     const byte_offset = std.math.mul(u64, object_cache.slot, @sizeOf(Value)) catch return;
-    _ = cache.publish(@intFromPtr(object_cache.env), @intFromPtr(object_cache.shape), byte_offset, epoch);
+    const shape_token = @intFromPtr(object_cache.shape);
+    if (cache.publish(@intFromPtr(object_cache.env), shape_token, byte_offset, epoch)) {
+        if (vm.jit_owner) |owner| owner.watchShapeToken(shape_token);
+    }
 }
 
 fn nativeGetProperty(

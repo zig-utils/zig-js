@@ -49,7 +49,7 @@ pub const CompileRequest = struct {
     function_id: u64,
     target_tier: Tier,
     priority: Priority,
-    epoch: u32,
+    epoch: u64,
     heat_score: u64,
     bytecode_size: u32,
 };
@@ -60,7 +60,7 @@ pub const CompileJob = struct {
     function_id: u64,
     target_tier: Tier,
     priority: Priority,
-    epoch: u32,
+    epoch: u64,
     heat_score: u64,
     bytecode_size: u32,
 };
@@ -367,7 +367,7 @@ pub const CompileQueue = struct {
     pub fn tryCommitPublish(
         self: *CompileQueue,
         job_id: u64,
-        current_epoch: u32,
+        current_epoch: u64,
         compile_elapsed_ns: u64,
     ) PublishCommitResult {
         self.acquireLock();
@@ -418,7 +418,7 @@ pub const CompileQueue = struct {
 
     /// Cancel all pending and in-flight jobs for `(realm_id, function_id)` whose
     /// epoch is strictly older than `min_valid_epoch`.
-    pub fn cancelFunction(self: *CompileQueue, realm_id: u64, function_id: u64, min_valid_epoch: u32) usize {
+    pub fn cancelFunction(self: *CompileQueue, realm_id: u64, function_id: u64, min_valid_epoch: u64) usize {
         self.acquireLock();
         defer self.releaseLock();
 

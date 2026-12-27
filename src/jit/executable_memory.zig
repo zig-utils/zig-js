@@ -345,6 +345,10 @@ pub const Memory = struct {
     used: usize = 0,
     state: State = .writable,
     slab: ?*DarwinJitSlab = null,
+    /// Owning thread for Darwin `MAP_JIT` writable state (`pthread_jit_write_protect_np`
+    /// is thread-local, so publishing or dropping a writable `Memory` from another
+    /// thread would underflow `darwin_jit_write_depth`, #237).
+    darwin_write_owner: ?std.Thread.Id = null,
     /// Non-zero byte offset inside `mapping` of a `RtlAddFunctionTable`-registered
     /// Windows x64 `RUNTIME_FUNCTION` record (unregistered before `VirtualFree`).
     win64_runtime_fn_offset: u32 = 0,
@@ -374,6 +378,7 @@ pub const Memory = struct {
                         return .{
                             .mapping = sub.slice,
                             .slab = sub.slab,
+                            .darwin_write_owner = std.Thread.getCurrentId(),
                         };
                     } else |err| {
                         cancelMappingReservation(sub_size);
@@ -393,7 +398,7 @@ pub const Memory = struct {
                 // MAP_JIT write protection is thread-local. The compiling
                 // thread alone receives the writable view until publication.
                 enterDarwinJitWrite();
-                return .{ .mapping = result };
+                return .{ .mapping = result, .darwin_write_owner = std.Thread.getCurrentId() };
             },
             .posix_mprotect => {
                 const capacity = alignedCapacity(min_capacity) catch return error.InvalidCapacity;
@@ -426,7 +431,11 @@ pub const Memory = struct {
             const retired_code_bytes = if (self.state == .executable) self.used else 0;
             switch (comptime selected.backend) {
                 .darwin_map_jit => {
-                    if (self.state == .writable) leaveDarwinJitWrite();
+                    if (self.state == .writable) {
+                        assertDarwinWriteOwner(self.darwin_write_owner);
+                        self.darwin_write_owner = null;
+                        leaveDarwinJitWrite();
+                    }
                     if (self.slab) |slab| {
                         darwin_slab_pool.release(slab);
                         recordRetirement(retired_mapping_bytes, retired_code_bytes);
@@ -471,21 +480,34 @@ pub const Memory = struct {
             // write mode (`pthread_jit_write_protect_np(1)`) and POSIX/Windows
             // remove write permission before `sys_icache_invalidate`.
             switch (comptime selected.backend) {
-                .darwin_map_jit => leaveDarwinJitWrite(),
+                .darwin_map_jit => {
+                    assertDarwinWriteOwner(self.darwin_write_owner);
+                    self.darwin_write_owner = null;
+                    leaveDarwinJitWrite();
+                    if (darwin_jit_write_depth == 0) {
+                        synchronizeInstructionCache(self.mapping.ptr, used);
+                    } else {
+                        // A nested writable `Memory` still holds MAP_JIT write
+                        // mode on this thread; defer icache invalidation until
+                        // write protection is re-enabled at depth == 0 (#237).
+                        recordPendingDarwinIcacheFlush(self.mapping.ptr, used);
+                    }
+                },
                 .posix_mprotect => {
                     const aligned: []align(std.heap.page_size_min) u8 = @alignCast(self.mapping);
                     try std.process.protectMemory(aligned, .{
                         .read = true,
                         .execute = true,
                     });
+                    synchronizeInstructionCache(self.mapping.ptr, used);
                 },
                 .windows_virtual_protect => {
                     var old_protect: u32 = 0;
                     if (VirtualProtect(self.mapping.ptr, self.mapping.len, 0x20, &old_protect) == 0)
                         return error.AccessDenied;
+                    synchronizeInstructionCache(self.mapping.ptr, used);
                 },
             }
-            synchronizeInstructionCache(self.mapping.ptr, used);
             self.used = used;
             self.state = .executable;
             recordPublication(used);
@@ -558,7 +580,43 @@ const darwin_slab_size: usize = 256 * 1024;
 const darwin_slab_max_suballoc: usize = 64 * 1024;
 const darwin_suballoc_align: usize = 16;
 
+const PendingDarwinIcacheFlush = struct {
+    ptr: [*]const u8,
+    len: usize,
+};
+
 threadlocal var darwin_jit_write_depth: usize = 0;
+threadlocal var darwin_pending_flushes: [16]PendingDarwinIcacheFlush = undefined;
+threadlocal var darwin_pending_flush_count: usize = 0;
+
+fn assertDarwinWriteOwner(owner: ?std.Thread.Id) void {
+    if (owner) |expected| {
+        if (expected != std.Thread.getCurrentId()) {
+            @panic("Darwin MAP_JIT writable Memory published or deinitialized on a different thread");
+        }
+    }
+}
+
+fn recordPendingDarwinIcacheFlush(ptr: [*]const u8, len: usize) void {
+    if (darwin_pending_flush_count < darwin_pending_flushes.len) {
+        darwin_pending_flushes[darwin_pending_flush_count] = .{ .ptr = ptr, .len = len };
+        darwin_pending_flush_count += 1;
+    } else {
+        // Queue full: toggle WP briefly to flush immediately under RX state.
+        pthread_jit_write_protect_np(1);
+        flushPendingDarwinIcache();
+        synchronizeInstructionCache(ptr, len);
+        pthread_jit_write_protect_np(0);
+    }
+}
+
+fn flushPendingDarwinIcache() void {
+    const count = darwin_pending_flush_count;
+    darwin_pending_flush_count = 0;
+    for (darwin_pending_flushes[0..count]) |item| {
+        synchronizeInstructionCache(item.ptr, item.len);
+    }
+}
 
 fn enterDarwinJitWrite() void {
     if (darwin_jit_write_depth == 0) pthread_jit_write_protect_np(0);
@@ -566,9 +624,14 @@ fn enterDarwinJitWrite() void {
 }
 
 fn leaveDarwinJitWrite() void {
-    std.debug.assert(darwin_jit_write_depth > 0);
+    if (darwin_jit_write_depth == 0) {
+        @panic("Darwin MAP_JIT write depth underflow");
+    }
     darwin_jit_write_depth -= 1;
-    if (darwin_jit_write_depth == 0) pthread_jit_write_protect_np(1);
+    if (darwin_jit_write_depth == 0) {
+        pthread_jit_write_protect_np(1);
+        flushPendingDarwinIcache();
+    }
 }
 
 const DarwinJitSlab = struct {
@@ -618,14 +681,6 @@ const DarwinJitSlabPool = struct {
                     .slab = slab,
                 };
             }
-            // Retire current active slab: drop the pool's reference.
-            const prev_refs = slab.refs.fetchSub(1, .acq_rel);
-            self.active = null;
-            if (prev_refs == 1) {
-                _ = self.live_os_slab_bytes.fetchSub(slab.mapping.len, .acq_rel);
-                std.posix.munmap(slab.mapping);
-                std.heap.smp_allocator.destroy(slab);
-            }
         }
 
         const max_cap = maxMappingBytes();
@@ -634,8 +689,8 @@ const DarwinJitSlabPool = struct {
         else
             darwin_slab_size;
         const slab_capacity = alignedCapacity(target_slab_bytes) catch return error.InvalidCapacity;
-        // Enforce explicit OS slab mapping cap so retired slabs with tiny live sub-allocs
-        // cannot bypass `max_mapping_bytes` (#198).
+        // Enforce explicit OS slab mapping cap BEFORE retiring `self.active` so
+        // a failed allocation cannot orphan a slab with remaining space (#238).
         if (max_cap != 0) {
             const cur_os = self.live_os_slab_bytes.load(.acquire);
             const cap_limit = @max(max_cap, slab_capacity);
@@ -657,6 +712,15 @@ const DarwinJitSlabPool = struct {
             .refs = .init(2),
         };
         _ = self.live_os_slab_bytes.fetchAdd(mapping.len, .acq_rel);
+        // Retire the previous active slab only after the replacement slab is live.
+        if (self.active) |prev_slab| {
+            const prev_refs = prev_slab.refs.fetchSub(1, .acq_rel);
+            if (prev_refs == 1) {
+                _ = self.live_os_slab_bytes.fetchSub(prev_slab.mapping.len, .acq_rel);
+                std.posix.munmap(prev_slab.mapping);
+                std.heap.smp_allocator.destroy(prev_slab);
+            }
+        }
         self.active = slab;
         return .{
             .slice = slab.mapping[0..size],

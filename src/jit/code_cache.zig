@@ -241,6 +241,10 @@ pub const Entry = struct {
     active_readers: std.atomic.Value(usize),
     retired: std.atomic.Value(bool),
     symbol_record: ?*SymbolRecord = null,
+    /// Intrusive LRU doubly-linked list links for live entries (`lru_head` is
+    /// oldest/coldest, `lru_tail` is newest/hottest, #245).
+    lru_prev: ?*Entry = null,
+    lru_next: ?*Entry = null,
     /// Intrusive list link for deferred retirement while readers drain.
     /// Infallible and allocation-free so `retireEntryLocked` can never OOM or
     /// spin while holding `CodeCache.lock`.
@@ -286,6 +290,8 @@ pub const CodeCache = struct {
 
     live: std.ArrayListUnmanaged(*Entry) = .empty,
     id_to_index: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    lru_head: ?*Entry = null,
+    lru_tail: ?*Entry = null,
     retired_head: ?*Entry = null,
     retired_entries: usize = 0,
 
@@ -441,6 +447,27 @@ pub const CodeCache = struct {
         var sym_rec: ?*SymbolRecord = null;
         errdefer if (sym_rec) |rec| rec.destroy(self.allocator, self.config.observability);
 
+        // Pre-check immovable byte budget (retired + pinned live entries) before
+        // calling external `Publisher.publish` so append-only streams like
+        // `perf_jitdump` are not polluted when admission will fail with
+        // `CodeBudgetExceeded` (#239).
+        var precheck_destroy_head: ?*Entry = null;
+        defer self.destroyChain(precheck_destroy_head);
+        {
+            self.acquireLock();
+            defer self.lock.unlock();
+            _ = self.reclaimRetiredLocked(&precheck_destroy_head);
+            var pinned_live_bytes: usize = 0;
+            for (self.live.items) |live_entry| {
+                if (live_entry.active_readers.load(.acquire) != 0) {
+                    pinned_live_bytes +|= live_entry.code_bytes;
+                }
+            }
+            if ((self.retired_code_bytes +| pinned_live_bytes) +| code_bytes > self.config.max_code_bytes) {
+                return error.CodeBudgetExceeded;
+            }
+        }
+
         var total_meta_bytes = metadata_bytes;
         // Build SymbolRecord and invoke external publisher OUTSIDE `self.lock`
         // and BEFORE evicting any live cache victims, so I/O/global locks never
@@ -538,6 +565,7 @@ pub const CodeCache = struct {
             };
             self.live.appendAssumeCapacity(entry);
             self.id_to_index.putAssumeCapacity(id, live_idx);
+            self.lruAppendLocked(entry);
             self.live_code_bytes += code_bytes;
             self.live_metadata_bytes += total_meta_bytes;
             if (sym_rec != null) self.live_symbol_registrations += 1;
@@ -561,6 +589,7 @@ pub const CodeCache = struct {
         const t = self.tick;
         self.tick += 1;
         entry.last_used_tick.store(t, .release);
+        self.lruMoveToTailLocked(entry);
         return .{ .entry = entry };
     }
 
@@ -622,10 +651,43 @@ pub const CodeCache = struct {
         return reclaimed;
     }
 
+    fn lruAppendLocked(self: *CodeCache, entry: *Entry) void {
+        entry.lru_prev = self.lru_tail;
+        entry.lru_next = null;
+        if (self.lru_tail) |tail| {
+            tail.lru_next = entry;
+        } else {
+            self.lru_head = entry;
+        }
+        self.lru_tail = entry;
+    }
+
+    fn lruUnlinkLocked(self: *CodeCache, entry: *Entry) void {
+        if (entry.lru_prev) |prev| {
+            prev.lru_next = entry.lru_next;
+        } else {
+            self.lru_head = entry.lru_next;
+        }
+        if (entry.lru_next) |next| {
+            next.lru_prev = entry.lru_prev;
+        } else {
+            self.lru_tail = entry.lru_prev;
+        }
+        entry.lru_prev = null;
+        entry.lru_next = null;
+    }
+
+    fn lruMoveToTailLocked(self: *CodeCache, entry: *Entry) void {
+        if (self.lru_tail == entry) return;
+        self.lruUnlinkLocked(entry);
+        self.lruAppendLocked(entry);
+    }
+
     fn removeLiveAtLocked(self: *CodeCache, idx: usize) *Entry {
         const removed = self.live.swapRemove(idx);
         const existed = self.id_to_index.remove(removed.id);
         std.debug.assert(existed);
+        self.lruUnlinkLocked(removed);
         if (idx < self.live.items.len) {
             const moved = self.live.items[idx];
             self.id_to_index.putAssumeCapacity(moved.id, idx);
@@ -684,51 +746,52 @@ pub const CodeCache = struct {
         destroy_head: *?*Entry,
     ) EvictionReport {
         var report = EvictionReport{};
-        while (self.live_code_bytes > target_code_bytes or self.live.items.len > target_entries) {
-            var victim_idx: ?usize = null;
-            var victim_pinned = true;
-            var victim_tick: u64 = std.math.maxInt(u64);
-            var skipped_young: usize = 0;
-
-            for (self.live.items, 0..) |entry, idx| {
+        var skipped_young: usize = 0;
+        // Intrusive LRU traversal (`lru_head -> lru_tail` is strictly ordered
+        // by ascending `last_used_tick`): pass 1 evicts unpinned cold entries
+        // in O(N), pass 2 (only if `allow_pinned`) evicts pinned cold entries (#245).
+        var pass: u8 = 0;
+        while (pass < (if (allow_pinned) @as(u8, 2) else @as(u8, 1))) : (pass += 1) {
+            const evict_pinned_pass = (pass == 1);
+            var cur = self.lru_head;
+            while (cur) |entry| {
+                if (self.live_code_bytes <= target_code_bytes and self.live.items.len <= target_entries) {
+                    return report;
+                }
+                const next = entry.lru_next;
                 const age = self.epoch -| entry.inserted_epoch;
                 if (!force_young and age < self.config.min_age_epochs) {
-                    skipped_young += 1;
+                    if (!evict_pinned_pass) skipped_young += 1;
+                    cur = next;
                     continue;
                 }
                 const pinned = entry.active_readers.load(.acquire) != 0;
-                if (pinned and !allow_pinned) continue;
-                const t = entry.last_used_tick.load(.acquire);
-                // Prefer unpinned cold entries over pinned ones; break ties by LRU tick.
-                if (victim_idx == null or
-                    (!pinned and victim_pinned) or
-                    (pinned == victim_pinned and t < victim_tick))
-                {
-                    victim_idx = idx;
-                    victim_pinned = pinned;
-                    victim_tick = t;
+                if (pinned != evict_pinned_pass) {
+                    cur = next;
+                    continue;
                 }
+                const idx = self.id_to_index.get(entry.id) orelse unreachable;
+                _ = self.removeLiveAtLocked(idx);
+                const cbytes = entry.code_bytes;
+                self.live_code_bytes -= cbytes;
+                self.live_metadata_bytes -= entry.metadata_bytes;
+                if (entry.symbol_record != null) self.live_symbol_registrations -= 1;
+                self.total_evictions += 1;
+                report.evicted_entries += 1;
+                const before_reclaimed = self.total_reclamations;
+                self.retireEntryLocked(entry, destroy_head);
+                if (self.total_reclamations > before_reclaimed) {
+                    report.reclaimed_immediately += 1;
+                    report.reclaimed_code_bytes += cbytes;
+                } else {
+                    report.deferred_entries += 1;
+                }
+                cur = next;
             }
-            if (victim_idx == null) {
-                report.thrash_skipped += skipped_young;
-                self.total_thrash_skips += skipped_young;
-                break;
-            }
-            const entry = self.removeLiveAtLocked(victim_idx.?);
-            const cbytes = entry.code_bytes;
-            self.live_code_bytes -= cbytes;
-            self.live_metadata_bytes -= entry.metadata_bytes;
-            if (entry.symbol_record != null) self.live_symbol_registrations -= 1;
-            self.total_evictions += 1;
-            report.evicted_entries += 1;
-            const before_reclaimed = self.total_reclamations;
-            self.retireEntryLocked(entry, destroy_head);
-            if (self.total_reclamations > before_reclaimed) {
-                report.reclaimed_immediately += 1;
-                report.reclaimed_code_bytes += cbytes;
-            } else {
-                report.deferred_entries += 1;
-            }
+        }
+        if ((self.live_code_bytes > target_code_bytes or self.live.items.len > target_entries) and skipped_young > 0) {
+            report.thrash_skipped += skipped_young;
+            self.total_thrash_skips += skipped_young;
         }
         return report;
     }

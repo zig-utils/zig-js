@@ -501,6 +501,41 @@ pub fn buildEhFrameForArch(
     return buildEhFrameForArchWithEncoding(allocator, arch, artifact, .pcrel);
 }
 
+fn aarch64PrologueLandingPad(code: []const u8) struct {
+    pad_bytes: u32,
+    has_bti: bool,
+    has_pac: bool,
+} {
+    var offset: usize = 0;
+    var has_bti = false;
+    var has_pac = false;
+    if (code.len >= 4) {
+        const w0 = std.mem.readInt(u32, code[0..4], .little);
+        if (w0 == 0xd503241f or w0 == 0xd503245f or w0 == 0xd503249f or w0 == 0xd50324df) {
+            has_bti = true;
+            offset += 4;
+        }
+    }
+    if (code.len >= offset + 4) {
+        const w = std.mem.readInt(u32, code[offset..][0..4], .little);
+        if (w == 0xd503233f or w == 0xd503237f) { // paciasp / pacibsp
+            has_pac = true;
+            offset += 4;
+        }
+    }
+    return .{
+        .pad_bytes = @intCast(offset),
+        .has_bti = has_bti,
+        .has_pac = has_pac,
+    };
+}
+
+fn aarch64EpilogueHasAut(code: []const u8, epilogue_offset: usize) bool {
+    if (code.len < epilogue_offset + 12) return false;
+    const w = std.mem.readInt(u32, code[epilogue_offset + 4 ..][0..4], .little);
+    return w == 0xd50323bf or w == 0xd50323ff; // autiasp / autibsp
+}
+
 pub fn buildEhFrameForArchWithEncoding(
     allocator: std.mem.Allocator,
     arch: std.Target.Cpu.Arch,
@@ -547,23 +582,30 @@ pub fn buildEhFrameForArchWithEncoding(
         },
         .aarch64_frame_pointer => |frame| {
             if (arch != .aarch64) return error.NativeCodePublicationFailed;
+            const pad = aarch64PrologueLandingPad(artifact.code);
             const epilogue_offset: usize = frame.epilogue_offset;
-            if (epilogue_offset < 8 or epilogue_offset > artifact.code.len or
-                artifact.code.len - epilogue_offset != 8 or
+            const has_aut_epilogue = pad.has_pac and aarch64EpilogueHasAut(artifact.code, epilogue_offset);
+            const expected_tail: usize = if (has_aut_epilogue) 12 else 8;
+            if (epilogue_offset < pad.pad_bytes + 8 or epilogue_offset > artifact.code.len or
+                artifact.code.len - epilogue_offset != expected_tail or
                 frame.saved_gpr_count > 10 or frame.saved_gpr_count % 2 != 0 or
                 frame.saved_float_count > 8 or frame.saved_float_count % 2 != 0)
                 return error.NativeCodePublicationFailed;
-            const prologue = [_]u8{
-                0x44, // advance 4: stp x29/x30 has completed
-                0x0e, 0x10, // CFA offset 16
-                0x9d, 0x02, // x29 at CFA-16
-                0x9e, 0x01, // x30 at CFA-8
-                0x44, // advance 4: mov x29,sp has completed
-                0x0d, 0x1d, // CFA register x29
-            };
-            @memcpy(cfi_storage[0..prologue.len], &prologue);
-            cfi_len = prologue.len;
-            var current_pc: u32 = 8;
+            if (pad.has_pac) {
+                try writeCfiAdvance(&cfi_storage, &cfi_len, pad.pad_bytes);
+                try writeCfiByte(&cfi_storage, &cfi_len, 0x2d); // DW_CFA_AARCH64_negate_ra_state
+                try writeCfiAdvance(&cfi_storage, &cfi_len, 4);
+            } else {
+                try writeCfiAdvance(&cfi_storage, &cfi_len, pad.pad_bytes + 4);
+            }
+            try writeCfiByte(&cfi_storage, &cfi_len, 0x0e); // DW_CFA_def_cfa_offset
+            try writeCfiUleb(&cfi_storage, &cfi_len, 16);
+            try writeCfiOffset(&cfi_storage, &cfi_len, 29, 2); // x29 at CFA-16
+            try writeCfiOffset(&cfi_storage, &cfi_len, 30, 1); // x30 at CFA-8
+            try writeCfiAdvance(&cfi_storage, &cfi_len, 4); // mov x29, sp has completed
+            try writeCfiByte(&cfi_storage, &cfi_len, 0x0d); // DW_CFA_def_cfa_register
+            try writeCfiUleb(&cfi_storage, &cfi_len, 29); // x29
+            var current_pc: u32 = pad.pad_bytes + 8;
             var pair_index: u8 = 0;
             while (pair_index < frame.saved_gpr_count / 2) : (pair_index += 1) {
                 try writeCfiAdvance(&cfi_storage, &cfi_len, 4);
@@ -595,6 +637,10 @@ pub fn buildEhFrameForArchWithEncoding(
                 try writeCfiSameValue(&cfi_storage, &cfi_len, @intCast(19 + index));
             for (0..frame.saved_float_count) |index|
                 try writeCfiSameValue(&cfi_storage, &cfi_len, @intCast(72 + index));
+            if (has_aut_epilogue) {
+                try writeCfiAdvance(&cfi_storage, &cfi_len, 4);
+                try writeCfiByte(&cfi_storage, &cfi_len, 0x2d); // DW_CFA_AARCH64_negate_ra_state
+            }
         },
         .x86_64_frame_pointer => |frame| {
             if (arch != .x86_64) return error.NativeCodePublicationFailed;
@@ -989,11 +1035,14 @@ pub fn encodeWindowsArm64UnwindInfoBuf(
             clen = 1;
         },
         .aarch64_frame_pointer => |frame| {
+            const pad = aarch64PrologueLandingPad(code);
             const epilogue_offset: usize = frame.epilogue_offset;
+            const has_aut_epilogue = pad.has_pac and aarch64EpilogueHasAut(code, epilogue_offset);
+            const expected_tail: usize = if (has_aut_epilogue) 12 else 8;
             const restore_instrs: usize = frame.saved_float_count / 2 + frame.saved_gpr_count / 2;
             const restore_bytes: usize = restore_instrs * 4;
-            if (epilogue_offset < 8 or epilogue_offset < restore_bytes or epilogue_offset > code.len or
-                code.len - epilogue_offset != 8 or
+            if (epilogue_offset < pad.pad_bytes + 8 or epilogue_offset < restore_bytes or epilogue_offset > code.len or
+                code.len - epilogue_offset != expected_tail or
                 frame.saved_gpr_count > 10 or (frame.saved_gpr_count % 2) != 0 or
                 frame.saved_float_count > 8 or (frame.saved_float_count % 2) != 0)
                 return error.NativeCodePublicationFailed;
@@ -1019,6 +1068,14 @@ pub fn encodeWindowsArm64UnwindInfoBuf(
             clen += 1;
             codes[clen] = 0x81; // save_fplr_x (Z=1 => -16)
             clen += 1;
+            if (pad.has_pac) {
+                codes[clen] = 0xfc; // pac_sign_lr (paciasp/pacibsp)
+                clen += 1;
+            }
+            if (pad.has_bti) {
+                codes[clen] = 0xe3; // nop (bti landing pad)
+                clen += 1;
+            }
             codes[clen] = 0xe4; // prologue end
             clen += 1;
 
@@ -1042,6 +1099,10 @@ pub fn encodeWindowsArm64UnwindInfoBuf(
             }
             codes[clen] = 0x81; // ldp x29, x30, [sp], #16
             clen += 1;
+            if (has_aut_epilogue) {
+                codes[clen] = 0xfc; // pac_sign_lr (autiasp/autibsp)
+                clen += 1;
+            }
             codes[clen] = 0xe4; // epilogue end
             clen += 1;
 

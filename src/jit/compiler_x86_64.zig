@@ -171,7 +171,7 @@ pub fn compileConstantEntryCode(
 pub fn compileConstantEntry(result_bits: u64, exit_bytecode_offset: ?usize) !jit.CompiledCode {
     const host_abi = TargetAbi.host() orelse return error.UnsupportedTarget;
     if (host_abi.isa() != .x86_64) return error.UnsupportedTarget;
-    var cc = try compileConstantEntryCode(std.heap.page_allocator, result_bits, exit_bytecode_offset, host_abi, .{});
+    var cc = try compileConstantEntryCode(std.heap.smp_allocator, result_bits, exit_bytecode_offset, host_abi, .{});
     defer cc.deinit();
     var published = try cc.envelope().publishVerified();
     errdefer published.memory.deinit();

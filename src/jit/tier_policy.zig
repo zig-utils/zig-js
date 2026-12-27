@@ -120,7 +120,7 @@ pub const FunctionProfile = struct {
     consecutive_failures: u16 = 0,
     backoff_shift: u5 = 0,
     cooldown_until_heat: u64 = 0,
-    evidence_epoch: u32 = 0,
+    evidence_epoch: u64 = 0,
     last_reason: ?BackoffReason = null,
 
     pub fn heat(self: *const FunctionProfile, cfg: Config) u64 {
@@ -306,7 +306,7 @@ pub const FunctionProfile = struct {
     /// or type profile stability), reopening eligibility up to `permanent_max_tier`
     /// without erasing `.unsupported_feature` caps.
     pub fn noteEvidenceChange(self: *FunctionProfile) void {
-        self.evidence_epoch = if (self.evidence_epoch == std.math.maxInt(u32)) 1 else self.evidence_epoch + 1;
+        self.evidence_epoch = if (self.evidence_epoch == std.math.maxInt(u64)) 1 else self.evidence_epoch + 1;
         self.pinned_max_tier = self.permanent_max_tier;
         if (self.permanent_max_tier != .interpreter) {
             self.consecutive_failures = 0;
@@ -335,7 +335,7 @@ pub const SharedFunctionProfile = struct {
     consecutive_failures: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
     backoff_shift: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     cooldown_until_heat: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    evidence_epoch: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    evidence_epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     last_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(0xff),
     snapshot_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     transition_lock: std.atomic.Mutex = .unlocked,
@@ -344,7 +344,7 @@ pub const SharedFunctionProfile = struct {
         return .{ .bytecode_size = bytecode_size };
     }
 
-    pub fn epoch(self: *const SharedFunctionProfile) u32 {
+    pub fn epoch(self: *const SharedFunctionProfile) u64 {
         return self.evidence_epoch.load(.acquire);
     }
 
@@ -354,7 +354,10 @@ pub const SharedFunctionProfile = struct {
 
     pub fn snapshot(self: *const SharedFunctionProfile) FunctionProfile {
         // Lock-free seqlock retry loop ensures correlated tier/pin/cooldown/epoch
-        // fields are never observed in a torn mid-transition state.
+        // fields are never observed in a torn mid-transition state even on
+        // weakly-ordered ARM64 hardware (#234): all payload loads use `.acquire`
+        // and the closing `seq2` load uses `.seq_cst` so no payload read can
+        // reorder past `seq2`.
         while (true) {
             const seq1 = self.snapshot_seq.load(.acquire);
             if ((seq1 & 1) != 0) {
@@ -367,19 +370,19 @@ pub const SharedFunctionProfile = struct {
                 .current_tier = @enumFromInt(self.current_tier.load(.acquire)),
                 .pinned_max_tier = @enumFromInt(self.pinned_max_tier.load(.acquire)),
                 .permanent_max_tier = @enumFromInt(self.permanent_max_tier.load(.acquire)),
-                .entries = self.entries.load(.monotonic),
-                .backedges = self.backedges.load(.monotonic),
-                .polymorphic_sites = self.polymorphic_sites.load(.monotonic),
-                .deopt_count = self.deopt_count.load(.monotonic),
-                .invalidation_count = self.invalidation_count.load(.monotonic),
-                .reject_count = self.reject_count.load(.monotonic),
-                .consecutive_failures = self.consecutive_failures.load(.monotonic),
-                .backoff_shift = @intCast(@min(self.backoff_shift.load(.monotonic), 31)),
+                .entries = self.entries.load(.acquire),
+                .backedges = self.backedges.load(.acquire),
+                .polymorphic_sites = self.polymorphic_sites.load(.acquire),
+                .deopt_count = self.deopt_count.load(.acquire),
+                .invalidation_count = self.invalidation_count.load(.acquire),
+                .reject_count = self.reject_count.load(.acquire),
+                .consecutive_failures = self.consecutive_failures.load(.acquire),
+                .backoff_shift = @intCast(@min(self.backoff_shift.load(.acquire), 31)),
                 .cooldown_until_heat = self.cooldown_until_heat.load(.acquire),
                 .evidence_epoch = self.evidence_epoch.load(.acquire),
                 .last_reason = if (raw_reason == 0xff) null else @enumFromInt(raw_reason),
             };
-            const seq2 = self.snapshot_seq.load(.acquire);
+            const seq2 = self.snapshot_seq.load(.seq_cst);
             if (seq1 == seq2) return prof;
         }
     }
@@ -404,14 +407,14 @@ pub const SharedFunctionProfile = struct {
     /// changed since compilation started or if `new_tier` exceeds `pinned_max_tier`.
     /// Serialized under `transition_lock` so concurrent `recordFailure` /
     /// `noteEvidenceChange` calls cannot race or lose permanent tier caps.
-    fn bumpEvidenceEpochLocked(self: *SharedFunctionProfile) u32 {
+    fn bumpEvidenceEpochLocked(self: *SharedFunctionProfile) u64 {
         const cur = self.evidence_epoch.load(.monotonic);
-        const next: u32 = if (cur == std.math.maxInt(u32)) 1 else cur + 1;
+        const next: u64 = if (cur == std.math.maxInt(u64)) 1 else cur + 1;
         self.evidence_epoch.store(next, .release);
         return next;
     }
 
-    pub fn tryCommitTierPromotion(self: *SharedFunctionProfile, new_tier: Tier, expected_epoch: u32) bool {
+    pub fn tryCommitTierPromotion(self: *SharedFunctionProfile, new_tier: Tier, expected_epoch: u64) bool {
         self.lockTransition();
         defer self.transition_lock.unlock();
         if (self.evidence_epoch.load(.acquire) != expected_epoch) return false;
@@ -420,7 +423,9 @@ pub const SharedFunctionProfile = struct {
         const cur = self.current_tier.load(.acquire);
         if (cur < @intFromEnum(new_tier)) {
             const seq = self.snapshot_seq.load(.monotonic);
-            self.snapshot_seq.store(seq +% 1, .release);
+            // `.seq_cst` odd store ensures subsequent payload writes cannot float
+            // above the odd sequence transition on weakly-ordered ARM64 (#234).
+            self.snapshot_seq.store(seq +% 1, .seq_cst);
             self.current_tier.store(@intFromEnum(new_tier), .release);
             self.consecutive_failures.store(0, .release);
             self.backoff_shift.store(0, .release);
@@ -439,7 +444,7 @@ pub const SharedFunctionProfile = struct {
         var snap = self.snapshot();
         const decision = snap.recordFailure(attempted_tier, reason, cfg);
         const seq = self.snapshot_seq.load(.monotonic);
-        self.snapshot_seq.store(seq +% 1, .release);
+        self.snapshot_seq.store(seq +% 1, .seq_cst);
         if (reason == .transient_deopt or reason == .shape_invalidation or reason == .polymorphic_site or reason == .unsupported_feature) {
             _ = self.bumpEvidenceEpochLocked();
         }
@@ -447,12 +452,12 @@ pub const SharedFunctionProfile = struct {
         self.pinned_max_tier.store(@intFromEnum(snap.pinned_max_tier), .release);
         self.permanent_max_tier.store(@intFromEnum(snap.permanent_max_tier), .release);
         self.current_tier.store(@intFromEnum(snap.current_tier), .release);
-        self.polymorphic_sites.store(snap.polymorphic_sites, .monotonic);
-        self.deopt_count.store(snap.deopt_count, .monotonic);
-        self.invalidation_count.store(snap.invalidation_count, .monotonic);
-        self.reject_count.store(snap.reject_count, .monotonic);
-        self.consecutive_failures.store(snap.consecutive_failures, .monotonic);
-        self.backoff_shift.store(snap.backoff_shift, .monotonic);
+        self.polymorphic_sites.store(snap.polymorphic_sites, .release);
+        self.deopt_count.store(snap.deopt_count, .release);
+        self.invalidation_count.store(snap.invalidation_count, .release);
+        self.reject_count.store(snap.reject_count, .release);
+        self.consecutive_failures.store(snap.consecutive_failures, .release);
+        self.backoff_shift.store(snap.backoff_shift, .release);
         self.cooldown_until_heat.store(snap.cooldown_until_heat, .release);
         self.snapshot_seq.store(seq +% 2, .release);
         return decision;
@@ -460,11 +465,11 @@ pub const SharedFunctionProfile = struct {
 
     /// Advance evidence epoch and reopen eligibility up to `permanent_max_tier`
     /// without erasing `.unsupported_feature` caps.
-    pub fn noteEvidenceChange(self: *SharedFunctionProfile) u32 {
+    pub fn noteEvidenceChange(self: *SharedFunctionProfile) u64 {
         self.lockTransition();
         defer self.transition_lock.unlock();
         const seq = self.snapshot_seq.load(.monotonic);
-        self.snapshot_seq.store(seq +% 1, .release);
+        self.snapshot_seq.store(seq +% 1, .seq_cst);
         const next_epoch = self.bumpEvidenceEpochLocked();
         const perm = self.permanent_max_tier.load(.acquire);
         self.pinned_max_tier.store(perm, .release);
