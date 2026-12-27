@@ -331,6 +331,9 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
         if (e.to < n_blocks) in_off[e.to + 1] += 1;
         if (e.from < n_blocks and e.to < n_blocks) out_off[e.from + 1] += 1;
     }
+    for (graph.exceptional_targets) |et| {
+        if (et.block < n_blocks and et.target < n_blocks) out_off[et.block + 1] += 1;
+    }
     for (1..n_blocks + 1) |i| {
         in_off[i] += in_off[i - 1];
         out_off[i] += out_off[i - 1];
@@ -351,6 +354,12 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
         if (e.from < n_blocks and e.to < n_blocks) {
             out_succ[cur_out[e.from]] = e.to;
             cur_out[e.from] += 1;
+        }
+    }
+    for (graph.exceptional_targets) |et| {
+        if (et.block < n_blocks and et.target < n_blocks) {
+            out_succ[cur_out[et.block]] = et.target;
+            cur_out[et.block] += 1;
         }
     }
 
@@ -547,10 +556,20 @@ pub fn analyze(plan: *const optimizer.Plan, allocator: std.mem.Allocator) std.me
                                             fact = j;
                                         } else if (all_back_numeric_inductive and j.isNumber()) {
                                             fact = .number_any;
+                                        } else {
+                                            // Widen back to `.unknown` when a backedge stops
+                                            // proving numeric inductiveness on a later pass.
+                                            fact = .unknown;
                                         }
+                                    } else {
+                                        fact = .unknown;
                                     }
+                                } else {
+                                    fact = .unknown;
                                 }
                             }
+                        } else {
+                            fact = .unknown;
                         }
                     },
                     .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {

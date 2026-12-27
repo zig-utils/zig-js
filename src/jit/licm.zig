@@ -71,8 +71,10 @@ pub const AffineStrengthReduction = struct {
     mul_node: optimizer.ValueId,
     /// Optional invariant base operand (`ValueNode.none` when pure `iv * stride`).
     base_node: optimizer.ValueId = optimizer.ValueNode.none,
-    /// True when `target_node` is `base - (iv * stride)`; false for `base + (iv * stride)` or pure `mul`.
+    /// True when `target_node` is `base - (iv * stride)`; false for `base + (iv * stride)`, `(iv * stride) - base`, or pure `mul`.
     negated_mul: bool = false,
+    /// True when `target_node` is `(iv * stride) - base` (initial accumulator subtracts `base`).
+    negated_base: bool = false,
     loop_header: u32,
     target_preheader: u32,
     iv_phi: optimizer.ValueId,
@@ -209,6 +211,8 @@ pub const LicmPlan = struct {
                         return error.HoistedAcrossEffectBarrier;
                     if (loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs))
                         return error.HoistedAcrossEffectBarrier;
+                    if (blockHasEarlierEffect(plan, chunk, &cfg, loop, node))
+                        return error.HoistedAcrossEffectBarrier;
                     if (!blockDominatesAllLoopExits(&cfg, plan, loop, h.original_block))
                         return error.SpeculativeGuardWithoutExitDominance;
                 },
@@ -287,7 +291,7 @@ pub const LicmPlan = struct {
             }
 
             if (sr.target_node == sr.mul_node) {
-                if (sr.base_node != optimizer.ValueNode.none or sr.negated_mul or sr.requires_safe_int_base_guard)
+                if (sr.base_node != optimizer.ValueNode.none or sr.negated_mul or sr.negated_base or sr.requires_safe_int_base_guard)
                     return error.InvalidStrengthReduction;
             } else {
                 const target = nodes[sr.target_node];
@@ -305,18 +309,21 @@ pub const LicmPlan = struct {
                 const resolved_base = resolveSinglePredChain(&plan.graph, sr.base_node);
                 switch (target.kind) {
                     .add => {
-                        if (sr.negated_mul) return error.InvalidStrengthReduction;
+                        if (sr.negated_mul or sr.negated_base) return error.InvalidStrengthReduction;
                         const matches = (t_lhs == sr.mul_node and t_rhs == resolved_base) or
                             (t_rhs == sr.mul_node and t_lhs == resolved_base);
                         if (!matches) return error.InvalidStrengthReduction;
                     },
                     .sub => {
+                        if (sr.negated_mul and sr.negated_base) return error.InvalidStrengthReduction;
                         if (sr.negated_mul) {
                             if (t_lhs != resolved_base or t_rhs != sr.mul_node)
                                 return error.InvalidStrengthReduction;
-                        } else {
+                        } else if (sr.negated_base) {
                             if (t_lhs != sr.mul_node or t_rhs != resolved_base)
                                 return error.InvalidStrengthReduction;
+                        } else {
+                            return error.InvalidStrengthReduction;
                         }
                     },
                     else => return error.InvalidStrengthReduction,
@@ -924,6 +931,13 @@ fn ivExitBranchCmp(
         const iv_on_rhs = (r == iv.phi_id);
         if (iv_on_lhs == iv_on_rhs) continue;
         const other_id = if (iv_on_lhs) r else l;
+        if (other_id >= nodes.len) continue;
+        // Require `other_id` to be loop-invariant (defined outside the loop or a
+        // pure leaf), otherwise a moving limit can prevent termination.
+        const other_node = nodes[other_id];
+        if (other_node.block != optimizer.Block.none and other_node.block < plan.blocks.len and loop.contains(other_node.block)) {
+            continue;
+        }
 
         // Normalize operator to `iv <op> other` for the STAY-IN-LOOP condition.
         var op = pred.kind;
@@ -936,7 +950,16 @@ fn ivExitBranchCmp(
                 else => op,
             };
         }
+        const bound_const = constantSafeInt(nodes, other_id);
         if (!stays_on_true) {
+            // In IEEE-754, negating an ordered comparison (`!(iv >= limit)`) is
+            // true when `limit` is `NaN` (turning `while (!(i >= NaN))` into an
+            // infinite loop). Only invert ordered ops when `other_id` is proven
+            // non-NaN (a constant safe integer).
+            switch (op) {
+                .lt, .le, .gt, .ge => if (bound_const == null) continue,
+                else => {},
+            }
             op = switch (op) {
                 .lt => .ge,
                 .le => .gt,
@@ -951,7 +974,6 @@ fn ivExitBranchCmp(
         }
 
         // Verify the stay-in-loop condition actually bounds `iv` in its step direction.
-        const bound_const = constantSafeInt(nodes, other_id);
         const bounded = if (iv.step > 0) switch (op) {
             .lt, .le => true,
             .neq, .neq_strict => iv.step == 1 and iv.init_kind == .constant_int and bound_const != null and iv.init_const <= bound_const.?,
@@ -1246,6 +1268,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                 const u_rhs = resolveSinglePredChain(&plan.graph, use_node.rhs);
                 var base_id: optimizer.ValueId = optimizer.ValueNode.none;
                 var negated_mul = false;
+                var negated_base = false;
                 if (use_node.kind == .add) {
                     if (u_lhs == mul_id and isAvailableAtBlock(plan, &cfg, nodes, effective_block, loop, u_rhs, loop.preheader)) {
                         base_id = u_rhs;
@@ -1255,6 +1278,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                 } else if (use_node.kind == .sub) {
                     if (u_lhs == mul_id and isAvailableAtBlock(plan, &cfg, nodes, effective_block, loop, u_rhs, loop.preheader)) {
                         base_id = u_rhs;
+                        negated_base = true;
                     } else if (u_rhs == mul_id and isAvailableAtBlock(plan, &cfg, nodes, effective_block, loop, u_lhs, loop.preheader)) {
                         base_id = u_lhs;
                         negated_mul = true;
@@ -1273,6 +1297,7 @@ pub fn analyze(plan: *const optimizer.Plan, chunk: *const bc.Chunk, allocator: s
                     .mul_node = mul_id,
                     .base_node = base_id,
                     .negated_mul = negated_mul,
+                    .negated_base = negated_base,
                     .loop_header = loop.header,
                     .target_preheader = loop.preheader,
                     .iv_phi = iv.phi_id,

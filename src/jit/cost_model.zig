@@ -226,6 +226,13 @@ pub const CostLayoutPlan = struct {
     }
 };
 
+fn isImmediateLeaf(kind: optimizer.ValueKind) bool {
+    return switch (kind) {
+        .constant, .undefined, .null, .true, .false => true,
+        else => false,
+    };
+}
+
 fn isLeaf(kind: optimizer.ValueKind) bool {
     return switch (kind) {
         .argument, .frame_slot, .constant, .undefined, .null, .true, .false => true,
@@ -669,7 +676,9 @@ pub fn analyze(
     const noteUse = struct {
         fn run(def_buf: []const u64, use_buf: []u64, w: usize, blk: u32, op: optimizer.ValueId, ns: []const optimizer.ValueNode) void {
             if (op == optimizer.ValueNode.none or op >= ns.len) return;
-            if (isLeaf(ns[op].kind)) return;
+            // Include `.argument` and `.frame_slot` leaves in live register/GC-root
+            // pressure; only pure inline immediates take zero live registers.
+            if (isImmediateLeaf(ns[op].kind)) return;
             if (!setBit.has(def_buf, w, blk, op)) setBit.run(use_buf, w, blk, op);
         }
     }.run;
@@ -710,17 +719,16 @@ pub fn analyze(
         }
     }
 
-    // Iterative backward liveness fixed point (runs to full convergence on finite lattice).
+    // Iterative backward liveness fixed point in postorder (reverse RPO) to true convergence.
     var live_changed = true;
-    var live_iter: usize = 0;
-    const max_live_iters = n_blocks + 2;
-    while (live_changed and live_iter < max_live_iters) : (live_iter += 1) {
+    while (live_changed) {
         live_changed = false;
-        var bi = n_blocks;
-        while (bi > 0) {
-            bi -= 1;
-            const b: u32 = @intCast(bi);
-            const row = bi * words;
+        var ri = rpo.items.len;
+        while (ri > 0) {
+            ri -= 1;
+            const b = rpo.items[ri];
+            if (b >= n_blocks) continue;
+            const row = @as(usize, b) * words;
             for (succ_v[succ_off[b]..succ_off[b + 1]]) |succ| {
                 if (succ >= n_blocks) continue;
                 const srow = @as(usize, succ) * words;
@@ -744,7 +752,9 @@ pub fn analyze(
         }
     }
 
-    // Count GPR/FPR/GC-root pressure per block and estimate code bytes.
+    // Count GPR/FPR/GC-root pressure per block with instruction-by-instruction
+    // backward liveness sweep (avoiding overcounting sequential temporaries via
+    // a flat `live_in U blk_def U live_out` union) and estimate code bytes.
     const block_metrics = try allocator.alloc(BlockMetrics, n_blocks);
     errdefer allocator.free(block_metrics);
 
@@ -753,43 +763,140 @@ pub fn analyze(
     var peak_gc_roots: u32 = 0;
     var baseline_code_bytes: u32 = 0;
 
+    // Group non-leaf nodes by block once for O(N) per-block backward sweeps.
+    const blk_node_off = try allocator.alloc(usize, n_blocks + 1);
+    defer allocator.free(blk_node_off);
+    @memset(blk_node_off, 0);
+    for (nodes) |n| {
+        if (n.block < n_blocks) blk_node_off[n.block + 1] += 1;
+    }
+    for (1..n_blocks + 1) |i| blk_node_off[i] += blk_node_off[i - 1];
+    const blk_nodes = try allocator.alloc(u32, blk_node_off[n_blocks]);
+    defer allocator.free(blk_nodes);
+    const cur_bn = try allocator.dupe(usize, blk_node_off[0..n_blocks]);
+    defer allocator.free(cur_bn);
+    for (nodes, 0..) |n, ni| {
+        if (n.block < n_blocks) {
+            blk_nodes[cur_bn[n.block]] = @intCast(ni);
+            cur_bn[n.block] += 1;
+        }
+    }
+
+    const cur_live = try allocator.alloc(u64, words);
+    defer allocator.free(cur_live);
+
     for (0..n_blocks) |bi| {
         const b: u32 = @intCast(bi);
         var in_gpr: u32 = 0;
         var in_fpr: u32 = 0;
         var in_gc: u32 = 0;
-        var union_gpr: u32 = 0;
-        var union_fpr: u32 = 0;
-        var union_gc: u32 = 0;
 
         for (0..n_nodes) |ni| {
             const id: optimizer.ValueId = @intCast(ni);
-            const is_in = setBit.has(live_in, words, b, id);
-            const is_peak = is_in or setBit.has(blk_def, words, b, id) or setBit.has(live_out, words, b, id);
-            if (!is_in and !is_peak) continue;
+            if (!setBit.has(live_in, words, b, id)) continue;
             const entry = rep.entryAt(id);
-            if (is_in) {
-                if (entry.reg_class == .fpr) in_fpr += 1 else in_gpr += 1;
-                if (entry.needs_gc_root) in_gc += 1;
+            if (entry.reg_class == .fpr) in_fpr += 1 else in_gpr += 1;
+            if (entry.needs_gc_root) in_gc += 1;
+        }
+
+        // Start from `live_out[b]` + block-exit uses (branches/returns/edge args/frame states).
+        if (words > 0) @memcpy(cur_live, live_out[bi * words .. (bi + 1) * words]);
+        var live_gpr: u32 = 0;
+        var live_fpr: u32 = 0;
+        var live_gc: u32 = 0;
+
+        const addLive = struct {
+            fn run(buf: []u64, r: *const representation.RepresentationPlan, ns: []const optimizer.ValueNode, op: optimizer.ValueId, gpr: *u32, fpr: *u32, gc: *u32) void {
+                if (op == optimizer.ValueNode.none or op >= ns.len or isImmediateLeaf(ns[op].kind)) return;
+                const wi = op >> 6;
+                const bit = @as(u64, 1) << @intCast(op & 63);
+                if ((buf[wi] & bit) == 0) {
+                    buf[wi] |= bit;
+                    const e = r.entryAt(op);
+                    if (e.reg_class == .fpr) fpr.* += 1 else gpr.* += 1;
+                    if (e.needs_gc_root) gc.* += 1;
+                }
             }
-            if (is_peak) {
-                if (entry.reg_class == .fpr) union_fpr += 1 else union_gpr += 1;
-                if (entry.needs_gc_root) union_gc += 1;
+            fn remove(buf: []u64, r: *const representation.RepresentationPlan, id: optimizer.ValueId, gpr: *u32, fpr: *u32, gc: *u32) void {
+                const wi = id >> 6;
+                const bit = @as(u64, 1) << @intCast(id & 63);
+                if ((buf[wi] & bit) != 0) {
+                    buf[wi] &= ~bit;
+                    const e = r.entryAt(id);
+                    if (e.reg_class == .fpr) fpr.* -= 1 else gpr.* -= 1;
+                    if (e.needs_gc_root) gc.* -= 1;
+                }
             }
+        };
+
+        for (0..n_nodes) |ni| {
+            const id: optimizer.ValueId = @intCast(ni);
+            if (words > 0 and (cur_live[id >> 6] & (@as(u64, 1) << @intCast(id & 63))) != 0) {
+                const e = rep.entryAt(id);
+                if (e.reg_class == .fpr) live_fpr += 1 else live_gpr += 1;
+                if (e.needs_gc_root) live_gc += 1;
+            }
+        }
+        if (branch_for_block[b] != none) {
+            addLive.run(cur_live, &rep, nodes, graph.branches[branch_for_block[b]].condition, &live_gpr, &live_fpr, &live_gc);
+        }
+        for (graph.returns) |ret| {
+            if (ret.block == b) addLive.run(cur_live, &rep, nodes, ret.value, &live_gpr, &live_fpr, &live_gc);
+        }
+        for (graph.edges) |e| {
+            if (e.from == b) {
+                for (graph.edge_arguments[e.first_argument .. e.first_argument + e.argument_count]) |arg| {
+                    addLive.run(cur_live, &rep, nodes, arg, &live_gpr, &live_fpr, &live_gc);
+                }
+            }
+        }
+        for (graph.frame_states) |fs| {
+            if (fs.block != b) continue;
+            const total = @as(usize, fs.local_count) + fs.stack_count;
+            if (fs.first_value + total > graph.frame_state_values.len) continue;
+            for (graph.frame_state_values[fs.first_value .. fs.first_value + total]) |val| {
+                addLive.run(cur_live, &rep, nodes, val, &live_gpr, &live_fpr, &live_gc);
+            }
+        }
+
+        var blk_peak_gpr: u32 = @max(in_gpr, live_gpr);
+        var blk_peak_fpr: u32 = @max(in_fpr, live_fpr);
+        var blk_peak_gc: u32 = @max(in_gc, live_gc);
+
+        const bnodes = blk_nodes[blk_node_off[bi]..blk_node_off[bi + 1]];
+        var idx = bnodes.len;
+        while (idx > 0) {
+            idx -= 1;
+            const id = bnodes[idx];
+            const n = nodes[id];
+            if (n.kind == .block_argument) continue;
+            // Peak at `id` includes `id`'s destination plus live values before killing `id`.
+            addLive.run(cur_live, &rep, nodes, id, &live_gpr, &live_fpr, &live_gc);
+            blk_peak_gpr = @max(blk_peak_gpr, live_gpr);
+            blk_peak_fpr = @max(blk_peak_fpr, live_fpr);
+            blk_peak_gc = @max(blk_peak_gc, live_gc);
+            addLive.remove(cur_live, &rep, id, &live_gpr, &live_fpr, &live_gc);
+            addLive.run(cur_live, &rep, nodes, n.lhs, &live_gpr, &live_fpr, &live_gc);
+            addLive.run(cur_live, &rep, nodes, n.rhs, &live_gpr, &live_fpr, &live_gc);
+            addLive.run(cur_live, &rep, nodes, n.third, &live_gpr, &live_fpr, &live_gc);
+            blk_peak_gpr = @max(blk_peak_gpr, live_gpr);
+            blk_peak_fpr = @max(blk_peak_fpr, live_fpr);
+            blk_peak_gc = @max(blk_peak_gc, live_gc);
         }
 
         // Estimate block code bytes before pass savings.
         var blk_bytes: u32 = 0;
-        for (nodes) |n| {
-            if (n.block != b or n.kind == .block_argument or isLeaf(n.kind)) continue;
+        for (bnodes) |id| {
+            const n = nodes[id];
+            if (n.kind == .block_argument or isLeaf(n.kind)) continue;
             blk_bytes +|= if (n.may_have_effect) target.avg_bytes_per_effect_op else target.avg_bytes_per_pure_op;
         }
         if (branch_for_block[b] != none) blk_bytes +|= target.avg_bytes_per_branch;
         baseline_code_bytes +|= blk_bytes;
 
-        peak_gprs = @max(peak_gprs, union_gpr);
-        peak_fprs = @max(peak_fprs, union_fpr);
-        peak_gc_roots = @max(peak_gc_roots, union_gc);
+        peak_gprs = @max(peak_gprs, blk_peak_gpr);
+        peak_fprs = @max(peak_fprs, blk_peak_fpr);
+        peak_gc_roots = @max(peak_gc_roots, blk_peak_gc);
 
         block_metrics[bi] = .{
             .block = b,
@@ -799,9 +906,9 @@ pub fn analyze(
             .live_in_gprs = in_gpr,
             .live_in_fprs = in_fpr,
             .live_in_gc_roots = in_gc,
-            .peak_gprs = union_gpr,
-            .peak_fprs = union_fpr,
-            .peak_gc_roots = union_gc,
+            .peak_gprs = blk_peak_gpr,
+            .peak_fprs = blk_peak_fpr,
+            .peak_gc_roots = blk_peak_gc,
             .estimated_code_bytes = blk_bytes,
         };
     }

@@ -946,6 +946,51 @@ pub fn analyze(
                     fp_changed = true;
                 }
             }
+            // If a load from an active container (`outer.p` / `outer[0]`) is
+            // returned or consumed by a non-eliminated operation, disqualify any
+            // active candidate stored into that field/element so an eliminated
+            // allocation can never be forwarded into a return or live consumer.
+            if ((n.kind == .get_prop or n.kind == .get_index) and n.lhs < n_nodes and canon[n.lhs] < n_nodes and cand_active[canon[n.lhs]]) {
+                const load_id = n.id;
+                const load_escapes = blk: {
+                    for (graph.returns) |ret| if (ret.value == load_id) break :blk true;
+                    for (nodes) |consumer| {
+                        const uses_load = consumer.lhs == load_id or consumer.rhs == load_id or consumer.third == load_id;
+                        if (!uses_load) continue;
+                        const safe_use = switch (consumer.kind) {
+                            .get_prop, .get_index, .branch_predicate => consumer.lhs == load_id,
+                            else => false,
+                        };
+                        if (!safe_use) break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (load_escapes) {
+                    const outer_cid = canon[n.lhs];
+                    for (nodes) |st| {
+                        if ((st.kind == .init_prop or st.kind == .set_prop) and n.kind == .get_prop and
+                            st.lhs < n_nodes and canon[st.lhs] == outer_cid and st.immediate == n.immediate and st.rhs < n_nodes)
+                        {
+                            const vcid = canon[st.rhs];
+                            if (vcid < n_nodes and cand_active[vcid]) {
+                                cand_active[vcid] = false;
+                                fp_changed = true;
+                            }
+                        } else if ((st.kind == .array_append or st.kind == .set_index) and n.kind == .get_index and
+                            st.lhs < n_nodes and canon[st.lhs] == outer_cid)
+                        {
+                            const vnode = if (st.kind == .array_append) st.rhs else st.third;
+                            if (vnode < n_nodes) {
+                                const vcid = canon[vnode];
+                                if (vcid < n_nodes and cand_active[vcid]) {
+                                    cand_active[vcid] = false;
+                                    fp_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Verify transitive FrameState materializability for nested active containers.
         for (graph.frame_states) |fs| {

@@ -185,6 +185,19 @@ pub const BoundsCheckPlan = struct {
                 if (stride != 1 and stride != -1) return error.InvalidVectorStride;
             }
 
+            // Confirm `acc.iv_node` is a discovered induction variable of `acc.loop_header`.
+            var found_iv: ?InductionVar = null;
+            for (self.induction_vars) |iv| {
+                if (iv.header == acc.loop_header and iv.phi_id == acc.iv_node) {
+                    found_iv = iv;
+                    break;
+                }
+            }
+            const verified_iv = found_iv orelse return error.MissingIvNode;
+            if (acc.vectorizable_stride) |stride| {
+                if (verified_iv.step != stride) return error.InvalidVectorStride;
+            }
+
             // Reject loop headers that are also exception-handler targets (an
             // exceptional edge can enter the loop header with an unverified IV).
             if (isExceptionalTarget(graph, acc.loop_header)) return error.EliminatedInTaintedLoop;
@@ -203,10 +216,27 @@ pub const BoundsCheckPlan = struct {
                 }
             }
             const recv_canon = resolveAlias(plan, members, acc.loop_header, acc.receiver);
-            const guarded_limit = if (acc.status == .eliminated_by_hoisted_limit_guard)
-                resolveAlias(plan, members, acc.loop_header, acc.hoisted_limit_node)
-            else
-                optimizer.ValueNode.none;
+            const hdr_guard = extractHeaderGuard(plan, members, acc.loop_header, &.{verified_iv});
+            const guarded_limit: optimizer.ValueId = switch (acc.status) {
+                .eliminated_by_hoisted_limit_guard => resolveAlias(plan, members, acc.loop_header, acc.hoisted_limit_node),
+                .eliminated_by_constant_bound => if (hdr_guard) |g|
+                    if (g.kind == .lt_limit) resolveAlias(plan, members, acc.loop_header, g.limit_node) else optimizer.ValueNode.none
+                else
+                    optimizer.ValueNode.none,
+                .eliminated_by_iv_length_guard => blk: {
+                    const g = hdr_guard orelse return error.EliminatedInTaintedLoop;
+                    if (g.kind == .lt_limit) {
+                        const len_recv = lengthReceiverOf(plan, chunk, members, acc.loop_header, g.limit_node) orelse
+                            return error.EliminatedInTaintedLoop;
+                        if (len_recv != recv_canon) return error.EliminatedInTaintedLoop;
+                        const lim_canon = resolveAlias(plan, members, acc.loop_header, g.limit_node);
+                        if (try hasPreLoopEffectBarrier(plan, chunk, &dom_ctx, members, acc.loop_header, recv_canon, lim_canon, self.allocator))
+                            return error.EliminatedInTaintedLoop;
+                    }
+                    break :blk optimizer.ValueNode.none;
+                },
+                .unproven => unreachable,
+            };
             if (loopHasUnsafeAccessEffects(plan, chunk, &dom_ctx, body_entry_block, members, acc.loop_header, recv_canon, acc.iv_node, guarded_limit)) {
                 return error.EliminatedInTaintedLoop;
             }
@@ -518,8 +548,18 @@ fn hasPreLoopEffectBarrier(
         if (nodeTaintsLoop(n.kind)) return true;
         if (!n.may_have_effect) continue;
         if (isLengthPropNode(chunk, n) and resolveAlias(plan, members, header, n.lhs) == recv_canon) continue;
-        if (n.kind == .sub or n.kind == .dec) {
+        if (n.kind == .dec) {
             if (resolveAlias(plan, members, header, n.lhs) == len_node_id) continue;
+        } else if (n.kind == .sub) {
+            if (resolveAlias(plan, members, header, n.lhs) == len_node_id) {
+                const rhs_safe = n.rhs < plan.graph.nodes.len and switch (plan.graph.nodes[n.rhs].kind) {
+                    .constant, .undefined, .null, .true, .false => true,
+                    .get_prop => isLengthPropNode(chunk, plan.graph.nodes[n.rhs]) and
+                        resolveAlias(plan, members, header, plan.graph.nodes[n.rhs].lhs) == recv_canon,
+                    else => false,
+                };
+                if (rhs_safe) continue;
+            }
         }
         return true;
     }
@@ -1185,7 +1225,7 @@ pub fn analyze(
                             break :blk try hasPreLoopEffectBarrier(plan, chunk, &dom, members, header, recv_canon, limit_canon_pre, allocator);
                         }
                     }
-                    if (exactSafeIntOfNode(graph.nodes[limit_canon_pre]) != null) break :blk false;
+                    if (exactSafeIntOfNode(graph.nodes[limit_canon_pre]) != null) break :blk true;
                     break :blk isLoopInvariant(&dom, plan, members, header, guard.limit_node);
                 },
                 else => false,

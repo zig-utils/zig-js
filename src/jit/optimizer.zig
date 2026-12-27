@@ -3064,6 +3064,17 @@ fn optimizeValueGraph(
     const GvnKey = struct { block: u32, kind: ValueKind, lhs: ValueId, rhs: ValueId };
     var gvn_table = std.AutoHashMapUnmanaged(GvnKey, ValueId).empty;
     defer gvn_table.deinit(allocator);
+    // Pre-index `(block, origin)` sites owning FrameState or ExceptionalTarget
+    // metadata so the per-node fold loop checks in O(1) instead of O(N*(F+E)).
+    var effect_metadata_sites = std.AutoHashMapUnmanaged(u64, void).empty;
+    defer effect_metadata_sites.deinit(allocator);
+    try effect_metadata_sites.ensureTotalCapacity(allocator, @intCast(builder.frame_states.items.len + builder.exceptional_targets.items.len));
+    for (builder.frame_states.items) |state| {
+        effect_metadata_sites.putAssumeCapacity((@as(u64, state.block) << 32) | state.origin, {});
+    }
+    for (builder.exceptional_targets.items) |target| {
+        effect_metadata_sites.putAssumeCapacity((@as(u64, target.block) << 32) | target.origin, {});
+    }
     var any_replaced = false;
 
     for (rpo.items[1..]) |b| {
@@ -3206,15 +3217,7 @@ fn optimizeValueGraph(
             // `.block_argument` operands before single-predecessor phi folding
             // may carry `may_have_effect = true` even when no effect metadata
             // exists and normalized operands are proven safe primitives (#170).
-            const has_effect_metadata = blk: {
-                for (builder.frame_states.items) |state| {
-                    if (state.block == node.block and state.origin == node.origin) break :blk true;
-                }
-                for (builder.exceptional_targets.items) |target| {
-                    if (target.block == node.block and target.origin == node.origin) break :blk true;
-                }
-                break :blk false;
-            };
+            const has_effect_metadata = effect_metadata_sites.contains((@as(u64, node.block) << 32) | node.origin);
 
             // (1) Cross-block exact constant folding (only when the node has no
             //     attached FrameState / ExceptionalTarget, #170).

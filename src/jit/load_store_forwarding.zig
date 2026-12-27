@@ -227,6 +227,112 @@ pub const LoadStorePlan = struct {
                 if (!dominates(idom, prod_node.block, load_node.block)) {
                     return error.ProducerDoesNotDominateLoad;
                 }
+                // Cross-block soundness check: verify no intervening barrier or
+                // aliasing write exists on any CFG path from `prod_node.block`
+                // to `load_node.block`.
+                const fwd = try self.allocator.alloc(bool, n_blocks);
+                defer self.allocator.free(fwd);
+                @memset(fwd, false);
+                const bwd = try self.allocator.alloc(bool, n_blocks);
+                defer self.allocator.free(bwd);
+                @memset(bwd, false);
+                var wl: std.ArrayListUnmanaged(u32) = .empty;
+                defer wl.deinit(self.allocator);
+
+                fwd[prod_node.block] = true;
+                try wl.append(self.allocator, prod_node.block);
+                while (wl.pop()) |cb| {
+                    if (cb == load_node.block) continue;
+                    const blk = plan.blocks[cb];
+                    for (blk.successors[0..blk.successor_count]) |s| {
+                        if (s < n_blocks and !fwd[s]) {
+                            fwd[s] = true;
+                            try wl.append(self.allocator, s);
+                        }
+                    }
+                    for (graph.exceptional_targets) |et| {
+                        if (et.block == cb and et.target < n_blocks and !fwd[et.target]) {
+                            fwd[et.target] = true;
+                            try wl.append(self.allocator, et.target);
+                        }
+                    }
+                }
+
+                bwd[load_node.block] = true;
+                try wl.append(self.allocator, load_node.block);
+                while (wl.pop()) |cb| {
+                    if (cb == prod_node.block) continue;
+                    for (plan.blocks, 0..) |pb, pbi| {
+                        if (bwd[pbi]) continue;
+                        var reaches = false;
+                        for (pb.successors[0..pb.successor_count]) |s| {
+                            if (s == cb) {
+                                reaches = true;
+                                break;
+                            }
+                        }
+                        if (!reaches) {
+                            for (graph.exceptional_targets) |et| {
+                                if (et.block == pbi and et.target == cb) {
+                                    reaches = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (reaches) {
+                            bwd[pbi] = true;
+                            try wl.append(self.allocator, @intCast(pbi));
+                        }
+                    }
+                }
+
+                for (nodes, 0..) |mid, mid_idx| {
+                    if (mid.block >= n_blocks) continue;
+                    const on_path = if (mid.block == prod_node.block)
+                        mid_idx > fl.producer_id
+                    else if (mid.block == load_node.block)
+                        mid_idx < fl.load_id
+                    else
+                        fwd[mid.block] and bwd[mid.block];
+                    if (!on_path) continue;
+                    const eff = classifyEffect(mid, chunk);
+                    switch (eff) {
+                        .none => {},
+                        .read_heap => {
+                            if (mid.kind == .get_index and constIntIndex(nodes, mid.rhs) == null) {
+                                return error.InterveningBarrierOrKill;
+                            }
+                        },
+                        .barrier => return error.InterveningBarrierOrKill,
+                        .write_prop => |wp| {
+                            if (fl.kind == .load_to_load_prop or fl.kind == .store_to_load_prop) {
+                                if (wp.prop_idx == @as(u32, @truncate(load_node.immediate)) and
+                                    mayAlias(nodes, &esc, wp.receiver, fl.receiver_id))
+                                {
+                                    return error.InterveningBarrierOrKill;
+                                }
+                            } else if (isLengthProp(chunk, wp.prop_idx) and
+                                mayAlias(nodes, &esc, wp.receiver, fl.receiver_id))
+                            {
+                                return error.InterveningBarrierOrKill;
+                            }
+                        },
+                        .write_element => |we| {
+                            if (fl.kind == .load_to_load_index or fl.kind == .store_to_load_index) {
+                                if (mayAlias(nodes, &esc, we.receiver, fl.receiver_id) and
+                                    mayAliasIndex(nodes, we.index_id, load_node.rhs))
+                                {
+                                    return error.InterveningBarrierOrKill;
+                                }
+                            } else if (mayAlias(nodes, &esc, we.receiver, fl.receiver_id) and
+                                ((we.changes_length and isLengthProp(chunk, @truncate(load_node.immediate))) or
+                                    (we.index_id != optimizer.ValueNode.none and constIntIndex(nodes, we.index_id) == null)))
+                            {
+                                return error.InterveningBarrierOrKill;
+                            }
+                        },
+                    }
+                }
             }
         }
 
@@ -252,11 +358,33 @@ pub const LoadStorePlan = struct {
             const s1 = nodes[ds.dead_store_id];
             const s2 = nodes[ds.overwritten_by_id];
             if (s1.block != s2.block or s1.kind != .set_prop or s2.kind != .set_prop) return error.InvalidDeadStore;
+            if (s1.immediate != s2.immediate) return error.InvalidDeadStore;
             if (isLengthProp(chunk, @truncate(s1.immediate))) return error.InvalidDeadStore;
             if (ds.requires_guard != .writable_own_data_prop) return error.InvalidDeadStore;
             if (self.mode == .shared_nogil_conservative) {
                 const orig = escape_analysis.originAlloc(nodes, ds.receiver_id) orelse return error.SharedNoGilViolation;
                 if (esc.states[orig] == .global_escape) return error.SharedNoGilViolation;
+            }
+            // Verify no intervening barrier, heap read, or aliasing write occurs
+            // between `ds.dead_store_id` and `ds.overwritten_by_id`.
+            for (ds.dead_store_id + 1..ds.overwritten_by_id) |mid_idx| {
+                const mid = nodes[mid_idx];
+                if (mid.block != s1.block) continue;
+                switch (classifyEffect(mid, chunk)) {
+                    .none => {},
+                    .barrier, .read_heap => return error.InvalidDeadStore,
+                    .write_prop => |wp| {
+                        if (wp.prop_idx == @as(u32, @truncate(s1.immediate)) and
+                            mayAlias(nodes, &esc, wp.receiver, ds.receiver_id))
+                        {
+                            return error.InvalidDeadStore;
+                        }
+                    },
+                    .write_element => |we| {
+                        if (we.index_id != optimizer.ValueNode.none and constIntIndex(nodes, we.index_id) == null)
+                            return error.InvalidDeadStore;
+                    },
+                }
             }
         }
     }
@@ -342,12 +470,23 @@ fn mayAlias(
     const orig_b = escape_analysis.originAlloc(nodes, b);
     // Two distinct fresh allocations cannot alias.
     if (orig_a != null and orig_b != null and orig_a.? != orig_b.?) return false;
-    // A non-escaping fresh allocation cannot alias any other object.
+    // A non-escaping fresh allocation cannot alias a parameter/global/other
+    // unknown receiver, EXCEPT a `.block_argument` phi or property/index load
+    // that `orig_a` may itself flow into.
+    const mayBeAliasOfLocal = struct {
+        fn check(ns: []const optimizer.ValueNode, id: optimizer.ValueId) bool {
+            if (id >= ns.len) return true;
+            return switch (ns[id].kind) {
+                .block_argument, .get_prop, .get_index => true,
+                else => false,
+            };
+        }
+    }.check;
     if (orig_a) |oa| {
-        if (esc.states[oa] != .global_escape) return false;
+        if (esc.states[oa] != .global_escape and !mayBeAliasOfLocal(nodes, cb)) return false;
     }
     if (orig_b) |ob| {
-        if (esc.states[ob] != .global_escape) return false;
+        if (esc.states[ob] != .global_escape and !mayBeAliasOfLocal(nodes, ca)) return false;
     }
     return true;
 }
@@ -415,7 +554,11 @@ const IndexFact = struct {
 const GuardFact = struct {
     receiver: optimizer.ValueId,
     guard: GuardKind,
+    /// Property name index for `.shape_no_getter`; `no_prop` for `.packed_elements`.
+    prop_idx: u32 = no_prop,
     node_id: optimizer.ValueId,
+
+    const no_prop: u32 = std.math.maxInt(u32);
 };
 
 const HeapState = struct {
@@ -476,7 +619,7 @@ const HeapState = struct {
         while (i < self.guards.items.len) {
             const gf = self.guards.items[i];
             const found = for (other.guards.items) |ogf| {
-                if (ogf.receiver == gf.receiver and ogf.guard == gf.guard and ogf.node_id == gf.node_id) break true;
+                if (ogf.receiver == gf.receiver and ogf.guard == gf.guard and ogf.prop_idx == gf.prop_idx and ogf.node_id == gf.node_id) break true;
             } else false;
             if (!found) {
                 _ = self.guards.swapRemove(i);
@@ -647,16 +790,16 @@ const HeapState = struct {
         return null;
     }
 
-    fn findGuard(self: *const HeapState, recv: optimizer.ValueId, guard: GuardKind) ?optimizer.ValueId {
+    fn findGuard(self: *const HeapState, recv: optimizer.ValueId, guard: GuardKind, prop_idx: u32) ?optimizer.ValueId {
         for (self.guards.items) |gf| {
-            if (gf.receiver == recv and gf.guard == guard) return gf.node_id;
+            if (gf.receiver == recv and gf.guard == guard and gf.prop_idx == prop_idx) return gf.node_id;
         }
         return null;
     }
 
-    fn recordGuard(self: *HeapState, alloc: std.mem.Allocator, recv: optimizer.ValueId, guard: GuardKind, node_id: optimizer.ValueId) !void {
-        if (self.findGuard(recv, guard) == null) {
-            try self.guards.append(alloc, .{ .receiver = recv, .guard = guard, .node_id = node_id });
+    fn recordGuard(self: *HeapState, alloc: std.mem.Allocator, recv: optimizer.ValueId, guard: GuardKind, prop_idx: u32, node_id: optimizer.ValueId) !void {
+        if (self.findGuard(recv, guard, prop_idx) == null) {
+            try self.guards.append(alloc, .{ .receiver = recv, .guard = guard, .prop_idx = prop_idx, .node_id = node_id });
         }
     }
 };
@@ -1013,13 +1156,28 @@ pub fn analyze(
                             .none => {},
                             .read_heap => {
                                 state.clearUnreadStores();
-                                if (nodes[nid].kind == .get_prop or nodes[nid].kind == .get_index) {
+                                if (nodes[nid].kind == .get_prop) {
+                                    const r = canonicalRecv(nodes, nodes[nid].lhs);
+                                    const pidx: u32 = @truncate(nodes[nid].immediate);
+                                    const non_esc = if (escape_analysis.originAlloc(nodes, r)) |orig|
+                                        esc.states[orig] != .global_escape
+                                    else
+                                        false;
+                                    if (!non_esc and state.findGuard(r, .shape_no_getter, pidx) == null) {
+                                        state.killEscapingStateExcept(nodes, &esc, r);
+                                    }
+                                } else if (nodes[nid].kind == .get_index) {
                                     const r = canonicalRecv(nodes, nodes[nid].lhs);
                                     const non_esc = if (escape_analysis.originAlloc(nodes, r)) |orig|
                                         esc.states[orig] != .global_escape
                                     else
                                         false;
-                                    if (!non_esc and state.findGuard(r, if (nodes[nid].kind == .get_prop) .shape_no_getter else .packed_elements) == null) {
+                                    const dynamic_key = constIntIndex(nodes, nodes[nid].rhs) == null;
+                                    if (dynamic_key) {
+                                        state.killEscapingStateExcept(nodes, &esc, null);
+                                        state.killAllPropsFor(nodes, &esc, r);
+                                        state.killGuardsFor(nodes, &esc, r, null);
+                                    } else if (!non_esc and state.findGuard(r, .packed_elements, GuardFact.no_prop) == null) {
                                         state.killEscapingStateExcept(nodes, &esc, r);
                                     }
                                 }
@@ -1039,7 +1197,7 @@ pub fn analyze(
                                     esc.states[orig] != .global_escape
                                 else
                                     false;
-                                if (!non_esc and state.findGuard(r, .shape_no_getter) == null) {
+                                if (!non_esc and state.findGuard(r, .shape_no_getter, wp.prop_idx) == null) {
                                     state.killEscapingStateExcept(nodes, &esc, r);
                                 }
                             },
@@ -1057,7 +1215,7 @@ pub fn analyze(
                                     state.killEscapingStateExcept(nodes, &esc, null);
                                     state.killAllPropsFor(nodes, &esc, we.receiver);
                                     state.killGuardsFor(nodes, &esc, we.receiver, null);
-                                } else if (!non_esc and state.findGuard(r, .packed_elements) == null) {
+                                } else if (!non_esc and state.findGuard(r, .packed_elements, GuardFact.no_prop) == null) {
                                     state.killEscapingStateExcept(nodes, &esc, r);
                                 }
                                 state.killElementsFor(nodes, &esc, we.receiver, we.index_id);
@@ -1109,15 +1267,15 @@ pub fn analyze(
                             esc.states[orig] != .global_escape
                         else
                             false;
-                        // An unguarded property read on a different escaping
-                        // receiver may invoke an arbitrary getter/Proxy that
-                        // mutates other escaping objects.
-                        if (!recv_non_esc and state.findGuard(recv, .shape_no_getter) == null) {
-                            state.killEscapingStateExcept(nodes, &esc, recv);
+                        // An unguarded property read on an escaping receiver may
+                        // invoke a getter/Proxy for `prop_idx` that mutates other
+                        // properties (even on the same receiver) or other objects.
+                        if (!recv_non_esc and state.findGuard(recv, .shape_no_getter, prop_idx) == null) {
+                            state.killEscapingStateExcept(nodes, &esc, null);
                         }
                         if (!receiverAllowedForMode(mode, nodes, &esc, recv)) continue;
 
-                        if (state.findGuard(recv, .shape_no_getter)) |dom_node| {
+                        if (state.findGuard(recv, .shape_no_getter, prop_idx)) |dom_node| {
                             try elim_guards.append(allocator, .{
                                 .node_id = nid,
                                 .block = b,
@@ -1128,7 +1286,7 @@ pub fn analyze(
                             });
                             stats.guards_eliminated += 1;
                         } else {
-                            try state.recordGuard(allocator, recv, .shape_no_getter, nid);
+                            try state.recordGuard(allocator, recv, .shape_no_getter, prop_idx, nid);
                         }
 
                         if (state.findProp(recv, prop_idx)) |fi| {
@@ -1174,12 +1332,12 @@ pub fn analyze(
                             state.killEscapingStateExcept(nodes, &esc, null);
                             state.killAllPropsFor(nodes, &esc, recv);
                             state.killGuardsFor(nodes, &esc, recv, null);
-                        } else if (!recv_non_esc and state.findGuard(recv, .packed_elements) == null) {
+                        } else if (!recv_non_esc and state.findGuard(recv, .packed_elements, GuardFact.no_prop) == null) {
                             state.killEscapingStateExcept(nodes, &esc, recv);
                         }
                         if (!receiverAllowedForMode(mode, nodes, &esc, recv)) continue;
 
-                        if (state.findGuard(recv, .packed_elements)) |dom_node| {
+                        if (state.findGuard(recv, .packed_elements, GuardFact.no_prop)) |dom_node| {
                             try elim_guards.append(allocator, .{
                                 .node_id = nid,
                                 .block = b,
@@ -1190,7 +1348,7 @@ pub fn analyze(
                             });
                             stats.guards_eliminated += 1;
                         } else {
-                            try state.recordGuard(allocator, recv, .packed_elements, nid);
+                            try state.recordGuard(allocator, recv, .packed_elements, GuardFact.no_prop, nid);
                         }
 
                         if (state.findElem(nodes, recv, node.rhs)) |fi| {
@@ -1234,10 +1392,11 @@ pub fn analyze(
                         esc.states[orig] != .global_escape
                     else
                         false;
-                    // An unguarded `set_prop` on another escaping receiver may
-                    // run a setter or Proxy trap mutating arbitrary escaping objects.
-                    if (node.kind == .set_prop and !recv_non_esc and state.findGuard(recv, .shape_no_getter) == null) {
-                        state.killEscapingStateExcept(nodes, &esc, recv);
+                    // An unguarded `set_prop` on an escaping receiver may run a
+                    // setter or Proxy trap mutating arbitrary escaping objects
+                    // (including other properties on the same receiver).
+                    if (node.kind == .set_prop and !recv_non_esc and state.findGuard(recv, .shape_no_getter, wp.prop_idx) == null) {
+                        state.killEscapingStateExcept(nodes, &esc, null);
                     }
                     // Detect same-block unread `set_prop` overwritten by another `set_prop` on exact same receiver & prop!
                     // Never eliminate `.length` stores: `arr.length = 0; arr.length = 5;` truncates elements (#167).
@@ -1270,7 +1429,7 @@ pub fn analyze(
                     }
                     state.killProp(nodes, &esc, chunk, recv, wp.prop_idx);
                     if (receiverAllowedForMode(mode, nodes, &esc, recv) and node.rhs < nodes.len) {
-                        if (state.findGuard(recv, .shape_no_getter)) |dom_node| {
+                        if (state.findGuard(recv, .shape_no_getter, wp.prop_idx)) |dom_node| {
                             try elim_guards.append(allocator, .{
                                 .node_id = nid,
                                 .block = b,
@@ -1281,7 +1440,7 @@ pub fn analyze(
                             });
                             stats.guards_eliminated += 1;
                         } else {
-                            try state.recordGuard(allocator, recv, .shape_no_getter, nid);
+                            try state.recordGuard(allocator, recv, .shape_no_getter, wp.prop_idx, nid);
                         }
                         try state.props.append(allocator, .{
                             .receiver = recv,
@@ -1308,7 +1467,7 @@ pub fn analyze(
                         state.killEscapingStateExcept(nodes, &esc, null);
                         state.killAllPropsFor(nodes, &esc, recv);
                         state.killGuardsFor(nodes, &esc, recv, null);
-                    } else if (!recv_non_esc and state.findGuard(recv, .packed_elements) == null) {
+                    } else if (!recv_non_esc and state.findGuard(recv, .packed_elements, GuardFact.no_prop) == null) {
                         state.killEscapingStateExcept(nodes, &esc, recv);
                     }
                     state.killElementsFor(nodes, &esc, recv, we.index_id);
@@ -1317,7 +1476,7 @@ pub fn analyze(
                         state.killGuardsFor(nodes, &esc, recv, .packed_elements);
                     }
                     if (node.kind == .set_index and receiverAllowedForMode(mode, nodes, &esc, recv) and node.third < nodes.len) {
-                        if (state.findGuard(recv, .packed_elements)) |dom_node| {
+                        if (state.findGuard(recv, .packed_elements, GuardFact.no_prop)) |dom_node| {
                             try elim_guards.append(allocator, .{
                                 .node_id = nid,
                                 .block = b,
@@ -1328,7 +1487,7 @@ pub fn analyze(
                             });
                             stats.guards_eliminated += 1;
                         } else {
-                            try state.recordGuard(allocator, recv, .packed_elements, nid);
+                            try state.recordGuard(allocator, recv, .packed_elements, GuardFact.no_prop, nid);
                         }
                         if (constIntIndex(nodes, we.index_id) != null) {
                             try state.elems.append(allocator, .{

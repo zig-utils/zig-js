@@ -297,14 +297,27 @@ pub fn analyzeCallee(
     var throws = false;
     var calls_unknown = false;
 
-    // Track which formal parameters (bits 0..63) can flow into each SSA ValueId
-    // via a forward monotone fixed-point over block-argument phi edges.
+    // Track which formal parameters (bits 0..63) can flow into each SSA ValueId,
+    // plus a conservative flag for parameters >= 64 that do not fit in the u64 mask.
     const param_mask = try allocator.alloc(u64, n_nodes);
     defer allocator.free(param_mask);
     @memset(param_mask, 0);
+    const has_high_param = try allocator.alloc(bool, n_nodes);
+    defer allocator.free(has_high_param);
+    @memset(has_high_param, false);
     for (nodes, 0..) |node, i| {
-        if (node.kind == .block_argument and node.block == 0 and node.immediate < chunk.param_count and node.immediate < 64) {
-            param_mask[i] = @as(u64, 1) << @intCast(node.immediate);
+        if (node.kind == .block_argument and node.block == 0 and node.immediate < chunk.param_count) {
+            if (node.immediate < 64) {
+                param_mask[i] = @as(u64, 1) << @intCast(node.immediate);
+            } else {
+                has_high_param[i] = true;
+            }
+        } else if (node.kind == .argument) {
+            if (node.immediate < 64) {
+                param_mask[i] = @as(u64, 1) << @intCast(node.immediate);
+            } else {
+                has_high_param[i] = true;
+            }
         }
     }
     var mask_changed = true;
@@ -322,6 +335,10 @@ pub fn analyzeCallee(
                     const merged = param_mask[phi.id] | param_mask[src];
                     if (merged != param_mask[phi.id]) {
                         param_mask[phi.id] = merged;
+                        mask_changed = true;
+                    }
+                    if (has_high_param[src] and !has_high_param[phi.id]) {
+                        has_high_param[phi.id] = true;
                         mask_changed = true;
                     }
                 }
@@ -359,7 +376,7 @@ pub fn analyzeCallee(
                 .branch_predicate,
                 => {},
                 .get_prop => {
-                    if (node.lhs < n_nodes and param_mask[node.lhs] != 0) {
+                    if (node.lhs < n_nodes and param_mask[node.lhs] != 0 and !has_high_param[node.lhs]) {
                         requires_plain_param_guard_mask |= param_mask[node.lhs];
                     } else {
                         throws = true;
@@ -403,9 +420,40 @@ pub fn analyzeCallee(
                             break;
                         }
                         const op_n = nodes[op_id];
-                        const is_known_prim = switch (op_n.kind) {
+                        // Explicit primitive-producing allowlist: never classify
+                        // `.block_argument` phis, `.argument` (incl. param >= 64),
+                        // `.frame_slot`, or allocations as known primitives.
+                        const is_known_prim = !has_high_param[op_id] and param_mask[op_id] == 0 and switch (op_n.kind) {
                             .constant, .undefined, .null, .true, .false => true,
-                            else => !op_n.may_have_effect and param_mask[op_id] == 0,
+                            .not,
+                            .typeof_op,
+                            .eq_strict,
+                            .neq_strict,
+                            .lt,
+                            .le,
+                            .gt,
+                            .ge,
+                            .eq,
+                            .neq,
+                            .add,
+                            .sub,
+                            .mul,
+                            .div,
+                            .mod,
+                            .pow,
+                            .neg,
+                            .pos,
+                            .inc,
+                            .dec,
+                            .bit_not,
+                            .bit_and,
+                            .bit_or,
+                            .bit_xor,
+                            .shl,
+                            .shr,
+                            .ushr,
+                            => !op_n.may_have_effect,
+                            else => false,
                         };
                         if (is_known_prim) continue;
                         if (param_prop_mask[op_id] != 0) {
@@ -818,7 +866,7 @@ const PlannerContext = struct {
 
             for (order) |tidx| {
                 const target = prof.targets[tidx];
-                const share_pct: u8 = @intCast(@min((@max(target.call_count, 1) * 100) / total_calls, 100));
+                const share_pct: u8 = @intCast(@min((@as(u128, @max(target.call_count, 1)) * 100) / @as(u128, total_calls), 100));
 
                 if (accepted.items.len >= self.budget.max_polymorphic_targets) {
                     skipped_any = true;
@@ -1060,30 +1108,102 @@ fn computeRefinedAllocs(
         markDisqualified(nodes, node_disqualified, ret.value);
     }
 
+    // Helper matching escape_analysis.constantArrayIndex: finite integer in [0, 2^32 - 1).
+    const validConstArrayIndex = struct {
+        fn get(ns: []const optimizer.ValueNode, id: optimizer.ValueId) ?u32 {
+            if (id >= ns.len or ns[id].kind != .constant) return null;
+            const v = @import("../value.zig").Value.fromRawBits(ns[id].immediate);
+            if (!v.isNumber()) return null;
+            const f = v.asNum();
+            if (!std.math.isFinite(f) or @trunc(f) != f or f < 0 or f >= @as(f64, @floatFromInt(std.math.maxInt(u32))))
+                return null;
+            return @intFromFloat(f);
+        }
+    }.get;
+
     // Any escaping SSA operation (other than safe property/element reads/writes on the alloc itself) disqualifies it.
     for (nodes) |node| {
         switch (node.kind) {
-            .init_prop, .set_prop, .array_append => {
-                // Storing an alloc/phi as a value into an escaping container disqualifies the stored value.
+            .init_prop => {
                 markDisqualified(nodes, node_disqualified, node.rhs);
                 if (node.lhs < n_nodes and nodes[node.lhs].kind == .block_argument) {
                     markDisqualified(nodes, node_disqualified, node.lhs);
                 }
             },
-            .get_prop, .new_object, .new_array, .branch_predicate, .block_argument, .argument, .frame_slot, .constant, .undefined, .null, .true, .false => {},
-            .get_index => {
-                // Only constant non-negative index reads on `new_array` are safe.
+            .set_prop => {
+                // Storing an alloc/phi as a value into an escaping container disqualifies the stored value.
+                markDisqualified(nodes, node_disqualified, node.rhs);
                 const lhs_alloc = escape_analysis.originAlloc(nodes, node.lhs);
-                const is_const_num = node.rhs < n_nodes and nodes[node.rhs].kind == .constant;
-                if (!(lhs_alloc != null and nodes[lhs_alloc.?].kind == .new_array and is_const_num)) {
+                if (lhs_alloc == null or nodes[lhs_alloc.?].kind != .new_object) {
+                    markDisqualified(nodes, node_disqualified, node.lhs);
+                } else {
+                    // Reject uninitialized `.set_prop` on `.new_object` (may invoke Object.prototype setter).
+                    var has_prior_init = false;
+                    for (nodes) |prev| {
+                        if ((prev.kind == .init_prop or prev.kind == .set_prop) and prev.id < node.id and
+                            prev.block == node.block and escape_analysis.originAlloc(nodes, prev.lhs) == lhs_alloc.? and
+                            prev.immediate == node.immediate)
+                        {
+                            has_prior_init = true;
+                            break;
+                        }
+                    }
+                    if (!has_prior_init) markDisqualified(nodes, node_disqualified, node.lhs);
+                }
+            },
+            .array_append => {
+                markDisqualified(nodes, node_disqualified, node.rhs);
+                if (node.lhs < n_nodes and nodes[node.lhs].kind == .block_argument) {
+                    markDisqualified(nodes, node_disqualified, node.lhs);
+                }
+            },
+            .get_prop => {
+                // Disqualify `.get_prop` on `.new_array` or uninitialized `.get_prop` on `.new_object`
+                // (may invoke prototype getters with `this === receiver`).
+                if (escape_analysis.originAlloc(nodes, node.lhs)) |lhs_alloc| {
+                    if (nodes[lhs_alloc].kind == .new_array) {
+                        markDisqualified(nodes, node_disqualified, node.lhs);
+                    } else if (nodes[lhs_alloc].kind == .new_object) {
+                        var has_prior_init = false;
+                        for (nodes) |prev| {
+                            if ((prev.kind == .init_prop or prev.kind == .set_prop) and prev.id < node.id and
+                                prev.block == node.block and escape_analysis.originAlloc(nodes, prev.lhs) == lhs_alloc and
+                                prev.immediate == node.immediate)
+                            {
+                                has_prior_init = true;
+                                break;
+                            }
+                        }
+                        if (!has_prior_init) markDisqualified(nodes, node_disqualified, node.lhs);
+                    }
+                }
+            },
+            .new_object, .new_array, .branch_predicate, .block_argument, .argument, .frame_slot, .constant, .undefined, .null, .true, .false => {},
+            .get_index => {
+                // Only valid non-negative integer constant index reads on `new_array` are safe.
+                const lhs_alloc = escape_analysis.originAlloc(nodes, node.lhs);
+                const const_idx = validConstArrayIndex(nodes, node.rhs);
+                if (!(lhs_alloc != null and nodes[lhs_alloc.?].kind == .new_array and const_idx != null)) {
                     markDisqualified(nodes, node_disqualified, node.lhs);
                 }
                 markDisqualified(nodes, node_disqualified, node.rhs);
             },
             .set_index => {
                 const lhs_alloc = escape_analysis.originAlloc(nodes, node.lhs);
-                const is_const_num = node.rhs < n_nodes and nodes[node.rhs].kind == .constant;
-                if (!(lhs_alloc != null and nodes[lhs_alloc.?].kind == .new_array and is_const_num)) {
+                const const_idx = validConstArrayIndex(nodes, node.rhs);
+                var safe_set_index = false;
+                if (lhs_alloc != null and nodes[lhs_alloc.?].kind == .new_array and const_idx != null) {
+                    var prior_appends: u32 = 0;
+                    for (nodes) |prev| {
+                        if (prev.kind == .array_append and prev.id < node.id and prev.block == node.block and
+                            escape_analysis.originAlloc(nodes, prev.lhs) == lhs_alloc.?)
+                        {
+                            prior_appends +|= 1;
+                        }
+                    }
+                    safe_set_index = const_idx.? < prior_appends;
+                }
+                if (!safe_set_index) {
                     markDisqualified(nodes, node_disqualified, node.lhs);
                 }
                 markDisqualified(nodes, node_disqualified, node.rhs);

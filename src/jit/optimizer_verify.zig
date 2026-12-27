@@ -308,7 +308,8 @@ fn available(plan: *const ir.Plan, dominance: Dominance, id: u32, block: u32, or
 fn sameHandlers(graph: *const ir.ValueGraph, first: u32, count: u32, other_first: u32, other_count: u32) bool {
     if (count != other_count) return false;
     for (graph.handler_states[first .. first + count], graph.handler_states[other_first .. other_first + count]) |a, b| {
-        if (a.catch_ip != b.catch_ip or a.finally_ip != b.finally_ip or a.stack_depth != b.stack_depth) return false;
+        if (a.catch_ip != b.catch_ip or a.finally_ip != b.finally_ip or a.stack_depth != b.stack_depth or
+            a.environment_depth != b.environment_depth or a.class_strict_depth != b.class_strict_depth) return false;
     }
     return true;
 }

@@ -368,13 +368,37 @@ pub fn verify(program: *const ir.Program) Error!void {
     for (program.loop_exit_guards) |guard| {
         try valueSlot(program, guard.condition, &locations);
         try point(program, guard.exit_deopt_index);
+        if (guard.entry_block == optimizer.Block.none or guard.exit_block == optimizer.Block.none or
+            guard.exit_from == optimizer.Block.none or guard.exit_steps == 0)
+            return error.InvalidControl;
     }
-    for (program.loop_latch_guards) |guard| try valueSlot(program, guard.condition, &locations);
-    for (program.loop_branches) |branch| try valueSlot(program, branch.condition, &locations);
+    for (program.loop_latch_guards) |guard| {
+        try valueSlot(program, guard.condition, &locations);
+        if (guard.entry_block == optimizer.Block.none or guard.latch_block == optimizer.Block.none or
+            guard.latch_from == optimizer.Block.none or guard.backedge_steps == 0)
+            return error.InvalidControl;
+    }
+    for (program.loop_branches) |branch| {
+        try valueSlot(program, branch.condition, &locations);
+        if (branch.entry_block == optimizer.Block.none or branch.false_block == optimizer.Block.none or
+            branch.true_block == optimizer.Block.none or branch.false_block == branch.true_block)
+            return error.InvalidControl;
+    }
     for (program.loop_region_blocks) |block| {
-        if (block.successor_count > block.successors.len) return error.InvalidControl;
+        if (block.block == optimizer.Block.none or block.successor_count > block.successors.len or
+            block.steps == 0 or block.runtime_steps > block.steps)
+            return error.InvalidControl;
         if (block.successor_count > 1) try valueSlot(program, block.condition, &locations);
         try point(program, block.entry_deopt_index);
+        // Cross-check runtime_operation descriptors emitted in this loop region block.
+        var block_op_steps: u32 = 0;
+        for (program.operations) |op| {
+            if (op.block == block.block and op.kind == .runtime_operation) {
+                if (op.immediate >= program.native_operations.len) return error.InvalidDescriptor;
+                block_op_steps +|= program.native_operations[@intCast(op.immediate)].step_delta;
+            }
+        }
+        if (block_op_steps > block.steps) return error.InvalidControl;
         for (block.successors[0..block.successor_count]) |target| {
             if (target.kind == .exit) try point(program, target.deopt_index);
             if (target.kind == .header and target.block != program.execution_block) return error.InvalidControl;
@@ -385,6 +409,13 @@ pub fn verify(program: *const ir.Program) Error!void {
                     break;
                 };
                 if (!found) return error.InvalidControl;
+            }
+            if (target.operations_block != optimizer.Block.none) {
+                for (program.operations) |op| {
+                    if (op.block == target.operations_block and op.kind == .runtime_operation) {
+                        if (op.immediate >= program.native_operations.len) return error.InvalidDescriptor;
+                    }
+                }
             }
             if (target.moving_safepoint and target.kind == .exit) return error.InvalidControl;
             if (target.moving_safepoint) try point(program, target.safepoint_deopt_index);
