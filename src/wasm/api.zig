@@ -334,6 +334,20 @@ fn executionWaitInterrupted(raw: *anyopaque) bool {
     return store.terminationRequested();
 }
 
+fn executionCanBlock(raw: *anyopaque) bool {
+    const store: *context.Context = @ptrCast(@alignCast(raw));
+    if (active_wasm_interp) |active_raw| {
+        const machine: *Interpreter = @ptrCast(@alignCast(active_raw));
+        return @import("../agent.zig").canBlock(machine.main_can_block);
+    }
+    return @import("../agent.zig").canBlock(store.main_can_block);
+}
+
+fn barrierInstanceOwnerSlot(raw: *anyopaque, slot: exec.ValueSlot) void {
+    const owner: *InstanceOwner = @ptrCast(@alignCast(raw));
+    barrierWasmReferenceFrom(owner.wrapper, slot);
+}
+
 fn barrierValueCallback(raw_owner: *anyopaque, val: Value) void {
     const owner: *Object = @ptrCast(@alignCast(raw_owner));
     gc.barrierValueFrom(owner, val);
@@ -406,6 +420,7 @@ const MemoryOwner = struct {
     mem: *exec.MemoryInst,
     wrapper: *Object,
     owns_native: bool = true,
+    relocate_locked_ab: ?*value.ArrayBufferData = null,
     gc_state: value.WasmOwnerGcState = .{},
 
     fn deinit(self: *MemoryOwner) void {
@@ -723,6 +738,11 @@ fn relocateInstanceOwnerGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_va
     for (owner.inst.globals[owner.inst.module.imported_globals..]) |global| {
         if (global.barrier_ctx == @as(?*anyopaque, @ptrCast(old_wrapper))) {
             global.barrier_ctx = @ptrCast(owner.wrapper);
+        }
+    }
+    for (owner.inst.tables[owner.inst.module.imported_tables..]) |table| {
+        if (table.barrier_ctx == @as(?*anyopaque, @ptrCast(old_wrapper))) {
+            table.barrier_ctx = @ptrCast(owner.wrapper);
         }
     }
     var relocated_desc: ?*InstanceDescriptor = null;
@@ -1235,7 +1255,7 @@ fn memoryGrowCommit(raw: *anyopaque, mem: *exec.MemoryInst, prepared: *anyopaque
     if (prep.ext_owner) |eo| {
         eo.bytes = if (new_bytes.len == 0) null else @ptrCast(new_bytes.ptr);
     }
-    if (!owner.wrapper.replaceWasmMemoryBuffer(fresh, true)) return false;
+    if (!owner.wrapper.replaceWasmMemoryBufferLocked(fresh, true, owner.relocate_locked_ab)) return false;
     gc.barrierCellFrom(owner.wrapper, fresh);
     return true;
 }
@@ -1270,7 +1290,7 @@ fn memoryDidGrow(raw: *anyopaque, mem: *exec.MemoryInst) bool {
         gc.barrierCellFrom(owner.wrapper, fresh);
         return true;
     }
-    if (!owner.wrapper.replaceWasmMemoryBuffer(fresh, true)) return false;
+    if (!owner.wrapper.replaceWasmMemoryBufferLocked(fresh, true, owner.relocate_locked_ab)) return false;
     gc.barrierCellFrom(owner.wrapper, fresh);
     return true;
 }
@@ -1285,6 +1305,7 @@ fn memoryRelocationLock(raw: *anyopaque, mem: *exec.MemoryInst) ?*anyopaque {
         buffer.unlockBuffer();
         return null;
     }
+    owner.relocate_locked_ab = buffer;
     return @ptrCast(buffer);
 }
 
@@ -1292,6 +1313,7 @@ fn memoryRelocationUnlock(raw: *anyopaque, mem: *exec.MemoryInst, token: *anyopa
     const owner: *MemoryOwner = @ptrCast(@alignCast(raw));
     std.debug.assert(owner.mem == mem and !mem.isShared());
     const buffer: *value.ArrayBufferData = @ptrCast(@alignCast(token));
+    if (owner.relocate_locked_ab == buffer) owner.relocate_locked_ab = null;
     buffer.unlockBuffer();
 }
 
@@ -2603,7 +2625,7 @@ fn exceptionConstructor(ctx: *anyopaque, _: Value, args: []const Value) value.Ho
         // them published so an exnref round-trip never links or frees them as
         // an instance-created record.
         .owner = @ptrCast(store),
-        .published = true,
+        .published = .init(true),
     };
     const live_object = self.tempRoot(obj_root, Value.obj(object)).asObj();
     const state = try live_object.wasmExceptionState(self.arena);
@@ -3353,6 +3375,9 @@ fn instantiateModuleObject(
         .begin_wait = beginExecutionWait,
         .end_wait = endExecutionWait,
         .wait_interrupted = executionWaitInterrupted,
+        .can_block = executionCanBlock,
+        .write_barrier_ctx = @ptrCast(owner),
+        .write_barrier = barrierInstanceOwnerSlot,
         .uncaught_ctx = @ptrCast(descriptor),
         .uncaught_exception = exposeUncaughtException,
     };
@@ -3386,6 +3411,10 @@ fn instantiateModuleObject(
     for (inst.globals[module.imported_globals..]) |global| {
         global.barrier_ctx = @ptrCast(live_inst_object);
         global.barrier = barrierGlobalReference;
+    }
+    for (inst.tables[module.imported_tables..]) |table| {
+        table.barrier_ctx = @ptrCast(live_inst_object);
+        table.barrier = barrierGlobalReference;
     }
 
     const function_cache = try self.arena.alloc(Value, module.totalFuncs());

@@ -1316,6 +1316,7 @@ const Compiler = struct {
                 const gidx = instr.imm.idx;
                 const gty = self.mod.globalType(gidx);
                 if (!isNumericValType(gty.val)) return error.UnsupportedGlobal;
+                if (gty.val == .v128 and gty.mutable) return error.UnsupportedGlobal;
                 try self.asm_.load64(.r10, ctxMem("globals"));
                 try self.asm_.load64(.r10, Mem.baseDisp(.r10, @intCast(@as(i64, gidx) * 8)));
                 if (gty.val == .v128) {
@@ -1329,16 +1330,11 @@ const Compiler = struct {
             .global_set => {
                 const gidx = instr.imm.idx;
                 const gty = self.mod.globalType(gidx);
-                if (!isNumericValType(gty.val)) return error.UnsupportedGlobal;
+                if (!isNumericValType(gty.val) or gty.val == .v128) return error.UnsupportedGlobal;
                 try self.asm_.load64(.r10, ctxMem("globals"));
                 try self.asm_.load64(.r10, Mem.baseDisp(.r10, @intCast(@as(i64, gidx) * 8)));
-                if (gty.val == .v128) {
-                    try self.popV128(.xmm0);
-                    try self.asm_.storeDqu(Mem.baseDisp(.r10, 0), .xmm0);
-                } else {
-                    try self.pop64(.rax);
-                    try self.asm_.store64(Mem.baseDisp(.r10, 0), .rax);
-                }
+                try self.pop64(.rax);
+                try self.asm_.store64(Mem.baseDisp(.r10, 0), .rax);
             },
 
             // ---- Linear memory 0 loads/stores/size ------------------------
@@ -2175,6 +2171,7 @@ const Compiler = struct {
             .global_get, .global_set => {
                 const gty = self.mod.globalType(instr.imm.idx);
                 if (!isNumericValType(gty.val)) return error.UnsupportedGlobal;
+                if (gty.val == .v128 and gty.mutable) return error.UnsupportedGlobal;
             },
             .i32_load, .i64_load, .f32_load, .f64_load,
             .i32_load8_s, .i32_load8_u, .i32_load16_s, .i32_load16_u,

@@ -227,9 +227,11 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
                 if (instr.imm.type == .v128) elig.has_v128 = true;
             },
             .global_get, .global_set => {
-                const gvt = globalValType(mod, instr.imm.idx) orelse return null;
-                if (!isNumericValType(gvt)) return null;
-                if (gvt == .v128) elig.has_v128 = true;
+                if (instr.imm.idx >= mod.totalGlobals()) return null;
+                const gty = mod.globalType(instr.imm.idx);
+                if (!isNumericValType(gty.val)) return null;
+                if (gty.val == .v128 and gty.mutable) return null;
+                if (gty.val == .v128) elig.has_v128 = true;
             },
             .i32_load, .i64_load, .f32_load, .f64_load,
             .i32_load8_s, .i32_load8_u, .i32_load16_s, .i32_load16_u,
@@ -2690,7 +2692,8 @@ const OptCompiler = struct {
             },
             .global_get => {
                 const gidx = instr.imm.idx;
-                const gvt = globalValType(self.mod, gidx).?;
+                const gty = self.mod.globalType(gidx);
+                const gvt = gty.val;
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "globals")) catch return error.FrameTooLarge;
                 const goff = @as(usize, gidx) * 8;
                 if (goff <= 32760) {
@@ -2701,22 +2704,35 @@ const OptCompiler = struct {
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
                 if (gvt == .v128) {
+                    // Immutable v128 global: LDR Qd, [X9]
                     const vd = try self.allocVReg();
-                    try self.emit32(@as(u32, 0x3dc0_0000) | (9 << 5) | vd); // LDR Qd, [X9]
+                    try self.emit32(@as(u32, 0x3dc0_0000) | (9 << 5) | vd);
                     try self.pushItem(.{ .vreg = vd });
                 } else if (isFloatValType(gvt)) {
                     const fd = try self.allocFReg();
-                    self.asm_.loadFloat64(fd, 9, 0) catch return error.FrameTooLarge;
+                    if (gty.mutable) {
+                        // LDAR X10, [X9]; FMOV Dfd, X10 (#270)
+                        try self.emit32(0xc8df_fc00 | (9 << 5) | 10);
+                        try self.emit32(0x9e67_0000 | (10 << 5) | fd);
+                    } else {
+                        self.asm_.loadFloat64(fd, 9, 0) catch return error.FrameTooLarge;
+                    }
                     try self.pushItem(.{ .freg = fd });
                 } else {
                     const rd = try self.allocReg();
-                    self.asm_.load64(rd, 9, 0) catch return error.FrameTooLarge;
+                    if (gty.mutable) {
+                        // LDAR Xrd, [X9] (#270)
+                        try self.emit32(0xc8df_fc00 | (9 << 5) | rd);
+                    } else {
+                        self.asm_.load64(rd, 9, 0) catch return error.FrameTooLarge;
+                    }
                     try self.pushItem(.{ .reg = rd });
                 }
             },
             .global_set => {
                 const gidx = instr.imm.idx;
-                const gvt = globalValType(self.mod, gidx).?;
+                const gty = self.mod.globalType(gidx);
+                const gvt = gty.val;
                 const val = self.popItem();
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "globals")) catch return error.FrameTooLarge;
                 const goff = @as(usize, gidx) * 8;
@@ -2728,17 +2744,18 @@ const OptCompiler = struct {
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
                 if (gvt == .v128) {
-                    const vr = try self.materializeReadVec(val);
-                    defer if (vr.owned) self.freeFReg(vr.reg);
-                    try self.emit32(@as(u32, 0x3d80_0000) | (9 << 5) | vr.reg); // STR Qv, [X9]
+                    unreachable;
                 } else if (val == .freg or val == .flocal_reg) {
                     const vr = try self.materializeReadFloat(val);
                     defer if (vr.owned) self.freeFReg(vr.reg);
-                    self.asm_.storeFloat64(vr.reg, 9, 0) catch return error.FrameTooLarge;
+                    // FMOV X10, Dvr; STLR X10, [X9] (#270)
+                    try self.emit32(0x9e66_0000 | (@as(u32, vr.reg) << 5) | 10);
+                    try self.emit32(0xc89f_fc00 | (9 << 5) | 10);
                 } else {
                     const vr = try self.materializeRead(val);
                     defer if (vr.owned) self.freeReg(vr.reg);
-                    self.asm_.store64(vr.reg, 9, 0) catch return error.FrameTooLarge;
+                    // STLR Xvr, [X9] (#270)
+                    try self.emit32(0xc89f_fc00 | (9 << 5) | vr.reg);
                 }
             },
 

@@ -44,6 +44,11 @@ pub const RootHooks = struct {
     begin_wait: ?*const fn (*anyopaque) void = null,
     end_wait: ?*const fn (*anyopaque) void = null,
     wait_interrupted: ?*const fn (*anyopaque) bool = null,
+    /// Optional agent blocking check (`Atomics.wait` / `memory.atomic.wait*`, #263).
+    can_block: ?*const fn (*anyopaque) bool = null,
+    /// Optional JS generational write barrier for WasmGC aggregate mutations (#261).
+    write_barrier_ctx: ?*anyopaque = null,
+    write_barrier: ?*const fn (*anyopaque, ValueSlot) void = null,
     uncaught_ctx: ?*anyopaque = null,
     uncaught_exception: ?*const fn (*anyopaque, *js_value.WasmException) error{OutOfMemory}!void = null,
 };
@@ -262,6 +267,8 @@ pub const TableInst = struct {
     gpa: Allocator,
     lock: std.atomic.Mutex = .unlocked,
     host: ?TableHost = null,
+    barrier_ctx: ?*anyopaque = null,
+    barrier: ?*const fn (*anyopaque, ValueSlot) void = null,
     owner_instance: ?*Instance = null,
 
     pub fn lockTable(self: *TableInst) void {
@@ -270,6 +277,10 @@ pub const TableInst = struct {
 
     pub fn unlockTable(self: *TableInst) void {
         self.lock.unlock();
+    }
+
+    pub fn notifyBarrier(self: *const TableInst, slot: ValueSlot) void {
+        if (self.barrier) |cb| cb(self.barrier_ctx.?, slot);
     }
 };
 
@@ -301,6 +312,9 @@ pub const GlobalInst = struct {
     pub fn loadValue(self: *GlobalInst) ValueSlot {
         self.lockGlobal();
         defer self.unlockGlobal();
+        if (self.value == .numeric) {
+            return .{ .numeric = @atomicLoad(u64, &self.value.numeric, .acquire) };
+        }
         return self.value;
     }
 };
@@ -316,12 +330,12 @@ pub const TagInst = struct {
 
 pub const ElemSegmentInst = struct {
     elems: []ValueSlot,
-    dropped: bool,
+    dropped: std.atomic.Value(bool) = .init(false),
 };
 
 pub const DataSegmentInst = struct {
     bytes: []const u8,
-    dropped: bool,
+    dropped: std.atomic.Value(bool) = .init(false),
 };
 
 const GcAggregateKind = enum { struct_, array };
@@ -344,6 +358,9 @@ pub const GcObject = struct {
     next: ?*GcObject = null,
     mark_epoch: u32 = 0,
     host_trace_epoch: u64 = 0,
+    /// Host moving-GC relocation pass epoch so each aggregate is relocated at
+    /// most once per host GC pass even when reachable from multiple roots (#259).
+    host_relocate_epoch: u64 = 0,
     host_trace_next: ?*GcObject = null,
     wrapper: std.atomic.Value(?*js_value.Object) = .init(null),
 
@@ -502,12 +519,47 @@ fn rewriteExceptionValues(
     for (@constCast(exception.externrefs)) |*root| rewrite_value(visitor, root);
 }
 
+fn pushRelocateExceptionWorklist(
+    exception: *js_value.WasmException,
+    ex_worklist: *?*js_value.WasmException,
+    host_epoch: u64,
+    local_epoch: u64,
+) void {
+    if (host_epoch != 0) {
+        if (exception.gc_relocate_epoch == host_epoch) return;
+        exception.gc_relocate_epoch = host_epoch;
+    } else {
+        if (exception.host_trace_epoch == local_epoch) return;
+        exception.host_trace_epoch = local_epoch;
+    }
+    exception.host_trace_next = ex_worklist.*;
+    ex_worklist.* = exception;
+}
+
+fn pushRelocateObjectWorklist(
+    object: *GcObject,
+    worklist: *?*GcObject,
+    host_epoch: u64,
+    local_epoch: u64,
+) void {
+    if (host_epoch != 0) {
+        if (object.host_relocate_epoch == host_epoch) return;
+        object.host_relocate_epoch = host_epoch;
+    } else {
+        if (object.host_trace_epoch == local_epoch) return;
+        object.host_trace_epoch = local_epoch;
+    }
+    object.host_trace_next = worklist.*;
+    worklist.* = object;
+}
+
 fn drainRelocateWorklistsLocked(
     worklist: *?*GcObject,
     ex_worklist: *?*js_value.WasmException,
     visitor: *anyopaque,
     rewrite_value: js_value.WasmGcRewriteValueFn,
-    epoch: u64,
+    host_epoch: u64,
+    local_epoch: u64,
 ) void {
     while (worklist.* != null or ex_worklist.* != null) {
         while (ex_worklist.*) |exception| {
@@ -516,22 +568,12 @@ fn drainRelocateWorklistsLocked(
             rewriteExceptionValues(exception, visitor, rewrite_value);
             for (@constCast(exception.payload)) |*payload| switch (payload.*) {
                 .externref, .hostref => |*child| rewrite_value(visitor, child),
-                .exnref => |nested| if (nested) |nex| pushExceptionWorklist(nex, ex_worklist, epoch),
+                .exnref => |nested| if (nested) |nex| pushRelocateExceptionWorklist(nex, ex_worklist, host_epoch, local_epoch),
                 .gcref => |child_ref| if (child_ref) |child_header| {
-                    const child = gcObjectFromRef(child_header);
-                    if (child.host_trace_epoch != epoch) {
-                        child.host_trace_epoch = epoch;
-                        child.host_trace_next = worklist.*;
-                        worklist.* = child;
-                    }
+                    pushRelocateObjectWorklist(gcObjectFromRef(child_header), worklist, host_epoch, local_epoch);
                 },
                 .externalized_gcref => |child_header| {
-                    const child = gcObjectFromRef(child_header);
-                    if (child.host_trace_epoch != epoch) {
-                        child.host_trace_epoch = epoch;
-                        child.host_trace_next = worklist.*;
-                        worklist.* = child;
-                    }
+                    pushRelocateObjectWorklist(gcObjectFromRef(child_header), worklist, host_epoch, local_epoch);
                 },
                 .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
             };
@@ -550,22 +592,12 @@ fn drainRelocateWorklistsLocked(
             object.lockFields();
             for (object.fields) |*slot| switch (slot.*) {
                 .externref, .hostref => |*child| rewrite_value(visitor, child),
-                .exnref => |exception| if (exception) |ex| pushExceptionWorklist(ex, ex_worklist, epoch),
+                .exnref => |exception| if (exception) |ex| pushRelocateExceptionWorklist(ex, ex_worklist, host_epoch, local_epoch),
                 .gcref => |child_ref| if (child_ref) |child_header| {
-                    const child = gcObjectFromRef(child_header);
-                    if (child.host_trace_epoch != epoch) {
-                        child.host_trace_epoch = epoch;
-                        child.host_trace_next = worklist.*;
-                        worklist.* = child;
-                    }
+                    pushRelocateObjectWorklist(gcObjectFromRef(child_header), worklist, host_epoch, local_epoch);
                 },
                 .externalized_gcref => |child_header| {
-                    const child = gcObjectFromRef(child_header);
-                    if (child.host_trace_epoch != epoch) {
-                        child.host_trace_epoch = epoch;
-                        child.host_trace_next = worklist.*;
-                        worklist.* = child;
-                    }
+                    pushRelocateObjectWorklist(gcObjectFromRef(child_header), worklist, host_epoch, local_epoch);
                 },
                 .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
             };
@@ -584,13 +616,12 @@ fn relocateGcReference(
     while (!gc_host_trace_lock.tryLock()) std.atomic.spinLoopHint();
     defer gc_host_trace_lock.unlock();
 
-    const epoch = nextHostTraceEpoch();
-    const first = gcObjectFromRef(reference);
-    first.host_trace_epoch = epoch;
-    first.host_trace_next = null;
-    var worklist: ?*GcObject = first;
+    const host_epoch = js_value.wasm_relocate_epoch.load(.acquire);
+    const local_epoch = if (host_epoch == 0) nextHostTraceEpoch() else 0;
+    var worklist: ?*GcObject = null;
     var ex_worklist: ?*js_value.WasmException = null;
-    drainRelocateWorklistsLocked(&worklist, &ex_worklist, visitor, rewrite_value, epoch);
+    pushRelocateObjectWorklist(gcObjectFromRef(reference), &worklist, host_epoch, local_epoch);
+    drainRelocateWorklistsLocked(&worklist, &ex_worklist, visitor, rewrite_value, host_epoch, local_epoch);
 }
 
 pub fn traceGcRootSlot(slot: ValueSlot, visitor: *anyopaque, mark_value: js_value.WasmGcMarkValueFn) void {
@@ -618,11 +649,12 @@ pub fn relocateGcRootSlot(slot: *ValueSlot, visitor: *anyopaque, rewrite_value: 
         .exnref => |exception| if (exception) |ex| {
             while (!gc_host_trace_lock.tryLock()) std.atomic.spinLoopHint();
             defer gc_host_trace_lock.unlock();
-            const epoch = nextHostTraceEpoch();
+            const host_epoch = js_value.wasm_relocate_epoch.load(.acquire);
+            const local_epoch = if (host_epoch == 0) nextHostTraceEpoch() else 0;
             var worklist: ?*GcObject = null;
             var ex_worklist: ?*js_value.WasmException = null;
-            pushExceptionWorklist(ex, &ex_worklist, epoch);
-            drainRelocateWorklistsLocked(&worklist, &ex_worklist, visitor, rewrite_value, epoch);
+            pushRelocateExceptionWorklist(ex, &ex_worklist, host_epoch, local_epoch);
+            drainRelocateWorklistsLocked(&worklist, &ex_worklist, visitor, rewrite_value, host_epoch, local_epoch);
         },
         .externalized_gcref => |root| root.relocate(root, visitor, rewrite_value),
         .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
@@ -649,8 +681,8 @@ pub fn traceInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, mark_value: js
             traceGcRootSlot(slot, visitor, mark_value);
         }
     }
-    for (inst.elem_segments) |segment| {
-        if (segment.dropped) continue;
+    for (inst.elem_segments) |*segment| {
+        if (segment.dropped.load(.acquire)) continue;
         for (segment.elems) |slot| traceGcRootSlot(slot, visitor, mark_value);
     }
 }
@@ -668,7 +700,7 @@ pub fn relocateInstanceGcRoots(raw: *anyopaque, visitor: *anyopaque, rewrite_val
         table.unlockTable();
     }
     for (inst.elem_segments) |*segment| {
-        if (segment.dropped) continue;
+        if (segment.dropped.load(.acquire)) continue;
         for (segment.elems) |*slot| relocateGcRootSlot(slot, visitor, rewrite_value);
     }
 }
@@ -1169,8 +1201,8 @@ fn collectGcAggregatesQuiescentUsing(
         };
         table.unlockTable();
     }
-    for (inst.elem_segments) |segment| {
-        if (segment.dropped) continue;
+    for (inst.elem_segments) |*segment| {
+        if (segment.dropped.load(.acquire)) continue;
         for (segment.elems) |slot|
             try markGcSlot(inst, slot, epoch, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
     }
@@ -1340,8 +1372,8 @@ pub fn collectGcAggregatesQuiescentStore(
             };
             table.unlockTable();
         }
-        for (inst.elem_segments) |segment| {
-            if (segment.dropped) continue;
+        for (inst.elem_segments) |*segment| {
+            if (segment.dropped.load(.acquire)) continue;
             for (segment.elems) |slot| try markSlotStore(gpa, &inst_set, slot, &worklist, &foreign_seen, &exception_worklist, &exception_seen);
         }
         var ex_raw = inst.exception_head.load(.acquire);
@@ -1496,7 +1528,11 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
     const prepared = if (needs_host_prepare) blk: {
         if (mem.on_grow_prepare) |prepare| {
             if (delta != 0) {
-                const approx_old: u64 = mem.pages();
+                const approx_old: u64 = if (mem.isShared()) mem.pages() else locked: {
+                    while (!mem.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                    defer mem.grow_lock.unlock();
+                    break :locked mem.pages();
+                };
                 if (approx_old >= limit or delta > limit - approx_old) return null;
             }
             break :blk prepare(grow_ctx, mem) orelse return null;
@@ -1583,11 +1619,11 @@ pub fn memoryGrowAddressed(mem: *MemoryInst, delta: u64) ?u64 {
             }
         else
             null;
-        @memcpy(fresh[0..mem.local_bytes.len], mem.local_bytes);
-        if (relocation_token) |token| {
+        defer if (relocation_token) |token| {
             const unlock = mem.on_relocate_unlock orelse unreachable;
             unlock(grow_ctx, mem, token);
-        }
+        };
+        @memcpy(fresh[0..mem.local_bytes.len], mem.local_bytes);
         @memset(fresh[mem.local_bytes.len..], 0);
         const old = mem.local_bytes;
         mem.local_bytes = fresh;
@@ -1697,7 +1733,11 @@ fn tableGrowObserved(tab: *TableInst, delta: u64, fill: ValueSlot) ?u64 {
     const retired = tab.elems;
     tab.elems = fresh;
     tab.limits.min = new_len_u64;
-    if (tab.host) |host| host.sync(host.ctx, tab, @intCast(old), @intCast(delta));
+    if (tab.host) |host| {
+        host.sync(host.ctx, tab, @intCast(old), @intCast(delta));
+    } else if (delta != 0) {
+        tab.notifyBarrier(fill);
+    }
     tab.gpa.free(retired);
     return old;
 }
@@ -1745,7 +1785,11 @@ fn publishGlobalValue(global: *GlobalInst, slot: ValueSlot) void {
 pub fn setGlobalValue(global: *GlobalInst, slot: ValueSlot) void {
     publishSlotException(slot);
     global.lockGlobal();
-    global.value = slot;
+    if (global.value == .numeric and slot == .numeric) {
+        @atomicStore(u64, &global.value.numeric, slot.numeric, .release);
+    } else {
+        global.value = slot;
+    }
     global.unlockGlobal();
     publishGlobalValue(global, slot);
 }
@@ -1854,6 +1898,28 @@ fn importedTagTypeCompatible(tag: *const TagInst, target_mod: *const types.Modul
     return hostFuncMatchesDeclaredType(tag.type, target_mod, target_index);
 }
 
+/// WasmGC JS API internalization of `externref` into `anyref`:
+/// `null` -> null anyref; integer JS numbers in `[-2^30, 2^30 - 1]` excluding
+/// `-0.0` internalize to `i31ref`; all other JS values remain `hostref` (#265).
+pub fn internalizeExternValue(host: js_value.Value) ValueSlot {
+    if (host.isNull()) return .{ .gcref = null };
+    if (host.isInt32()) {
+        const i = host.asInt32();
+        if (i >= -(1 << 30) and i <= (1 << 30) - 1) {
+            return .{ .i31ref = @as(u32, @bitCast(i)) & 0x7fff_ffff };
+        }
+    } else if (host.isNumber()) {
+        const n = host.asNum();
+        if (std.math.isFinite(n) and !(n == 0.0 and std.math.signbit(n)) and
+            @trunc(n) == n and n >= -1073741824.0 and n <= 1073741823.0)
+        {
+            const i: i32 = @intFromFloat(n);
+            return .{ .i31ref = @as(u32, @bitCast(i)) & 0x7fff_ffff };
+        }
+    }
+    return .{ .hostref = host };
+}
+
 fn evalConstExpr(inst: *Instance, ce: types.ConstExpr) error{OutOfMemory}!ValueSlot {
     return switch (ce) {
         .i32 => |v| .{ .numeric = @as(u32, @bitCast(v)) },
@@ -1913,7 +1979,7 @@ fn evalExtendedConstExpr(inst: *Instance, instrs: []const types.Instr) error{Out
                 .any_convert_extern => {
                     const reference = stack.pop().?;
                     try stack.append(inst.gpa, switch (reference) {
-                        .externref => |host| if (host.isNull()) .{ .gcref = null } else .{ .hostref = host },
+                        .externref => |host| internalizeExternValue(host),
                         .externalized_gcref => |inner| .{ .gcref = inner },
                         .externalized_i31 => |inner| .{ .i31ref = inner },
                         else => unreachable,
@@ -2060,12 +2126,20 @@ pub fn instantiateStore(gpa: Allocator, mod: *const types.Module, imports: Impor
                     ti += 1;
                 },
                 .mem => |mt| {
-                    const actual_mem_limits: types.Limits = .{
-                        .min = @max(imports.mems[mi].limits.min, imports.mems[mi].pages()),
-                        .max = imports.mems[mi].limits.max,
+                    const m = imports.mems[mi];
+                    const actual_mem_limits: types.Limits = if (m.isShared()) .{
+                        .min = @max(m.limits.min, m.pages()),
+                        .max = m.limits.max,
+                    } else locked: {
+                        while (!m.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                        defer m.grow_lock.unlock();
+                        break :locked .{
+                            .min = @max(m.limits.min, m.pages()),
+                            .max = m.limits.max,
+                        };
                     };
-                    if (imports.mems[mi].address != mt.address or
-                        imports.mems[mi].isShared() != mt.shared or
+                    if (m.address != mt.address or
+                        m.isShared() != mt.shared or
                         !limitsCompatible(actual_mem_limits, mt.limits))
                     {
                         diag.set(types.Diagnostic.no_offset, "incompatible import type", .{});
@@ -2194,17 +2268,14 @@ pub fn instantiateStore(gpa: Allocator, mod: *const types.Module, imports: Impor
     for (mod.elems, inst.elem_segments) |elem, *segment| {
         const values = try a.alloc(ValueSlot, elem.init.len);
         for (elem.init, values) |init, *slot| slot.* = try evalConstExpr(inst, init);
-        segment.* = .{ .elems = values, .dropped = switch (elem.mode) {
-            .passive => false,
-            .active, .declarative => true,
-        } };
+        // Active segments stay live (`dropped = false`) until `applyActiveSegments`
+        // copies them into their target table, so host/Wasm GC traces & relocates
+        // their elements across intervening instantiation allocations (#258).
+        segment.* = .{ .elems = values, .dropped = .init(elem.mode == .declarative) };
     }
     inst.data_segments = try a.alloc(DataSegmentInst, mod.datas.len);
     for (mod.datas, inst.data_segments) |data, *segment|
-        segment.* = .{ .bytes = data.bytes, .dropped = switch (data.mode) {
-            .passive => false,
-            .active => true,
-        } };
+        segment.* = .{ .bytes = data.bytes, .dropped = .init(false) };
 
     return inst;
 }
@@ -2215,7 +2286,7 @@ pub fn instantiateStore(gpa: Allocator, mod: *const types.Module, imports: Impor
 pub fn applyActiveSegments(inst: *Instance, diag: *types.Diagnostic) error{ OutOfMemory, Trap }!void {
     const mod = inst.module;
 
-    for (mod.elems, inst.elem_segments) |e, segment| {
+    for (mod.elems, inst.elem_segments) |e, *segment| {
         const active = switch (e.mode) {
             .active => |active| active,
             .passive, .declarative => continue,
@@ -2236,11 +2307,16 @@ pub fn applyActiveSegments(inst: *Instance, diag: *types.Diagnostic) error{ OutO
             return error.Trap;
         }
         @memcpy(tab.elems[@intCast(start)..][0..segment.elems.len], segment.elems);
-        if (tab.host) |host| host.sync(host.ctx, tab, @intCast(start), segment.elems.len);
+        if (tab.host) |host| {
+            host.sync(host.ctx, tab, @intCast(start), segment.elems.len);
+        } else if (tab.barrier != null) {
+            for (segment.elems) |slot| tab.notifyBarrier(slot);
+        }
         tab.unlockTable();
+        segment.dropped.store(true, .release);
     }
 
-    for (mod.datas) |d| {
+    for (mod.datas, inst.data_segments) |d, *segment| {
         const active = switch (d.mode) {
             .active => |active| active,
             .passive => continue,
@@ -2250,6 +2326,10 @@ pub fn applyActiveSegments(inst: *Instance, diag: *types.Diagnostic) error{ OutO
             .i32 => @as(u64, @as(u32, @truncate((try evalConstExpr(inst, active.offset)).numericBits()))),
             .i64 => (try evalConstExpr(inst, active.offset)).numericBits(),
         };
+        if (!mem.isShared()) {
+            while (!mem.grow_lock.tryLock()) std.atomic.spinLoopHint();
+        }
+        defer if (!mem.isShared()) mem.grow_lock.unlock();
         const memory_len: u64 = @intCast(mem.bytes().len);
         const available = if (start <= memory_len) mem.bytes().len - @as(usize, @intCast(start)) else 0;
         if (start > memory_len or d.bytes.len > available) {
@@ -2263,6 +2343,7 @@ pub fn applyActiveSegments(inst: *Instance, diag: *types.Diagnostic) error{ OutO
         } else {
             @memcpy(dst, d.bytes);
         }
+        segment.dropped.store(true, .release);
     }
 }
 
@@ -2574,9 +2655,13 @@ const NativeExecBridge = struct {
         const mem = self.inst.mems[mem_idx];
         const dst = maskAddr(mem.address, raw_dst);
         const segment = &self.inst.data_segments[seg_idx];
-        const bytes = if (segment.dropped) &.{} else segment.bytes;
+        const bytes = if (segment.dropped.load(.acquire)) &.{} else segment.bytes;
         const src_range = checkedRange(src, count, bytes.len) orelse
             return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
+        if (!mem.isShared()) {
+            while (!mem.grow_lock.tryLock()) std.atomic.spinLoopHint();
+        }
+        defer if (!mem.isShared()) mem.grow_lock.unlock();
         const dst_range = checkedRange(dst, count, mem.bytes().len) orelse
             return @intFromEnum(baseline.TrapCode.out_of_bounds_memory_access);
         mem.writeSliceUnordered(dst_range.start, bytes[src_range.start..src_range.end]);
@@ -2585,7 +2670,7 @@ const NativeExecBridge = struct {
 
     fn runtimeDataDrop(ctx: *baseline.RuntimeContext, seg_idx: u32) callconv(.c) void {
         const self: *NativeExecBridge = @ptrCast(@alignCast(ctx.exec_bridge.?));
-        self.inst.data_segments[seg_idx].dropped = true;
+        self.inst.data_segments[seg_idx].dropped.store(true, .release);
     }
 
     fn runtimeAtomicNotify(ctx: *baseline.RuntimeContext, mem_idx: u32, ea: u64, count: u32) callconv(.c) u32 {
@@ -2611,12 +2696,16 @@ const NativeExecBridge = struct {
             return 0xffff_ffff;
         };
         if (self.inst.root_hooks) |hooks| {
+            if (hooks.can_block) |check_block| {
+                if (!check_block(hooks.ctx)) {
+                    self.diag.set(types.Diagnostic.no_offset, "cannot block this agent", .{});
+                    self.pending_err = error.Trap;
+                    return 0xffff_ffff;
+                }
+            }
             hooks.checkpoint(hooks.ctx, self.roots);
             if (hooks.begin_wait) |begin| begin(hooks.ctx);
         }
-        defer if (self.inst.root_hooks) |hooks| {
-            if (hooks.end_wait) |end| end(hooks.ctx);
-        };
         const timeout_ns: ?u64 = if (timeout < 0) null else @intCast(timeout);
         const interrupt: ?agent.WaitInterrupt = if (self.inst.root_hooks) |hooks|
             if (hooks.wait_interrupted) |is_interrupted| .{ .ctx = hooks.ctx, .is_interrupted = is_interrupted } else null
@@ -2626,8 +2715,11 @@ const NativeExecBridge = struct {
             agent.waitInterruptible(storage, @intCast(ea), i64, @bitCast(expected), timeout_ns, interrupt)
         else
             agent.waitInterruptible(storage, @intCast(ea), i32, @bitCast(@as(u32, @truncate(expected))), timeout_ns, interrupt);
-        // Refresh cached memory slices in case another thread grew and
-        // reallocated an unshared memory while this thread was blocked.
+        // Re-acquire the GIL / leave wait park BEFORE refreshing cached memory
+        // slices so an unshared `memory.grow` cannot race `refreshMems` (#255).
+        if (self.inst.root_hooks) |hooks| {
+            if (hooks.end_wait) |end| end(hooks.ctx);
+        }
         self.refreshMems(ctx);
         return switch (outcome) {
             .ok => 0,
@@ -2649,6 +2741,11 @@ const NativeExecBridge = struct {
         slots: [*]u64,
         comptime is_v128: bool,
     ) u32 {
+        if (ctx.call_depth >= baseline.max_call_frames) {
+            self.diag.set(types.Diagnostic.no_offset, "call stack exhausted", .{});
+            self.pending_err = error.Trap;
+            return @intFromEnum(baseline.TrapCode.call_stack_exhausted);
+        }
         if (target.* == .imported) {
             if (self.inst.root_hooks) |hooks| {
                 hooks.checkpoint(hooks.ctx, self.roots);
@@ -2685,6 +2782,8 @@ const NativeExecBridge = struct {
             for (args_slice, 0..) |*slot, i| slot.* = .{ .numeric = slots[i] };
         }
 
+        ctx.call_depth += 1;
+        defer ctx.call_depth -= 1;
         const prev_depth = active_native_call_depth;
         active_native_call_depth = ctx.call_depth;
         defer active_native_call_depth = prev_depth;
@@ -3283,11 +3382,15 @@ fn unregisterGcRoots(s: *State) void {
     s.gc_registrations.items.len = 0;
 }
 
-fn checkpoint(s: *State) void {
-    const hooks = s.root_hooks orelse return;
+fn refreshExecutionRoots(s: *State) void {
     s.roots.stack = s.stack.items;
     s.roots.locals = s.locals.items;
     s.roots.exceptions = s.created_exceptions.items;
+}
+
+fn checkpoint(s: *State) void {
+    refreshExecutionRoots(s);
+    const hooks = s.root_hooks orelse return;
     hooks.checkpoint(hooks.ctx, &s.roots);
 }
 
@@ -3295,15 +3398,16 @@ fn checkpoint(s: *State) void {
 /// Amortizes the indirect host callback according to `RootHooks.checkpoint_interval`
 /// (1 for exact test probes, 256 for JS-hosted execution).
 inline fn checkpointPeriodic(s: *State) void {
-    const hooks = s.root_hooks orelse return;
     if (s.checkpoint_budget > 1) {
         s.checkpoint_budget -= 1;
         return;
     }
+    refreshExecutionRoots(s);
+    const hooks = s.root_hooks orelse {
+        s.checkpoint_budget = 256;
+        return;
+    };
     s.checkpoint_budget = if (hooks.checkpoint_interval == 0) 1 else hooks.checkpoint_interval;
-    s.roots.stack = s.stack.items;
-    s.roots.locals = s.locals.items;
-    s.roots.exceptions = s.created_exceptions.items;
     hooks.checkpoint(hooks.ctx, &s.roots);
 }
 
@@ -3334,7 +3438,7 @@ fn push(s: *State, v: u64) ExecError!void {
 /// coarse bound of one operand and one label per instruction. After this,
 /// the body pushes with `appendAssumeCapacity`; only the process-wide
 /// `MAX_OPERAND_SLOTS` trap check remains per push.
-fn reserveActivation(s: *State, mod: *const types.Module, idx: u32, body: *const types.FuncBody, param_count: usize) ExecError!void {
+fn reserveActivationAt(s: *State, mod: *const types.Module, idx: u32, body: *const types.FuncBody, param_count: usize, stack_base: usize) ExecError!void {
     // Every module that reaches the executor has been validated, and `validate`
     // fills one entry per `code` body before publishing either array, so both
     // are indexable here. Fail closed rather than guessing if that ever stops
@@ -3346,16 +3450,24 @@ fn reserveActivation(s: *State, mod: *const types.Module, idx: u32, body: *const
         return s.trap("activation depths unavailable: module was not validated");
     const operand_depth: usize = mod.operand_depths[idx];
     const label_depth: usize = mod.label_depths[idx];
-    // `pushSlot` traps once the stack reaches `MAX_OPERAND_SLOTS`, so reserving
-    // past that ceiling can never be used and would let a body whose validated
-    // height is far above the ceiling (a long `i32.const` run) force a large
-    // allocation before its first trapping push. Capacity still covers every
-    // push the trap check admits, which is what `appendAssumeCapacity` needs.
-    // Labels have no such ceiling, so `label_depth` must be reserved exactly.
-    const operand_headroom = MAX_OPERAND_SLOTS -| s.stack.items.len;
-    try s.stack.ensureUnusedCapacity(s.alloc, @min(operand_depth, operand_headroom));
+    // Compute headroom relative to `stack_base` (the post-truncation height for
+    // tail calls) so `replaceFrame` never under-reserves operand capacity (#253).
+    const operand_headroom = MAX_OPERAND_SLOTS -| stack_base;
+    const required_stack = @max(s.stack.items.len, stack_base + @min(operand_depth, operand_headroom));
+    const old_stack_ptr = s.stack.items.ptr;
+    const old_locals_ptr = s.locals.items.ptr;
+    try s.stack.ensureTotalCapacity(s.alloc, required_stack);
     try s.locals.ensureUnusedCapacity(s.alloc, param_count + body.locals.len);
     try s.labels.ensureUnusedCapacity(s.alloc, label_depth);
+    // Keep `s.roots` pointing at live backing slices immediately after any
+    // reallocation so quiescent WasmGC sweeps never read freed buffers (#260).
+    if (s.stack.items.ptr != old_stack_ptr or s.locals.items.ptr != old_locals_ptr) {
+        refreshExecutionRoots(s);
+    }
+}
+
+fn reserveActivation(s: *State, mod: *const types.Module, idx: u32, body: *const types.FuncBody, param_count: usize) ExecError!void {
+    return reserveActivationAt(s, mod, idx, body, param_count, s.stack.items.len);
 }
 
 fn pushSlot(s: *State, slot: WasmSlot) ExecError!void {
@@ -3564,8 +3676,11 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const field = inst.module.types[immediate.type_index].subtype.composite.struct_.fields[immediate.field_index];
             publishSlotException(value);
             object.lockFields();
-            defer object.unlockFields();
             object.fields[immediate.field_index] = normalizePackedField(field.storage, value);
+            object.unlockFields();
+            if (inst.root_hooks) |hooks| if (hooks.write_barrier) |wb| {
+                wb(hooks.write_barrier_ctx orelse hooks.ctx, value);
+            };
         },
         .array_new, .array_new_default, .array_new_fixed => {
             const immediate = if (op == .array_new_fixed)
@@ -3643,7 +3758,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const array_type = inst.module.types[immediate.first].subtype.composite.array;
             if (op == .array_new_data) {
                 const segment = &inst.data_segments[immediate.second];
-                const bytes = if (segment.dropped) &.{} else segment.bytes;
+                const bytes = if (segment.dropped.load(.acquire)) &.{} else segment.bytes;
                 const width = fieldByteWidth(array_type.field.storage);
                 const byte_count = std.math.mul(u64, count, width) catch return s.trap("out of bounds array initialization");
                 const range = checkedRange(source, byte_count, bytes.len) orelse return s.trap("out of bounds array initialization");
@@ -3676,7 +3791,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 try pushSlot(s, .{ .gcref = gcObjectRef(object) });
             } else {
                 const segment = &inst.elem_segments[immediate.second];
-                const elems = if (segment.dropped) &.{} else segment.elems;
+                const elems = if (segment.dropped.load(.acquire)) &.{} else segment.elems;
                 const range = checkedRange(source, count, elems.len) orelse return s.trap("out of bounds array initialization");
                 const fields = try inst.gpa.alloc(ValueSlot, count);
                 errdefer inst.gpa.free(fields);
@@ -3727,16 +3842,23 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const index = popI32(s);
             const object = try gcObjectFromSlot(s, popSlot(s));
             if (index >= object.arrayLen()) return s.trap("out of bounds array access");
+            var fire_barrier = false;
             object.lockFields();
-            defer object.unlockFields();
             switch (object.storage_kind) {
                 .slots => {
                     const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
                     publishSlotException(value);
                     object.fields[index] = normalizePackedField(storage, value);
+                    fire_barrier = true;
                 },
                 .packed_i8 => object.packed_i8[index] = @truncate(value.numericBits()),
                 .packed_i16 => object.packed_i16[index] = @truncate(value.numericBits()),
+            }
+            object.unlockFields();
+            if (fire_barrier) {
+                if (inst.root_hooks) |hooks| if (hooks.write_barrier) |wb| {
+                    wb(hooks.write_barrier_ctx orelse hooks.ctx, value);
+                };
             }
         },
         .array_len => {
@@ -3749,16 +3871,25 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             const start = popI32(s);
             const object = try gcObjectFromSlot(s, popSlot(s));
             const range = checkedRange(start, count, object.arrayLen()) orelse return s.trap("out of bounds array access");
+            var fire_barrier = false;
             object.lockFields();
-            defer object.unlockFields();
             switch (object.storage_kind) {
                 .slots => {
                     const storage = inst.module.types[instr.imm.gc_type.type_index].subtype.composite.array.field.storage;
-                    if (range.start < range.end) publishSlotException(value);
+                    if (range.start < range.end) {
+                        publishSlotException(value);
+                        fire_barrier = true;
+                    }
                     @memset(object.fields[range.start..range.end], normalizePackedField(storage, value));
                 },
                 .packed_i8 => @memset(object.packed_i8[range.start..range.end], @truncate(value.numericBits())),
                 .packed_i16 => @memset(object.packed_i16[range.start..range.end], @truncate(value.numericBits())),
+            }
+            object.unlockFields();
+            if (fire_barrier) {
+                if (inst.root_hooks) |hooks| if (hooks.write_barrier) |wb| {
+                    wb(hooks.write_barrier_ctx orelse hooks.ctx, value);
+                };
             }
         },
         .array_copy => {
@@ -3783,6 +3914,10 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                     const from = source.fields[source_range.start..source_range.end];
                     const to = destination.fields[destination_range.start..destination_range.end];
                     if (forward) std.mem.copyForwards(ValueSlot, to, from) else std.mem.copyBackwards(ValueSlot, to, from);
+                    if (inst.root_hooks) |hooks| if (hooks.write_barrier) |wb| {
+                        const wb_ctx = hooks.write_barrier_ctx orelse hooks.ctx;
+                        for (to) |slot| wb(wb_ctx, slot);
+                    };
                 },
                 .packed_i8 => {
                     const from = source.packed_i8[source_range.start..source_range.end];
@@ -3808,7 +3943,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
             defer destination.unlockFields();
             if (op == .array_init_data) {
                 const segment = &inst.data_segments[immediate.second];
-                const bytes = if (segment.dropped) &.{} else segment.bytes;
+                const bytes = if (segment.dropped.load(.acquire)) &.{} else segment.bytes;
                 const storage = inst.module.types[immediate.first].subtype.composite.array.field.storage;
                 const width = fieldByteWidth(storage);
                 const byte_count = std.math.mul(u64, count, width) catch return s.trap("out of bounds array initialization");
@@ -3830,10 +3965,14 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
                 }
             } else {
                 const segment = &inst.elem_segments[immediate.second];
-                const elems = if (segment.dropped) &.{} else segment.elems;
+                const elems = if (segment.dropped.load(.acquire)) &.{} else segment.elems;
                 const source_range = checkedRange(source, count, elems.len) orelse return s.trap("out of bounds array initialization");
                 for (elems[source_range.start..source_range.end]) |slot| publishSlotException(slot);
                 @memcpy(destination.fields[destination_range.start..destination_range.end], elems[source_range.start..source_range.end]);
+                if (inst.root_hooks) |hooks| if (hooks.write_barrier) |wb| {
+                    const wb_ctx = hooks.write_barrier_ctx orelse hooks.ctx;
+                    for (destination.fields[destination_range.start..destination_range.end]) |slot| wb(wb_ctx, slot);
+                };
             }
         },
         .ref_test, .ref_test_null, .ref_cast, .ref_cast_null => {
@@ -3866,7 +4005,7 @@ fn executeGc(s: *State, inst: *Instance, instr: types.Instr) ExecError!void {
         .any_convert_extern => {
             const reference = popSlot(s);
             try pushSlot(s, switch (reference) {
-                .externref => |host| if (host.isNull()) .{ .gcref = null } else .{ .hostref = host },
+                .externref => |host| internalizeExternValue(host),
                 .externalized_gcref => |inner| .{ .gcref = inner },
                 .externalized_i31 => |inner| .{ .i31ref = inner },
                 else => unreachable,
@@ -5091,7 +5230,9 @@ fn ensureTouchedInstance(s: *State, inst: *Instance) ExecError!void {
         if (instance == inst) return;
     }
     try s.touched_instances.append(s.alloc, inst);
-    if (inst.has_gc_types) {
+    // Register active execution roots whenever an instance can transport GC
+    // or reference values (including cross-instance externref/anyref, #257).
+    if (inst.has_gc_types or inst.module.features.gc or inst.module.features.reference_types) {
         registerGcRoots(s, inst) catch |err| {
             s.touched_instances.items.len -= 1;
             return err;
@@ -5190,8 +5331,7 @@ fn publishSlotException(slot: WasmSlot) void {
 }
 
 fn publishStoredException(exception: *js_value.WasmException) void {
-    if (exception.published) return;
-    exception.published = true;
+    if (exception.published.swap(true, .acq_rel)) return;
     const owner: *Instance = @ptrCast(@alignCast(exception.owner));
     var head = owner.exception_head.load(.acquire);
     while (true) {
@@ -5300,7 +5440,7 @@ fn finalizeExceptions(s: *State, include_stack: bool) void {
         }
     }
     for (s.created_exceptions.items, live) |exception, is_live| {
-        if (is_live or exception.published) {
+        if (is_live or exception.published.load(.acquire)) {
             publishStoredException(exception);
         } else {
             const owner: *Instance = @ptrCast(@alignCast(exception.owner));
@@ -5487,7 +5627,7 @@ fn replaceFrame(s: *State, f: *const FuncInst) ExecError!void {
     // reservation covers exactly what the replacement pushes.
     s.locals.items.len = current.locals_base;
     s.labels.items.len = current.label_base;
-    try reserveActivation(s, mod, def.idx, body, fty.params.len);
+    try reserveActivationAt(s, mod, def.idx, body, fty.params.len, current.stack_base);
     const args = s.stack.items[arg_start..];
     s.locals.appendSliceAssumeCapacity(args);
     for (body.locals) |local_type| s.locals.appendAssumeCapacity(zeroSlotIn(mod, local_type));
@@ -5766,6 +5906,9 @@ fn executeAtomic(s: *State, inst: *Instance, instr: types.Instr) ExecError!void 
             const address = popAddress(s, mem.address);
             const ea = try atomicAddress(s, mem, address, memarg, width);
             const storage = mem.shared_storage orelse return s.trap("expected shared memory");
+            if (s.root_hooks) |hooks| if (hooks.can_block) |check_block| {
+                if (!check_block(hooks.ctx)) return s.trap("cannot block this agent");
+            };
             checkpoint(s);
             if (s.root_hooks) |hooks| if (hooks.begin_wait) |begin| begin(hooks.ctx);
             defer if (s.root_hooks) |hooks| if (hooks.end_wait) |end| end(hooks.ctx);
@@ -6303,7 +6446,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const index = popAddress(s, table.address);
                 table.lockTable();
                 const in_bounds = index < table.elems.len;
-                const table_entry = if (in_bounds) table.elems[@intCast(index)] else nullTableSlot(table.type);
+                const table_entry = if (in_bounds) table.elems[@intCast(index)] else table.default_null_slot;
                 table.unlockTable();
                 if (!in_bounds) return s.trap("undefined element");
                 try pushSlot(s, table_entry);
@@ -6319,7 +6462,11 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 defer table.unlockTable();
                 if (index >= table.elems.len) return s.trap("undefined element");
                 table.elems[@intCast(index)] = slot;
-                if (table.host) |host| host.sync(host.ctx, table, @intCast(index), 1);
+                if (table.host) |host| {
+                    host.sync(host.ctx, table, @intCast(index), 1);
+                } else {
+                    table.notifyBarrier(slot);
+                }
             },
             .ref_null => try pushSlot(s, zeroSlotIn(mod, instr.imm.type)),
             .ref_is_null => {
@@ -6354,7 +6501,11 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const range = checkedRange(start, count, table.elems.len) orelse
                     return s.trap("out of bounds table access");
                 @memset(table.elems[range.start..range.end], slot);
-                if (table.host) |host| host.sync(host.ctx, table, range.start, range.end - range.start);
+                if (table.host) |host| {
+                    host.sync(host.ctx, table, range.start, range.end - range.start);
+                } else if (range.start < range.end) {
+                    table.notifyBarrier(slot);
+                }
             },
             .memory_init => {
                 const count = popI32(s);
@@ -6363,14 +6514,18 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const memory = inst.mems[immediate.second];
                 const dest = popAddress(s, memory.address);
                 const segment = &inst.data_segments[immediate.first];
-                const bytes = if (segment.dropped) &.{} else segment.bytes;
+                const bytes = if (segment.dropped.load(.acquire)) &.{} else segment.bytes;
                 const source_range = checkedRange(source, count, bytes.len) orelse
                     return s.trap("out of bounds memory access");
+                if (!memory.isShared()) {
+                    while (!memory.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                }
+                defer if (!memory.isShared()) memory.grow_lock.unlock();
                 const dest_range = checkedRange(dest, count, memory.bytes().len) orelse
                     return s.trap("out of bounds memory access");
                 memory.writeSliceUnordered(dest_range.start, bytes[source_range.start..source_range.end]);
             },
-            .data_drop => inst.data_segments[instr.imm.idx].dropped = true,
+            .data_drop => inst.data_segments[instr.imm.idx].dropped.store(true, .release),
             .memory_copy => {
                 const immediate = instr.imm.indices;
                 const dest_memory = inst.mems[immediate.first];
@@ -6378,6 +6533,30 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const count = popAddress(s, types.AddressType.min(dest_memory.address, source_memory.address));
                 const source = popAddress(s, source_memory.address);
                 const dest = popAddress(s, dest_memory.address);
+                const lock_dest = !dest_memory.isShared();
+                const lock_src = !source_memory.isShared() and source_memory != dest_memory;
+                if (lock_dest and lock_src) {
+                    const first = if (@intFromPtr(dest_memory) < @intFromPtr(source_memory)) dest_memory else source_memory;
+                    const second = if (first == dest_memory) source_memory else dest_memory;
+                    while (!first.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                    while (!second.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                } else if (lock_dest) {
+                    while (!dest_memory.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                } else if (lock_src) {
+                    while (!source_memory.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                }
+                defer {
+                    if (lock_dest and lock_src) {
+                        const first = if (@intFromPtr(dest_memory) < @intFromPtr(source_memory)) dest_memory else source_memory;
+                        const second = if (first == dest_memory) source_memory else dest_memory;
+                        second.grow_lock.unlock();
+                        first.grow_lock.unlock();
+                    } else if (lock_dest) {
+                        dest_memory.grow_lock.unlock();
+                    } else if (lock_src) {
+                        source_memory.grow_lock.unlock();
+                    }
+                }
                 const source_range = checkedRange(source, count, source_memory.bytes().len) orelse
                     return s.trap("out of bounds memory access");
                 const dest_range = checkedRange(dest, count, dest_memory.bytes().len) orelse
@@ -6389,6 +6568,10 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const count = popAddress(s, memory.address);
                 const value: u8 = @truncate(popI32(s));
                 const dest = popAddress(s, memory.address);
+                if (!memory.isShared()) {
+                    while (!memory.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                }
+                defer if (!memory.isShared()) memory.grow_lock.unlock();
                 const range = checkedRange(dest, count, memory.bytes().len) orelse
                     return s.trap("out of bounds memory access");
                 memory.fillUnordered(range.start, range.end - range.start, value);
@@ -6400,7 +6583,7 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const table = inst.tables[immediate.second];
                 const dest = popAddress(s, table.address);
                 const segment = &inst.elem_segments[immediate.first];
-                const elems = if (segment.dropped) &.{} else segment.elems;
+                const elems = if (segment.dropped.load(.acquire)) &.{} else segment.elems;
                 if (table.host) |host| host.lock(host.ctx);
                 defer if (table.host) |host| host.unlock(host.ctx);
                 table.lockTable();
@@ -6410,9 +6593,13 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                 const dest_range = checkedRange(dest, count, table.elems.len) orelse
                     return s.trap("out of bounds table access");
                 @memcpy(table.elems[dest_range.start..dest_range.end], elems[source_range.start..source_range.end]);
-                if (table.host) |host| host.sync(host.ctx, table, dest_range.start, dest_range.end - dest_range.start);
+                if (table.host) |host| {
+                    host.sync(host.ctx, table, dest_range.start, dest_range.end - dest_range.start);
+                } else if (table.barrier != null) {
+                    for (table.elems[dest_range.start..dest_range.end]) |slot| table.notifyBarrier(slot);
+                }
             },
-            .elem_drop => inst.elem_segments[instr.imm.idx].dropped = true,
+            .elem_drop => inst.elem_segments[instr.imm.idx].dropped.store(true, .release),
             .table_copy => {
                 const immediate = instr.imm.indices;
                 const dest_table = inst.tables[immediate.first];
@@ -6454,7 +6641,11 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
                     std.mem.copyForwards(ValueSlot, dest_slice, source_slice)
                 else
                     std.mem.copyBackwards(ValueSlot, dest_slice, source_slice);
-                if (dest_table.host) |host| host.sync(host.ctx, dest_table, dest_range.start, dest_range.end - dest_range.start);
+                if (dest_table.host) |host| {
+                    host.sync(host.ctx, dest_table, dest_range.start, dest_range.end - dest_range.start);
+                } else if (dest_table.barrier != null) {
+                    for (dest_slice) |slot| dest_table.notifyBarrier(slot);
+                }
             },
             .i32_load => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u32),
             .i64_load => topNumericPtr(s).* = try mem0.loadTop(s, inst, instr.imm.memarg, u64),
@@ -6496,7 +6687,12 @@ fn execute(s: *State, entry: *const FuncInst, args: []const ValueSlot, results: 
             .i64_store32 => try mem0.storePop(s, inst, instr.imm.memarg, u32, @truncate(popNumeric(s))),
             .memory_size => {
                 const memory = inst.mems[if (inst.module.features.multi_memory) instr.imm.idx else 0];
-                try pushAddress(s, memory.address, memory.pages());
+                const page_count: u64 = if (memory.isShared()) memory.pages() else locked: {
+                    while (!memory.grow_lock.tryLock()) std.atomic.spinLoopHint();
+                    defer memory.grow_lock.unlock();
+                    break :locked memory.pages();
+                };
+                try pushAddress(s, memory.address, page_count);
             },
             .memory_grow => {
                 const memory = inst.mems[if (inst.module.features.multi_memory) instr.imm.idx else 0];
@@ -10645,7 +10841,7 @@ test "wasm.exec bulk memory preserves overlap drop and zero-length bounds" {
     try invoke(inst, 0, &.{}, &.{}, &diag);
     try std.testing.expectEqualSlices(u8, "ABABCDE", inst.mems[0].bytes()[10..17]);
     try std.testing.expectEqualSlices(u8, "QQQ", inst.mems[0].bytes()[20..23]);
-    try std.testing.expect(inst.data_segments[0].dropped);
+    try std.testing.expect(inst.data_segments[0].dropped.load(.acquire));
     try invoke(inst, 1, &.{}, &.{}, &diag);
     try std.testing.expectError(error.Trap, invoke(inst, 2, &.{}, &.{}, &diag));
     try std.testing.expectEqualStrings("out of bounds memory access", diag.message());
@@ -10673,7 +10869,7 @@ test "wasm.exec bulk table operations preserve explicit indices and drop state" 
     defer destroyInstance(talloc, inst);
 
     try invoke(inst, 1, &.{}, &.{}, &diag);
-    try std.testing.expect(inst.elem_segments[0].dropped);
+    try std.testing.expect(inst.elem_segments[0].dropped.load(.acquire));
     try std.testing.expect(inst.tables[1].elems[1].funcref == @as(*anyopaque, @ptrCast(inst.funcs[0])));
     try std.testing.expect(inst.tables[0].elems[2].funcref == @as(*anyopaque, @ptrCast(inst.funcs[0])));
     try std.testing.expectEqual(@as(u64, 77), try run1(inst, 2, &.{}));

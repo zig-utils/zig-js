@@ -77,11 +77,16 @@ pub const WasmException = struct {
     js_exception: Value = Value.undef(),
     is_js_exception: bool = false,
     next: ?*WasmException = null,
-    published: bool = false,
+    published: std.atomic.Value(bool) = .init(false),
     host_trace_epoch: u64 = 0,
     gc_relocate_epoch: u64 = 0,
     host_trace_next: ?*WasmException = null,
 };
+
+/// Active host moving-GC relocation pass epoch mirrored from `gc.zig` so
+/// `wasm/exec.zig` deduplicates `GcObject` and `WasmException` relocations
+/// across the entire host GC pass rather than per-root (#259).
+pub var wasm_relocate_epoch: std.atomic.Value(u64) = .init(0);
 
 pub const WasmGcMarkValueFn = *const fn (*anyopaque, Value) void;
 pub const WasmGcRewriteValueFn = *const fn (*anyopaque, *Value) void;
@@ -4548,6 +4553,15 @@ pub const Object = struct {
     /// replacement occur under the same wrapper lock, so a concurrent getter
     /// observes either the complete old record or the complete new record.
     pub fn replaceWasmMemoryBuffer(self: *Object, fresh: *Object, detach_old: bool) bool {
+        return self.replaceWasmMemoryBufferLocked(fresh, detach_old, null);
+    }
+
+    pub fn replaceWasmMemoryBufferLocked(
+        self: *Object,
+        fresh: *Object,
+        detach_old: bool,
+        already_locked_buffer: ?*ArrayBufferData,
+    ) bool {
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
         const cold = self.coldState() orelse return false;
@@ -4558,10 +4572,11 @@ pub const Object = struct {
             const old = old_object.arrayBuffer() orelse return false;
             // Generated native handles promise stable backing ownership.
             if (old.native_handle.load(.acquire) != null) return false;
-            old.lockBuffer();
+            const need_lock = already_locked_buffer != old;
+            if (need_lock) old.lockBuffer();
             old.swapLocalData(&.{});
             old.setDetached(true);
-            old.unlockBuffer();
+            if (need_lock) old.unlockBuffer();
         }
         gcBarrier(self, Value.obj(fresh));
         state.buffer_obj = fresh;

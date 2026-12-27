@@ -516,9 +516,11 @@ fn checkEligibility(
                 if (funcTypeHasV128(bt)) info.has_v128 = true;
             },
             .global_get, .global_set => {
-                const gvt = globalValType(mod, instr.imm.idx) orelse return null;
-                if (!isScalarValType(gvt)) return null;
-                if (gvt == .v128) info.has_v128 = true;
+                if (instr.imm.idx >= mod.totalGlobals()) return null;
+                const gty = mod.globalType(instr.imm.idx);
+                if (!isScalarValType(gty.val)) return null;
+                if (gty.val == .v128 and gty.mutable) return null;
+                if (gty.val == .v128) info.has_v128 = true;
             },
             .call, .return_call => {
                 const callee_idx = instr.imm.idx;

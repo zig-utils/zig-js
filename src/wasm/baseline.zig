@@ -2770,8 +2770,11 @@ const Compiler = struct {
             },
             .global_get => {
                 const gidx = instr.imm.idx;
-                const gvt = globalValType(self.mod, gidx) orelse return error.UnsupportedGlobal;
+                if (gidx >= self.mod.totalGlobals()) return error.UnsupportedGlobal;
+                const gty = self.mod.globalType(gidx);
+                const gvt = gty.val;
                 if (!isNumericValType(gvt)) return error.UnsupportedGlobal;
+                if (gvt == .v128 and gty.mutable) return error.UnsupportedGlobal;
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "globals")) catch return error.FrameTooLarge;
                 const goff = @as(usize, gidx) * 8;
                 if (goff <= 32760) {
@@ -2782,9 +2785,13 @@ const Compiler = struct {
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
                 if (gvt == .v128) {
-                    // LDR Q0, [X9, #0]
+                    // Immutable v128 global: LDR Q0, [X9, #0]
                     try self.emit32(0x3dc0_0000 | (9 << 5) | 0);
                     try self.push128(0);
+                } else if (gty.mutable) {
+                    // Acquire load for mutable numeric globals (#270): LDAR X0, [X9]
+                    try self.emit32(0xc8df_fc00 | (9 << 5) | 0);
+                    try self.push64(0);
                 } else {
                     self.asm_.load64(0, 9, 0) catch return error.FrameTooLarge;
                     try self.push64(0);
@@ -2792,13 +2799,11 @@ const Compiler = struct {
             },
             .global_set => {
                 const gidx = instr.imm.idx;
-                const gvt = globalValType(self.mod, gidx) orelse return error.UnsupportedGlobal;
-                if (!isNumericValType(gvt)) return error.UnsupportedGlobal;
-                if (gvt == .v128) {
-                    try self.pop128(0);
-                } else {
-                    try self.pop64(0);
-                }
+                if (gidx >= self.mod.totalGlobals()) return error.UnsupportedGlobal;
+                const gty = self.mod.globalType(gidx);
+                const gvt = gty.val;
+                if (!isNumericValType(gvt) or gvt == .v128) return error.UnsupportedGlobal;
+                try self.pop64(0);
                 self.asm_.load64(9, 19, @offsetOf(RuntimeContext, "globals")) catch return error.FrameTooLarge;
                 const goff = @as(usize, gidx) * 8;
                 if (goff <= 32760) {
@@ -2808,12 +2813,8 @@ const Compiler = struct {
                     try self.asm_.addRegister64(9, 9, 10);
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
-                if (gvt == .v128) {
-                    // STR Q0, [X9, #0]
-                    try self.emit32(0x3d80_0000 | (9 << 5) | 0);
-                } else {
-                    self.asm_.store64(0, 9, 0) catch return error.FrameTooLarge;
-                }
+                // Release store for mutable numeric globals (#270): STLR X0, [X9]
+                try self.emit32(0xc89f_fc00 | (9 << 5) | 0);
             },
             // Memory loads/stores
             .i32_load, .f32_load => try self.emitMemLoad(instr.imm.memarg, 4, 0xb860_6800),
@@ -3521,8 +3522,10 @@ const Compiler = struct {
             => {},
             .typed_select => if (!isNumericValType(instr.imm.type)) return error.UnsupportedOpcode,
             .global_get, .global_set => {
-                const gvt = globalValType(self.mod, instr.imm.idx) orelse return error.UnsupportedGlobal;
-                if (!isNumericValType(gvt)) return error.UnsupportedGlobal;
+                if (instr.imm.idx >= self.mod.totalGlobals()) return error.UnsupportedGlobal;
+                const gty = self.mod.globalType(instr.imm.idx);
+                if (!isNumericValType(gty.val)) return error.UnsupportedGlobal;
+                if (gty.val == .v128 and gty.mutable) return error.UnsupportedGlobal;
             },
             .i32_load, .i64_load, .f32_load, .f64_load,
             .i32_load8_s, .i32_load8_u, .i32_load16_s, .i32_load16_u,

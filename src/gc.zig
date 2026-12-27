@@ -5045,7 +5045,11 @@ pub const Binding = struct {
         self.relocate_pass_active_epoch = self.relocate_pass_epoch;
         const prev_epoch = current_relocate_epoch;
         current_relocate_epoch = self.relocate_pass_active_epoch;
-        defer current_relocate_epoch = prev_epoch;
+        value.wasm_relocate_epoch.store(self.relocate_pass_active_epoch, .release);
+        defer {
+            current_relocate_epoch = prev_epoch;
+            value.wasm_relocate_epoch.store(prev_epoch, .release);
+        }
 
         const state = self.context.gc_state orelse {
             relocateContextRoots(self.context, v);
@@ -5087,7 +5091,11 @@ pub const Binding = struct {
     pub fn relocateCell(self: *Binding, cell: *anyopaque, kind: Kind, v: anytype) void {
         const prev_epoch = current_relocate_epoch;
         current_relocate_epoch = self.relocate_pass_active_epoch;
-        defer current_relocate_epoch = prev_epoch;
+        value.wasm_relocate_epoch.store(self.relocate_pass_active_epoch, .release);
+        defer {
+            current_relocate_epoch = prev_epoch;
+            value.wasm_relocate_epoch.store(prev_epoch, .release);
+        }
         switch (kind) {
             .object => relocateObject(@ptrCast(@alignCast(cell)), v),
             .string => relocateString(@ptrCast(@alignCast(cell)), v),
