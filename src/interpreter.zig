@@ -30774,9 +30774,19 @@ fn timerDelayMs(self: *Interpreter, delay_arg: ?Value) value.HostError!u64 {
     return @intFromFloat(@trunc(n));
 }
 
+fn timerHandleId(self: *Interpreter, candidate: Value) value.HostError!?u64 {
+    if (!candidate.isObject()) return null;
+    const raw = candidate.asObj().getOwn(timer_id_slot) orelse return null;
+    const n = try self.toNumberV(raw);
+    if (!std.math.isFinite(n) or n < 1 or n > 9007199254740991 or @trunc(n) != n) return null;
+    return @intFromFloat(n);
+}
+
 fn timerId(self: *Interpreter, candidate: Value) value.HostError!?u64 {
+    // Support timer handles directly, and fall back to ToNumber for boxed
+    // Number / valueOf objects (and throw TypeError on Symbol) (#340).
     const raw = if (candidate.isObject())
-        candidate.asObj().getOwn(timer_id_slot) orelse return null
+        candidate.asObj().getOwn(timer_id_slot) orelse candidate
     else
         candidate;
     const n = try self.toNumberV(raw);
@@ -30787,7 +30797,7 @@ fn timerId(self: *Interpreter, candidate: Value) value.HostError!?u64 {
 fn timerHandleRefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const id = (try timerId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
+    const id = (try timerHandleId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
     if (self.timer_set_ref) |set_ref| _ = set_ref(self.timer_ctx, self, id, true);
     return this;
 }
@@ -30795,7 +30805,7 @@ fn timerHandleRefFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
 fn timerHandleUnrefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const id = (try timerId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
+    const id = (try timerHandleId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
     if (self.timer_set_ref) |set_ref| _ = set_ref(self.timer_ctx, self, id, false);
     return this;
 }
@@ -30803,7 +30813,7 @@ fn timerHandleUnrefFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
 fn timerHandleHasRefFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const id = (try timerId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
+    const id = (try timerHandleId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
     const refed = if (self.timer_set_ref) |set_ref| set_ref(self.timer_ctx, self, id, null) else false;
     return Value.boolVal(refed);
 }
@@ -30811,7 +30821,7 @@ fn timerHandleHasRefFn(ctx: *anyopaque, this: Value, args: []const Value) value.
 fn timerHandleRefreshFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const id = (try timerId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
+    const id = (try timerHandleId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
     if (self.timer_refresh) |refresh| _ = refresh(self.timer_ctx, self, id);
     return this;
 }
@@ -30819,7 +30829,7 @@ fn timerHandleRefreshFn(ctx: *anyopaque, this: Value, args: []const Value) value
 fn timerHandleCloseFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const id = (try timerId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
+    const id = (try timerHandleId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
     if (self.timer_cancel) |cancel| cancel(self.timer_ctx, self, id);
     return this;
 }
@@ -30827,23 +30837,37 @@ fn timerHandleCloseFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
 fn timerHandleToPrimitiveFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    const id = (try timerId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
+    const id = (try timerHandleId(self, this)) orelse return self.throwError("TypeError", "incompatible timer handle");
     return Value.num(@floatFromInt(id));
 }
 
+fn getOrCreateTimeoutProto(self: *Interpreter) value.HostError!*value.Object {
+    const root_env = rootEnv(self.env);
+    if (root_env.get("\x00TimeoutProto")) |v| if (v.isObject()) return v.asObj();
+    const proto = try self.newObject();
+    const mark = try self.pushTempRoot(proto);
+    defer self.restoreTempRoots(mark);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, proto).asObj(), "ref", 0, timerHandleRefFn);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, proto).asObj(), "unref", 0, timerHandleUnrefFn);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, proto).asObj(), "hasRef", 0, timerHandleHasRefFn);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, proto).asObj(), "refresh", 0, timerHandleRefreshFn);
+    try setNative(self.arena, self.root_shape, self.tempRoot(mark, proto).asObj(), "close", 0, timerHandleCloseFn);
+    if (self.wellKnownSymbolKey("toPrimitive")) |key|
+        try setNative(self.arena, self.root_shape, self.tempRoot(mark, proto).asObj(), key, 1, timerHandleToPrimitiveFn);
+    const live_proto = self.tempRoot(mark, proto);
+    try root_env.put("\x00TimeoutProto", live_proto);
+    return live_proto.asObj();
+}
+
 fn makeTimerHandle(self: *Interpreter, id: u64) value.HostError!Value {
+    // Share one realm Timeout.prototype instead of allocating 6 closures per timer (#340).
+    const proto = try getOrCreateTimeoutProto(self);
+    const proto_mark = try self.pushTempRoot(Value.obj(proto));
+    defer self.restoreTempRoots(proto_mark);
     const handle = try self.newObject();
     const mark = try self.pushTempRoot(handle);
-    defer self.restoreTempRoots(mark);
-    // Reload the rooted handle across every allocation to prevent moving-GC UAF (#295).
+    self.tempRoot(mark, handle).asObj().setProtoAtomic(self.tempRoot(proto_mark, Value.obj(proto)).asObj());
     try self.tempRoot(mark, handle).asObj().setOwn(self.arena, self.root_shape, timer_id_slot, Value.num(@floatFromInt(id)));
-    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "ref", 0, timerHandleRefFn);
-    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "unref", 0, timerHandleUnrefFn);
-    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "hasRef", 0, timerHandleHasRefFn);
-    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "refresh", 0, timerHandleRefreshFn);
-    try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), "close", 0, timerHandleCloseFn);
-    if (self.wellKnownSymbolKey("toPrimitive")) |key|
-        try setNative(self.arena, self.root_shape, self.tempRoot(mark, handle).asObj(), key, 1, timerHandleToPrimitiveFn);
     return self.tempRoot(mark, handle);
 }
 
@@ -60251,24 +60275,27 @@ fn domExceptionCode(name: []const u8) u16 {
 // `name`/`message`/`code` are WebIDL attributes (prototype accessors), reading
 // per-instance state: `name` from cold error metadata, `message` from a
 // hidden slot, `code` derived from `name`.
+fn domExceptionIsInstance(v: Value) bool {
+    return v.isObject() and v.asObj().behavior.is_error and v.asObj().getOwn("\x00dommsg") != null;
+}
+
 fn domExceptionNameGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "DOMException name getter called on non-object");
+    if (!domExceptionIsInstance(this)) return self.throwError("TypeError", "Illegal invocation");
     const en = this.asObj().errorName();
     return try Value.strAlloc(self.arena, en);
 }
 fn domExceptionMessageGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "DOMException message getter called on non-object");
-    if (this.asObj().getOwn("\x00dommsg")) |m| return m;
-    return Value.str("");
+    if (!domExceptionIsInstance(this)) return self.throwError("TypeError", "Illegal invocation");
+    return this.asObj().getOwn("\x00dommsg").?;
 }
 fn domExceptionCodeGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "DOMException code getter called on non-object");
+    if (!domExceptionIsInstance(this)) return self.throwError("TypeError", "Illegal invocation");
     return Value.num(@floatFromInt(domExceptionCode(this.asObj().errorName())));
 }
 
@@ -60276,16 +60303,21 @@ fn domExceptionConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) 
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'DOMException': Please use the 'new' operator");
-    var dom_roots_buf = [_]Value{ Value.undef(), Value.undef() };
-    var dom_roots = OperandRoots{ .values = &dom_roots_buf, .previous = self.gc_operand_roots };
-    self.gc_operand_roots = &dom_roots;
-    defer self.gc_operand_roots = dom_roots.previous;
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const message = if (args.len > 0 and !args[0].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[0], &dom_roots_buf[0]) else "";
-    const name = if (args.len > 1 and !args[1].isUndefined()) try self.toStringWtf8RootedIn(tmp, args[1], &dom_roots_buf[1]) else "Error";
-    return self.makeDOMException(name, message);
+    const message = if (args.len > 0 and !frame.slot(0).*.isUndefined()) try self.toStringWtf8RootedIn(tmp, frame.slot(0).*, frame.slot(2)) else "";
+    const name = if (args.len > 1 and !frame.slot(1).*.isUndefined()) try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3)) else "Error";
+    const proto = try self.protoFromCtor("DOMException");
+    if (proto) |p| frame.slot(0).* = Value.obj(p) else frame.slot(0).* = Value.undef();
+    const exc = try self.makeDOMException(name, message);
+    if (frame.slot(0).*.isObject()) exc.asObj().setProtoAtomic(frame.slot(0).*.asObj());
+    return exc;
 }
 
 fn installDOMException(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
@@ -62117,6 +62149,7 @@ fn processEventKey(self: *Interpreter, event: Value) EvalError!Value {
 fn processListenerMatches(rec: Value, event_key: Value, listener: ?Value) bool {
     if (!rec.isObject()) return false;
     const ro = rec.asObj();
+    if (evBool(ro, "\x00#processRemoved\x00runtime")) return false;
     const rk = ro.getOwn("\x00#processEvent\x00runtime") orelse return false;
     if (!value.strictEquals(rk, event_key)) return false;
     if (listener) |wanted| {
@@ -62126,17 +62159,24 @@ fn processListenerMatches(rec: Value, event_key: Value, listener: ?Value) bool {
     return true;
 }
 
-fn processRemoveRecord(self: *Interpreter, process_obj: *value.Object, record: *value.Object) EvalError!void {
+fn processCompactListeners(self: *Interpreter, process_obj: *value.Object) EvalError!void {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(process_obj);
     const tmp = gc_mod.temporaryAllocator(self.arena);
-    const listeners = try processListeners(self, process_obj);
-    const fresh = (try self.newArray()).asObj();
+    const listeners = try processListeners(self, frame.slot(0).*.asObj());
     const snapshot = try listeners.internalElementsSnapshot(tmp);
     defer tmp.free(snapshot);
-    for (snapshot) |rec| {
-        if (rec.isObject() and rec.asObj() == record) continue;
-        try fresh.appendElement(self.arena, rec);
+    const snap_mark = try self.pushTempRootSlice(snapshot);
+    defer self.restoreTempRoots(snap_mark);
+    frame.slot(1).* = try self.newArray();
+    for (snapshot, 0..) |rec_init, idx| {
+        const rec = self.tempRoot(snap_mark + idx, rec_init);
+        if (rec.isObject() and evBool(rec.asObj(), "\x00#processRemoved\x00runtime")) continue;
+        try frame.slot(1).*.asObj().appendElement(self.arena, rec);
     }
-    try process_obj.setOwn(self.arena, self.root_shape, "\x00#processListeners\x00runtime", Value.obj(fresh));
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00#processListeners\x00runtime", frame.slot(1).*);
 }
 
 fn processAddListener(self: *Interpreter, this: Value, args: []const Value, once: bool) value.HostError!Value {
@@ -62252,18 +62292,24 @@ fn processEmitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
         try tmp.alloc(Value, payload_slice.len);
     defer if (payload_slice.len > call_args_inline.len) tmp.free(call_args);
     var emitted = false;
+    var removed_any = false;
+    defer if (removed_any) processCompactListeners(self, self.tempRoot(this_root, this).asObj()) catch {};
     for (snapshot, 0..) |snap_item, idx| {
         const rec = self.tempRoot(snap_root + idx, snap_item);
         if (!processListenerMatches(rec, self.tempRoot(key_root, event_key_init), null)) continue;
         emitted = true;
-        const ro = rec.asObj();
-        const cur_this = self.tempRoot(this_root, this);
-        if (evBool(ro, "\x00#processOnce\x00runtime")) try processRemoveRecord(self, cur_this.asObj(), ro);
+        // Tombstone `once` records in O(1) and compact once post-dispatch (#333, #341).
+        if (evBool(rec.asObj(), "\x00#processOnce\x00runtime")) {
+            try rec.asObj().setOwn(self.arena, self.root_shape, "\x00#processRemoved\x00runtime", Value.boolVal(true));
+            removed_any = true;
+        }
         const callback = self.tempRoot(snap_root + idx, rec).asObj().getOwn("\x00#processCallback\x00runtime") orelse continue;
+        const cb_root = try self.pushTempRoot(callback);
+        defer self.restoreTempRoots(cb_root);
         for (payload_slice, 0..) |fallback, pi| {
             call_args[pi] = self.tempRoot(payload_root + pi, fallback);
         }
-        _ = try self.callValueWithThis(callback, call_args, self.tempRoot(this_root, cur_this));
+        _ = try self.callValueWithThis(self.tempRoot(cb_root, callback), call_args, self.tempRoot(this_root, this));
     }
     const event_key = self.tempRoot(key_root, event_key_init);
     if (!emitted and event_key.isString() and std.mem.eql(u8, event_key.asStr(), "error")) {
@@ -62274,9 +62320,10 @@ fn processEmitFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
             return error.Throw;
         }
         const err = try self.makeError("Error", "Unhandled 'error' event");
+        const err_root = try self.pushTempRoot(err);
         const live_reason = if (payload_slice.len > 0) self.tempRoot(payload_root, payload_slice[0]) else Value.undef();
-        if (!live_reason.isUndefined()) try err.asObj().setOwn(self.arena, self.root_shape, "context", live_reason);
-        self.exception = err;
+        if (!live_reason.isUndefined()) try self.tempRoot(err_root, err).asObj().setOwn(self.arena, self.root_shape, "context", live_reason);
+        self.exception = self.tempRoot(err_root, err);
         try self.notifyDebuggerException(false);
         return error.Throw;
     }
@@ -62310,10 +62357,15 @@ fn processNextTickFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
 /// process.nextTick, so it shares the distinct next-tick FIFO and runs before
 /// Promise jobs at the next host checkpoint.
 pub fn enqueueProcessWarning(self: *Interpreter, warning: Value) EvalError!void {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = warning;
     const job = try gc_mod.allocObj(self.arena);
     job.* = .{ .native = processWarningJobFn };
-    try job.setOwn(self.arena, self.root_shape, "\x00#processWarning\x00runtime", warning);
-    try promise.enqueueNextTick(self, Value.obj(job), &.{});
+    frame.slot(1).* = Value.obj(job);
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00#processWarning\x00runtime", frame.slot(0).*);
+    try promise.enqueueNextTick(self, frame.slot(1).*, &.{});
 }
 
 /// Dispatch a realm process event synchronously through the same EventEmitter
@@ -62443,76 +62495,113 @@ fn eventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'Event': Please use the 'new' operator");
     if (args.len == 0) return self.throwError("TypeError", "Failed to construct 'Event': 1 argument required, but only 0 present.");
-    var ty_root: OperandFrame(1) = .{};
-    ty_root.enter(self);
-    defer ty_root.leave(self);
-    const ty = try self.toStringWtf8Rooted(args[0], ty_root.slot(0));
+    var frame: OperandFrame(5) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    // 0: init, 1: ty str root, 2: proto, 3: obj, 4: ty_val
+    frame.slot(0).* = if (args.len > 1) args[1] else Value.undef();
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const ty = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, args[0], frame.slot(1)));
     var bubbles = false;
     var cancelable = false;
     var composed = false;
-    if (args.len > 1 and args[1].isObject()) {
-        bubbles = (try self.getProperty(args[1], "bubbles")).toBoolean();
-        cancelable = (try self.getProperty(args[1], "cancelable")).toBoolean();
-        composed = (try self.getProperty(args[1], "composed")).toBoolean();
+    if (!frame.slot(0).*.isUndefined() and !frame.slot(0).*.isNull()) {
+        if (!builtins.isRealObject(frame.slot(0).*))
+            return self.throwError("TypeError", "Failed to construct 'Event': EventInit must be an object");
+        bubbles = (try self.getProperty(frame.slot(0).*, "bubbles")).toBoolean();
+        cancelable = (try self.getProperty(frame.slot(0).*, "cancelable")).toBoolean();
+        composed = (try self.getProperty(frame.slot(0).*, "composed")).toBoolean();
     }
+    const proto = try self.protoFromCtor("Event");
+    if (proto) |pp| frame.slot(2).* = Value.obj(pp);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
-    if (self.env.get("Event")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
+    frame.slot(3).* = Value.obj(obj);
+    if (frame.slot(2).*.isObject()) frame.slot(3).*.asObj().setProtoAtomic(frame.slot(2).*.asObj());
     const rs = self.root_shape;
-    try obj.setOwn(self.arena, rs, "\x00Et", try Value.strAlloc(self.arena, ty));
-    try obj.setOwn(self.arena, rs, "\x00Eb", Value.boolVal(bubbles));
-    try obj.setOwn(self.arena, rs, "\x00Ec", Value.boolVal(cancelable));
-    try obj.setOwn(self.arena, rs, "\x00Eo", Value.boolVal(composed));
-    try obj.setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
-    try obj.setOwn(self.arena, rs, "\x00Etg", Value.nul());
-    try obj.setOwn(self.arena, rs, "\x00Ect", Value.nul());
-    try obj.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
-    return Value.obj(obj);
+    frame.slot(4).* = try Value.strAlloc(self.arena, ty);
+    try frame.slot(3).*.asObj().setOwn(self.arena, rs, "\x00Et", frame.slot(4).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, rs, "\x00Eb", Value.boolVal(bubbles));
+    try frame.slot(3).*.asObj().setOwn(self.arena, rs, "\x00Ec", Value.boolVal(cancelable));
+    try frame.slot(3).*.asObj().setOwn(self.arena, rs, "\x00Eo", Value.boolVal(composed));
+    try frame.slot(3).*.asObj().setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
+    try frame.slot(3).*.asObj().setOwn(self.arena, rs, "\x00Etg", Value.nul());
+    try frame.slot(3).*.asObj().setOwn(self.arena, rs, "\x00Ect", Value.nul());
+    try frame.slot(3).*.asObj().setOwn(self.arena, rs, "\x00Ets", Value.num(0));
+    return frame.slot(3).*;
 }
 fn customEventConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'CustomEvent': Please use the 'new' operator");
     if (args.len == 0) return self.throwError("TypeError", "Failed to construct 'CustomEvent': 1 argument required, but only 0 present.");
-    var ty_root: OperandFrame(1) = .{};
-    ty_root.enter(self);
-    defer ty_root.leave(self);
-    const ty = try self.toStringWtf8Rooted(args[0], ty_root.slot(0));
+    var frame: OperandFrame(6) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    // 0: init, 1: ty str root, 2: detail, 3: proto, 4: obj, 5: ty_val
+    frame.slot(0).* = if (args.len > 1) args[1] else Value.undef();
+    frame.slot(2).* = Value.nul();
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const ty = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, args[0], frame.slot(1)));
     var bubbles = false;
     var cancelable = false;
     var composed = false;
-    var detail = Value.nul();
-    if (args.len > 1 and args[1].isObject()) {
-        bubbles = (try self.getProperty(args[1], "bubbles")).toBoolean();
-        cancelable = (try self.getProperty(args[1], "cancelable")).toBoolean();
-        composed = (try self.getProperty(args[1], "composed")).toBoolean();
-        const d = try self.getProperty(args[1], "detail");
-        if (!d.isUndefined()) detail = d;
+    if (!frame.slot(0).*.isUndefined() and !frame.slot(0).*.isNull()) {
+        if (!builtins.isRealObject(frame.slot(0).*))
+            return self.throwError("TypeError", "Failed to construct 'CustomEvent': CustomEventInit must be an object");
+        bubbles = (try self.getProperty(frame.slot(0).*, "bubbles")).toBoolean();
+        cancelable = (try self.getProperty(frame.slot(0).*, "cancelable")).toBoolean();
+        composed = (try self.getProperty(frame.slot(0).*, "composed")).toBoolean();
+        const d = try self.getProperty(frame.slot(0).*, "detail");
+        if (!d.isUndefined()) frame.slot(2).* = d;
     }
+    const proto = try self.protoFromCtor("CustomEvent");
+    if (proto) |pp| frame.slot(3).* = Value.obj(pp);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
-    if (self.env.get("CustomEvent")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
-    };
+    frame.slot(4).* = Value.obj(obj);
+    if (frame.slot(3).*.isObject()) frame.slot(4).*.asObj().setProtoAtomic(frame.slot(3).*.asObj());
     const rs = self.root_shape;
-    try obj.setOwn(self.arena, rs, "\x00Et", try Value.strAlloc(self.arena, ty));
-    try obj.setOwn(self.arena, rs, "\x00Eb", Value.boolVal(bubbles));
-    try obj.setOwn(self.arena, rs, "\x00Ec", Value.boolVal(cancelable));
-    try obj.setOwn(self.arena, rs, "\x00Eo", Value.boolVal(composed));
-    try obj.setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
-    try obj.setOwn(self.arena, rs, "\x00Etg", Value.nul());
-    try obj.setOwn(self.arena, rs, "\x00Ect", Value.nul());
-    try obj.setOwn(self.arena, rs, "\x00Ets", Value.num(0));
-    try obj.setOwn(self.arena, rs, "\x00Edetail", detail);
-    return Value.obj(obj);
+    frame.slot(5).* = try Value.strAlloc(self.arena, ty);
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Et", frame.slot(5).*);
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Eb", Value.boolVal(bubbles));
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Ec", Value.boolVal(cancelable));
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Eo", Value.boolVal(composed));
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Ed", Value.boolVal(false));
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Etg", Value.nul());
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Ect", Value.nul());
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Ets", Value.num(0));
+    try frame.slot(4).*.asObj().setOwn(self.arena, rs, "\x00Edetail", frame.slot(2).*);
+    return frame.slot(4).*;
 }
 fn customEventDetailGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    // Brand-check CustomEvent specifically (plain Event must throw TypeError) (#338).
+    if (!evIsEvent(this) or this.asObj().getOwn("\x00Edetail") == null)
+        return self.throwError("TypeError", "Illegal invocation");
+    return this.asObj().getOwn("\x00Edetail").?;
+}
+fn eventReturnValueSet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!evIsEvent(this)) return self.throwError("TypeError", "Illegal invocation");
-    return this.asObj().getOwn("\x00Edetail") orelse Value.nul();
+    const v = if (args.len > 0) args[0].toBoolean() else false;
+    if (!v and evBool(this.asObj(), "\x00Ec")) {
+        try this.asObj().setOwn(self.arena, self.root_shape, "\x00Ed", Value.boolVal(true));
+    }
+    return Value.undef();
+}
+fn eventCancelBubbleSet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (!evIsEvent(this)) return self.throwError("TypeError", "Illegal invocation");
+    if (args.len > 0 and args[0].toBoolean()) {
+        try this.asObj().setOwn(self.arena, self.root_shape, "\x00Esp", Value.boolVal(true));
+    }
+    return Value.undef();
 }
 fn eventGetter(comptime which: []const u8) value.NativeFn {
     return struct {
@@ -62527,6 +62616,7 @@ fn eventGetter(comptime which: []const u8) value.NativeFn {
             if (comptime std.mem.eql(u8, which, "composed")) return Value.boolVal(evBool(o, "\x00Eo"));
             if (comptime std.mem.eql(u8, which, "defaultPrevented")) return Value.boolVal(evBool(o, "\x00Ed"));
             if (comptime std.mem.eql(u8, which, "returnValue")) return Value.boolVal(!evBool(o, "\x00Ed"));
+            if (comptime std.mem.eql(u8, which, "cancelBubble")) return Value.boolVal(evBool(o, "\x00Esp"));
             if (comptime std.mem.eql(u8, which, "isTrusted")) return Value.boolVal(evBool(o, "\x00Eit"));
             if (comptime std.mem.eql(u8, which, "timeStamp")) return o.getOwn("\x00Ets") orelse Value.num(0);
             if (comptime std.mem.eql(u8, which, "target") or std.mem.eql(u8, which, "srcElement")) return o.getOwn("\x00Etg") orelse Value.nul();
@@ -62611,6 +62701,56 @@ fn eventTargetConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00etBrand", Value.boolVal(true));
     return frame.slot(0).*;
 }
+fn etPruneSignalRemoval(self: *Interpreter, rec: *value.Object) EvalError!void {
+    const sig_v = rec.getOwn("\x00Lsignal") orelse return;
+    if (!abortIsSignal(sig_v)) return;
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(rec);
+    frame.slot(1).* = sig_v;
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00Lsignal", Value.undef());
+    const rem_v = frame.slot(1).*.asObj().getOwn("\x00ASremovals") orelse return;
+    if (!rem_v.isObject()) return;
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const snap = try rem_v.asObj().internalElementsSnapshot(tmp);
+    defer tmp.free(snap);
+    const snap_mark = try self.pushTempRootSlice(snap);
+    defer self.restoreTempRoots(snap_mark);
+    frame.slot(2).* = try self.newArray();
+    for (snap, 0..) |entry_init, idx| {
+        const entry = self.tempRoot(snap_mark + idx, entry_init);
+        if (entry.isObject()) {
+            if (entry.asObj().getOwn("\x00SRrec")) |sr| {
+                if (sr.isObject() and sr.asObj() == frame.slot(0).*.asObj()) continue;
+            }
+        }
+        try frame.slot(2).*.asObj().appendElement(self.arena, entry);
+    }
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00ASremovals", frame.slot(2).*);
+}
+
+fn etCompactListeners(self: *Interpreter, target: *value.Object) EvalError!void {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(target);
+    const tmp = gc_mod.temporaryAllocator(self.arena);
+    const list = try etListeners(self, frame.slot(0).*.asObj());
+    const snapshot = try list.internalElementsSnapshot(tmp);
+    defer tmp.free(snapshot);
+    const snap_mark = try self.pushTempRootSlice(snapshot);
+    defer self.restoreTempRoots(snap_mark);
+    frame.slot(1).* = try self.newArray();
+    for (snapshot, 0..) |r_init, idx| {
+        const live_r = self.tempRoot(snap_mark + idx, r_init);
+        if (live_r.isObject() and evBool(live_r.asObj(), "\x00Lrem")) continue;
+        try frame.slot(1).*.asObj().appendElement(self.arena, live_r);
+    }
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00etl", frame.slot(1).*);
+    if (frame.slot(0).*.asObj().behavior.is_abort_signal) try refreshAbortSignalJsObservation(self, frame.slot(0).*.asObj());
+}
+
 fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!isEventTargetObject(self, this)) return self.throwError("TypeError", "Illegal invocation");
@@ -62627,26 +62767,32 @@ fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const ty_raw = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(4));
     const ty = try tmp.dupe(u8, ty_raw);
     if (frame.slot(1).*.isNull() or frame.slot(1).*.isUndefined()) return Value.undef(); // no-op
-    if (!frame.slot(1).*.isObject()) return self.throwError("TypeError", "The \"listener\" argument must be an object or function");
+    // Reject Symbol and BigInt listeners per WebIDL EventListener (#336).
+    if (!builtins.isRealObject(frame.slot(1).*)) return self.throwError("TypeError", "The \"listener\" argument must be an object or function");
     var capture = false;
     var once = false;
     if (args.len > 2) {
-        if (frame.slot(2).*.isObject()) {
+        if (builtins.isRealObject(frame.slot(2).*)) {
             capture = (try self.getProperty(frame.slot(2).*, "capture")).toBoolean();
             once = (try self.getProperty(frame.slot(2).*, "once")).toBoolean();
             frame.slot(3).* = try self.getProperty(frame.slot(2).*, "signal");
+            // Enforce WebIDL AbortSignal brand check on `options.signal` (#336).
+            if (!frame.slot(3).*.isUndefined() and !abortIsSignal(frame.slot(3).*)) {
+                return self.throwError("TypeError", "AddEventListenerOptions.signal must be an AbortSignal");
+            }
         } else capture = frame.slot(2).*.toBoolean();
     }
     // A listener with an already-aborted signal is never added.
-    if (frame.slot(3).*.isObject()) {
-        if ((try self.getProperty(frame.slot(3).*, "aborted")).toBoolean()) return Value.undef();
+    if (abortIsSignal(frame.slot(3).*)) {
+        if (evBool(frame.slot(3).*.asObj(), "\x00ASaborted")) return Value.undef();
     }
     const list = try etListeners(self, frame.slot(0).*.asObj());
     frame.slot(5).* = Value.obj(list);
-    // Dedup: same type + same callback identity + same capture.
+    // Dedup: same type + same callback identity + same capture (ignoring tombstones).
     for (try frame.slot(5).*.asObj().internalElementsSnapshot(tmp)) |rec_item| {
         if (!rec_item.isObject()) continue;
         const ro = rec_item.asObj();
+        if (evBool(ro, "\x00Lrem")) continue;
         const rt = ro.getOwn("\x00Lt") orelse continue;
         if (!try eventTypeEquals(self, rt, ty)) continue;
         if (evBool(ro, "\x00Lcap") != capture) continue;
@@ -62664,9 +62810,10 @@ fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     if (frame.slot(0).*.asObj().behavior.is_abort_signal and std.mem.eql(u8, ty, "abort"))
         try refreshAbortSignalJsObservation(self, frame.slot(0).*.asObj());
     // When a live AbortSignal is supplied, aborting it removes this listener.
-    // Recorded on the signal's removal list and processed by signalAbort (a
-    // JS-listener would receive the signal as `this`, losing the target/record).
+    // Link `\x00Lsignal` back onto `rec` so manual `removeEventListener` prunes
+    // `\x00ASremovals` and avoids leaking target/record references (#336).
     if (abortIsSignal(frame.slot(3).*)) {
+        try frame.slot(6).*.asObj().setOwn(self.arena, self.root_shape, "\x00Lsignal", frame.slot(3).*);
         const removals: *value.Object = blk: {
             if (frame.slot(3).*.asObj().getOwn("\x00ASremovals")) |d| if (d.isObject()) break :blk d.asObj();
             const arr = (try self.newArray()).asObj();
@@ -62686,26 +62833,14 @@ fn etAddListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     return Value.undef();
 }
 fn etRemoveRecord(self: *Interpreter, target: *value.Object, rec: *value.Object) EvalError!void {
-    var frame: OperandFrame(3) = .{};
+    var frame: OperandFrame(2) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = Value.obj(target);
     frame.slot(1).* = Value.obj(rec);
     try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00Lrem", Value.boolVal(true));
-    const tmp = gc_mod.temporaryAllocator(self.arena);
-    const list = try etListeners(self, frame.slot(0).*.asObj());
-    const snapshot = try list.internalElementsSnapshot(tmp);
-    defer tmp.free(snapshot);
-    const snap_mark = try self.pushTempRootSlice(snapshot);
-    defer self.restoreTempRoots(snap_mark);
-    frame.slot(2).* = try self.newArray();
-    for (snapshot, 0..) |r, idx| {
-        const live_r = self.tempRoot(snap_mark + idx, r);
-        if (live_r.isObject() and live_r.asObj() == frame.slot(1).*.asObj()) continue;
-        try frame.slot(2).*.asObj().appendElement(self.arena, live_r);
-    }
-    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00etl", frame.slot(2).*);
-    if (frame.slot(0).*.asObj().behavior.is_abort_signal) try refreshAbortSignalJsObservation(self, frame.slot(0).*.asObj());
+    try etPruneSignalRemoval(self, frame.slot(1).*.asObj());
+    try etCompactListeners(self, frame.slot(0).*.asObj());
 }
 fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
@@ -62721,10 +62856,10 @@ fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     const tmp = scratch.allocator();
     const ty_raw = try self.toStringWtf8RootedIn(tmp, if (args.len > 0) args[0] else Value.undef(), frame.slot(3));
     const ty = try tmp.dupe(u8, ty_raw);
-    if (!frame.slot(1).*.isObject()) return Value.undef();
+    if (!builtins.isRealObject(frame.slot(1).*)) return Value.undef();
     var capture = false;
     if (args.len > 2) {
-        if (frame.slot(2).*.isObject()) capture = (try self.getProperty(frame.slot(2).*, "capture")).toBoolean() else capture = frame.slot(2).*.toBoolean();
+        if (builtins.isRealObject(frame.slot(2).*)) capture = (try self.getProperty(frame.slot(2).*, "capture")).toBoolean() else capture = frame.slot(2).*.toBoolean();
     }
     const list = try etListeners(self, frame.slot(0).*.asObj());
     const snapshot = try list.internalElementsSnapshot(tmp);
@@ -62736,14 +62871,19 @@ fn etRemoveListenerFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
         var drop = false;
         if (rec.isObject()) {
             const ro = rec.asObj();
-            const rt = ro.getOwn("\x00Lt");
-            const rc = ro.getOwn("\x00Lc");
-            const same_type = if (rt) |stored| try eventTypeEquals(self, stored, ty) else false;
-            if (same_type and
-                evBool(ro, "\x00Lcap") == capture and rc != null and rc.?.isObject() and frame.slot(1).*.isObject() and rc.?.asObj() == frame.slot(1).*.asObj())
-            {
+            if (evBool(ro, "\x00Lrem")) {
                 drop = true;
-                try self.tempRoot(snap_mark + idx, rec).asObj().setOwn(self.arena, self.root_shape, "\x00Lrem", Value.boolVal(true));
+            } else {
+                const rt = ro.getOwn("\x00Lt");
+                const rc = ro.getOwn("\x00Lc");
+                const same_type = if (rt) |stored| try eventTypeEquals(self, stored, ty) else false;
+                if (same_type and
+                    evBool(ro, "\x00Lcap") == capture and rc != null and rc.?.isObject() and frame.slot(1).*.isObject() and rc.?.asObj() == frame.slot(1).*.asObj())
+                {
+                    drop = true;
+                    try self.tempRoot(snap_mark + idx, rec).asObj().setOwn(self.arena, self.root_shape, "\x00Lrem", Value.boolVal(true));
+                    try etPruneSignalRemoval(self, self.tempRoot(snap_mark + idx, rec).asObj());
+                }
             }
         }
         if (!drop) try frame.slot(4).*.asObj().appendElement(self.arena, self.tempRoot(snap_mark + idx, rec));
@@ -62784,6 +62924,8 @@ fn etDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
     const list = try etListeners(self, self.tempRoot(this_root, this).asObj());
     const snapshot = try list.internalElementsSnapshot(tmp);
     const snap_root = try self.pushTempRootSlice(snapshot);
+    var removed_any = false;
+    defer if (removed_any) etCompactListeners(self, self.tempRoot(this_root, this).asObj()) catch {};
     for (snapshot, 0..) |snap_item, idx| {
         const rec = self.tempRoot(snap_root + idx, snap_item);
         if (!rec.isObject()) continue;
@@ -62792,19 +62934,25 @@ fn etDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
         if (evBool(ro, "\x00Lrem")) continue;
         const rt = ro.getOwn("\x00Lt") orelse continue;
         if (!try eventTypeEquals(self, rt, ty)) continue;
-        if (evBool(ro, "\x00Lonce")) try etRemoveRecord(self, self.tempRoot(this_root, this).asObj(), ro);
+        // Tombstone `once` records in O(1) and compact once post-dispatch (#341).
+        if (evBool(ro, "\x00Lonce")) {
+            try ro.setOwn(self.arena, rs, "\x00Lrem", Value.boolVal(true));
+            try etPruneSignalRemoval(self, self.tempRoot(snap_root + idx, rec).asObj());
+            removed_any = true;
+        }
         const ro_live = self.tempRoot(snap_root + idx, rec).asObj();
         const cb = ro_live.getOwn("\x00Lc") orelse continue;
         if (!cb.isObject()) continue;
-        // An object listener dispatches through its handleEvent method.
-        var callee = cb;
-        var this_arg = self.tempRoot(this_root, this);
+        // Root `callee` and `this_arg` across `callValueWithThis` (#336).
+        var call_frame: OperandFrame(2) = .{};
+        call_frame.enter(self);
+        defer call_frame.leave(self);
+        call_frame.slot(0).* = cb;
+        call_frame.slot(1).* = self.tempRoot(this_root, this);
         if (!cb.asObj().isCallableObject()) {
-            const cb_root = try self.pushTempRoot(cb);
-            defer self.restoreTempRoots(cb_root);
             // WHATWG DOM: a throwing `handleEvent` getter must be reported
             // without aborting remaining listeners (#302).
-            const he = self.getProperty(self.tempRoot(cb_root, cb), "handleEvent") catch |err| {
+            const he = self.getProperty(call_frame.slot(0).*, "handleEvent") catch |err| {
                 if (err == error.Throw) {
                     self.exception = Value.undef();
                     continue;
@@ -62812,10 +62960,10 @@ fn etDispatchFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErr
                 return err;
             };
             if (!he.isObject() or !he.asObj().isCallableObject()) continue;
-            callee = he;
-            this_arg = self.tempRoot(cb_root, cb);
+            call_frame.slot(1).* = call_frame.slot(0).*;
+            call_frame.slot(0).* = he;
         }
-        _ = self.callValueWithThis(callee, &.{self.tempRoot(ev_root, evv)}, this_arg) catch |err| {
+        _ = self.callValueWithThis(call_frame.slot(0).*, &.{self.tempRoot(ev_root, evv)}, call_frame.slot(1).*) catch |err| {
             if (err == error.Throw) {
                 self.exception = Value.undef(); // report + continue per spec
             } else return err;
@@ -62838,9 +62986,29 @@ fn installEventTarget(env: *Environment, rs: *Shape, object_proto: *value.Object
     // ---- Event ----
     const ev_proto = try gc_mod.allocObj(a);
     ev_proto.* = .{ .proto = object_proto };
-    inline for (.{ "type", "bubbles", "cancelable", "composed", "defaultPrevented", "returnValue", "isTrusted", "timeStamp", "target", "srcElement", "currentTarget", "eventPhase" }) |g| {
+    inline for (.{ "type", "bubbles", "cancelable", "composed", "defaultPrevented", "isTrusted", "timeStamp", "target", "srcElement", "currentTarget", "eventPhase" }) |g| {
         try setNativeGetter(a, rs, ev_proto, g, eventGetter(g));
         try ev_proto.setAttr(a, g, .{ .enumerable = true, .configurable = true });
+    }
+    // `returnValue` and `cancelBubble` have both getters and setters per DOM (#341).
+    {
+        const rv_g = try gc_mod.allocObj(a);
+        rv_g.* = .{ .native = eventGetter("returnValue") };
+        try installNativeProps(a, rs, rv_g, "get returnValue", 0);
+        const rv_s = try gc_mod.allocObj(a);
+        rv_s.* = .{ .native = eventReturnValueSet };
+        try installNativeProps(a, rs, rv_s, "set returnValue", 1);
+        try ev_proto.setAccessor(a, "returnValue", Value.obj(rv_g), Value.obj(rv_s));
+        try ev_proto.setAttr(a, "returnValue", .{ .enumerable = true, .configurable = true });
+
+        const cb_g = try gc_mod.allocObj(a);
+        cb_g.* = .{ .native = eventGetter("cancelBubble") };
+        try installNativeProps(a, rs, cb_g, "get cancelBubble", 0);
+        const cb_s = try gc_mod.allocObj(a);
+        cb_s.* = .{ .native = eventCancelBubbleSet };
+        try installNativeProps(a, rs, cb_s, "set cancelBubble", 1);
+        try ev_proto.setAccessor(a, "cancelBubble", Value.obj(cb_g), Value.obj(cb_s));
+        try ev_proto.setAttr(a, "cancelBubble", .{ .enumerable = true, .configurable = true });
     }
     try setNative(a, rs, ev_proto, "preventDefault", 0, eventPreventDefaultFn);
     try setNative(a, rs, ev_proto, "stopPropagation", 0, eventStopPropFn);
@@ -63047,6 +63215,8 @@ fn dispatchNamedEvent(self: *Interpreter, target: *value.Object, name: []const u
     try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Etg", Value.nul());
     try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Ect", Value.nul());
     try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Ets", Value.num(0));
+    // Engine-dispatched events (such as AbortSignal 'abort') are trusted (#336).
+    try frame.slot(1).*.asObj().setOwn(self.arena, rs, "\x00Eit", Value.boolVal(true));
     _ = try etDispatchFn(self, frame.slot(0).*, &.{frame.slot(1).*});
 }
 const OrderedAbortSignal = struct { root: usize, fallback: Value };
@@ -63197,6 +63367,40 @@ pub fn signalAbort(self: *Interpreter, sig: *value.Object, reason: Value) EvalEr
 /// DOM's dependent-signal operation for the single-source case used by
 /// Request construction and cloning. The dependent is always a fresh signal;
 /// an already-aborted source synchronously transfers its exact reason.
+/// Register `dependent` directly on the flattened root source signals of
+/// `source` per WHATWG DOM "create a dependent abort signal", so GC collecting
+/// intermediate `AbortSignal.any()` shells never breaks abort propagation (#335).
+fn appendFlattenedAbortSource(self: *Interpreter, source: *value.Object, dependent: *value.Object) EvalError!void {
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(source);
+    frame.slot(1).* = Value.obj(dependent);
+    if (frame.slot(0).*.asObj().getOwn("\x00ASsources")) |src_v| if (src_v.isObject()) {
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        const srcs = try src_v.asObj().internalElementsSnapshot(tmp);
+        defer tmp.free(srcs);
+        const srcs_mark = try self.pushTempRootSlice(srcs);
+        defer self.restoreTempRoots(srcs_mark);
+        for (srcs, 0..) |item_init, idx| {
+            const item = self.tempRoot(srcs_mark + idx, item_init);
+            if (!item.isObject()) continue;
+            const weak_obj = item.asObj();
+            const root_src: ?*value.Object = if (weak_obj.behavior.is_weak_ref) blk: {
+                const t = weak_obj.weakRefTarget() orelse break :blk null;
+                gc_mod.barrierMarkOnly(@ptrCast(t));
+                break :blk t;
+            } else weak_obj;
+            if (root_src) |live_root| {
+                frame.slot(2).* = Value.obj(live_root);
+                try appendWeakAbortDependent(self, frame.slot(2).*.asObj(), frame.slot(1).*.asObj());
+            }
+        }
+        return;
+    };
+    try appendWeakAbortDependent(self, frame.slot(0).*.asObj(), frame.slot(1).*.asObj());
+}
+
 fn makeDependentAbortSignal(self: *Interpreter, source: ?*value.Object) EvalError!*value.Object {
     var frame: OperandFrame(2) = .{};
     frame.enter(self);
@@ -63210,7 +63414,7 @@ fn makeDependentAbortSignal(self: *Interpreter, source: ?*value.Object) EvalErro
         try signalAbort(self, frame.slot(1).*.asObj(), abortSignalReason(parent));
         return frame.slot(1).*.asObj();
     }
-    try appendWeakAbortDependent(self, parent, frame.slot(1).*.asObj());
+    try appendFlattenedAbortSource(self, parent, frame.slot(1).*.asObj());
     return frame.slot(1).*.asObj();
 }
 
@@ -63319,7 +63523,7 @@ fn abortSignalStaticTimeoutFn(ctx: *anyopaque, this: Value, args: []const Value)
     if (integer < 0 or integer > 9007199254740991.0)
         return self.throwError("TypeError", "AbortSignal.timeout delay is outside the safe integer range");
     const schedule = self.abort_timeout_schedule orelse
-        return self.throwError("NotSupportedError", "AbortSignal.timeout requires a host event loop");
+        return self.throwDOMException("NotSupportedError", "AbortSignal.timeout requires a host event loop");
     var frame: OperandFrame(1) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -63349,10 +63553,10 @@ fn abortSignalStaticAnyFn(ctx: *anyopaque, this: Value, args: []const Value) val
             return res_slot[0];
         }
     }
-    // Register `res` as a weak dependent of each source so un-listened
-    // dependent signals do not pin memory on long-lived source signals (#277).
+    // Flatten dependent source signals to their root source signals per WHATWG
+    // DOM so collecting intermediate dependent signals cannot break propagation (#335).
     for (0..sources.len) |i| {
-        try appendWeakAbortDependent(self, sources[i].asObj(), res_slot[0].asObj());
+        try appendFlattenedAbortSource(self, sources[i].asObj(), res_slot[0].asObj());
     }
     return res_slot[0];
 }
@@ -63361,15 +63565,15 @@ fn abortControllerConstructorFn(ctx: *anyopaque, this: Value, args: []const Valu
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'AbortController': Please use the 'new' operator");
-    var frame: OperandFrame(2) = .{};
+    var frame: OperandFrame(3) = .{};
     frame.enter(self);
     defer frame.leave(self);
+    const proto = try self.protoFromCtor("AbortController");
+    if (proto) |pp| frame.slot(2).* = Value.obj(pp);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{};
     frame.slot(0).* = Value.obj(obj);
-    if (self.env.get("AbortController")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) frame.slot(0).*.asObj().setProtoAtomic(pp.asObj());
-    };
+    if (frame.slot(2).*.isObject()) frame.slot(0).*.asObj().setProtoAtomic(frame.slot(2).*.asObj());
     frame.slot(1).* = Value.obj(try makeAbortSignal(self));
     try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00ACsig", frame.slot(1).*);
     return frame.slot(0).*;
@@ -68301,8 +68505,9 @@ fn installFetchTypes(env: *Environment, rs: *Shape, object_proto: *value.Object)
 
 // ===== crypto (getRandomValues / randomUUID) =========================
 fn cryptoGetRandomValuesFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (!this.isObject() or this.asObj().getOwn("\x00cryptoBrand") == null)
+        return self.throwError("TypeError", "Illegal invocation");
     const av = if (args.len > 0) args[0] else Value.undef();
     if (!av.isObject() or av.asObj().typedArray() == null)
         return self.throwDOMException("TypeMismatchError", "The provided value is not an integer-typed ArrayBufferView");
@@ -68311,6 +68516,8 @@ fn cryptoGetRandomValuesFn(ctx: *anyopaque, this: Value, args: []const Value) va
         return self.throwDOMException("TypeMismatchError", "The provided ArrayBufferView is of a floating-point type");
     const ab = ta.buffer.arrayBuffer() orelse
         return self.throwDOMException("TypeMismatchError", "The provided ArrayBufferView has no backing ArrayBuffer");
+    // Immutable ArrayBuffers cannot be mutated in place (#337).
+    if (ab.immutable) return self.throwError("TypeError", "Cannot write to an immutable ArrayBuffer");
     const len = (ta.currentLength() orelse 0) * ta.kind.byteSize();
     // getRandomValues quota: the byte length may not exceed 65536.
     if (len > 65536) return self.throwDOMException("QuotaExceededError", "The ArrayBufferView's byte length exceeds the 65536 quota");
@@ -68344,9 +68551,10 @@ fn cryptoGetRandomValuesFn(ctx: *anyopaque, this: Value, args: []const Value) va
     return av;
 }
 fn cryptoRandomUUIDFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
-    _ = this;
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (!this.isObject() or this.asObj().getOwn("\x00cryptoBrand") == null)
+        return self.throwError("TypeError", "Illegal invocation");
     var b: [16]u8 = undefined;
     agent.engineIo().randomSecure(&b) catch return self.throwError("Error", "crypto.randomUUID: secure randomness unavailable");
     b[6] = 0x40 | (b[6] & 0x0F); // version 4
