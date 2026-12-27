@@ -7351,12 +7351,12 @@ pub const Interpreter = struct {
                 // to the super constructor DIRECTLY — its `super(...args)` does not
                 // run a user-observable spread, so a hijacked Array.prototype
                 // @@iterator is never invoked. (`args` is its rest-parameter array.)
-                var super_args_buf: RootedArgBuffer = .{};
-                defer super_args_buf.deinit(self);
                 var sup_root_buf = [_]Value{if (sup_opt) |s| Value.obj(s) else Value.undef()};
                 var sup_roots = OperandRoots{ .values = &sup_root_buf, .previous = self.gc_operand_roots };
                 self.gc_operand_roots = &sup_roots;
                 defer self.gc_operand_roots = sup_roots.previous;
+                var super_args_buf: RootedArgBuffer = .{};
+                defer super_args_buf.deinit(self);
                 const args: []const Value = if (self.call_state.in_default_ctor) dblk: {
                     const av = self.env.get("args") orelse Value.undef();
                     if (av.isObject() and av.asObj().is_array) {
@@ -67748,15 +67748,15 @@ fn validateFetchStatusTextIn(self: *Interpreter, allocator: std.mem.Allocator, i
     const string = try self.toStringValue(input);
     root_slot.* = string;
     var units = Interpreter.StringCodeUnitIterator.initValue(string);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
     while (units.next()) |unit| {
         if (unit.unit > 0xff) return self.throwError("TypeError", "Invalid Response statusText");
         const b: u8 = @intCast(unit.unit);
         if (b != 0x09 and (b < 0x20 or b == 0x7f))
             return self.throwError("TypeError", "Invalid Response statusText");
-        try out.append(allocator, b);
     }
-    return out.items;
+    // Preserve valid WTF-8 encoding for Latin-1 statusText code units (0x80..0xFF)
+    // so downstream `Value.strAlloc` receives valid WTF-8 bytes.
+    return try root_slot.asWtf8(allocator);
 }
 /// WebIDL `unsigned short` conversion for Fetch Response status codes:
 /// converts non-finite numbers to 0 (rejected by [200, 599]) and wraps finite
