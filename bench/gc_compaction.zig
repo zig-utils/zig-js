@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
         moved_cells = result.moved_cells;
         moved_bytes = result.moved_bytes;
     }
-    const action_ns: u64 = @intCast(nowNs(init.io) - action_started);
+    const action_ns: u64 = @intCast(@max(@as(i96, 0), nowNs(init.io) - action_started));
     const after = backing.stats();
 
     var fixed_status: []const u8 = "not_run";
@@ -70,7 +70,7 @@ pub fn main(init: std.process.Init) !void {
     if (mode == .compact) {
         const fixed_started = nowNs(init.io);
         const fixed = ctx.compactGarbage();
-        fixed_ns = @intCast(nowNs(init.io) - fixed_started);
+        fixed_ns = @intCast(@max(@as(i96, 0), nowNs(init.io) - fixed_started));
         fixed_status = @tagName(fixed.status);
         if (fixed.moved_cells != 0 or fixed.moved_bytes != 0) return error.NotDenseAfterCompaction;
     }
@@ -86,8 +86,8 @@ pub fn main(init: std.process.Init) !void {
     , .{probe_rounds});
     const probe_started = nowNs(init.io);
     const checksum = (try ctx.evaluate(probe)).toNumber();
-    const probe_ns: u64 = @intCast(nowNs(init.io) - probe_started);
-    const expected_checksum: f64 = @floatFromInt(probe_rounds * live * live);
+    const probe_ns: u64 = @intCast(@max(@as(i96, 0), nowNs(init.io) - probe_started));
+    const expected_checksum: f64 = @as(f64, @floatFromInt(probe_rounds)) * @as(f64, @floatFromInt(live)) * @as(f64, @floatFromInt(live));
     if (checksum != expected_checksum) return error.ChecksumMismatch;
 
     var stdout_buffer: [2048]u8 = undefined;

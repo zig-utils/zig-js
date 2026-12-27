@@ -162,7 +162,7 @@ fn runSingle(
     for (0..samples) |sample| {
         const started = nowNs(io);
         const checksum = try invoke(ctx, checkpoint);
-        const elapsed: u64 = @intCast(nowNs(io) - started);
+        const elapsed: u64 = @intCast(@max(@as(i96, 0), nowNs(io) - started));
         try printRow(writer, .single, workload, 1, jobs, sample, elapsed, checksum);
     }
 }
@@ -242,7 +242,7 @@ fn runIndependentSteady(
         const started = nowNs(io);
         for (lanes) |*lane| lane.start.post(io);
         for (0..lane_count) |_| done.waitUncancelable(io);
-        const elapsed: u64 = @intCast(nowNs(io) - started);
+        const elapsed: u64 = @intCast(@max(@as(i96, 0), nowNs(io) - started));
 
         var checksum: f64 = 0;
         for (lanes) |*lane| {
@@ -301,7 +301,7 @@ fn runIndependentCold(
             spawned += 1;
         }
         for (threads) |thread| thread.join();
-        const elapsed: u64 = @intCast(nowNs(io) - started);
+        const elapsed: u64 = @intCast(@max(@as(i96, 0), nowNs(io) - started));
 
         var checksum: f64 = 0;
         for (lanes) |*lane| {
@@ -320,9 +320,10 @@ pub fn main(init: std.process.Init) !void {
     const workload = args[2];
     const jobs = try std.fmt.parseUnsigned(usize, args[3], 10);
     const samples = try std.fmt.parseUnsigned(usize, args[4], 10);
-    const lanes = if (mode == .single)
-        1
-    else if (args.len == 6)
+    const lanes = if (mode == .single) blk: {
+        if (args.len != 5) return error.InvalidArguments;
+        break :blk @as(usize, 1);
+    } else if (args.len == 6)
         try std.fmt.parseUnsigned(usize, args[5], 10)
     else
         return error.InvalidArguments;

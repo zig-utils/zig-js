@@ -511,13 +511,20 @@ export function readmeScorecard(
   return `${README_START}\n- **Generational GC:** moving age-three is ${Math.min.apply(null, movingThroughput).toFixed(2)}–${Math.max.apply(null, movingThroughput).toFixed(2)}x its exact non-moving parents and ${Math.min.apply(null, ageThroughput).toFixed(2)}–${Math.max.apply(null, ageThroughput).toFixed(2)}x moving age-one across accepted single-mutator rows; ${(copied / MIB).toFixed(2)} MiB copied in the recorded moving age-three rows; shared no-GIL minor pause max ${(sharedPause / 1e6).toFixed(2)} ms with ${timeouts} timeouts ([report](${reportPath}) · [samples](${rawPath})).\n${README_END}`;
 }
 export function replaceReadmeBlock(source: string, generated: string): string {
+  const startIdx = source.indexOf(README_START),
+    endIdx = source.indexOf(README_END);
   requireValue(
     source.split(README_START).length === 2 &&
-      source.split(README_END).length === 2,
-    "README must contain exactly one GC generation marker pair",
+      source.split(README_END).length === 2 &&
+      startIdx !== -1 &&
+      endIdx !== -1 &&
+      startIdx < endIdx,
+    "README must contain exactly one ordered GC generation marker pair",
   );
   return (
-    source.split(README_START)[0] + generated + source.split(README_END)[1]
+    source.slice(0, startIdx) +
+    generated +
+    source.slice(endIdx + README_END.length)
   );
 }
 function writeRaw(rows: Row[], path: string): void {

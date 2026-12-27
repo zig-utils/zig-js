@@ -468,6 +468,28 @@ pub fn build(b: *std.Build) void {
         if (optimize != .debug) compile_objc_bridge.addArg("-O2");
         if (tsan) compile_objc_bridge.addArg("-fsanitize=thread");
         compile_objc_bridge.addPrefixedDirectoryArg("-I", b.path("include"));
+        for ([_][]const u8{
+            "include/ZigJS.h",
+            "include/module.modulemap",
+            "include/JavaScriptCore/JavaScript.h",
+            "include/JavaScriptCore/JavaScriptCore.h",
+            "include/JavaScriptCore/JSBase.h",
+            "include/JavaScriptCore/JSContext.h",
+            "include/JavaScriptCore/JSContextRef.h",
+            "include/JavaScriptCore/JSExport.h",
+            "include/JavaScriptCore/JSManagedValue.h",
+            "include/JavaScriptCore/JSObjectRef.h",
+            "include/JavaScriptCore/JSStringRef.h",
+            "include/JavaScriptCore/JSTypedArray.h",
+            "include/JavaScriptCore/JSValue.h",
+            "include/JavaScriptCore/JSValueRef.h",
+            "include/JavaScriptCore/JSVirtualMachine.h",
+            "include/JavaScriptCore/WebKitAvailability.h",
+            "include/zig-js/Extensions.h",
+            "include/zig-js/FetchHeadersBridge.h",
+        }) |header_path| {
+            compile_objc_bridge.addFileInput(b.path(header_path));
+        }
         if (owned_objc) {
             compile_objc_bridge.addArg("-include");
             compile_objc_bridge.addFileArg(b.path("include/ZigJS.h"));
@@ -481,6 +503,7 @@ pub fn build(b: *std.Build) void {
         if (owned_objc) {
             const swift_host = b.addSystemCommand(&.{ "xcrun", "swiftc", "-I" });
             swift_host.addDirectoryArg(b.path("include"));
+            if (tsan) swift_host.addArg("-sanitize=thread");
             swift_host.addFileArg(b.path("tests/swift_embedding.swift"));
             swift_host.addFileArg(objc_bridge_object.?);
             swift_host.addArtifactArg(dispatch);
@@ -507,6 +530,7 @@ pub fn build(b: *std.Build) void {
         .source_dir = b.path("include"),
         .install_dir = .header,
         .install_subdir = "",
+        .exclude_extensions = &.{".DS_Store"},
     }).step);
 
     // Pinned public-C declaration/export drift gate plus small real-host ABI
@@ -1834,6 +1858,9 @@ pub fn build(b: *std.Build) void {
     iteration_step.dependOn(&run_iteration_tests.step);
     if (test_filter == null) {
         parallel_test_step.dependOn(&run_iteration_tests.step);
+        if (unit_shard_count == null) {
+            test_step.dependOn(&run_iteration_tests.step);
+        }
     }
 
     const arrow_lookahead_tests = b.addTest(.{
@@ -1851,6 +1878,9 @@ pub fn build(b: *std.Build) void {
     arrow_lookahead_step.dependOn(&run_arrow_lookahead_tests.step);
     if (test_filter == null) {
         parallel_test_step.dependOn(&run_arrow_lookahead_tests.step);
+        if (unit_shard_count == null) {
+            test_step.dependOn(&run_arrow_lookahead_tests.step);
+        }
     }
 
     // Small production JIT test root for tight development loops. It uses the
@@ -2172,7 +2202,21 @@ pub fn build(b: *std.Build) void {
         });
     }
     const threads_test_step = b.step("threads-test", "Run the vendored PR-249 threads corpus allowlist");
-    threads_test_step.dependOn(&run_threads_test.step);
+    if (threads_sweep and threads_case != null) {
+        threads_test_step.dependOn(&b.addFail("conflicting options: -Dthreads-sweep=true cannot be combined with -Dthreads-case").step);
+    } else if (threads_shard_index != null and threads_shard_count == null) {
+        threads_test_step.dependOn(&b.addFail("-Dthreads-shard-index requires -Dthreads-shard-count").step);
+    } else if (threads_shard_count != null and threads_case != null) {
+        threads_test_step.dependOn(&b.addFail("conflicting options: -Dthreads-shard-count cannot be combined with -Dthreads-case").step);
+    } else if (threads_shard_count) |count| {
+        if (count == 0 or (threads_shard_index orelse 0) >= count) {
+            threads_test_step.dependOn(&b.addFail("invalid threads-test shard specification: require count > 0 and index < count").step);
+        } else {
+            threads_test_step.dependOn(&run_threads_test.step);
+        }
+    } else {
+        threads_test_step.dependOn(&run_threads_test.step);
+    }
 
     // Compile-only: install the threads-test exe to zig-out/bin without running
     // it, so CI's whole-corpus no-GIL TSan sweep can invoke it directly at a
@@ -2411,6 +2455,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_bench = b.addRunArtifact(bench);
+    run_bench.has_side_effects = true;
     const bench_step = b.step("bench", "Benchmark the bytecode VM against the tree-walker");
     bench_step.dependOn(&run_bench.step);
 
@@ -2451,6 +2496,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_independent_suite_octane_tests = b.addRunArtifact(independent_suite_octane_tests);
     independent_suite_jsc_self_test_step.dependOn(&run_independent_suite_octane_tests.step);
+    const independent_suite_row = b.option([]const u8, "independent-suite-row", "Applicable independent-suite row id") orelse "richards";
+    const independent_suite_timeout_ms = b.option(u32, "independent-suite-timeout-ms", "Timeout for each isolated child process") orelse 900_000;
     if (target.result.os.tag == .macos) {
         const independent_suite_jsc = b.addExecutable(.{
             .name = "independent-suite-jsc",
@@ -2478,7 +2525,7 @@ pub fn build(b: *std.Build) void {
                 run.setEnvironmentVariable("LANG", "C");
                 run.addArgs(&.{
                     checkout,
-                    b.option([]const u8, "independent-suite-row", "Applicable independent-suite row id") orelse "richards",
+                    independent_suite_row,
                     revision,
                 });
                 run.step.dependOn(&run_independent_suite_audit.step);
@@ -2515,7 +2562,7 @@ pub fn build(b: *std.Build) void {
             run_node_v8.addFileArg(b.path("bench/independent_suite_node_v8.js"));
             run_node_v8.addArgs(&.{
                 checkout,
-                b.option([]const u8, "independent-suite-row", "Applicable independent-suite row id") orelse "richards",
+                independent_suite_row,
                 revision,
                 "score",
             });
@@ -2543,7 +2590,7 @@ pub fn build(b: *std.Build) void {
             run_independent_suite_zig_js.setEnvironmentVariable("LANG", "C");
             run_independent_suite_zig_js.addArgs(&.{
                 checkout,
-                b.option([]const u8, "independent-suite-row", "Applicable independent-suite row id") orelse "richards",
+                independent_suite_row,
                 b.option([]const u8, "independent-suite-mode", "Independent-suite run mode: score or attribution") orelse "score",
                 revision,
             });
@@ -2580,7 +2627,7 @@ pub fn build(b: *std.Build) void {
                     "--host-class",
                     b.option([]const u8, "independent-suite-host-class", "Collection host class: diagnostic or quiet_reference") orelse "diagnostic",
                     "--timeout-ms",
-                    b.fmt("{d}", .{b.option(u32, "independent-suite-timeout-ms", "Timeout for each isolated child process") orelse 900_000}),
+                    b.fmt("{d}", .{independent_suite_timeout_ms}),
                 });
                 collect.step.dependOn(&run_independent_suite_audit.step);
                 independent_suite_collect_step.dependOn(&collect.step);
@@ -2607,7 +2654,7 @@ pub fn build(b: *std.Build) void {
                     checkout,
                     revision,
                     output,
-                    b.fmt("{d}", .{b.option(u32, "independent-suite-timeout-ms", "Timeout for each isolated child process") orelse 900_000}),
+                    b.fmt("{d}", .{independent_suite_timeout_ms}),
                 });
                 recognizer.step.dependOn(&run_independent_suite_audit.step);
                 independent_suite_recognizer_step.dependOn(&recognizer.step);
@@ -2772,6 +2819,7 @@ pub fn build(b: *std.Build) void {
         if (b.option([]const u8, "benchmark-comparison-markdown-out", "Write the rendered comparison report to this Markdown path")) |path| {
             run_comparison.addArgs(&.{ "--markdown-out", path });
         }
+        run_comparison.has_side_effects = true;
         comparison_step.dependOn(&run_comparison.step);
 
         const run_representative = b.addSystemCommand(&.{ "/usr/bin/env", home_tool, "run", "tools/representative-benchmark.ts" });
@@ -2803,6 +2851,7 @@ pub fn build(b: *std.Build) void {
         if (b.option([]const u8, "representative-benchmark-markdown-out", "Write the representative report to this Markdown path")) |path| {
             run_representative.addArgs(&.{ "--markdown-out", path });
         }
+        run_representative.has_side_effects = true;
         representative_step.dependOn(&run_representative.step);
 
         const run_representative_attribution = b.addSystemCommand(&.{ "/usr/bin/env", home_tool, "run", "tools/representative-tier-attribution.ts", "--runner" });
@@ -2813,6 +2862,7 @@ pub fn build(b: *std.Build) void {
             run_representative_attribution.addArgs(&.{ "--out", path });
         if (b.option([]const u8, "representative-tier-attribution-markdown-out", "Write the representative tier-attribution report to this Markdown path")) |path|
             run_representative_attribution.addArgs(&.{ "--markdown-out", path });
+        run_representative_attribution.has_side_effects = true;
         representative_attribution_step.dependOn(&run_representative_attribution.step);
 
         const run_instrumentation_overhead = b.addSystemCommand(&.{ "/usr/bin/env", home_tool, "run", "tools/instrumentation-overhead.ts" });
@@ -2831,6 +2881,7 @@ pub fn build(b: *std.Build) void {
             run_instrumentation_overhead.addArgs(&.{ "--raw-out", path });
         if (b.option([]const u8, "instrumentation-overhead-markdown-out", "Write the instrumentation-overhead report to this Markdown path")) |path|
             run_instrumentation_overhead.addArgs(&.{ "--markdown-out", path });
+        run_instrumentation_overhead.has_side_effects = true;
         instrumentation_overhead_step.dependOn(&run_instrumentation_overhead.step);
 
         const run_wasm_threads_benchmark = b.addSystemCommand(&.{ "/usr/bin/env", home_tool, "run", "tools/wasm-threads-benchmark.ts" });
@@ -2850,6 +2901,7 @@ pub fn build(b: *std.Build) void {
         if (b.option([]const u8, "wasm-threads-benchmark-markdown-out", "Write the WebAssembly Threads report to this Markdown path")) |path| {
             run_wasm_threads_benchmark.addArgs(&.{ "--markdown-out", path });
         }
+        run_wasm_threads_benchmark.has_side_effects = true;
         const wasm_threads_benchmark_step = b.step("wasm-threads-benchmark", "Benchmark WebAssembly atomic and wait/notify scaling with the system-JSC boundary");
         wasm_threads_benchmark_step.dependOn(&run_wasm_threads_benchmark.step);
 
@@ -2879,10 +2931,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("bench/threads.zig"),
             .target = target,
             .optimize = if (threads_profile_debug) std.builtin.OptimizeMode.debug else std.builtin.OptimizeMode.fast,
+            .sanitize_thread = if (threads_profile_debug) tsan else false,
             .imports = &.{.{ .name = "js", .module = if (threads_profile_debug) mod else bench_js_mod }},
         }),
     });
     const run_threads_profile = b.addRunArtifact(threads_profile);
+    run_threads_profile.has_side_effects = true;
     const threads_profile_case = b.option([]const u8, "threads-profile-case", "Run one exact threads-profile scenario name");
     const threads_profile_max_workers = b.option(usize, "threads-profile-max-workers", "Cap worker-count rows in threads-profile");
     if (threads_profile_case) |case| {
@@ -2906,6 +2960,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_midgc_profile = b.addRunArtifact(midgc_profile);
+    run_midgc_profile.has_side_effects = true;
     const midgc_profile_step = b.step("midgc-profile", "Profile internal mid-script parallel-GC convergence and pause telemetry");
     midgc_profile_step.dependOn(&run_midgc_profile.step);
 
@@ -2921,6 +2976,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_gc_profile = b.addRunArtifact(gc_profile);
+    run_gc_profile.has_side_effects = true;
     const gc_profile_case = b.option([]const u8, "gc-profile-case", "Run one exact gc-profile table name");
     if (gc_profile_case) |case| run_gc_profile.addArg(case);
     const gc_profile_step = b.step("gc-profile", "Profile GC allocation and Context lifecycle costs");
@@ -2949,6 +3005,7 @@ pub fn build(b: *std.Build) void {
         run_gc_compaction.addArgs(&.{ "--raw-out", path });
     if (b.option([]const u8, "gc-compaction-benchmark-markdown-out", "Write the GC compaction report to this Markdown path")) |path|
         run_gc_compaction.addArgs(&.{ "--markdown-out", path });
+    run_gc_compaction.has_side_effects = true;
     const gc_compaction_step = b.step("gc-compaction-benchmark", "Benchmark retained backing and pause cost after explicit compaction");
     gc_compaction_step.dependOn(&run_gc_compaction.step);
 
@@ -2977,6 +3034,7 @@ pub fn build(b: *std.Build) void {
         run_gc_generation.addArgs(&.{ "--markdown-out", path });
     if (b.option(bool, "gc-generation-benchmark-update-readme", "Regenerate the README GC generation headline") orelse false)
         run_gc_generation.addArgs(&.{ "--readme", "README.md" });
+    run_gc_generation.has_side_effects = true;
     const gc_generation_step = b.step("gc-generation-benchmark", "Benchmark nursery ages, triggers, pauses, and no-GIL rendezvous");
     gc_generation_step.dependOn(&run_gc_generation.step);
 

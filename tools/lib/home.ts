@@ -70,18 +70,28 @@ export function checked(argv: string[], phase: string): string {
 }
 
 export function sha256File(path: string): string {
-  return checked(["shasum", "-a", "256", path], `cannot hash ${path}`)
+  return checked(["shasum", "-a", "256", "--", path], `cannot hash ${path}`)
     .trim()
     .split(/\s+/)[0];
 }
 
 export function sha256Text(text: string): string {
   const bytes = utf8Bytes(text),
-    bitLength = bytes.length * 8;
+    bitLength = bytes.length * 8,
+    highBits = Math.floor(bitLength / 0x100000000),
+    lowBits = bitLength >>> 0;
   bytes.push(0x80);
   while (bytes.length % 64 !== 56) bytes.push(0);
-  for (let shift = 56; shift >= 0; shift -= 8)
-    bytes.push(shift >= 32 ? 0 : Math.floor(bitLength / 2 ** shift) & 255);
+  bytes.push(
+    (highBits >>> 24) & 255,
+    (highBits >>> 16) & 255,
+    (highBits >>> 8) & 255,
+    highBits & 255,
+    (lowBits >>> 24) & 255,
+    (lowBits >>> 16) & 255,
+    (lowBits >>> 8) & 255,
+    lowBits & 255,
+  );
   const constants = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
     0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
@@ -153,7 +163,7 @@ export function sha256Text(text: string): string {
 }
 
 export function temporaryDirectory(prefix: string): string {
-  if (!/^[a-z0-9-]+$/.test(prefix))
+  if (!/^zig-js-[a-z0-9-]+$/.test(prefix))
     throw new Error(`invalid temporary-directory prefix: ${prefix}`);
   return checked(
     ["mktemp", "-d", `/tmp/${prefix}.XXXXXX`],
@@ -168,7 +178,7 @@ export function removeTemporaryDirectory(path: string): void {
     path.includes("\n")
   )
     throw new Error(`refusing unsafe temporary directory: ${path}`);
-  checked(["rm", "-rf", path], `remove temporary directory ${path}`);
+  checked(["rm", "-rf", "--", path], `remove temporary directory ${path}`);
 }
 
 export function utf8Bytes(text: string): number[] {

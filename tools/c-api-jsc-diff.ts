@@ -28,5 +28,6 @@ try {
   }
   const output = join(directory, "actual.txt"); writeText(output, actual);
   const rows = actual ? actual.replace(/\n$/, "").split("\n").length : 0;
+  if (rows === 0) throw new Error("C API differential produced 0 output rows");
   console.log(`c-api JSC differential: matched ${rows} rows (${sha256File(output).slice(0, 16)})`);
 } finally { removeTemporaryDirectory(directory); }

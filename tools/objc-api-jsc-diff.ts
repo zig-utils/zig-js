@@ -23,5 +23,6 @@ try {
   }
   const output = join(directory, "actual.txt"); writeText(output, actualOutput);
   const rows = actualOutput ? actualOutput.replace(/\n$/, "").split("\n").length : 0;
+  if (rows === 0) throw new Error("Objective-C API differential produced 0 output rows");
   console.log(`Objective-C JSC differential: matched ${rows} rows (${sha256File(output).slice(0, 16)})`);
 } finally { removeTemporaryDirectory(directory); }
