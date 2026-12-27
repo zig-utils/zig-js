@@ -195,6 +195,23 @@ pub fn build(b: *std.Build) void {
     const hosted_values_step = b.step("test-hosted-values", "Exercise retained host calls, GC and typed-buffer ownership through the public Zig API");
     hosted_values_step.dependOn(&run_hosted_values.step);
 
+    // `Date` in the process zone. The default build answers from its own IANA
+    // tables and a slim one from libc, so CI runs this against both.
+    const local_time = b.addExecutable(.{
+        .name = "local-time-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/local_time.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "js", .module = mod }},
+        }),
+    });
+    const run_local_time = b.addRunArtifact(local_time);
+    run_local_time.setEnvironmentVariable("TZ", "Europe/Berlin");
+    const local_time_step = b.step("test-local-time", "Run Date in a zone with daylight saving (add -Dslim=true for the libc path)");
+    local_time_step.dependOn(&run_local_time.step);
+
     const executable_memory_arch = target.result.cpu.arch;
     const executable_memory_target =
         (executable_memory_os == .macos and executable_memory_arch == .aarch64) or
