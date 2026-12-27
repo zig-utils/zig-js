@@ -581,7 +581,7 @@ const darwin_slab_max_suballoc: usize = 64 * 1024;
 const darwin_suballoc_align: usize = 16;
 
 const PendingDarwinIcacheFlush = struct {
-    ptr: [*]const u8,
+    ptr: [*]u8,
     len: usize,
 };
 
@@ -597,7 +597,7 @@ fn assertDarwinWriteOwner(owner: ?std.Thread.Id) void {
     }
 }
 
-fn recordPendingDarwinIcacheFlush(ptr: [*]const u8, len: usize) void {
+fn recordPendingDarwinIcacheFlush(ptr: [*]u8, len: usize) void {
     if (darwin_pending_flush_count < darwin_pending_flushes.len) {
         darwin_pending_flushes[darwin_pending_flush_count] = .{ .ptr = ptr, .len = len };
         darwin_pending_flush_count += 1;

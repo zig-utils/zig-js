@@ -5056,8 +5056,9 @@ pub const Object = struct {
     }
 
     pub fn setJsFunction(self: *Object, fallback: std.mem.Allocator, function: *anyopaque) std.mem.Allocator.Error!void {
+        // `Function` lives inline inside the same `ClosureCell` as `self`, so
+        // linking `self` to `function` does not create a cross-cell GC edge.
         _ = try self.ensureCold(fallback);
-        gc_runtime.barrierFrom(@ptrCast(self), function);
         const state = self.ensureRare(fallback, .js_function, .{ .ptr = function }) catch unreachable;
         if (state.ptr != function) {
             const backing_locked = self.lockBacking();

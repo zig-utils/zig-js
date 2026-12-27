@@ -2749,13 +2749,13 @@ const OptCompiler = struct {
                     const vr = try self.materializeReadFloat(val);
                     defer if (vr.owned) self.freeFReg(vr.reg);
                     // FMOV X10, Dvr; STLR X10, [X9] (#270)
-                    try self.emit32(0x9e66_0000 | (@as(u32, vr.reg) << 5) | 10);
-                    try self.emit32(0xc89f_fc00 | (9 << 5) | 10);
+                    try self.emit32(@as(u32, 0x9e66_0000) | (@as(u32, vr.reg) << 5) | 10);
+                    try self.emit32(@as(u32, 0xc89f_fc00) | (9 << 5) | 10);
                 } else {
                     const vr = try self.materializeRead(val);
                     defer if (vr.owned) self.freeReg(vr.reg);
                     // STLR Xvr, [X9] (#270)
-                    try self.emit32(0xc89f_fc00 | (9 << 5) | vr.reg);
+                    try self.emit32(@as(u32, 0xc89f_fc00) | (9 << 5) | vr.reg);
                 }
             },
 
