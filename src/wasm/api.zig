@@ -393,8 +393,7 @@ fn exposeUncaughtException(raw: *anyopaque, exception: *value.WasmException) err
     }
     const candidate = gc.allocObj(self.arena) catch return error.OutOfMemory;
     candidate.* = .{ .proto = descriptor.exception_proto };
-    const state = candidate.wasmExceptionState(self.arena) catch return error.OutOfMemory;
-    state.exception = exception;
+    candidate.publishWasmException(self.arena, exception) catch return error.OutOfMemory;
     const wrapper = if (exception.wrapper.cmpxchgStrong(null, candidate, .acq_rel, .acquire)) |existing|
         existing orelse candidate
     else
@@ -1871,8 +1870,7 @@ fn wasmExceptionReferenceToJs(self: *Interpreter, slot: exec.ValueSlot, fallback
     candidate.* = .{ .proto = self.tempRoot(proto_root, Value.obj(exception_proto)).asObj() };
     const cand_root = try self.pushTempRoot(Value.obj(candidate));
     const live_cand = self.tempRoot(cand_root, Value.obj(candidate)).asObj();
-    const state = try live_cand.wasmExceptionState(self.arena);
-    state.exception = exception;
+    try live_cand.publishWasmException(self.arena, exception);
     const wrapper = if (exception.wrapper.cmpxchgStrong(null, live_cand, .acq_rel, .acquire)) |existing|
         existing orelse live_cand
     else
@@ -1891,13 +1889,10 @@ fn wasmGcReferenceToJs(self: *Interpreter, slot: exec.ValueSlot) value.HostError
             const wrapper = try gc.allocObj(self.arena);
             wrapper.* = .{};
             wrapper.setExtensible(false);
-            const state = try wrapper.wasmGcReferenceState(self.arena);
             switch (try exec.retainGcWrapper(slot, wrapper)) {
                 .existing => |existing| break :blk Value.obj(existing),
                 .retained => |handle| {
-                    state.reference = root;
-                    state.root = @ptrCast(handle);
-                    state.release = exec.releaseGcWrapper;
+                    try wrapper.publishWasmGcReference(self.arena, root, @ptrCast(handle), exec.releaseGcWrapper);
                     break :blk Value.obj(wrapper);
                 },
             }

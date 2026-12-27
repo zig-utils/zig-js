@@ -3133,14 +3133,29 @@ pub const ObjectStorageState = struct {
     slots: std.atomic.Value(?*ObjectSlotsState) = .init(null),
     elements: std.atomic.Value(?*ObjectElementsState) = .init(null),
     /// One lazy exact-byte context covers every named metadata table owned by
-    /// this Object. Keeping it in the already-required storage wrapper leaves
-    /// ObjectColdState in its 256-byte GC allocation while writers publish it
-    /// under `property_lock` and accessor readers observe it through the gate.
-    named_hash_context: ?ObjectNameHashContext = null,
+    /// this Object. Atomic seed + release/acquire installation flag prevents
+    /// data races between `property_lock` writers and lock-free / accessor-gate
+    /// readers.
+    named_hash_seed: std.atomic.Value(u64) = .init(0),
+    named_hash_installed: std.atomic.Value(bool) = .init(false),
     /// Context-owned C-class metadata. It belongs in the wrapper already
     /// required by a host-class object, keeping the cold sidecar inside its
     /// 256-byte GC allocation class.
     c_api_object_owner: std.atomic.Value(?*CApiObjectOwner) = .init(null),
+
+    pub inline fn namedHashContext(self: *const ObjectStorageState) ?ObjectNameHashContext {
+        if (!@constCast(&self.named_hash_installed).load(.acquire)) return null;
+        return .{ .seed = @constCast(&self.named_hash_seed).load(.monotonic) };
+    }
+
+    pub inline fn setNamedHashContext(self: *ObjectStorageState, context: ObjectNameHashContext) void {
+        self.named_hash_seed.store(context.seed, .monotonic);
+        self.named_hash_installed.store(true, .release);
+    }
+
+    pub inline fn clearNamedHashContext(self: *ObjectStorageState) void {
+        self.named_hash_installed.store(false, .release);
+    }
 
     pub inline fn loadBackingFlags(self: *const ObjectStorageState) ObjectBackingFlags {
         if (!Object.element_locks_enabled.load(.monotonic)) {
@@ -3690,7 +3705,7 @@ pub const Object = struct {
 
     fn installedNameHashContext(self: *const Object) ?ObjectNameHashContext {
         const storage = self.storageState() orelse return null;
-        return storage.named_hash_context;
+        return storage.namedHashContext();
     }
 
     /// Context for callers already holding the Object's named-property lock.
@@ -3715,10 +3730,10 @@ pub const Object = struct {
 
     fn publishNameHashContext(self: *Object, context: ObjectNameHashContext) void {
         const storage = self.storageState().?;
-        if (storage.named_hash_context) |installed| {
+        if (storage.namedHashContext()) |installed| {
             std.debug.assert(installed.seed == context.seed);
         } else {
-            storage.named_hash_context = context;
+            storage.setNamedHashContext(context);
         }
     }
 
@@ -3833,7 +3848,7 @@ pub const Object = struct {
         if (cold.restricted_to.load(.monotonic) != 0) return false;
         const accessors = cold.accessors.load(.acquire) orelse return true;
         if (!accessors.mayContain(name_bits)) return true;
-        return !accessors.contains(storage.named_hash_context, name);
+        return !accessors.contains(storage.namedHashContext(), name);
     }
 
     /// A callable with no explicit [[Prototype]] inherits %Function.prototype%
@@ -4107,11 +4122,25 @@ pub const Object = struct {
     }
 
     pub fn setBigIntText(self: *Object, fallback: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!void {
-        _ = try self.ensureRare(fallback, .primitive, .{ .bigint = .{} });
+        _ = try self.ensureCold(fallback);
         const backing = self.backingFor(fallback, "cold");
-        const bigint = &self.coldState().?.rare.primitive.bigint;
-        bigint.text = .init(try backing.dupe(u8, text));
-        bigint.text_owned = self.backingAllocatorIfActive() != null;
+        const duped = try backing.dupe(u8, text);
+        const owned = self.backingAllocatorIfActive() != null;
+        errdefer if (owned) backing.free(duped);
+        const state = try self.ensureRare(fallback, .primitive, .{ .bigint = .{
+            .text = .init(duped),
+            .text_owned = owned,
+        } });
+        const backing_locked = self.lockBacking();
+        defer self.unlockBacking(backing_locked);
+        const bigint = &state.bigint;
+        if (bigint.text.ptr != duped.ptr) {
+            if (bigint.text_owned) if (bigint.text.get()) |old| {
+                if (self.backingAllocatorIfActive()) |old_alloc| old_alloc.free(old);
+            };
+            bigint.text = .init(duped);
+            bigint.text_owned = owned;
+        }
     }
 
     pub fn setPrimitiveState(self: *Object, fallback: std.mem.Allocator, primitive: ObjectPrimitiveState) std.mem.Allocator.Error!void {
@@ -4472,8 +4501,12 @@ pub const Object = struct {
     }
 
     pub fn setWasmModule(self: *Object, fallback: std.mem.Allocator, mod: *anyopaque) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .wasm_module, .{});
-        state.mod = mod;
+        const state = try self.ensureRare(fallback, .wasm_module, .{ .mod = mod });
+        if (state.mod != mod) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.mod = mod;
+        }
     }
 
     pub inline fn wasmInstance(self: *const Object) ?*@FieldType(ObjectRareState, "wasm_instance") {
@@ -4591,6 +4624,22 @@ pub const Object = struct {
         return self.ensureRare(fallback, .wasm_exception, .{});
     }
 
+    pub fn publishWasmException(self: *Object, fallback: std.mem.Allocator, exception: *WasmException) std.mem.Allocator.Error!void {
+        _ = try self.ensureCold(fallback);
+        if (exception.is_js_exception) gcBarrier(self, exception.js_exception);
+        for (exception.externrefs) |v| gcBarrier(self, v);
+        for (exception.payload) |slot| switch (slot) {
+            .externref, .hostref => |v| gcBarrier(self, v),
+            else => {},
+        };
+        const state = self.ensureRare(fallback, .wasm_exception, .{ .exception = exception }) catch unreachable;
+        if (state.exception != exception) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.exception = exception;
+        }
+    }
+
     pub inline fn wasmGcReference(self: *const Object) ?*@FieldType(ObjectRareState, "wasm_gc_ref") {
         const cold = self.coldState() orelse return null;
         if (!cold.hasRare(.wasm_gc_ref)) return null;
@@ -4601,8 +4650,37 @@ pub const Object = struct {
         return self.ensureRare(fallback, .wasm_gc_ref, .{});
     }
 
+    pub fn publishWasmGcReference(
+        self: *Object,
+        fallback: std.mem.Allocator,
+        reference: *WasmGcRef,
+        root: *anyopaque,
+        release: WasmGcReleaseFn,
+    ) std.mem.Allocator.Error!void {
+        _ = try self.ensureCold(fallback);
+        const BarrierMarker = struct {
+            fn mark(raw: *anyopaque, child: Value) void {
+                const owner: *Object = @ptrCast(@alignCast(raw));
+                gcBarrier(owner, child);
+            }
+        };
+        reference.trace(reference, @ptrCast(self), BarrierMarker.mark);
+        const state = self.ensureRare(fallback, .wasm_gc_ref, .{
+            .reference = reference,
+            .root = root,
+            .release = release,
+        }) catch unreachable;
+        if (state.reference != reference or state.root != root or state.release != release) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.reference = reference;
+            state.root = root;
+            state.release = release;
+        }
+    }
+
     pub inline fn temporalData(self: *const Object) ?*TemporalData {
-        if (self.private_data_tag == .temporal) return @ptrCast(@alignCast(self.private_data));
+        if (@atomicLoad(ObjectPrivateDataTag, &self.private_data_tag, .acquire) == .temporal) return @ptrCast(@alignCast(self.private_data));
         const cold = self.coldState() orelse return null;
         if (!cold.hasRare(.temporal)) return null;
         return cold.rare.temporal.ptr;
@@ -4639,8 +4717,12 @@ pub const Object = struct {
     }
 
     pub fn setIntlNumberFormatData(self: *Object, fallback: std.mem.Allocator, data: *IntlNumberFormatData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_number_format, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_number_format, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlNumberFormatData(self: *Object) void {
@@ -4655,8 +4737,12 @@ pub const Object = struct {
     }
 
     pub fn setIntlDateTimeFormatData(self: *Object, fallback: std.mem.Allocator, data: *IntlDateTimeFormatData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_date_time_format, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_date_time_format, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlDateTimeFormatData(self: *Object) void {
@@ -4671,8 +4757,12 @@ pub const Object = struct {
     }
 
     pub fn setIntlCollatorData(self: *Object, fallback: std.mem.Allocator, data: *IntlCollatorData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_collator, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_collator, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlCollatorData(self: *Object) void {
@@ -4687,8 +4777,12 @@ pub const Object = struct {
     }
 
     pub fn setIntlDisplayNamesData(self: *Object, fallback: std.mem.Allocator, data: *IntlDisplayNamesData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_display_names, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_display_names, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlDisplayNamesData(self: *Object) void {
@@ -4703,8 +4797,12 @@ pub const Object = struct {
     }
 
     pub fn setIntlRelativeTimeFormatData(self: *Object, fallback: std.mem.Allocator, data: *IntlRelativeTimeFormatData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_relative_time_format, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_relative_time_format, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlRelativeTimeFormatData(self: *Object) void {
@@ -4719,8 +4817,12 @@ pub const Object = struct {
     }
 
     pub fn setIntlListFormatData(self: *Object, fallback: std.mem.Allocator, data: *IntlListFormatData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_list_format, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_list_format, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlListFormatData(self: *Object) void {
@@ -4735,8 +4837,12 @@ pub const Object = struct {
     }
 
     pub fn setIntlSegmenterData(self: *Object, fallback: std.mem.Allocator, data: *IntlSegmenterData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_segmenter, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_segmenter, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlSegmenterData(self: *Object) void {
@@ -4750,8 +4856,12 @@ pub const Object = struct {
         return cold.rare.intl_plural_rules.ptr;
     }
     pub fn setIntlPluralRulesData(self: *Object, fallback: std.mem.Allocator, data: *IntlPluralRulesData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_plural_rules, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_plural_rules, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
     pub fn clearIntlPluralRulesData(self: *Object) void {
         const cold = self.coldState() orelse return;
@@ -4765,8 +4875,12 @@ pub const Object = struct {
     }
 
     pub fn setIntlDurationFormatData(self: *Object, fallback: std.mem.Allocator, data: *IntlDurationFormatData) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .intl_duration_format, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .intl_duration_format, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearIntlDurationFormatData(self: *Object) void {
@@ -4780,17 +4894,21 @@ pub const Object = struct {
         // to store another pointer to the same record.
         if (self.private_data_tag == .none and self.private_data == null) {
             self.private_data = @ptrCast(data);
-            self.private_data_tag = .temporal;
+            @atomicStore(ObjectPrivateDataTag, &self.private_data_tag, .temporal, .release);
             return;
         }
-        const state = try self.ensureRare(fallback, .temporal, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .temporal, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
     }
 
     pub fn clearTemporalData(self: *Object) void {
         if (self.private_data_tag == .temporal) {
+            @atomicStore(ObjectPrivateDataTag, &self.private_data_tag, .none, .release);
             self.private_data = null;
-            self.private_data_tag = .none;
             return;
         }
         const cold = self.coldState() orelse return;
@@ -4803,14 +4921,20 @@ pub const Object = struct {
     pub fn spillTemporalData(self: *Object, fallback: std.mem.Allocator) std.mem.Allocator.Error!void {
         if (self.private_data_tag != .temporal) return;
         const data: *TemporalData = @ptrCast(@alignCast(self.private_data orelse return));
-        const state = try self.ensureRare(fallback, .temporal, .{});
-        state.ptr = data;
+        const state = try self.ensureRare(fallback, .temporal, .{ .ptr = data });
+        if (state.ptr != data) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = data;
+        }
+        // Release-store `.none` BEFORE clearing `private_data` so a concurrent
+        // reader/marker cannot observe `.temporal` paired with a null pointer.
+        @atomicStore(ObjectPrivateDataTag, &self.private_data_tag, .none, .release);
         self.private_data = null;
-        self.private_data_tag = .none;
     }
 
     pub inline fn promiseData(self: *const Object) ?*anyopaque {
-        if (self.private_data_tag == .promise) return self.private_data;
+        if (@atomicLoad(ObjectPrivateDataTag, &self.private_data_tag, .acquire) == .promise) return self.private_data;
         const cold = self.coldState() orelse return null;
         if (!cold.hasRare(.promise)) return null;
         return cold.rare.promise.ptr;
@@ -4823,7 +4947,7 @@ pub const Object = struct {
         if (self.private_data_tag == .none and self.private_data == null) {
             gc_runtime.barrierFrom(@ptrCast(self), data);
             self.private_data = data;
-            self.private_data_tag = .promise;
+            @atomicStore(ObjectPrivateDataTag, &self.private_data_tag, .promise, .release);
             return;
         }
         _ = try self.ensureCold(fallback);
@@ -4849,8 +4973,10 @@ pub const Object = struct {
             defer self.unlockBacking(backing_locked);
             state.ptr = data;
         }
+        // Release-store `.none` BEFORE clearing `private_data` so a concurrent
+        // marker never sees `.promise` + `null` and skips the cold fallback.
+        @atomicStore(ObjectPrivateDataTag, &self.private_data_tag, .none, .release);
         self.private_data = null;
-        self.private_data_tag = .none;
     }
 
     pub inline fn ctorRef(self: *const Object) ?*Object {
@@ -4903,8 +5029,14 @@ pub const Object = struct {
     }
 
     pub fn setJsFunction(self: *Object, fallback: std.mem.Allocator, function: *anyopaque) std.mem.Allocator.Error!void {
-        const state = try self.ensureRare(fallback, .js_function, .{});
-        state.ptr = function;
+        _ = try self.ensureCold(fallback);
+        gc_runtime.barrierFrom(@ptrCast(self), function);
+        const state = self.ensureRare(fallback, .js_function, .{ .ptr = function }) catch unreachable;
+        if (state.ptr != function) {
+            const backing_locked = self.lockBacking();
+            defer self.unlockBacking(backing_locked);
+            state.ptr = function;
+        }
     }
 
     pub const PrivateElement = union(enum) {
@@ -7817,7 +7949,7 @@ pub const Object = struct {
                 self.deleteAttrUnlocked(name);
             }
             // A copied shared preset keeps entries hashed with the new context.
-            if (!had_hash_context and self.attrsMap().?.count() == 0) self.storageState().?.named_hash_context = null;
+            if (!had_hash_context and self.attrsMap().?.count() == 0) self.storageState().?.clearNamedHashContext();
         }
         try self.setOwnUnlocked(arena, root, name, v);
     }
@@ -7849,7 +7981,7 @@ pub const Object = struct {
                 self.deleteAttrUnlocked(name);
             }
             // A copied shared preset keeps entries hashed with the new context.
-            if (!had_hash_context and self.attrsMap().?.count() == 0) self.storageState().?.named_hash_context = null;
+            if (!had_hash_context and self.attrsMap().?.count() == 0) self.storageState().?.clearNamedHashContext();
         }
         try self.setOwnUnlocked(arena, root, name, v);
         return null;
@@ -9504,7 +9636,7 @@ test "Object named metadata competing first writers share one context" {
     start.store(true, .release);
     for (threads) |thread| thread.join();
 
-    const hash_context = object.storageState().?.named_hash_context orelse return error.TestUnexpectedResult;
+    const hash_context = object.storageState().?.namedHashContext() orelse return error.TestUnexpectedResult;
     try std.testing.expect(!object.getAttr("attr\x00name").writable);
     try std.testing.expectEqual(@as(f64, 7), object.getAccessor("accessor\x00name").?.get.?.asNum());
     try std.testing.expect(object.hasPrivateBrand("brand\x00name"));
@@ -9532,14 +9664,14 @@ test "Object named metadata first accessor insertion is failure atomic" {
 
         if (object.setAccessor(failing.allocator(), "accessor\x00oom", Value.num(7), null)) |_| {
             observed_success = true;
-            try std.testing.expect(object.storageState().?.named_hash_context != null);
+            try std.testing.expect(object.storageState().?.namedHashContext() != null);
             try std.testing.expectEqual(@as(f64, 7), object.getAccessor("accessor\x00oom").?.get.?.asNum());
             break;
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             observed_failure = true;
             try std.testing.expect(object.getAccessor("accessor\x00oom") == null);
-            if (object.storageState()) |storage_state| try std.testing.expect(storage_state.named_hash_context == null);
+            if (object.storageState()) |storage_state| try std.testing.expect(storage_state.namedHashContext() == null);
             var snapshot = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer snapshot.deinit();
             const keys = try object.ownKeys(snapshot.allocator());
@@ -9574,7 +9706,7 @@ test "Object named metadata data descriptor rollback removes first context" {
     );
     try std.testing.expect(object.getOwn("descriptor\x00oom") == null);
     try std.testing.expectEqual(PropAttr{}, object.getAttr("descriptor\x00oom"));
-    try std.testing.expect(object.storageState().?.named_hash_context == null);
+    try std.testing.expect(object.storageState().?.namedHashContext() == null);
     try std.testing.expectEqual(@as(usize, 0), object.attrsMap().?.count());
 }
 
@@ -9594,7 +9726,7 @@ test "Object named metadata singleton allocation failures do not publish context
         attr_object.setAttr(attr_failure.allocator(), "attr\x00oom", .{ .writable = false }),
     );
     try std.testing.expectEqual(@as(usize, 0), attrs.count());
-    try std.testing.expect(attr_object.storageState().?.named_hash_context == null);
+    try std.testing.expect(attr_object.storageState().?.namedHashContext() == null);
 
     var brand_object = Object{};
     const brand_cold = try brand_object.ensureCold(allocator);
@@ -9607,7 +9739,7 @@ test "Object named metadata singleton allocation failures do not publish context
         brand_object.addPrivateBrand(brand_failure.allocator(), "brand\x00oom"),
     );
     try std.testing.expectEqual(@as(usize, 0), brands.count());
-    try std.testing.expect(brand_object.storageState().?.named_hash_context == null);
+    try std.testing.expect(brand_object.storageState().?.namedHashContext() == null);
 
     const Owner = CApiObjectOwner;
     const finishOwner = struct {
@@ -9628,7 +9760,7 @@ test "Object named metadata singleton allocation failures do not publish context
         custom_object.installCustomAccessorDescriptorCell("custom\x00oom", &descriptor_cell),
     );
     try std.testing.expectEqual(@as(usize, 0), owner.custom_accessor_cells.count());
-    try std.testing.expect(custom_object.storageState().?.named_hash_context == null);
+    try std.testing.expect(custom_object.storageState().?.namedHashContext() == null);
 }
 
 test "Object named metadata shape scratch indexes do not persist a context" {
@@ -9646,7 +9778,7 @@ test "Object named metadata shape scratch indexes do not persist a context" {
     try std.testing.expect(shaped.storageState() == null);
 
     try shaped.ensureKeyOrder(allocator);
-    try std.testing.expect(shaped.storageState().?.named_hash_context == null);
+    try std.testing.expect(shaped.storageState().?.namedHashContext() == null);
     try std.testing.expectEqual(@as(usize, 1), shaped.keyOrder().?.items.len);
 }
 
@@ -9941,7 +10073,8 @@ test "initialized data descriptor restores prior attributes on shape OOM" {
     defer attrs.deinit(std.testing.allocator);
     try attrs.put(std.testing.allocator, "field", previous, hash_context);
     var cold = ObjectColdState{ .attrs = &attrs };
-    var storage = ObjectStorageState{ .owner_allocator = std.testing.allocator, .named_hash_context = hash_context };
+    var storage = ObjectStorageState{ .owner_allocator = std.testing.allocator };
+    storage.setNamedHashContext(hash_context);
     storage.cold.store(&cold, .monotonic);
     var object = Object{};
     object.storage.store(&storage, .monotonic);
@@ -10704,7 +10837,8 @@ test "accessor deletion OOM preserves accessor and creation order" {
         .accessors = .init(&accessors),
         .key_order = .init(&order),
     };
-    var storage = ObjectStorageState{ .owner_allocator = std.testing.allocator, .named_hash_context = hash_context };
+    var storage = ObjectStorageState{ .owner_allocator = std.testing.allocator };
+    storage.setNamedHashContext(hash_context);
     storage.cold.store(&cold, .monotonic);
     var object = Object{};
     object.storage.store(&storage, .monotonic);

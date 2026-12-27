@@ -12299,7 +12299,10 @@ pub const Context = struct {
                 };
             };
         };
+        gc_mod.barrierMarkOnly(@ptrCast(obj));
+        self.realmLock();
         self.module_source_object = obj;
+        self.realmUnlock();
         return obj;
     }
 
@@ -12635,7 +12638,10 @@ pub const Context = struct {
 
     fn finishModuleError(self: *Context, machine: *interp.Interpreter, m: *Module, err: interp.EvalError) interp.EvalError {
         if (err == error.Throw) {
+            gc_mod.barrierValue(machine.exception);
+            self.realmLock();
             m.eval_error = machine.exception;
+            self.realmUnlock();
             self.setException(machine.exception);
             m.evaluated = true;
             self.rejectModuleNamespaceWaiters(machine, m, machine.exception) catch {};
@@ -12874,7 +12880,10 @@ pub const Context = struct {
         m.async_suspended = false;
         if (rejected) {
             machine.exception = value_arg;
+            gc_mod.barrierValue(value_arg);
+            self.realmLock();
             m.eval_error = value_arg;
+            self.realmUnlock();
             self.setException(value_arg);
             m.evaluated = true;
             try self.rejectModuleNamespaceWaiters(machine, m, value_arg);
@@ -12918,7 +12927,7 @@ pub const Context = struct {
         }
         if (m.eval_error) |err| {
             machine.exception = err;
-            self.exception = err;
+            self.setException(err);
             return error.Throw;
         }
     }
@@ -12938,7 +12947,10 @@ pub const Context = struct {
         const a = self.arena();
         const ns = try gc_mod.allocObj(a);
         ns.* = .{};
+        gc_mod.barrierMarkOnly(@ptrCast(ns));
+        self.realmLock();
         module.ns = ns;
+        self.realmUnlock();
         // Build the live Module Namespace exotic data now (at link time): the
         // bindings are read lazily on access, so this is valid before the module
         // has evaluated (and the namespace may be observed during evaluation).
@@ -12955,7 +12967,10 @@ pub const Context = struct {
         const a = self.arena();
         const ns = try gc_mod.allocObj(a);
         ns.* = .{};
+        gc_mod.barrierMarkOnly(@ptrCast(ns));
+        self.realmLock();
         module.deferred_ns = ns;
+        self.realmUnlock();
         var machine = self.interpreter();
         try self.fillNamespace(&machine, module, ns);
         const modns: *interp.ModuleNs = @ptrCast(@alignCast(ns.moduleNs().?));
@@ -13066,7 +13081,10 @@ pub const Context = struct {
     fn rejectModuleParents(self: *Context, machine: *interp.Interpreter, m: *Module, reason: Value) interp.EvalError!void {
         for (m.async_parents.items) |parent| {
             if (parent.evaluated) continue;
+            gc_mod.barrierValue(reason);
+            self.realmLock();
             parent.eval_error = reason;
+            self.realmUnlock();
             parent.evaluated = true;
             try self.rejectModuleNamespaceWaiters(machine, parent, reason);
             if (parent.completion_promise) |p| try promise.reject(machine, p, reason);
@@ -13076,6 +13094,10 @@ pub const Context = struct {
     }
 
     fn appendModuleNamespaceWaiter(self: *Context, m: *Module, capability: *promise.Promise, ns: *value.Object) interp.EvalError!void {
+        gc_mod.barrierMarkOnly(@ptrCast(capability));
+        gc_mod.barrierMarkOnly(@ptrCast(ns));
+        self.realmLock();
+        defer self.realmUnlock();
         if (m.dynamic_waiters.capacity == m.dynamic_waiters.items.len) {
             try m.dynamic_waiters.ensureTotalCapacity(self.arena(), m.dynamic_waiters.items.len + module_namespace_waiter_reserve_granularity);
         }
@@ -13083,23 +13105,27 @@ pub const Context = struct {
     }
 
     fn resolveModuleNamespaceWaiters(self: *Context, machine: *interp.Interpreter, m: *Module) interp.EvalError!void {
-        _ = self;
         for (m.dynamic_waiters.items) |w| try promise.resolve(machine, w.capability, Value.obj(w.namespace));
+        self.realmLock();
         m.dynamic_waiters.clearRetainingCapacity();
+        self.realmUnlock();
     }
 
     fn rejectModuleNamespaceWaiters(self: *Context, machine: *interp.Interpreter, m: *Module, reason: Value) interp.EvalError!void {
-        _ = self;
         for (m.dynamic_waiters.items) |w| try promise.reject(machine, w.capability, reason);
+        self.realmLock();
         m.dynamic_waiters.clearRetainingCapacity();
+        self.realmUnlock();
     }
 
     fn ensureModuleCompletionPromise(self: *Context, machine: *interp.Interpreter, m: *Module) interp.EvalError!*promise.Promise {
-        _ = self;
         if (m.completion_promise) |p| return p;
         const obj = try promise.newPromise(machine);
         const p = promise.promiseOf(Value.obj(obj)).?;
+        gc_mod.barrierMarkOnly(@ptrCast(p));
+        self.realmLock();
         m.completion_promise = p;
+        self.realmUnlock();
         if (m.evaluated) {
             if (m.eval_error) |err| try promise.reject(machine, p, err) else try promise.resolve(machine, p, Value.undef());
         }

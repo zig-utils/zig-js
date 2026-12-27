@@ -6839,7 +6839,7 @@ test "gc binding: real Object graph — proto/slots/accessors survive, garbage s
     map.* = .{};
     try map.put(a, "x", .{ .get = Value.obj(acc_target), .set = null }, hash_context);
     const holder_cold = try holder.ensureCold(a);
-    holder.storageState().?.named_hash_context = hash_context;
+    holder.storageState().?.setNamedHashContext(hash_context);
     holder_cold.accessors.store(map, .monotonic);
     try eng.roots.append(a, holder);
 

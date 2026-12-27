@@ -1540,7 +1540,16 @@ const CContextGroup = struct {
         self.primary.realmLock();
         defer self.primary.realmUnlock();
         self.pending_exception = exception;
-        self.primary.private_pending_exception_root = if (exception) |boxed| privateExceptionRoot(boxed) else null;
+        if (exception) |boxed| {
+            const root = privateExceptionRoot(boxed);
+            const gc_saved = gc_mod.setActiveContext(self.primary);
+            defer gc_mod.restoreActiveContext(gc_saved);
+            gc_mod.barrierValue(root.value.*);
+            if (root.encoded_value) |enc| gc_mod.barrierValue(enc.*);
+            self.primary.private_pending_exception_root = root;
+        } else {
+            self.primary.private_pending_exception_root = null;
+        }
     }
 
     fn exceptionRetainsRealm(self: *CContextGroup, context: *Context) bool {
@@ -16586,9 +16595,12 @@ fn privateMaterializeTermination(group: *CContextGroup) ?*Boxed {
     const encoded = privateEncodedFromValue(context, thrown);
     if (encoded == .empty) return null;
     const exception = privateExceptionBox(context, thrown, encoded) orelse return null;
+    const root = privateExceptionRoot(exception);
+    gc_mod.barrierValue(root.value.*);
+    if (root.encoded_value) |enc| gc_mod.barrierValue(enc.*);
     context.realmLock();
     group.termination_exception = exception;
-    context.private_termination_exception_root = privateExceptionRoot(exception);
+    context.private_termination_exception_root = root;
     context.realmUnlock();
     group.setPendingException(exception);
     return exception;
@@ -23201,15 +23213,17 @@ fn valueProtectInContext(c: *Context, boxed: *Boxed, raw: *anyopaque) bool {
     // VM exactly once after removing the root.
     if (group) |owner| if (!owner.retain()) return false;
     const new_idx = root_context.c_api_handles.items.len;
+    const encoded_slot = if (boxed.private_kind == .exception) privateExceptionRoot(boxed).encoded_value else null;
     {
         const gc_saved = gc_mod.setActiveContext(root_context);
         defer gc_mod.restoreActiveContext(gc_saved);
         gc_mod.barrierValue(boxed.value);
+        if (encoded_slot) |enc| gc_mod.barrierValue(enc.*);
     }
     root_context.c_api_handles.appendAssumeCapacity(.{
         .ref = raw,
         .count = 1,
-        .encoded_value = if (boxed.private_kind == .exception) privateExceptionRoot(boxed).encoded_value else null,
+        .encoded_value = encoded_slot,
     });
     root_context.c_api_handle_index.putAssumeCapacity(raw, new_idx);
     return true;
