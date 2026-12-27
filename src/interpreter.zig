@@ -65640,6 +65640,78 @@ fn rsFinishClosed(self: *Interpreter, stream: *value.Object) EvalError!void {
     };
 }
 
+fn rsQueueTotalSize(stream: *value.Object) f64 {
+    const slot = stream.getOwn("\x00rsQueueTotalSize") orelse return @floatFromInt(rsPendingCount(stream, "\x00rsQueue", "\x00rsQueueHead"));
+    return if (slot.isNumber()) slot.asNum() else 0;
+}
+
+fn rsResetQueue(self: *Interpreter, stream: *value.Object) EvalError!void {
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(stream);
+    frame.slot(1).* = try self.newArray();
+    frame.slot(2).* = try self.newArray();
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueue", frame.slot(1).*);
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueSizes", frame.slot(2).*);
+    try rsSetHiddenIndex(self, frame.slot(0).*.asObj(), "\x00rsQueueHead", 0);
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueTotalSize", Value.num(0));
+}
+
+fn rsDequeueChunk(self: *Interpreter, stream: *value.Object) EvalError!?Value {
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(stream);
+    const list = rsHiddenObject(frame.slot(0).*.asObj(), "\x00rsQueue") orelse return null;
+    const head = rsHiddenIndex(frame.slot(0).*.asObj(), "\x00rsQueueHead");
+    const item = list.elementAt(head) orelse return null;
+    frame.slot(1).* = item;
+    const sizes_list = rsHiddenObject(frame.slot(0).*.asObj(), "\x00rsQueueSizes");
+    const popped_size: f64 = if (sizes_list) |sl| blk: {
+        const sv = sl.elementAt(head) orelse Value.num(1);
+        _ = sl.setElementAt(head, Value.undef());
+        break :blk if (sv.isNumber()) sv.asNum() else 1;
+    } else 1;
+    _ = list.setElementAt(head, Value.undef());
+    const next_head = head + 1;
+    const total = list.elementsLen();
+    if (next_head >= total) {
+        try rsResetQueue(self, frame.slot(0).*.asObj());
+    } else if (next_head >= 32 and next_head * 2 >= total) {
+        const tmp = gc_mod.temporaryAllocator(self.arena);
+        const snap = try list.internalElementsSnapshot(tmp);
+        defer tmp.free(snap);
+        const rem = snap[next_head..];
+        const rem_mark = try self.pushTempRootSlice(rem);
+        defer self.restoreTempRoots(rem_mark);
+        frame.slot(2).* = try self.newArray();
+        for (rem, 0..) |v, idx| {
+            try frame.slot(2).*.asObj().appendInternalElement(self.arena, self.tempRoot(rem_mark + idx, v));
+        }
+        try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueue", frame.slot(2).*);
+        if (rsHiddenObject(frame.slot(0).*.asObj(), "\x00rsQueueSizes")) |sl| {
+            const s_snap = try sl.internalElementsSnapshot(tmp);
+            defer tmp.free(s_snap);
+            frame.slot(3).* = try self.newArray();
+            if (next_head < s_snap.len) {
+                for (s_snap[next_head..]) |sv| {
+                    try frame.slot(3).*.asObj().appendInternalElement(self.arena, sv);
+                }
+            }
+            try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueSizes", frame.slot(3).*);
+        }
+        try rsSetHiddenIndex(self, frame.slot(0).*.asObj(), "\x00rsQueueHead", 0);
+        const next_total = @max(0.0, rsQueueTotalSize(frame.slot(0).*.asObj()) - popped_size);
+        try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueTotalSize", Value.num(next_total));
+    } else {
+        try rsSetHiddenIndex(self, frame.slot(0).*.asObj(), "\x00rsQueueHead", next_head);
+        const next_total = @max(0.0, rsQueueTotalSize(frame.slot(0).*.asObj()) - popped_size);
+        try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueTotalSize", Value.num(next_total));
+    }
+    return frame.slot(1).*;
+}
+
 fn rsError(self: *Interpreter, stream: *value.Object, reason: Value) EvalError!void {
     if (rsState(stream) != .readable) return;
     var frame: OperandFrame(3) = .{};
@@ -65647,6 +65719,9 @@ fn rsError(self: *Interpreter, stream: *value.Object, reason: Value) EvalError!v
     defer frame.leave(self);
     frame.slot(0).* = Value.obj(stream);
     frame.slot(1).* = reason;
+    // Reset the internal chunk queue so errored streams never retain or serve
+    // stale queued chunks (#327).
+    try rsResetQueue(self, frame.slot(0).*.asObj());
     try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsError", frame.slot(1).*);
     try rsSetState(self, frame.slot(0).*.asObj(), .errored);
     while (try rsTakeHidden(self, frame.slot(0).*.asObj(), "\x00rsRequests", "\x00rsRequestsHead")) |request| {
@@ -65669,9 +65744,9 @@ fn rsNativeHandler(self: *Interpreter, function: value.NativeFn, name: []const u
 fn rsShouldPull(stream: *value.Object) bool {
     if (rsState(stream) != .readable or !rsHiddenBool(stream, "\x00rsStarted") or rsHiddenBool(stream, "\x00rsCloseRequested")) return false;
     if (rsPendingCount(stream, "\x00rsRequests", "\x00rsRequestsHead") != 0) return true;
-    const queued = rsPendingCount(stream, "\x00rsQueue", "\x00rsQueueHead");
+    const queue_total = rsQueueTotalSize(stream);
     const high_water = if (stream.getOwn("\x00rsHighWaterMark")) |slot| if (slot.isNumber()) slot.asNum() else 1 else 1;
-    return @as(f64, @floatFromInt(queued)) < high_water;
+    return queue_total < high_water;
 }
 
 fn rsCallPullIfNeeded(self: *Interpreter, stream: *value.Object) EvalError!void {
@@ -65763,7 +65838,7 @@ fn rsControllerEnqueueFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const stream = try rsControllerStream(self, this);
     if (rsState(stream) != .readable or rsHiddenBool(stream, "\x00rsCloseRequested"))
         return self.throwError("TypeError", "ReadableStream is not in a readable state");
-    var frame: OperandFrame(3) = .{};
+    var frame: OperandFrame(4) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = Value.obj(stream);
@@ -65773,8 +65848,47 @@ fn rsControllerEnqueueFn(ctx: *anyopaque, this: Value, args: []const Value) valu
         const iter_res = try self.iterResultObj(frame.slot(1).*, false);
         try rsResolveStoredPromise(self, frame.slot(2).*, iter_res);
     } else {
-        const queue = rsHiddenObject(frame.slot(0).*.asObj(), "\x00rsQueue") orelse return error.OutOfMemory;
-        try queue.appendInternalElement(self.arena, frame.slot(1).*);
+        // Compute chunk size via queuingStrategy.size(chunk) per WHATWG Streams (#328).
+        var chunk_size: f64 = 1;
+        const size_fn = frame.slot(0).*.asObj().getOwn("\x00rsSize") orelse Value.undef();
+        if (size_fn.isCallable()) {
+            const raw_size = self.callValueWithThis(size_fn, &.{frame.slot(1).*}, Value.undef()) catch |err| {
+                if (err == error.Throw) {
+                    frame.slot(3).* = self.exception;
+                    self.exception = Value.undef();
+                    try rsError(self, frame.slot(0).*.asObj(), frame.slot(3).*);
+                    self.exception = frame.slot(3).*;
+                    return error.Throw;
+                }
+                return err;
+            };
+            chunk_size = self.toNumberV(raw_size) catch |err| {
+                if (err == error.Throw) {
+                    frame.slot(3).* = self.exception;
+                    self.exception = Value.undef();
+                    try rsError(self, frame.slot(0).*.asObj(), frame.slot(3).*);
+                    self.exception = frame.slot(3).*;
+                    return error.Throw;
+                }
+                return err;
+            };
+            if (!std.math.isFinite(chunk_size) or chunk_size < 0) {
+                frame.slot(3).* = try self.makeError("RangeError", "ReadableStream queuingStrategy size must be a finite non-negative number");
+                try rsError(self, frame.slot(0).*.asObj(), frame.slot(3).*);
+                self.exception = frame.slot(3).*;
+                return error.Throw;
+            }
+        }
+        // Size callback may have closed or errored the stream reentrantly.
+        if (rsState(frame.slot(0).*.asObj()) == .readable) {
+            const queue = rsHiddenObject(frame.slot(0).*.asObj(), "\x00rsQueue") orelse return error.OutOfMemory;
+            try queue.appendInternalElement(self.arena, frame.slot(1).*);
+            if (rsHiddenObject(frame.slot(0).*.asObj(), "\x00rsQueueSizes")) |sizes| {
+                try sizes.appendInternalElement(self.arena, Value.num(chunk_size));
+            }
+            const next_total = rsQueueTotalSize(frame.slot(0).*.asObj()) + chunk_size;
+            try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueTotalSize", Value.num(next_total));
+        }
     }
     try rsCallPullIfNeeded(self, frame.slot(0).*.asObj());
     return Value.undef();
@@ -65806,9 +65920,9 @@ fn rsControllerDesiredSizeGet(ctx: *anyopaque, this: Value, args: []const Value)
         .errored => Value.nul(),
         .closed => Value.num(0),
         .readable => blk: {
-            const queued = rsPendingCount(stream, "\x00rsQueue", "\x00rsQueueHead");
+            const queue_total = rsQueueTotalSize(stream);
             const high_water = if (stream.getOwn("\x00rsHighWaterMark")) |slot| if (slot.isNumber()) slot.asNum() else 1 else 1;
-            break :blk Value.num(high_water - @as(f64, @floatFromInt(queued)));
+            break :blk Value.num(high_water - queue_total);
         },
     };
 }
@@ -65828,7 +65942,12 @@ fn rsReaderRead(self: *Interpreter, reader: *value.Object) EvalError!Value {
     defer frame.leave(self);
     frame.slot(0).* = Value.obj(stream);
     try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsDisturbed", Value.boolVal(true));
-    if (try rsTakeHidden(self, frame.slot(0).*.asObj(), "\x00rsQueue", "\x00rsQueueHead")) |chunk| {
+    // Check `.errored` BEFORE inspecting the queue so an errored stream never
+    // serves stale chunks (#327).
+    if (rsState(frame.slot(0).*.asObj()) == .errored) {
+        return Value.obj(try promise.newRejectedPromise(self, frame.slot(0).*.asObj().getOwn("\x00rsError") orelse Value.undef()));
+    }
+    if (try rsDequeueChunk(self, frame.slot(0).*.asObj())) |chunk| {
         frame.slot(1).* = chunk;
         if (rsHiddenBool(frame.slot(0).*.asObj(), "\x00rsCloseRequested") and rsPendingCount(frame.slot(0).*.asObj(), "\x00rsQueue", "\x00rsQueueHead") == 0) {
             try rsFinishClosed(self, frame.slot(0).*.asObj());
@@ -65882,9 +66001,7 @@ fn rsCancelInternal(self: *Interpreter, stream: *value.Object, reason: Value) Ev
     if (rsState(frame.slot(0).*.asObj()) == .closed) return rsPromiseValue(self, .fulfilled, Value.undef());
     if (rsState(frame.slot(0).*.asObj()) == .errored)
         return Value.obj(try promise.newRejectedPromise(self, frame.slot(0).*.asObj().getOwn("\x00rsError") orelse Value.undef()));
-    frame.slot(2).* = try self.newArray();
-    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueue", frame.slot(2).*);
-    try rsSetHiddenIndex(self, frame.slot(0).*.asObj(), "\x00rsQueueHead", 0);
+    try rsResetQueue(self, frame.slot(0).*.asObj());
     try rsFinishClosed(self, frame.slot(0).*.asObj());
     const cancel = frame.slot(0).*.asObj().getOwn("\x00rsCancel") orelse Value.undef();
     if (!cancel.isCallable()) return rsPromiseValue(self, .fulfilled, Value.undef());
@@ -65938,9 +66055,12 @@ fn rsReaderReleaseFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
     defer frame.leave(self);
     frame.slot(0).* = this;
     frame.slot(1).* = stream_value;
-    if (rsPendingCount(frame.slot(1).*.asObj(), "\x00rsRequests", "\x00rsRequestsHead") != 0)
-        return self.throwError("TypeError", "Cannot release a reader with pending read requests");
+    // WHATWG Streams: `releaseLock()` detaches and rejects any pending read
+    // requests with TypeError rather than throwing synchronously (#329).
     frame.slot(2).* = try self.makeError("TypeError", "ReadableStreamDefaultReader was released");
+    while (try rsTakeHidden(self, frame.slot(1).*.asObj(), "\x00rsRequests", "\x00rsRequestsHead")) |pending_req| {
+        try rsRejectStoredPromise(self, pending_req, frame.slot(2).*);
+    }
     if (rsReaderClosedPromise(frame.slot(0).*.asObj())) |closed| {
         const closed_p = promise.promiseOf(closed).?;
         if (closed_p.state == .pending) {
@@ -66025,15 +66145,17 @@ fn rsAllocateDefaultStream(
     source: Value,
     pull: Value,
     cancel: Value,
+    size_fn: Value,
     high_water: f64,
 ) EvalError!RSAllocation {
-    var frame: OperandFrame(7) = .{};
+    var frame: OperandFrame(9) = .{};
     frame.enter(self);
     defer frame.leave(self);
-    // 0: source, 1: pull, 2: cancel, 3: stream, 4: controller, 5: queue, 6: requests
+    // 0: source, 1: pull, 2: cancel, 3: stream, 4: controller, 5: queue, 6: requests, 7: size_fn, 8: queue_sizes
     frame.slot(0).* = source;
     frame.slot(1).* = pull;
     frame.slot(2).* = cancel;
+    frame.slot(7).* = size_fn;
     const stream = try gc_mod.allocObj(self.arena);
     stream.* = .{};
     frame.slot(3).* = Value.obj(stream);
@@ -66048,9 +66170,12 @@ fn rsAllocateDefaultStream(
     };
     frame.slot(5).* = try self.newArray();
     frame.slot(6).* = try self.newArray();
+    frame.slot(8).* = try self.newArray();
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsState", Value.str("readable"));
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueue", frame.slot(5).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueSizes", frame.slot(8).*);
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueHead", Value.num(0));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueTotalSize", Value.num(0));
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsRequests", frame.slot(6).*);
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsRequestsHead", Value.num(0));
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsReader", Value.undef());
@@ -66060,6 +66185,7 @@ fn rsAllocateDefaultStream(
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsPulling", Value.boolVal(false));
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsPullAgain", Value.boolVal(false));
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsHighWaterMark", Value.num(high_water));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsSize", frame.slot(7).*);
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsSource", frame.slot(0).*);
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsPull", frame.slot(1).*);
     try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsCancel", frame.slot(2).*);
@@ -66074,12 +66200,16 @@ fn rsClosedStreamFromChunk(self: *Interpreter, chunk: ?Value) EvalError!*value.O
     defer frame.leave(self);
     if (chunk) |c| frame.slot(0).* = c;
     frame.slot(1).* = try self.newObject();
-    const allocation = try rsAllocateDefaultStream(self, frame.slot(1).*, Value.undef(), Value.undef(), 1);
+    const allocation = try rsAllocateDefaultStream(self, frame.slot(1).*, Value.undef(), Value.undef(), Value.undef(), 1);
     frame.slot(2).* = Value.obj(allocation.stream);
     try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsStarted", Value.boolVal(true));
     if (chunk != null) {
         const queue = rsHiddenObject(frame.slot(2).*.asObj(), "\x00rsQueue") orelse return error.OutOfMemory;
         try queue.appendInternalElement(self.arena, frame.slot(0).*);
+        if (rsHiddenObject(frame.slot(2).*.asObj(), "\x00rsQueueSizes")) |sizes| {
+            try sizes.appendInternalElement(self.arena, Value.num(1));
+        }
+        try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsQueueTotalSize", Value.num(1));
         try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsCloseRequested", Value.boolVal(true));
     } else {
         try rsFinishClosed(self, frame.slot(2).*.asObj());
@@ -66133,7 +66263,7 @@ fn rsTeeReadFulfilledFn(ctx: *anyopaque, this: Value, args: []const Value) value
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (args.len < 2 or !args[1].isObject()) return Value.undef();
-    var frame: OperandFrame(3) = .{};
+    var frame: OperandFrame(4) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = args[1]; // state
@@ -66164,23 +66294,44 @@ fn rsTeeReadFulfilledFn(ctx: *anyopaque, this: Value, args: []const Value) value
         return Value.undef();
     }
     frame.slot(2).* = try self.getProperty(frame.slot(1).*, "value");
-    // Reset `\x00rstReading` even if branch enqueueing throws so `tee()` never
-    // wedges permanently on a branch error (#301).
-    var pull_err: ?Value = null;
+    // Root `pull_err` across the second branch enqueue so moving GC cannot
+    // dangle it (#330).
+    var has_pull_err = false;
     inline for (0..2) |index| {
         if (!rsHiddenBool(frame.slot(0).*.asObj(), if (index == 0) "\x00rstCanceled1" else "\x00rstCanceled2")) {
             if (rsTeeBranch(frame.slot(0).*.asObj(), index)) |branch| {
                 const controller = branch.getOwn("\x00rsController") orelse Value.undef();
                 _ = rsControllerEnqueueFn(@ptrCast(self), controller, &.{frame.slot(2).*}) catch |err| {
                     if (err == error.Throw) {
-                        if (pull_err == null) pull_err = self.exception;
+                        if (!has_pull_err) {
+                            frame.slot(3).* = self.exception;
+                            has_pull_err = true;
+                        }
                         self.exception = Value.undef();
                     } else return err;
                 };
             }
         }
     }
-    try rsTeeFinishPull(self, frame.slot(0).*.asObj(), pull_err);
+    try rsTeeFinishPull(self, frame.slot(0).*.asObj(), if (has_pull_err) frame.slot(3).* else null);
+    return Value.undef();
+}
+
+fn rsTeeClosedRejectedFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (args.len < 2 or !args[1].isObject()) return Value.undef();
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = args[1];
+    frame.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    inline for (0..2) |index| {
+        if (!rsHiddenBool(frame.slot(0).*.asObj(), if (index == 0) "\x00rstCanceled1" else "\x00rstCanceled2")) {
+            if (rsTeeBranch(frame.slot(0).*.asObj(), index)) |branch| try rsError(self, branch, frame.slot(1).*);
+        }
+    }
+    try rsTeeSettleCancel(self, frame.slot(0).*.asObj(), frame.slot(1).*);
     return Value.undef();
 }
 
@@ -66315,11 +66466,27 @@ fn rsTeeStreams(self: *Interpreter, stream: *value.Object) EvalError![2]*value.O
             self.tempRoot(src_root, source),
             frame.slot(5).*,
             if (index == 0) frame.slot(6).* else frame.slot(7).*,
+            Value.undef(),
             1,
         );
         frame.slot(8 + index).* = Value.obj(allocation.stream);
         try frame.slot(8 + index).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsStarted", Value.boolVal(true));
         try frame.slot(3).*.asObj().appendElement(self.arena, frame.slot(8 + index).*);
+    }
+    // Propagate asynchronous source errors via reader.closed to idle branches (#330).
+    if (rsReaderClosedPromise(frame.slot(1).*.asObj())) |closed_v| {
+        if (promise.promiseOf(closed_v)) |closed_p| {
+            const on_closed_rej = try rsNativeHandler(self, rsTeeClosedRejectedFn, "ReadableStream tee closed rejected");
+            const rej_root = try self.pushTempRoot(on_closed_rej);
+            defer self.restoreTempRoots(rej_root);
+            try promise.performThenDetached(
+                self,
+                closed_p,
+                Value.undef(),
+                self.tempRoot(rej_root, on_closed_rej),
+                frame.slot(2).*,
+            );
+        }
     }
     return .{ frame.slot(8).*.asObj(), frame.slot(9).*.asObj() };
 }
@@ -66343,11 +66510,11 @@ fn rsConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'ReadableStream': Please use the 'new' operator");
-    var frame: OperandFrame(10) = .{};
+    var frame: OperandFrame(11) = .{};
     frame.enter(self);
     defer frame.leave(self);
     // 0: source, 1: strat, 2: start, 3: pull, 4: cancel, 5: stream, 6: controller,
-    // 7: wrapped, 8: on_fulfilled, 9: on_rejected
+    // 7: wrapped, 8: on_fulfilled, 9: on_rejected, 10: size_fn
     frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     frame.slot(0).* = if (args.len > 0 and !args[0].isUndefined()) args[0] else try self.newObject();
     if (!frame.slot(0).*.isObject()) return self.throwError("TypeError", "ReadableStream underlying source must be an object");
@@ -66365,13 +66532,19 @@ fn rsConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     if (args.len > 1 and !frame.slot(1).*.isUndefined() and !frame.slot(1).*.isNull()) {
         if (!builtins.isRealObject(frame.slot(1).*))
             return self.throwError("TypeError", "ReadableStream queuingStrategy must be an object");
+        const sz = try self.getProperty(frame.slot(1).*, "size");
+        if (!sz.isUndefined()) {
+            if (!sz.isCallable())
+                return self.throwError("TypeError", "ReadableStream queuingStrategy.size is not callable");
+            frame.slot(10).* = sz;
+        }
         const hwm = try self.getProperty(frame.slot(1).*, "highWaterMark");
         if (!hwm.isUndefined()) high_water = try self.toNumberV(hwm);
     }
     if (std.math.isNan(high_water) or high_water < 0)
         return self.throwError("RangeError", "ReadableStream highWaterMark must be non-negative");
 
-    const allocation = try rsAllocateDefaultStream(self, frame.slot(0).*, frame.slot(3).*, frame.slot(4).*, high_water);
+    const allocation = try rsAllocateDefaultStream(self, frame.slot(0).*, frame.slot(3).*, frame.slot(4).*, frame.slot(10).*, high_water);
     frame.slot(5).* = Value.obj(allocation.stream);
     frame.slot(6).* = Value.obj(allocation.controller);
 
@@ -66411,6 +66584,162 @@ fn rsIllegalConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) val
     return self.throwError("TypeError", "Illegal constructor");
 }
 
+fn rsAsyncIterNextSettledFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const iter_v = if (self.active_native) |n| n.elementAt(0) orelse Value.undef() else Value.undef();
+    if (!iter_v.isObject()) return if (args.len > 0) args[0] else Value.undef();
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = iter_v; // iter
+    if (frame.slot(0).*.isObject() and (try self.getProperty(frame.slot(0).*, "done")).toBoolean()) {
+        const reader = frame.slot(1).*.asObj().getOwn("\x00rsaiReader") orelse Value.undef();
+        if (reader.isObject()) _ = try rsReaderReleaseFn(ctx, reader, &.{});
+        try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsaiFinished", Value.boolVal(true));
+    }
+    return frame.slot(0).*;
+}
+
+fn rsAsyncIterNextRejectedFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const iter_v = if (self.active_native) |n| n.elementAt(0) orelse Value.undef() else Value.undef();
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    if (iter_v.isObject()) {
+        frame.slot(1).* = iter_v;
+        const reader = frame.slot(1).*.asObj().getOwn("\x00rsaiReader") orelse Value.undef();
+        if (reader.isObject()) _ = try rsReaderReleaseFn(ctx, reader, &.{});
+        try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsaiFinished", Value.boolVal(true));
+    }
+    self.exception = frame.slot(0).*;
+    return error.Throw;
+}
+
+fn rsAsyncIterNextFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = args;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (!this.isObject() or this.asObj().getOwn("\x00rsaiReader") == null)
+        return Value.obj(try promise.newRejectedPromise(self, try self.makeError("TypeError", "ReadableStream async iterator method called on incompatible receiver")));
+    var frame: OperandFrame(5) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    if (rsHiddenBool(frame.slot(0).*.asObj(), "\x00rsaiFinished")) {
+        frame.slot(1).* = try self.iterResultObj(Value.undef(), true);
+        return rsPromiseValue(self, .fulfilled, frame.slot(1).*);
+    }
+    const reader = frame.slot(0).*.asObj().getOwn("\x00rsaiReader") orelse Value.undef();
+    frame.slot(1).* = rsReaderReadFn(ctx, reader, &.{}) catch |err| {
+        if (err == error.Throw) {
+            const reason = self.exception;
+            self.exception = Value.undef();
+            return Value.obj(try promise.newRejectedPromise(self, reason));
+        }
+        return err;
+    };
+    frame.slot(2).* = try rsNativeHandler(self, rsAsyncIterNextSettledFn, "ReadableStream asyncIterator next");
+    try frame.slot(2).*.asObj().appendInternalElement(self.arena, frame.slot(0).*);
+    frame.slot(3).* = try rsNativeHandler(self, rsAsyncIterNextRejectedFn, "ReadableStream asyncIterator next rejected");
+    try frame.slot(3).*.asObj().appendInternalElement(self.arena, frame.slot(0).*);
+    frame.slot(4).* = Value.obj(try promise.newPromise(self));
+    try promise.performThenResult(
+        self,
+        promise.promiseOf(frame.slot(1).*).?,
+        frame.slot(2).*,
+        frame.slot(3).*,
+        promise.promiseOf(frame.slot(4).*).?,
+    );
+    return frame.slot(4).*;
+}
+
+fn rsAsyncIterReturnDoneFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = this;
+    _ = args;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const val = if (self.active_native) |n| n.elementAt(0) orelse Value.undef() else Value.undef();
+    return self.iterResultObj(val, true);
+}
+
+fn rsAsyncIterReturnFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (!this.isObject() or this.asObj().getOwn("\x00rsaiReader") == null)
+        return Value.obj(try promise.newRejectedPromise(self, try self.makeError("TypeError", "ReadableStream async iterator method called on incompatible receiver")));
+    var frame: OperandFrame(6) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    frame.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    if (rsHiddenBool(frame.slot(0).*.asObj(), "\x00rsaiFinished")) {
+        frame.slot(2).* = try self.iterResultObj(frame.slot(1).*, true);
+        return rsPromiseValue(self, .fulfilled, frame.slot(2).*);
+    }
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsaiFinished", Value.boolVal(true));
+    const prevent_cancel = rsHiddenBool(frame.slot(0).*.asObj(), "\x00rsaiPreventCancel");
+    frame.slot(2).* = frame.slot(0).*.asObj().getOwn("\x00rsaiReader") orelse Value.undef();
+    if (!prevent_cancel and frame.slot(2).*.isObject()) {
+        frame.slot(3).* = rsReaderCancelFn(ctx, frame.slot(2).*, &.{frame.slot(1).*}) catch |err| {
+            if (err == error.Throw) {
+                const reason = self.exception;
+                self.exception = Value.undef();
+                _ = try rsReaderReleaseFn(ctx, frame.slot(2).*, &.{});
+                return Value.obj(try promise.newRejectedPromise(self, reason));
+            }
+            return err;
+        };
+        _ = try rsReaderReleaseFn(ctx, frame.slot(2).*, &.{});
+        frame.slot(4).* = try rsNativeHandler(self, rsAsyncIterReturnDoneFn, "ReadableStream asyncIterator return");
+        try frame.slot(4).*.asObj().appendInternalElement(self.arena, frame.slot(1).*);
+        frame.slot(5).* = Value.obj(try promise.newPromise(self));
+        try promise.performThenResult(
+            self,
+            promise.promiseOf(frame.slot(3).*).?,
+            frame.slot(4).*,
+            Value.undef(),
+            promise.promiseOf(frame.slot(5).*).?,
+        );
+        return frame.slot(5).*;
+    }
+    if (frame.slot(2).*.isObject()) _ = try rsReaderReleaseFn(ctx, frame.slot(2).*, &.{});
+    frame.slot(3).* = try self.iterResultObj(frame.slot(1).*, true);
+    return rsPromiseValue(self, .fulfilled, frame.slot(3).*);
+}
+
+fn rsValuesFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const stream = try rsRequireStream(self, this);
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(stream);
+    frame.slot(1).* = if (args.len > 0) args[0] else Value.undef();
+    var prevent_cancel = false;
+    if (!frame.slot(1).*.isUndefined() and !frame.slot(1).*.isNull()) {
+        if (!builtins.isRealObject(frame.slot(1).*))
+            return self.throwError("TypeError", "ReadableStream.prototype.values options must be an object");
+        prevent_cancel = (try self.getProperty(frame.slot(1).*, "preventCancel")).toBoolean();
+    }
+    frame.slot(2).* = Value.obj(try rsCreateReader(self, frame.slot(0).*.asObj()));
+    const iter = try gc_mod.allocObj(self.arena);
+    iter.* = .{};
+    frame.slot(3).* = Value.obj(iter);
+    if (self.realmIntrinsicProto("\x00AsyncIterProto")) |ap| {
+        frame.slot(3).*.asObj().setProtoAtomic(ap);
+    } else if (self.env.get("\x00AsyncIterProto")) |apv| if (apv.isObject()) {
+        frame.slot(3).*.asObj().setProtoAtomic(apv.asObj());
+    };
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsaiReader", frame.slot(2).*);
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsaiPreventCancel", Value.boolVal(prevent_cancel));
+    try frame.slot(3).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsaiFinished", Value.boolVal(false));
+    try setNative(self.arena, self.root_shape, frame.slot(3).*.asObj(), "next", 0, rsAsyncIterNextFn);
+    try setNative(self.arena, self.root_shape, frame.slot(3).*.asObj(), "return", 1, rsAsyncIterReturnFn);
+    return frame.slot(3).*;
+}
+
 fn installReadableStream(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalError!void {
     const a = env.arena;
     const stream_proto = try gc_mod.allocObj(a);
@@ -66419,6 +66748,16 @@ fn installReadableStream(env: *Environment, rs: *Shape, object_proto: *value.Obj
     try setNative(a, rs, stream_proto, "cancel", 1, rsCancelFn);
     try setNative(a, rs, stream_proto, "getReader", 0, rsGetReaderFn);
     try setNative(a, rs, stream_proto, "tee", 0, rsTeeFn);
+    // WHATWG Streams: `values` and `[Symbol.asyncIterator]` share the same function (#332).
+    try setNative(a, rs, stream_proto, "values", 0, rsValuesFn);
+    if (env.get("Symbol")) |sym| if (sym.isObject()) {
+        if (sym.asObj().getOwn("asyncIterator")) |ai| if (ai.isObject() and ai.asObj().is_symbol) {
+            if (stream_proto.getOwn("values")) |values_fn| {
+                try stream_proto.setOwn(a, rs, ai.asObj().symbolKey(), values_fn);
+                try stream_proto.setAttr(a, ai.asObj().symbolKey(), .{ .writable = true, .enumerable = false, .configurable = true });
+            }
+        };
+    };
 
     const reader_proto = try gc_mod.allocObj(a);
     reader_proto.* = .{ .proto = object_proto };
@@ -66602,13 +66941,54 @@ fn rscAsciiIndexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
     return null;
 }
 
-fn rscMultipartBoundary(self: *Interpreter, content_type: []const u8) EvalError![]const u8 {
-    var boundary = std.mem.trim(u8, content_type, " \t\r\n");
-    if (rscAsciiIndexOfIgnoreCase(boundary, "boundary=")) |at| {
-        boundary = std.mem.trim(u8, boundary[at + "boundary=".len ..], " \t\r\n");
-        if (std.mem.indexOfScalar(u8, boundary, ';')) |end| boundary = std.mem.trim(u8, boundary[0..end], " \t\r\n");
+/// Quote-aware MIME parameter extraction (used for both `Content-Type`
+/// `boundary=...` and `Content-Disposition` `name`/`filename`) (#331).
+fn rscMimeParameter(header: []const u8, wanted: []const u8) ?[]const u8 {
+    // Skip the essence / disposition type before the first `;`.
+    var i: usize = std.mem.indexOfScalar(u8, header, ';') orelse return null;
+    while (i < header.len) {
+        if (header[i] == ';') i += 1;
+        while (i < header.len and (header[i] == ' ' or header[i] == '\t' or header[i] == '\r' or header[i] == '\n')) : (i += 1) {}
+        if (i >= header.len) break;
+        const name_start = i;
+        while (i < header.len and header[i] != '=' and header[i] != ';') : (i += 1) {}
+        if (i >= header.len or header[i] == ';') continue;
+        const param_name = std.mem.trim(u8, header[name_start..i], " \t");
+        i += 1; // skip '='
+        while (i < header.len and (header[i] == ' ' or header[i] == '\t')) : (i += 1) {}
+        var val_start = i;
+        var val_end = i;
+        if (i < header.len and header[i] == '"') {
+            i += 1;
+            val_start = i;
+            while (i < header.len) : (i += 1) {
+                if (header[i] == '\\' and i + 1 < header.len) {
+                    i += 1;
+                    continue;
+                }
+                if (header[i] == '"') break;
+            }
+            val_end = i;
+            if (i < header.len and header[i] == '"') i += 1;
+            while (i < header.len and header[i] != ';') : (i += 1) {}
+        } else {
+            while (i < header.len and header[i] != ';') : (i += 1) {}
+            const raw_val = std.mem.trim(u8, header[val_start..i], " \t\r\n");
+            val_start = @intFromPtr(raw_val.ptr) - @intFromPtr(header.ptr);
+            val_end = val_start + raw_val.len;
+        }
+        if (std.ascii.eqlIgnoreCase(param_name, wanted)) {
+            return header[val_start..val_end];
+        }
     }
-    if (boundary.len >= 2 and boundary[0] == '"' and boundary[boundary.len - 1] == '"') boundary = boundary[1 .. boundary.len - 1];
+    return null;
+}
+
+fn rscMultipartBoundary(self: *Interpreter, content_type: []const u8) EvalError![]const u8 {
+    // Require an explicit MIME `boundary` parameter (never match `x-boundary=`
+    // or bare content-type essence) (#331).
+    const boundary = rscMimeParameter(content_type, "boundary") orelse
+        return self.throwError("TypeError", "multipart/form-data boundary is missing");
     if (boundary.len == 0) return self.throwError("TypeError", "multipart/form-data boundary is missing");
     if (boundary.len > 70 or std.mem.indexOfAny(u8, boundary, "\r\n") != null)
         return self.throwError("TypeError", "multipart/form-data boundary is invalid");
@@ -66626,17 +67006,7 @@ fn rscHeaderValue(headers: []const u8, wanted: []const u8) ?[]const u8 {
 }
 
 fn rscDispositionParameter(disposition: []const u8, wanted: []const u8) ?[]const u8 {
-    var parts = std.mem.splitScalar(u8, disposition, ';');
-    _ = parts.next();
-    while (parts.next()) |raw_part| {
-        const part = std.mem.trim(u8, raw_part, " \t");
-        const equal = std.mem.indexOfScalar(u8, part, '=') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, part[0..equal], " \t"), wanted)) continue;
-        var result = std.mem.trim(u8, part[equal + 1 ..], " \t");
-        if (result.len >= 2 and result[0] == '"' and result[result.len - 1] == '"') result = result[1 .. result.len - 1];
-        return result;
-    }
-    return null;
+    return rscMimeParameter(disposition, wanted);
 }
 
 fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []const u8) EvalError!Value {
@@ -66678,12 +67048,14 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
             return self.throwError("TypeError", "Multipart part is missing a name");
         const body = bytes[body_start..body_end];
         if (rscDispositionParameter(disposition, "filename")) |filename| {
-            const raw_type = rscHeaderValue(headers, "content-type") orelse "application/octet-stream";
+            // WHATWG Fetch multipart/form-data defaults omitted part Content-Type
+            // to "text/plain" and File.lastModified to current wall clock (#331).
+            const raw_type = rscHeaderValue(headers, "content-type") orelse "text/plain";
             const normalized_type = try blobNormalizeTypeIn(tmp, raw_type);
             frame.slot(2).* = Value.obj(try blobMake(self, "File", body, normalized_type));
             frame.slot(3).* = try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, filename));
             try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00filename", frame.slot(3).*);
-            try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(0));
+            try frame.slot(2).*.asObj().setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(agent.wallNowMs()));
             try fdPushValue(self, frame.slot(1).*.asObj(), try utf8DecodeReplacingIn(tmp, name), frame.slot(2).*);
         } else {
             try fdPushString(self, frame.slot(1).*.asObj(), try utf8DecodeReplacingIn(tmp, name), try utf8DecodeReplacingIn(tmp, body));
@@ -66816,7 +67188,13 @@ fn rscReadFulfilledFn(ctx: *anyopaque, this: Value, args: []const Value) value.H
     frame.slot(0).* = args[1];
     rscReadFulfilled(self, if (args.len > 0) args[0] else Value.undef(), frame.slot(0).*.asObj()) catch |err| {
         if (err != error.Throw) {
-            if (rscByteSink(frame.slot(0).*.asObj())) |sink| sink.abort(sink.context);
+            if (rscByteSink(frame.slot(0).*.asObj())) |sink| {
+                // Clear private_data/tag before aborting so GC finalization
+                // never double-aborts the sink (#326).
+                frame.slot(0).*.asObj().private_data = null;
+                frame.slot(0).*.asObj().private_data_tag = .none;
+                sink.abort(sink.context);
+            }
             return err;
         }
         const reason = self.exception;
