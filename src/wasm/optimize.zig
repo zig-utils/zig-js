@@ -230,7 +230,6 @@ fn checkEligibility(mod: *const types.Module, mem0_usable: bool, def_idx: u32) ?
                 if (instr.imm.idx >= mod.totalGlobals()) return null;
                 const gty = mod.globalType(instr.imm.idx);
                 if (!isNumericValType(gty.val)) return null;
-                if (gty.val == .v128 and gty.mutable) return null;
                 if (gty.val == .v128) elig.has_v128 = true;
             },
             .i32_load, .i64_load, .f32_load, .f64_load,
@@ -2704,9 +2703,16 @@ const OptCompiler = struct {
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
                 if (gvt == .v128) {
-                    // Immutable v128 global: LDR Qd, [X9]
                     const vd = try self.allocVReg();
-                    try self.emit32(@as(u32, 0x3dc0_0000) | (9 << 5) | vd);
+                    if (gty.mutable) {
+                        // Mutable v128 global: DMB ISH; LDR Qd, [X9]; DMB ISH (#270)
+                        try self.emit32(0xd503_3bbf);
+                        try self.emit32(@as(u32, 0x3dc0_0000) | (9 << 5) | vd);
+                        try self.emit32(0xd503_3bbf);
+                    } else {
+                        // Immutable v128 global: LDR Qd, [X9]
+                        try self.emit32(@as(u32, 0x3dc0_0000) | (9 << 5) | vd);
+                    }
                     try self.pushItem(.{ .vreg = vd });
                 } else if (isFloatValType(gvt)) {
                     const fd = try self.allocFReg();
@@ -2744,7 +2750,12 @@ const OptCompiler = struct {
                     self.asm_.load64(9, 9, 0) catch return error.FrameTooLarge;
                 }
                 if (gvt == .v128) {
-                    unreachable;
+                    const vr = try self.materializeReadVec(val);
+                    defer if (vr.owned) self.freeFReg(vr.reg);
+                    // Mutable v128 global: DMB ISH; STR Qvr, [X9]; DMB ISH (#270)
+                    try self.emit32(0xd503_3bbf);
+                    try self.emit32(@as(u32, 0x3d80_0000) | (9 << 5) | vr.reg);
+                    try self.emit32(0xd503_3bbf);
                 } else if (val == .freg or val == .flocal_reg) {
                     const vr = try self.materializeReadFloat(val);
                     defer if (vr.owned) self.freeFReg(vr.reg);

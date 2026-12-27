@@ -9501,7 +9501,7 @@ test "optimizer activation reads lower as rooted zero-input effects with OOM cle
                 defer lowered.deinit();
             }
         };
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{op});
+        try std.testing.checkAllAllocationFailures(allocationFailureBackingForTesting(), Probe.run, .{op});
     }
 }
 
@@ -10029,7 +10029,7 @@ test "optimizer native metadata verifier lowering allocation failures free owned
             try program.verify();
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+    try std.testing.checkAllAllocationFailures(allocationFailureBackingForTesting(), Probe.run, .{});
 }
 
 test "optimizer native metadata verifier rejects OSR imports and control references" {

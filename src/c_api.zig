@@ -7545,14 +7545,18 @@ export fn Yarr__RegularExpression__searchRev(
         // at `start`, so continue advancing across non-matching positions.
         while (start <= input.units.len) : (start += 1) {
             if (privateRegularExpressionFind(expression, &input, start)) |found| {
-                if (last == null or found.position > last.?.position)
+                const found_end = found.position + found.length;
+                if (last == null or found_end > last.?.position + last.?.length)
                     last = found;
             }
         }
     } else {
         while (privateRegularExpressionFind(expression, &input, start)) |found| {
-            // Track rightmost match start position per Yarr::searchRev (#363).
-            if (last == null or found.position > last.?.position)
+            // WebKit `Yarr::RegularExpression::searchRev` picks the rightmost
+            // match by greatest end offset (preserving the earliest greedy
+            // start on equal end offsets, e.g. `a+` in `xxaaayaaa` -> 6..9).
+            const found_end = found.position + found.length;
+            if (last == null or found_end > last.?.position + last.?.length)
                 last = found;
             start = found.position + 1;
         }

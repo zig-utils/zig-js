@@ -2792,10 +2792,9 @@ fn exceptionGetArg(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const exception = try exceptionFromThis(self, this, "WebAssembly.Exception.prototype.getArg requires an Exception");
     if (args.len < 2) return self.throwError("TypeError", "WebAssembly.Exception.prototype.getArg requires a Tag and index");
     const tag = try tagFromValue(self, args[0], try storeFor(self), "WebAssembly.Exception.prototype.getArg requires a Tag");
-    // WebIDL converts `index` before running method tag-match checks (#289).
-    const index = try exceptionIndex(self, args[1]);
     if (exception.tag != @as(*anyopaque, @ptrCast(tag)))
         return self.throwError("TypeError", "WebAssembly.Exception Tag does not match");
+    const index = try exceptionIndex(self, args[1]);
     if (index >= exception.payload.len)
         return self.throwError("RangeError", "WebAssembly.Exception argument index is out of bounds");
     const previous = active_wasm_interp;

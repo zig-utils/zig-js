@@ -15163,15 +15163,14 @@ fn constructSuper(vm: *Interpreter, super_constructor: Value, args: []const Valu
     vm.this_value = result;
     vm.this_initialized = true;
 
-    const function = activeFunction(vm) orelse return vm.throwError("InternalError", "derived constructor activation has no function");
-    const roots = try vm.pushTempRootSlice(&.{
-        result,
-        if (function.home_object) |home| Value.obj(home) else Value.undef(),
-    });
+    const brands = vm.call_state.pending_brand_names;
+    vm.call_state.pending_brand_names = &.{};
+    const home_val = if (vm.call_state.home_object) |home| Value.obj(home) else Value.undef();
+    const roots = try vm.pushTempRootSlice(&.{ result, home_val });
     defer vm.restoreTempRoots(roots);
-    for (function.private_brand_names) |brand| {
+    for (brands) |brand| {
         const current_result = vm.tempRoot(roots, result).asObj();
-        const current_home_v = vm.tempRoot(roots + 1, if (function.home_object) |home| Value.obj(home) else Value.undef());
+        const current_home_v = vm.tempRoot(roots + 1, home_val);
         const current_home: ?*value.Object = if (current_home_v.isObject()) current_home_v.asObj() else null;
         try vm.addPrivateMethodOrAccessorChecked(current_result, current_home, brand);
     }

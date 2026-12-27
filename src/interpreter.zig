@@ -11862,6 +11862,7 @@ pub const Interpreter = struct {
         registered: bool = false,
 
         pub fn begin(buf: *RootedArgBuffer, self: *Interpreter) void {
+            if (buf.registered) return;
             buf.roots = .{ .values = &.{}, .previous = self.gc_operand_roots };
             self.gc_operand_roots = &buf.roots;
             buf.registered = true;
@@ -47345,11 +47346,26 @@ fn atomicsRawToValue(self: *Interpreter, kind: value.TAKind, raw: u64) value.Hos
 /// user `valueOf`/`Symbol.toPrimitive`, which may detach or shrink the buffer.
 /// Re-check just before the actual read/write — a detached (or now out-of-bounds)
 /// buffer is a TypeError.
+const AtomicsValidity = enum { ok, detached, oob };
+
+fn atomicsCheckValid(ta: *const value.TypedArrayData, i: usize) AtomicsValidity {
+    const ab = ta.buffer.arrayBuffer() orelse return .detached;
+    if (ab.isDetached()) return .detached;
+    const len = ta.currentLength() orelse return .detached;
+    if (i >= len) return .oob;
+    return .ok;
+}
+
+fn atomicsThrowInvalid(self: *Interpreter, status: AtomicsValidity) value.HostError!void {
+    switch (status) {
+        .ok => return,
+        .detached => return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds"),
+        .oob => return self.throwError("TypeError", "TypedArray is out of bounds for atomic access"),
+    }
+}
+
 fn atomicsRevalidate(self: *Interpreter, ta: *value.TypedArrayData, i: usize) value.HostError!void {
-    const ab = ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-    if (ab.isDetached()) return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-    const len = ta.currentLength() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-    if (i >= len) return self.throwError("TypeError", "TypedArray is out of bounds for atomic access");
+    return atomicsThrowInvalid(self, atomicsCheckValid(ta, i));
 }
 
 fn atomicsRMWFn(comptime op: enum { add, sub, and_, or_, xor, exchange }) value.NativeFn {
@@ -47380,20 +47396,23 @@ fn atomicsRMWFn(comptime op: enum { add, sub, and_, or_, xor, exchange }) value.
             const operand = try atomicsCoerceRaw(self, live_ta0, frame.slot(2).*);
             const live_ta = frame.slot(0).*.asObj().typedArray().?;
             const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-            const lock_local = !ab.is_shared;
+            const lock_local = ab.needsElementLock();
             if (lock_local) ab.lockBuffer();
-            const old_raw = blk: {
+            var status: AtomicsValidity = .ok;
+            const old_raw: u64 = blk: {
                 defer if (lock_local) ab.unlockBuffer();
-                try atomicsRevalidate(self, live_ta, vd.i);
+                status = atomicsCheckValid(live_ta, vd.i);
+                if (status != .ok) break :blk 0;
                 break :blk switch (op) {
-                    .add => value.taAtomicRmwRaw(.Add, live_ta, vd.i, operand),
-                    .sub => value.taAtomicRmwRaw(.Sub, live_ta, vd.i, operand),
-                    .and_ => value.taAtomicRmwRaw(.And, live_ta, vd.i, operand),
-                    .or_ => value.taAtomicRmwRaw(.Or, live_ta, vd.i, operand),
-                    .xor => value.taAtomicRmwRaw(.Xor, live_ta, vd.i, operand),
-                    .exchange => value.taAtomicRmwRaw(.Xchg, live_ta, vd.i, operand),
+                    .add => value.taAtomicRmwRawWithLock(.Add, live_ta, vd.i, operand, lock_local),
+                    .sub => value.taAtomicRmwRawWithLock(.Sub, live_ta, vd.i, operand, lock_local),
+                    .and_ => value.taAtomicRmwRawWithLock(.And, live_ta, vd.i, operand, lock_local),
+                    .or_ => value.taAtomicRmwRawWithLock(.Or, live_ta, vd.i, operand, lock_local),
+                    .xor => value.taAtomicRmwRawWithLock(.Xor, live_ta, vd.i, operand, lock_local),
+                    .exchange => value.taAtomicRmwRawWithLock(.Xchg, live_ta, vd.i, operand, lock_local),
                 };
             };
+            try atomicsThrowInvalid(self, status);
             return atomicsRawToValue(self, live_ta.kind, old_raw);
         }
     }.call;
@@ -47411,13 +47430,16 @@ fn atomicsLoadFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
     const vd = try atomicsValidate(self, frame.slot(0).*, frame.slot(1).*, false, false, false);
     const live_ta = frame.slot(0).*.asObj().typedArray().?;
     const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-    const lock_local = !ab.is_shared;
+    const lock_local = ab.needsElementLock();
     if (lock_local) ab.lockBuffer();
-    const raw = blk: {
+    var status: AtomicsValidity = .ok;
+    const raw: u64 = blk: {
         defer if (lock_local) ab.unlockBuffer();
-        try atomicsRevalidate(self, live_ta, vd.i);
-        break :blk value.taAtomicLoadRaw(live_ta, vd.i);
+        status = atomicsCheckValid(live_ta, vd.i);
+        if (status != .ok) break :blk 0;
+        break :blk value.taAtomicLoadRawWithLock(live_ta, vd.i, lock_local);
     };
+    try atomicsThrowInvalid(self, status);
     return atomicsRawToValue(self, live_ta.kind, raw);
 }
 fn atomicsStoreFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -47441,13 +47463,15 @@ fn atomicsStoreFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
         const low64 = value.bigIntLow64(bv_root.slot(0).*.asObj());
         const live_ta = frame.slot(0).*.asObj().typedArray().?;
         const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-        const lock_local = !ab.is_shared;
+        const lock_local = ab.needsElementLock();
         if (lock_local) ab.lockBuffer();
+        var status: AtomicsValidity = .ok;
         {
             defer if (lock_local) ab.unlockBuffer();
-            try atomicsRevalidate(self, live_ta, vd.i);
-            value.taAtomicStoreRaw(live_ta, vd.i, low64);
+            status = atomicsCheckValid(live_ta, vd.i);
+            if (status == .ok) value.taAtomicStoreRawWithLock(live_ta, vd.i, low64, lock_local);
         }
+        try atomicsThrowInvalid(self, status);
         return bv_root.slot(0).*;
     }
     // store returns the *integer* value written, un-reduced (ToInteger, not
@@ -47455,13 +47479,15 @@ fn atomicsStoreFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const n = try atomicsCoerce(self, live_ta0, frame.slot(2).*);
     const live_ta = frame.slot(0).*.asObj().typedArray().?;
     const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-    const lock_local = !ab.is_shared;
+    const lock_local = ab.needsElementLock();
     if (lock_local) ab.lockBuffer();
+    var status: AtomicsValidity = .ok;
     {
         defer if (lock_local) ab.unlockBuffer();
-        try atomicsRevalidate(self, live_ta, vd.i);
-        value.taAtomicStoreRaw(live_ta, vd.i, value.taNumToRaw(live_ta.kind, n));
+        status = atomicsCheckValid(live_ta, vd.i);
+        if (status == .ok) value.taAtomicStoreRawWithLock(live_ta, vd.i, value.taNumToRaw(live_ta.kind, n), lock_local);
     }
+    try atomicsThrowInvalid(self, status);
     return Value.num(n);
 }
 fn atomicsCompareExchangeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -47480,13 +47506,16 @@ fn atomicsCompareExchangeFn(ctx: *anyopaque, this: Value, args: []const Value) v
     const replacement = try atomicsCoerceRaw(self, frame.slot(0).*.asObj().typedArray().?, frame.slot(3).*);
     const live_ta = frame.slot(0).*.asObj().typedArray().?;
     const ab = live_ta.buffer.arrayBuffer() orelse return self.throwError("TypeError", "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-    const lock_local = !ab.is_shared;
+    const lock_local = ab.needsElementLock();
     if (lock_local) ab.lockBuffer();
-    const old_raw = blk: {
+    var status: AtomicsValidity = .ok;
+    const old_raw: u64 = blk: {
         defer if (lock_local) ab.unlockBuffer();
-        try atomicsRevalidate(self, live_ta, vd.i);
-        break :blk value.taAtomicCasRaw(live_ta, vd.i, expected, replacement);
+        status = atomicsCheckValid(live_ta, vd.i);
+        if (status != .ok) break :blk 0;
+        break :blk value.taAtomicCasRawWithLock(live_ta, vd.i, expected, replacement, lock_local);
     };
+    try atomicsThrowInvalid(self, status);
     return atomicsRawToValue(self, live_ta.kind, old_raw);
 }
 fn atomicsIsLockFreeFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -64685,6 +64714,7 @@ pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!
         frame.slot(2).* = iterator;
         frame.slot(3).* = try self.getProperty(frame.slot(2).*, "next");
         var pair_values: Interpreter.RootedArgBuffer = .{};
+        pair_values.begin(self);
         defer pair_values.deinit(self);
         // Close the outer iterator if inner sequence conversion or pair
         // validation throws after a non-done step (#316).
@@ -66675,18 +66705,20 @@ fn rsTeeStreams(self: *Interpreter, stream: *value.Object) EvalError![2]*value.O
         try frame.slot(3).*.asObj().appendElement(self.arena, frame.slot(8 + index).*);
     }
     // Propagate asynchronous source errors via reader.closed to idle branches (#330).
-    if (rsReaderClosedPromise(frame.slot(1).*.asObj())) |closed_v| {
-        if (promise.promiseOf(closed_v)) |closed_p| {
-            const on_closed_rej = try rsNativeHandler(self, rsTeeClosedRejectedFn, "ReadableStream tee closed rejected");
-            const rej_root = try self.pushTempRoot(on_closed_rej);
-            defer self.restoreTempRoots(rej_root);
-            try promise.performThenDetached(
-                self,
-                closed_p,
-                Value.undef(),
-                self.tempRoot(rej_root, on_closed_rej),
-                frame.slot(2).*,
-            );
+    if (rsReaderClosedPromise(frame.slot(1).*.asObj()) != null) {
+        const on_closed_rej = try rsNativeHandler(self, rsTeeClosedRejectedFn, "ReadableStream tee closed rejected");
+        const rej_root = try self.pushTempRoot(on_closed_rej);
+        defer self.restoreTempRoots(rej_root);
+        if (rsReaderClosedPromise(frame.slot(1).*.asObj())) |closed_v| {
+            if (promise.promiseOf(closed_v)) |closed_p| {
+                try promise.performThenDetached(
+                    self,
+                    closed_p,
+                    Value.undef(),
+                    self.tempRoot(rej_root, on_closed_rej),
+                    frame.slot(2).*,
+                );
+            }
         }
     }
     return .{ frame.slot(8).*.asObj(), frame.slot(9).*.asObj() };

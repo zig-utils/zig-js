@@ -3982,6 +3982,7 @@ fn conditionStaticWaitForFn(ctx_ptr: *anyopaque, this: Value, args: []const Valu
             return err;
         };
         if (pred_slot == null) return Value.boolVal(notified);
+        if (!notified and timeout_ns != null and timeout_ns.? == 0) return Value.boolVal(false);
     }
 }
 

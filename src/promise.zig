@@ -2041,8 +2041,10 @@ pub fn thenRetainingAsyncActivation(
 /// receive `(settlement_value, context)` in their CallFrame, matching Bun's
 /// private `JSC__JSValue___then` bridge.
 pub fn performThenDetached(self: *Interpreter, p: *Promise, on_f: Value, on_r: Value, context: Value) EvalError!void {
-    const react_f = Reaction.initDetached(on_f).withExtraArgument(context);
-    const react_r = Reaction.initDetached(on_r).withExtraArgument(context);
+    const fh: ?Value = if (on_f.isCallable()) on_f else null;
+    const rh: ?Value = if (on_r.isCallable()) on_r else null;
+    const react_f = Reaction.initDetached(fh).withExtraArgument(context);
+    const react_r = Reaction.initDetached(rh).withExtraArgument(context);
     try performThenReactions(self, p, react_f, react_r);
 }
 

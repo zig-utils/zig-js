@@ -1051,8 +1051,12 @@ fn applyUnalignedRmw(comptime op: std.builtin.AtomicRmwOp, old: u64, raw: u64, s
 }
 
 pub fn taAtomicLoadRaw(ta: *const TypedArrayData, i: usize) u64 {
+    return taAtomicLoadRawWithLock(ta, i, false);
+}
+
+pub fn taAtomicLoadRawWithLock(ta: *const TypedArrayData, i: usize, already_locked: bool) u64 {
     const buf = ta.buffer.arrayBuffer().?;
-    const locked = atomicNeedsLock(buf);
+    const locked = !already_locked and atomicNeedsLock(buf);
     if (locked) buf.lockBuffer();
     defer {
         if (locked) buf.unlockBuffer();
@@ -1060,8 +1064,9 @@ pub fn taAtomicLoadRaw(ta: *const TypedArrayData, i: usize) u64 {
     const p = taElemPtr(ta, i) orelse return 0;
     const sz = ta.kind.byteSize();
     if (!isElemAligned(p, sz)) {
-        if (!locked) buf.lockBuffer();
-        defer if (!locked) buf.unlockBuffer();
+        const need_unaligned_lock = !already_locked and !locked;
+        if (need_unaligned_lock) buf.lockBuffer();
+        defer if (need_unaligned_lock) buf.unlockBuffer();
         const lp = taElemPtr(ta, i) orelse return 0;
         return readUnalignedLittle(lp, sz);
     }
@@ -1074,8 +1079,12 @@ pub fn taAtomicLoadRaw(ta: *const TypedArrayData, i: usize) u64 {
 }
 
 pub fn taAtomicStoreRaw(ta: *const TypedArrayData, i: usize, raw: u64) void {
+    taAtomicStoreRawWithLock(ta, i, raw, false);
+}
+
+pub fn taAtomicStoreRawWithLock(ta: *const TypedArrayData, i: usize, raw: u64, already_locked: bool) void {
     const buf = ta.buffer.arrayBuffer().?;
-    const locked = atomicNeedsLock(buf);
+    const locked = !already_locked and atomicNeedsLock(buf);
     if (locked) buf.lockBuffer();
     defer {
         if (locked) buf.unlockBuffer();
@@ -1083,8 +1092,9 @@ pub fn taAtomicStoreRaw(ta: *const TypedArrayData, i: usize, raw: u64) void {
     const p = taElemPtr(ta, i) orelse return;
     const sz = ta.kind.byteSize();
     if (!isElemAligned(p, sz)) {
-        if (!locked) buf.lockBuffer();
-        defer if (!locked) buf.unlockBuffer();
+        const need_unaligned_lock = !already_locked and !locked;
+        if (need_unaligned_lock) buf.lockBuffer();
+        defer if (need_unaligned_lock) buf.unlockBuffer();
         const lp = taElemPtr(ta, i) orelse return;
         writeUnalignedLittle(lp, sz, raw);
         return;
@@ -1100,8 +1110,12 @@ pub fn taAtomicStoreRaw(ta: *const TypedArrayData, i: usize, raw: u64) void {
 /// One atomic read-modify-write; returns the previous raw bits. Integer ops
 /// wrap modulo the element width, matching the spec's modular arithmetic.
 pub fn taAtomicRmwRaw(comptime op: std.builtin.AtomicRmwOp, ta: *const TypedArrayData, i: usize, raw: u64) u64 {
+    return taAtomicRmwRawWithLock(op, ta, i, raw, false);
+}
+
+pub fn taAtomicRmwRawWithLock(comptime op: std.builtin.AtomicRmwOp, ta: *const TypedArrayData, i: usize, raw: u64, already_locked: bool) u64 {
     const buf = ta.buffer.arrayBuffer().?;
-    const locked = atomicNeedsLock(buf);
+    const locked = !already_locked and atomicNeedsLock(buf);
     if (locked) buf.lockBuffer();
     defer {
         if (locked) buf.unlockBuffer();
@@ -1109,8 +1123,9 @@ pub fn taAtomicRmwRaw(comptime op: std.builtin.AtomicRmwOp, ta: *const TypedArra
     const p = taElemPtr(ta, i) orelse return 0;
     const sz = ta.kind.byteSize();
     if (!isElemAligned(p, sz)) {
-        if (!locked) buf.lockBuffer();
-        defer if (!locked) buf.unlockBuffer();
+        const need_unaligned_lock = !already_locked and !locked;
+        if (need_unaligned_lock) buf.lockBuffer();
+        defer if (need_unaligned_lock) buf.unlockBuffer();
         const lp = taElemPtr(ta, i) orelse return 0;
         const old = readUnalignedLittle(lp, sz);
         writeUnalignedLittle(lp, sz, applyUnalignedRmw(op, old, raw, sz));
@@ -1127,8 +1142,12 @@ pub fn taAtomicRmwRaw(comptime op: std.builtin.AtomicRmwOp, ta: *const TypedArra
 /// One atomic compare-exchange; returns the previous raw bits (== `expected`
 /// when the swap happened, per `Atomics.compareExchange` semantics).
 pub fn taAtomicCasRaw(ta: *const TypedArrayData, i: usize, expected: u64, replacement: u64) u64 {
+    return taAtomicCasRawWithLock(ta, i, expected, replacement, false);
+}
+
+pub fn taAtomicCasRawWithLock(ta: *const TypedArrayData, i: usize, expected: u64, replacement: u64, already_locked: bool) u64 {
     const buf = ta.buffer.arrayBuffer().?;
-    const locked = atomicNeedsLock(buf);
+    const locked = !already_locked and atomicNeedsLock(buf);
     if (locked) buf.lockBuffer();
     defer {
         if (locked) buf.unlockBuffer();
@@ -1136,8 +1155,9 @@ pub fn taAtomicCasRaw(ta: *const TypedArrayData, i: usize, expected: u64, replac
     const p = taElemPtr(ta, i) orelse return 0;
     const sz = ta.kind.byteSize();
     if (!isElemAligned(p, sz)) {
-        if (!locked) buf.lockBuffer();
-        defer if (!locked) buf.unlockBuffer();
+        const need_unaligned_lock = !already_locked and !locked;
+        if (need_unaligned_lock) buf.lockBuffer();
+        defer if (need_unaligned_lock) buf.unlockBuffer();
         const lp = taElemPtr(ta, i) orelse return 0;
         const mask: u64 = switch (sz) {
             1 => 0xff,
@@ -2654,6 +2674,11 @@ pub const RetiredErrorName = struct {
     next: ?*RetiredErrorName = null,
 };
 
+pub const ErrorRetired = struct {
+    names: ?*RetiredErrorName = null,
+    stacks: ?*ErrorStack = null,
+};
+
 pub const SparseArrayIndexHashContext = struct {
     seed: u64,
 
@@ -2688,7 +2713,7 @@ pub const ObjectRareState = union(ObjectRareTag) {
     error_state: struct {
         name: []const u8 = "",
         name_owned: bool = false,
-        ctor: ?[]const u8 = null,
+        ctor: ObjectOptionalBytes = .{},
         stack: ?*ErrorStack = null,
         /// The stack record and its frame slice belong to the object's own
         /// backing and are released with it (see `setErrorStackFrames`).
@@ -2696,8 +2721,8 @@ pub const ObjectRareState = union(ObjectRareTag) {
         /// Under `parallel_js`, replaced error names and stacks stay alive
         /// until GC finalization so concurrent lock-free readers of borrowed
         /// slices from `errorName()` / `errorStackFrames()` cannot UAF (#98).
-        retired_names: ?*RetiredErrorName = null,
-        retired_stacks: ?*ErrorStack = null,
+        /// Boxed behind a single pointer so `ObjectColdState` stays <= 256 bytes.
+        retired: ?*ErrorRetired = null,
         stack_materialized: bool = false,
         wasm_uncatchable: bool = false,
     },
@@ -4199,7 +4224,7 @@ pub const Object = struct {
         defer @constCast(self).unlockBacking(backing_locked);
         const cold = self.coldState() orelse return null;
         if (!cold.hasRare(.error_state)) return null;
-        return cold.rare.error_state.ctor;
+        return cold.rare.error_state.ctor.get();
     }
 
     pub inline fn errorStackFrames(self: *const Object) []const ErrorStackFrame {
@@ -5096,6 +5121,8 @@ pub const Object = struct {
         const backing = self.backingFor(fallback, "cold");
         const defer_free = element_locks_enabled.load(.acquire);
         var retired_node: ?*RetiredErrorName = if (defer_free) try backing.create(RetiredErrorName) else null;
+        errdefer if (retired_node) |unused| backing.destroy(unused);
+        var retired_box: ?*ErrorRetired = if (defer_free) try backing.create(ErrorRetired) else null;
         var prev_name: []const u8 = "";
         var prev_owned = false;
         {
@@ -5104,15 +5131,23 @@ pub const Object = struct {
             prev_name = state.name;
             prev_owned = state.name_owned;
             if (defer_free and prev_owned and prev_name.len != 0) {
+                const box = state.retired orelse blk: {
+                    const fresh = retired_box.?;
+                    retired_box = null;
+                    fresh.* = .{};
+                    state.retired = fresh;
+                    break :blk fresh;
+                };
                 const node = retired_node.?;
                 retired_node = null;
-                node.* = .{ .bytes = prev_name, .next = state.retired_names };
-                state.retired_names = node;
+                node.* = .{ .bytes = prev_name, .next = box.names };
+                box.names = node;
                 prev_owned = false;
             }
             state.name = name;
             state.name_owned = false;
         }
+        if (retired_box) |unused| backing.destroy(unused);
         if (retired_node) |unused| backing.destroy(unused);
         if (prev_owned and prev_name.len != 0) backing.free(prev_name);
     }
@@ -5125,6 +5160,8 @@ pub const Object = struct {
         errdefer if (owned and copy.len != 0) backing.free(copy);
         const defer_free = element_locks_enabled.load(.acquire);
         var retired_node: ?*RetiredErrorName = if (defer_free) try backing.create(RetiredErrorName) else null;
+        errdefer if (retired_node) |unused| backing.destroy(unused);
+        var retired_box: ?*ErrorRetired = if (defer_free) try backing.create(ErrorRetired) else null;
         var prev_name: []const u8 = "";
         var prev_owned = false;
         {
@@ -5133,15 +5170,23 @@ pub const Object = struct {
             prev_name = state.name;
             prev_owned = state.name_owned;
             if (defer_free and prev_owned and prev_name.len != 0) {
+                const box = state.retired orelse blk: {
+                    const fresh = retired_box.?;
+                    retired_box = null;
+                    fresh.* = .{};
+                    state.retired = fresh;
+                    break :blk fresh;
+                };
                 const node = retired_node.?;
                 retired_node = null;
-                node.* = .{ .bytes = prev_name, .next = state.retired_names };
-                state.retired_names = node;
+                node.* = .{ .bytes = prev_name, .next = box.names };
+                box.names = node;
                 prev_owned = false;
             }
             state.name = copy;
             state.name_owned = owned and copy.len != 0;
         }
+        if (retired_box) |unused| backing.destroy(unused);
         if (retired_node) |unused| backing.destroy(unused);
         if (prev_owned and prev_name.len != 0) backing.free(prev_name);
     }
@@ -5150,7 +5195,7 @@ pub const Object = struct {
         const state = try self.ensureRare(fallback, .error_state, .{});
         const backing_locked = self.lockBacking();
         defer self.unlockBacking(backing_locked);
-        state.ctor = name;
+        state.ctor = .init(name);
     }
 
     /// Record an error object's structured stack. The frames and their frame
@@ -5162,6 +5207,7 @@ pub const Object = struct {
         const backing = self.backingFor(fallback, "cold");
         const defer_free = element_locks_enabled.load(.acquire);
         if (frames.len == 0) {
+            var retired_box: ?*ErrorRetired = if (defer_free) try backing.create(ErrorRetired) else null;
             var previous: ?*ErrorStack = null;
             var previous_owned = false;
             {
@@ -5170,13 +5216,21 @@ pub const Object = struct {
                 previous = state.stack;
                 previous_owned = state.stack_owned;
                 if (defer_free and previous_owned) if (previous) |old| {
-                    old.retired_next = state.retired_stacks;
-                    state.retired_stacks = old;
+                    const box = state.retired orelse blk: {
+                        const fresh = retired_box.?;
+                        retired_box = null;
+                        fresh.* = .{};
+                        state.retired = fresh;
+                        break :blk fresh;
+                    };
+                    old.retired_next = box.stacks;
+                    box.stacks = old;
                     previous_owned = false;
                 };
                 state.stack = null;
                 state.stack_owned = false;
             }
+            if (retired_box) |unused| backing.destroy(unused);
             if (previous_owned) if (previous) |old| {
                 if (old.text_storage.len != 0) backing.free(old.text_storage);
                 if (old.frames.len != 0) backing.free(old.frames);
@@ -5195,6 +5249,7 @@ pub const Object = struct {
         }
         const text_storage: []u8 = if (total_text == 0) &.{} else try backing.alloc(u8, total_text);
         errdefer if (owned and text_storage.len != 0) backing.free(text_storage);
+        var retired_box: ?*ErrorRetired = if (defer_free) try backing.create(ErrorRetired) else null;
         var cursor: usize = 0;
         for (copied_frames) |*frame| {
             if (frame.function_name.len != 0) {
@@ -5219,13 +5274,21 @@ pub const Object = struct {
             previous = state.stack;
             previous_owned = state.stack_owned;
             if (defer_free and previous_owned) if (previous) |old| {
-                old.retired_next = state.retired_stacks;
-                state.retired_stacks = old;
+                const box = state.retired orelse blk: {
+                    const fresh = retired_box.?;
+                    retired_box = null;
+                    fresh.* = .{};
+                    state.retired = fresh;
+                    break :blk fresh;
+                };
+                old.retired_next = box.stacks;
+                box.stacks = old;
                 previous_owned = false;
             };
             state.stack = stack;
             state.stack_owned = owned;
         }
+        if (retired_box) |unused| backing.destroy(unused);
         if (previous_owned) if (previous) |old| {
             if (old.text_storage.len != 0) backing.free(old.text_storage);
             if (old.frames.len != 0) backing.free(old.frames);

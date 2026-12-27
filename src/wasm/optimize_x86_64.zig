@@ -519,7 +519,6 @@ fn checkEligibility(
                 if (instr.imm.idx >= mod.totalGlobals()) return null;
                 const gty = mod.globalType(instr.imm.idx);
                 if (!isScalarValType(gty.val)) return null;
-                if (gty.val == .v128 and gty.mutable) return null;
                 if (gty.val == .v128) info.has_v128 = true;
             },
             .call, .return_call => {
@@ -3063,7 +3062,8 @@ const Compiler = struct {
             },
             .global_get => {
                 const gidx = instr.imm.idx;
-                const gvt = globalValType(self.mod, gidx).?;
+                const gty = self.mod.globalType(gidx);
+                const gvt = gty.val;
                 // Allocate destination register BEFORE loading `ctx.globals[gidx]`
                 // into `temp_gpr` (`r11`), since `allocXmm`/`allocGpr` may spill or
                 // materialize deferred flags via `temp_gpr`.
@@ -3071,7 +3071,9 @@ const Compiler = struct {
                     const dst = try self.allocXmm();
                     try self.asm_.load64(temp_gpr, ctxMem("globals"));
                     try self.asm_.load64(temp_gpr, Mem.baseDisp(temp_gpr, @intCast(@as(i64, gidx) * 8)));
+                    if (gty.mutable) try self.asm_.mfence();
                     try self.asm_.loadDqu(dst, Mem.baseDisp(temp_gpr, 0));
+                    if (gty.mutable) try self.asm_.mfence();
                     try self.vstack.append(self.allocator, .{ .v128_xmm = dst });
                 } else if (gvt == .f32 or gvt == .f64) {
                     const dst = try self.allocXmm();
@@ -3095,7 +3097,9 @@ const Compiler = struct {
                     const x = try self.materializeV128(val, 0);
                     try self.asm_.load64(temp_gpr, ctxMem("globals"));
                     try self.asm_.load64(temp_gpr, Mem.baseDisp(temp_gpr, @intCast(@as(i64, gidx) * 8)));
+                    try self.asm_.mfence();
                     try self.asm_.storeDqu(Mem.baseDisp(temp_gpr, 0), x);
+                    try self.asm_.mfence();
                     self.releaseXmm(x);
                 } else {
                     const r = try self.readGpr(val, 0);

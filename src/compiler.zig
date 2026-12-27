@@ -8243,7 +8243,9 @@ pub const Compiler = struct {
         const done_loop = try self.chunk.emit(.jump_if_false, 0);
         _ = try self.chunk.emit(.await_op, 0);
         _ = try self.chunk.emit(.pop, 0);
-        try self.emitPopHandler();
+        // Pop the per-iteration handler on the back-edge without decrementing
+        // compile-time `handler_depth`; `done_loop` below closes it once.
+        _ = try self.chunk.emit(.pop_handler, 0);
         _ = try self.chunk.emit(.jump, @intCast(loop_top));
         self.chunk.code.items[guard].a = @intCast(self.chunk.here());
         _ = try self.chunk.emit(.dispose_record_error, 0);

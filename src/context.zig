@@ -7553,6 +7553,10 @@ pub const Context = struct {
         for (self.abort_signal_timeout_owners.items) |sig_owner| sig_owner.rooted = false;
         self.unlockAbortSignalTimeouts();
         self.private_strong_roots.clearRetainingCapacity();
+        for (self.protected_values.items) |handle| self.gpa.destroy(handle);
+        self.protected_values.clearRetainingCapacity();
+        self.c_api_handles.clearRetainingCapacity();
+        self.c_api_handle_index.clearRetainingCapacity();
         state.realms.retireQuiescent(self) catch |err| switch (err) {
             error.RealmNotRegistered => {
                 if (state.realms.realmForId(self.gc_realm_id) != self) return err;
@@ -7563,13 +7567,7 @@ pub const Context = struct {
         owner.collectGarbage();
         self.runDeferredPostSweepCallbacks();
         gc_mod.restoreActiveContext(saved);
-        // Keep `protected_values` and `c_api_handles` intact until `releaseRetired`
-        // succeeds so retrying after `error.RealmCellsRemain` never UAFs (#161).
         try state.realms.releaseRetired(self);
-        for (self.protected_values.items) |handle| self.gpa.destroy(handle);
-        self.protected_values.clearRetainingCapacity();
-        self.c_api_handles.clearRetainingCapacity();
-        self.c_api_handle_index.clearRetainingCapacity();
 
         self.gc = null;
         self.gc_binding = null;

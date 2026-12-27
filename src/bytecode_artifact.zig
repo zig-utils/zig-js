@@ -495,7 +495,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
 
     for (chunk.binding_reference_plans.items) |plan| {
         if (plan.name_index >= name_len) return error.InvalidOperandIndex;
-        if (plan.environment_depth != bc.delete_name_full_environment_depth and plan.environment_depth > total_env_enters)
+        if (plan.environment_depth != bc.delete_name_full_environment_depth and plan.environment_depth > max_upval_depth)
             return error.InvalidOperandIndex;
         if (plan.direct_eval_frame_depth) |d| {
             if (d > max_upval_depth) return error.InvalidOperandIndex;
@@ -532,9 +532,9 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
         }
     }
     for (chunk.direct_eval_plans.items) |plan| {
-        if (plan.current_environment_depth > total_env_enters) return error.InvalidSlotMetadata;
+        if (plan.current_environment_depth > max_upval_depth) return error.InvalidSlotMetadata;
         for (plan.scopes) |scope| {
-            if (scope.frame_depth > max_upval_depth or scope.environment_depth > total_env_enters)
+            if (scope.frame_depth > max_upval_depth or scope.environment_depth > max_upval_depth)
                 return error.InvalidSlotMetadata;
             for (scope.bindings) |binding| {
                 if (binding.slot >= max_chunk_slots) return error.InvalidSlotMetadata;
@@ -542,7 +542,7 @@ pub fn validateChunk(chunk: *const bc.Chunk) BytecodeArtifactError!void {
             }
         }
         for (plan.frame_boundaries) |fb| {
-            if (fb.child_frame_depth > max_upval_depth or fb.environment_depth > total_env_enters)
+            if (fb.child_frame_depth > max_upval_depth or fb.environment_depth > max_upval_depth)
                 return error.InvalidSlotMetadata;
         }
     }

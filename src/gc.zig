@@ -2034,13 +2034,24 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
                 cold.rare.error_state.name = "";
                 cold.rare.error_state.name_owned = false;
             }
-            var retired_name = cold.rare.error_state.retired_names;
-            cold.rare.error_state.retired_names = null;
-            while (retired_name) |node| {
-                const next = node.next;
-                if (node.bytes.len != 0) a.free(node.bytes);
-                a.destroy(node);
-                retired_name = next;
+            if (cold.rare.error_state.retired) |retired| {
+                cold.rare.error_state.retired = null;
+                var retired_name = retired.names;
+                while (retired_name) |node| {
+                    const next = node.next;
+                    if (node.bytes.len != 0) a.free(node.bytes);
+                    a.destroy(node);
+                    retired_name = next;
+                }
+                var retired_stack = retired.stacks;
+                while (retired_stack) |stack| {
+                    const next = stack.retired_next;
+                    if (stack.text_storage.len != 0) a.free(stack.text_storage);
+                    if (stack.frames.len != 0) a.free(stack.frames);
+                    a.destroy(stack);
+                    retired_stack = next;
+                }
+                a.destroy(retired);
             }
             if (cold.rare.error_state.stack_owned) {
                 if (cold.rare.error_state.stack) |stack| {
@@ -2050,15 +2061,6 @@ fn finalizeObjectBacking(o: *Object, a: std.mem.Allocator) usize {
                 }
                 cold.rare.error_state.stack = null;
                 cold.rare.error_state.stack_owned = false;
-            }
-            var retired_stack = cold.rare.error_state.retired_stacks;
-            cold.rare.error_state.retired_stacks = null;
-            while (retired_stack) |stack| {
-                const next = stack.retired_next;
-                if (stack.text_storage.len != 0) a.free(stack.text_storage);
-                if (stack.frames.len != 0) a.free(stack.frames);
-                a.destroy(stack);
-                retired_stack = next;
             }
         }
         a.destroy(cold);
