@@ -211,7 +211,7 @@ pub const LicmPlan = struct {
                         return error.HoistedAcrossEffectBarrier;
                     if (loopHasEffectBarrier(plan, chunk, &rep, &bce, loop, node.lhs))
                         return error.HoistedAcrossEffectBarrier;
-                    if (blockHasEarlierEffect(plan, chunk, &cfg, loop, node))
+                    if (blockHasEarlierEffect(plan, chunk, &cfg, loop, node, h.original_block))
                         return error.HoistedAcrossEffectBarrier;
                     if (!blockDominatesAllLoopExits(&cfg, plan, loop, h.original_block))
                         return error.SpeculativeGuardWithoutExitDominance;

@@ -4172,7 +4172,15 @@ fn isExoticVirtualAtomicsKey(o: *const value.Object, key: []const u8) bool {
         if (bp.isString()) {
             if (std.mem.eql(u8, key, "length")) return true;
             if (value.canonicalIndex(key)) |idx| {
-                if (idx < value.utf16Len(bp.asStr())) return true;
+                var utf16_units: usize = 0;
+                for (bp.asStr()) |b| {
+                    if (b >= 0xf0) {
+                        utf16_units += 2;
+                    } else if (b < 0x80 or b >= 0xc0) {
+                        utf16_units += 1;
+                    }
+                }
+                if (idx < utf16_units) return true;
             }
         }
     }

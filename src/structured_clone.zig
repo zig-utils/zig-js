@@ -444,7 +444,7 @@ const Serializer = struct {
         }
     }
 
-    fn isNonCloneableHostObject(obj: *const value.Object) bool {
+    fn isNonCloneableHostObject(obj: *value.Object) bool {
         if (obj.behavior.is_finalization_registry or obj.behavior.is_shadow_realm or
             obj.behavior.is_abort_signal or obj.behavior.is_form_data)
             return true;

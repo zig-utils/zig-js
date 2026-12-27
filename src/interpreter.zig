@@ -7155,9 +7155,11 @@ pub const Interpreter = struct {
                     const v = try self.eval(a.value);
                     const value_root = try self.pushTempRoot(v);
                     var key_buffer: [24]u8 = undefined;
+                    var key_scratch = self.stringScratch();
+                    defer key_scratch.deinit();
                     try self.initializePublicClassField(
                         self.tempRoot(reference.base_root, reference.base),
-                        try reference.key(self, &key_buffer),
+                        try reference.key(self, &key_buffer, key_scratch.allocator()),
                         self.tempRoot(value_root, v),
                     );
                     break :blk self.tempRoot(value_root, v);
@@ -11921,24 +11923,24 @@ pub const Interpreter = struct {
             const alloc = buf.heap_alloc orelse blk: {
                 const a = gc_mod.temporaryAllocator(self.arena);
                 const init_cap = @max(buf.roots.values.len + 1, 16);
-                const init_mem = try a.alloc(Value, init_cap);
-                const cur_stack = buf.roots.values;
-                @memcpy(init_mem[0..cur_stack.len], cur_stack);
-                buf.heap = .{ .items = init_mem[0..cur_stack.len], .capacity = init_cap };
+                var new_list: std.ArrayListUnmanaged(Value) = .empty;
+                try new_list.ensureTotalCapacity(a, init_cap);
+                new_list.appendSliceAssumeCapacity(buf.roots.values);
+                buf.heap = new_list;
                 buf.heap_alloc = a;
                 buf.roots.values = buf.heap.items;
                 break :blk a;
             };
             if (buf.heap.items.len == buf.heap.capacity) {
                 const new_cap = @max(buf.heap.capacity * 2, 16);
-                const new_mem = try alloc.alloc(Value, new_cap);
-                const old_items = buf.heap.items;
-                const old_cap = buf.heap.capacity;
-                @memcpy(new_mem[0..old_items.len], old_items);
-                new_mem[old_items.len] = item_frame.values[0];
-                buf.heap = .{ .items = new_mem[0 .. old_items.len + 1], .capacity = new_cap };
+                var new_list: std.ArrayListUnmanaged(Value) = .empty;
+                try new_list.ensureTotalCapacity(alloc, new_cap);
+                new_list.appendSliceAssumeCapacity(buf.heap.items);
+                new_list.appendAssumeCapacity(item_frame.values[0]);
+                var old_list = buf.heap;
+                buf.heap = new_list;
                 buf.roots.values = buf.heap.items;
-                if (old_cap > 0) alloc.free(old_items.ptr[0..old_cap]);
+                old_list.deinit(alloc);
                 return;
             }
             buf.heap.appendAssumeCapacity(item_frame.values[0]);
@@ -37046,7 +37048,7 @@ fn typedArrayMethod(self: *Interpreter, o: *value.Object, name: []const u8, args
 /// comparator has raw numeric fast paths in `taSortDefault`.
 fn taSortDefaultOneByte(src: *const value.TypedArrayData, dst: *value.TypedArrayData, len: usize) bool {
     const is_signed = switch (src.kind) {
-        .u8, .u8_clamped => false,
+        .u8, .u8c => false,
         .i8 => true,
         else => return false,
     };

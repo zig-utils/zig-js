@@ -1063,8 +1063,9 @@ fn verifyAbstractStack(scratch_allocator: std.mem.Allocator, chunk: *const bc.Ch
         if (next_depth > max_chunk_slots) return error.ResourceLimitExceeded;
 
         // Helper closure-style target enqueue (monotone decreasing minimum depth).
-        const targets: [3]?struct { target: u32, depth: u32 } = blk: {
-            var list: [3]?struct { target: u32, depth: u32 } = .{ null, null, null };
+        const Edge = struct { target: u32, depth: u32 };
+        const targets: [3]?Edge = blk: {
+            var list: [3]?Edge = .{ null, null, null };
             var n: usize = 0;
             if (eff.falls_through and pc + 1 < code.len) {
                 list[n] = .{ .target = pc + 1, .depth = next_depth };

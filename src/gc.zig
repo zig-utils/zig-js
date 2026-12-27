@@ -846,8 +846,8 @@ test "Wasm relocation: Object rare state rewrites every JavaScript-bearing slot"
     for (&wrappers) |*wrapper| wrapper.* = .{};
 
     var instance_imports = [_]Value{Value.obj(&old_objects[1])};
-    var instance_global = std.atomic.Value(u64).init(Value.obj(&old_objects[3]).rawBits());
-    var instance_global_refs = [_]*std.atomic.Value(u64){&instance_global};
+    var instance_global = value.WasmGlobalRefCell{ .bits = std.atomic.Value(u64).init(Value.obj(&old_objects[3]).rawBits()) };
+    var instance_global_refs = [_]*value.WasmGlobalRefCell{&instance_global};
     var instance_hidden = Value.obj(&old_objects[4]);
     const HiddenRoots = struct {
         fn trace(raw: *anyopaque, visitor: *anyopaque, mark: value.WasmGcMarkValueFn) void {

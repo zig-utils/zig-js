@@ -7102,7 +7102,7 @@ pub const Parser = struct {
             if (self.match(.semicolon)) continue; // stray semicolons allowed
             // A class element may carry a leading decorator list (decorators
             // precede `static`).
-            const member_decorators = if (self.check(.at)) try self.parseDecorators() else &[_]*Node{};
+            const member_decorators: []*Node = if (self.check(.at)) try self.parseDecorators() else &.{};
             const has_decorators = member_decorators.len != 0;
             try member_offsets.append(self.scratch_allocator, self.cur().pos);
             var is_static = false;

@@ -2712,8 +2712,8 @@ const OptCompiler = struct {
                     const fd = try self.allocFReg();
                     if (gty.mutable) {
                         // LDAR X10, [X9]; FMOV Dfd, X10 (#270)
-                        try self.emit32(0xc8df_fc00 | (9 << 5) | 10);
-                        try self.emit32(0x9e67_0000 | (10 << 5) | fd);
+                        try self.emit32(@as(u32, 0xc8df_fc00) | (9 << 5) | 10);
+                        try self.emit32(@as(u32, 0x9e67_0000) | (10 << 5) | fd);
                     } else {
                         self.asm_.loadFloat64(fd, 9, 0) catch return error.FrameTooLarge;
                     }
@@ -2722,7 +2722,7 @@ const OptCompiler = struct {
                     const rd = try self.allocReg();
                     if (gty.mutable) {
                         // LDAR Xrd, [X9] (#270)
-                        try self.emit32(0xc8df_fc00 | (9 << 5) | rd);
+                        try self.emit32(@as(u32, 0xc8df_fc00) | (9 << 5) | rd);
                     } else {
                         self.asm_.load64(rd, 9, 0) catch return error.FrameTooLarge;
                     }

@@ -6099,7 +6099,7 @@ pub const Context = struct {
             runtime_attribution_profiler = profile;
             break :blk profile.allocator();
         } else limited_gpa;
-        const arena_budget: ?ContextArena.BudgetProbe = if (budget_allocator) |ba| .{
+        const arena_budget: ?@import("context_arena.zig").GrowthBudget = if (budget_allocator) |ba| .{
             .context = ba,
             .remaining = BudgetAllocator.arenaRemaining,
         } else if (shared_owner) |owner|

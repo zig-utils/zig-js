@@ -1903,12 +1903,7 @@ fn importedTagTypeCompatible(tag: *const TagInst, target_mod: *const types.Modul
 /// `-0.0` internalize to `i31ref`; all other JS values remain `hostref` (#265).
 pub fn internalizeExternValue(host: js_value.Value) ValueSlot {
     if (host.isNull()) return .{ .gcref = null };
-    if (host.isInt32()) {
-        const i = host.asInt32();
-        if (i >= -(1 << 30) and i <= (1 << 30) - 1) {
-            return .{ .i31ref = @as(u32, @bitCast(i)) & 0x7fff_ffff };
-        }
-    } else if (host.isNumber()) {
+    if (host.isNumber()) {
         const n = host.asNum();
         if (std.math.isFinite(n) and !(n == 0.0 and std.math.signbit(n)) and
             @trunc(n) == n and n >= -1073741824.0 and n <= 1073741823.0)
