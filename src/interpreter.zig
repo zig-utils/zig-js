@@ -64345,23 +64345,25 @@ fn headersGetSetCookieFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const tmp = gc_mod.temporaryAllocator(self.arena);
-    const snapshot = (try headersRecord(self, this)).snapshot(tmp, .lower) catch |err| return headersThrow(self, err);
-    defer snapshot.deinit(tmp);
+    // O(1)-absent fast path: avoid snapshotting and sorting all headers (#316).
+    const cookies = (try headersRecord(self, this)).getSetCookieCopy(tmp) catch |err| return headersThrow(self, err);
+    defer {
+        for (cookies) |c| tmp.free(c);
+        tmp.free(cookies);
+    }
     var frame: OperandFrame(2) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = try self.newArray();
-    for (snapshot.rows) |row| {
-        if (std.mem.eql(u8, row.name, "set-cookie")) {
-            frame.slot(1).* = try headersStringValue(self, row.value);
-            try frame.slot(0).*.asObj().appendElement(self.arena, frame.slot(1).*);
-        }
+    for (cookies) |cookie| {
+        frame.slot(1).* = try headersStringValue(self, cookie);
+        try frame.slot(0).*.asObj().appendElement(self.arena, frame.slot(1).*);
     }
     return frame.slot(0).*;
 }
 fn headersSortedEntries(self: *Interpreter, this: Value) EvalError!*value.Object {
     const tmp = gc_mod.temporaryAllocator(self.arena);
-    const snapshot = (try headersRecord(self, this)).snapshot(tmp, .lower) catch |err| return headersThrow(self, err);
+    const snapshot = (try headersRecord(self, this)).snapshotFetchSorted(tmp) catch |err| return headersThrow(self, err);
     defer snapshot.deinit(tmp);
     var frame: OperandFrame(3) = .{};
     frame.enter(self);
@@ -64379,6 +64381,8 @@ fn headersSortedEntries(self: *Interpreter, this: Value) EvalError!*value.Object
 }
 fn headersForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    // WebIDL brand check must precede callback argument validation (#316).
+    _ = try headersRecord(self, this);
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isObject() or !cb.asObj().isCallableObject()) return self.throwError("TypeError", "Headers.forEach callback is not a function");
     const this_arg = if (args.len > 1) args[1] else Value.undef();
@@ -64479,9 +64483,14 @@ pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!
         if (!iterator.isObject()) return self.throwError("TypeError", "Headers initializer iterator is not an object");
         frame.slot(2).* = iterator;
         frame.slot(3).* = try self.getProperty(frame.slot(2).*, "next");
-        var entry_buf: Interpreter.RootedArgBuffer = .{};
-        defer entry_buf.deinit(self);
+        var pair_values: Interpreter.RootedArgBuffer = .{};
+        defer pair_values.deinit(self);
+        // Close the outer iterator if inner sequence conversion or pair
+        // validation throws after a non-done step (#316).
+        var close_on_err = false;
+        errdefer if (close_on_err) self.iteratorCloseKeepingThrow(frame.slot(2).*);
         while (true) {
+            close_on_err = false;
             const step = try self.callValueWithThis(frame.slot(3).*, &.{}, frame.slot(2).*);
             if (!step.isObject()) return self.throwError("TypeError", "Iterator result is not an object");
             const step_slot = try self.pushTempRoot(step);
@@ -64491,15 +64500,19 @@ pub fn fetchHeadersFill(self: *Interpreter, this: Value, init: Value) EvalError!
             }
             const val = try self.getProperty(self.tempRoot(step_slot, step), "value");
             self.restoreTempRoots(step_slot);
-            try entry_buf.append(self, val);
-        }
-        const entries = entry_buf.slice();
-        for (0..entries.len) |i| {
+            close_on_err = true;
             var pair_buf: Interpreter.RootedArgBuffer = .{};
             defer pair_buf.deinit(self);
-            const pair = try collectIterableInto(self, &pair_buf, entries[i]);
+            const pair = try collectIterableInto(self, &pair_buf, val);
             if (pair.len != 2) return self.throwError("TypeError", "Invalid header init: expected name/value pair");
-            try headersAppendRaw(self, frame.slot(0).*, pair[0], pair[1]);
+            try pair_values.append(self, pair[0]);
+            try pair_values.append(self, pair[1]);
+        }
+        close_on_err = false;
+        const collected = pair_values.slice();
+        var i: usize = 0;
+        while (i + 1 < collected.len) : (i += 2) {
+            try headersAppendRaw(self, frame.slot(0).*, collected[i], collected[i + 1]);
         }
         return;
     }
@@ -64689,6 +64702,8 @@ fn fdMethodEntryIn(self: *Interpreter, allocator: std.mem.Allocator, args: []con
 
 fn fdAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    // WebIDL brand check must precede argument count and coercion (#318).
+    _ = try fdList(self, this);
     var frame: OperandFrame(2) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -64702,6 +64717,7 @@ fn fdAppendFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError
 }
 fn fdSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try fdList(self, this);
     var frame: OperandFrame(3) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -64735,6 +64751,7 @@ fn fdSetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Va
 }
 fn fdGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try fdList(self, this);
     try fdRequireArgs(self, args, 1, "get");
     var frame: OperandFrame(1) = .{};
     frame.enter(self);
@@ -64752,6 +64769,7 @@ fn fdGetFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Va
 }
 fn fdGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try fdList(self, this);
     try fdRequireArgs(self, args, 1, "getAll");
     var frame: OperandFrame(2) = .{};
     frame.enter(self);
@@ -64773,6 +64791,7 @@ fn fdGetAllFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError
 }
 fn fdHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try fdList(self, this);
     try fdRequireArgs(self, args, 1, "has");
     var frame: OperandFrame(1) = .{};
     frame.enter(self);
@@ -64789,6 +64808,7 @@ fn fdHasFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Va
 }
 fn fdDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try fdList(self, this);
     try fdRequireArgs(self, args, 1, "delete");
     var frame: OperandFrame(2) = .{};
     frame.enter(self);
@@ -64813,6 +64833,7 @@ fn fdDeleteFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError
 }
 fn fdForEachFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    _ = try fdList(self, this);
     const cb = if (args.len > 0) args[0] else Value.undef();
     if (!cb.isObject() or !cb.asObj().isCallableObject()) return self.throwError("TypeError", "FormData.forEach callback is not a function");
     const this_arg = if (args.len > 1) args[1] else Value.undef();
@@ -64847,7 +64868,7 @@ fn fdIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            var frame: OperandFrame(3) = .{};
+            var frame: OperandFrame(5) = .{};
             frame.enter(self);
             defer frame.leave(self);
             frame.slot(0).* = this;
@@ -64867,7 +64888,16 @@ fn fdIterFn(comptime which: enum { entries, keys, values }) value.NativeFn {
                         try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
                     },
                     .values => try frame.slot(1).*.asObj().appendElement(self.arena, entry.value),
-                    .entries => try frame.slot(1).*.asObj().appendElement(self.arena, self.tempRoot(items_mark + idx, pair)),
+                    .entries => {
+                        // Return a fresh 2-element array so JS cannot mutate
+                        // FormData's internal entry pair (#317).
+                        frame.slot(4).* = entry.value;
+                        frame.slot(2).* = try self.newArray();
+                        frame.slot(3).* = try Value.strAlloc(self.arena, entry.name);
+                        try frame.slot(2).*.asObj().appendElement(self.arena, frame.slot(3).*);
+                        try frame.slot(2).*.asObj().appendElement(self.arena, frame.slot(4).*);
+                        try frame.slot(1).*.asObj().appendElement(self.arena, frame.slot(2).*);
+                    },
                 }
             }
             return try self.makeCursorIterator(frame.slot(1).*);
@@ -64881,7 +64911,15 @@ fn fdConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     // A form argument (HTMLFormElement) is the only accepted init; there is no
     // DOM here, so a supplied non-undefined argument is a conversion failure.
     if (args.len > 0 and !args[0].isUndefined()) return self.throwError("TypeError", "Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
-    return Value.obj((try fdAllocate(self)).obj);
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    const proto = try self.protoFromCtor("FormData");
+    if (proto) |p| frame.slot(0).* = Value.obj(p);
+    const allocated = try fdAllocate(self);
+    frame.slot(1).* = Value.obj(allocated.obj);
+    if (frame.slot(0).*.isObject()) frame.slot(1).*.asObj().setProtoAtomic(frame.slot(0).*.asObj());
+    return frame.slot(1).*;
 }
 
 pub const FormDataEntry = struct {
@@ -65041,7 +65079,7 @@ fn installFormData(env: *Environment, rs: *Shape, object_proto: *value.Object) E
     }
     const ctor = try gc_mod.allocObj(a);
     ctor.* = .{ .native = fdConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, ctor, "FormData", 1);
+    try installNativeProps(a, rs, ctor, "FormData", 0);
     try ctor.setOwn(a, rs, "prototype", Value.obj(proto));
     try ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
     try setConstructor(a, rs, proto, ctor);
@@ -65074,6 +65112,17 @@ fn blobNormalizeTypeIn(allocator: std.mem.Allocator, t: []const u8) EvalError![]
     for (t, 0..) |c, i| buf[i] = std.ascii.toLower(c);
     return buf;
 }
+fn toWebIdlLongLong(self: *Interpreter, input: Value) EvalError!f64 {
+    const n = try self.toNumberV(input);
+    if (!std.math.isFinite(n) or n == 0) return 0;
+    const t = @trunc(n);
+    const two64: f64 = 18446744073709551616.0;
+    const two63: f64 = 9223372036854775808.0;
+    var m = @mod(t, two64);
+    if (m < 0) m += two64;
+    if (m >= two63) m -= two64;
+    return m;
+}
 fn blobConcatPartsIn(self: *Interpreter, allocator: std.mem.Allocator, parts_v: Value) EvalError![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     if (parts_v.isUndefined()) return out.items;
@@ -65088,90 +65137,140 @@ fn blobConcatPartsIn(self: *Interpreter, allocator: std.mem.Allocator, parts_v: 
         if (blobIsBlob(part)) {
             if (!blobHasBytes(part.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
             try out.appendSlice(allocator, blobBytesOf(part.asObj()));
-        } else if (bufferSourceBytes(part)) |b| {
-            try out.appendSlice(allocator, b);
         } else {
-            var text_root: OperandFrame(1) = .{};
-            text_root.enter(self);
-            defer text_root.leave(self);
+            // BlobPart is non-[AllowShared]: reject SharedArrayBuffer and snapshot
+            // resizable/non-shared buffers under lockBuffer (#313).
             var part_scratch = self.stringScratch();
             defer part_scratch.deinit();
             const part_tmp = part_scratch.allocator();
-            try out.appendSlice(allocator, try wtf8ToUtf8Bytes(part_tmp, try self.toStringWtf8RootedIn(part_tmp, part, text_root.slot(0))));
+            const maybe_bytes: ?[]u8 = snapshotBufferSourceBytes(part_tmp, part, false) catch |err| switch (err) {
+                error.NotBufferSource => null,
+                error.SharedBufferNotAllowed => return self.throwError("TypeError", "SharedArrayBuffer is not allowed as a Blob part"),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (maybe_bytes) |b| {
+                try out.appendSlice(allocator, b);
+            } else {
+                var text_root: OperandFrame(1) = .{};
+                text_root.enter(self);
+                defer text_root.leave(self);
+                try out.appendSlice(allocator, try wtf8ToUtf8Bytes(part_tmp, try self.toStringWtf8RootedIn(part_tmp, part, text_root.slot(0))));
+            }
         }
     }
     return out.items;
 }
 fn blobMakeWithBuffer(self: *Interpreter, proto_name: []const u8, buf: *value.Object, blob_type: []const u8) EvalError!*value.Object {
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(buf);
     const obj = try gc_mod.allocObj(self.arena);
     const is_file = std.mem.eql(u8, proto_name, "File");
     obj.* = .{ .behavior = .{ .is_blob = true, .is_file = is_file } };
-    if (self.env.get(proto_name)) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) obj.setProtoAtomic(pp.asObj());
+    frame.slot(1).* = Value.obj(obj);
+    if (self.realmIntrinsicProto(proto_name)) |pp| {
+        frame.slot(1).*.asObj().setProtoAtomic(pp);
+    } else if (self.env.get(proto_name)) |c| if (c.isObject()) {
+        if (c.asObj().getOwn("prototype")) |pp| if (pp.isObject()) frame.slot(1).*.asObj().setProtoAtomic(pp.asObj());
     };
-    try obj.setOwn(self.arena, self.root_shape, "\x00blobbuf", Value.obj(buf));
-    try obj.setOwn(self.arena, self.root_shape, "\x00blobtype", try Value.strAlloc(self.arena, blob_type));
-    return obj;
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00blobbuf", frame.slot(0).*);
+    frame.slot(2).* = try Value.strAlloc(self.arena, blob_type);
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00blobtype", frame.slot(2).*);
+    return frame.slot(1).*.asObj();
 }
 fn blobMake(self: *Interpreter, proto_name: []const u8, bytes: []const u8, blob_type: []const u8) EvalError!*value.Object {
+    var frame: OperandFrame(1) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
     const buf = try self.makeArrayBuffer(bytes.len);
-    if (bytes.len > 0) @memcpy(buf.arrayBuffer().?.bytes()[0..bytes.len], bytes);
-    return blobMakeWithBuffer(self, proto_name, buf, blob_type);
+    frame.slot(0).* = Value.obj(buf);
+    if (bytes.len > 0) @memcpy(frame.slot(0).*.asObj().arrayBuffer().?.bytes()[0..bytes.len], bytes);
+    return blobMakeWithBuffer(self, proto_name, frame.slot(0).*.asObj(), blob_type);
 }
 fn blobMakeNativeFile(self: *Interpreter, raw_blob: *anyopaque, filename: []const u8) EvalError!*value.Object {
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
     const obj = try gc_mod.allocObj(self.arena);
     obj.* = .{
         .behavior = .{ .is_blob = true, .is_file = true },
         .private_data = raw_blob,
         .private_data_tag = .form_data_native_blob,
     };
-    if (self.env.get("File")) |c| if (c.isObject()) {
-        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) obj.setProtoAtomic(p.asObj());
+    frame.slot(0).* = Value.obj(obj);
+    if (self.realmIntrinsicProto("File")) |p| {
+        frame.slot(0).*.asObj().setProtoAtomic(p);
+    } else if (self.env.get("File")) |c| if (c.isObject()) {
+        if (c.asObj().getOwn("prototype")) |p| if (p.isObject()) frame.slot(0).*.asObj().setProtoAtomic(p.asObj());
     };
-    try obj.setOwn(self.arena, self.root_shape, "\x00blobtype", Value.str(""));
-    try obj.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, filename));
-    try obj.setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(0));
-    return obj;
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00blobtype", Value.str(""));
+    frame.slot(1).* = try Value.strAlloc(self.arena, filename);
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00filename", frame.slot(1).*);
+    try frame.slot(0).*.asObj().setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(agent.wallNowMs()));
+    return frame.slot(0).*.asObj();
 }
 fn blobCloneAsFile(self: *Interpreter, source: *value.Object, filename: []const u8) EvalError!*value.Object {
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = Value.obj(source);
     var scratch = self.stringScratch();
     defer scratch.deinit();
-    const normalized_name = try wtf8ToUtf8Bytes(scratch.allocator(), filename);
-    if (!blobHasBytes(source)) {
-        const raw = source.private_data orelse return self.throwError("TypeError", "Native Blob identity is unavailable");
+    const tmp = scratch.allocator();
+    const normalized_name = try wtf8ToUtf8Bytes(tmp, filename);
+    if (!blobHasBytes(frame.slot(0).*.asObj())) {
+        const raw = frame.slot(0).*.asObj().private_data orelse return self.throwError("TypeError", "Native Blob identity is unavailable");
         return blobMakeNativeFile(self, raw, normalized_name);
     }
-    const type_value = source.getOwn("\x00blobtype");
-    const blob_type = if (type_value != null and type_value.?.isString()) type_value.?.asStr() else "";
-    const clone = try blobMake(self, "File", blobBytesOf(source), blob_type);
-    try clone.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, normalized_name));
-    const last_modified = if (source.behavior.is_file) source.getOwn("\x00filemod") orelse Value.num(0) else Value.num(0);
-    try clone.setOwn(self.arena, self.root_shape, "\x00filemod", last_modified);
-    if (source.private_data_tag == .form_data_native_blob) {
-        clone.private_data = source.private_data;
-        clone.private_data_tag = .form_data_native_blob;
+    const type_value = frame.slot(0).*.asObj().getOwn("\x00blobtype");
+    const blob_type = if (type_value != null and type_value.?.isString()) try tmp.dupe(u8, type_value.?.asStr()) else "";
+    const bytes_copy = try tmp.dupe(u8, blobBytesOf(frame.slot(0).*.asObj()));
+    frame.slot(1).* = Value.obj(try blobMake(self, "File", bytes_copy, blob_type));
+    frame.slot(2).* = try Value.strAlloc(self.arena, normalized_name);
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00filename", frame.slot(2).*);
+    const live_src = frame.slot(0).*.asObj();
+    const last_modified = if (live_src.behavior.is_file)
+        live_src.getOwn("\x00filemod") orelse Value.num(agent.wallNowMs())
+    else
+        Value.num(agent.wallNowMs());
+    frame.slot(3).* = last_modified;
+    try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00filemod", frame.slot(3).*);
+    const live_src2 = frame.slot(0).*.asObj();
+    if (live_src2.private_data_tag == .form_data_native_blob) {
+        frame.slot(1).*.asObj().private_data = live_src2.private_data;
+        frame.slot(1).*.asObj().private_data_tag = .form_data_native_blob;
     }
-    return clone;
+    return frame.slot(1).*.asObj();
 }
 fn blobConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'Blob': Please use the 'new' operator");
+    var frame: OperandFrame(4) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    // 0: parts, 1: options, 2: ty_root, 3: proto / result
+    frame.slot(0).* = if (args.len > 0) args[0] else Value.undef();
+    frame.slot(1).* = if (args.len > 1) args[1] else Value.undef();
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const bytes = try blobConcatPartsIn(self, tmp, if (args.len > 0) args[0] else Value.undef());
+    const bytes = try blobConcatPartsIn(self, tmp, frame.slot(0).*);
     var ty: []const u8 = "";
-    if (args.len > 1 and args[1].isObject()) {
-        const tv = try self.getProperty(args[1], "type");
+    if (!frame.slot(1).*.isUndefined() and !frame.slot(1).*.isNull()) {
+        if (!builtins.isRealObject(frame.slot(1).*))
+            return self.throwError("TypeError", "Failed to construct 'Blob': options must be an object");
+        const tv = try self.getProperty(frame.slot(1).*, "type");
         if (!tv.isUndefined()) {
-            var ty_root: OperandFrame(1) = .{};
-            ty_root.enter(self);
-            defer ty_root.leave(self);
-            ty = try blobNormalizeTypeIn(tmp, try self.toStringWtf8RootedIn(tmp, tv, ty_root.slot(0)));
+            ty = try blobNormalizeTypeIn(tmp, try self.toStringWtf8RootedIn(tmp, tv, frame.slot(2)));
         }
     }
-    return Value.obj(try blobMake(self, "Blob", bytes, ty));
+    const proto = try self.protoFromCtor("Blob");
+    if (proto) |p| frame.slot(3).* = Value.obj(p);
+    const obj = try blobMake(self, "Blob", bytes, ty);
+    if (frame.slot(3).*.isObject()) obj.setProtoAtomic(frame.slot(3).*.asObj());
+    return Value.obj(obj);
 }
 fn blobSizeGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -65188,8 +65287,9 @@ fn blobTypeGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
 }
 fn blobClampIndex(x: f64, len: usize) usize {
     const l: f64 = @floatFromInt(len);
-    var r = x;
-    if (std.math.isNan(r)) return 0;
+    if (std.math.isNan(x)) return 0;
+    // Truncate toward zero BEFORE adding length so e.g. (-1.9, 10) -> 9 (#320).
+    var r = @trunc(x);
     if (r < 0) {
         r = l + r;
         if (r < 0) r = 0;
@@ -65200,8 +65300,8 @@ fn blobSliceFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!blobIsBlob(this)) return self.throwError("TypeError", "Illegal invocation");
     if (!blobHasBytes(this.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
-    // Root `this` and `args` across numeric/string coercions and read
-    // `blobBytesOf` AFTER coercions so moving GC cannot dangle `bytes` (#268).
+    // Root `this` and `args` across numeric/string coercions and copy bytes
+    // into scratch before `blobMake` so moving GC cannot dangle `span` (#268, #311).
     var frame: OperandFrame(4) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -65221,63 +65321,116 @@ fn blobSliceFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostErro
     const live_bytes = blobBytesOf(frame.slot(0).*.asObj());
     const clamped_start = @min(start, live_bytes.len);
     const clamped_end = @min(end, live_bytes.len);
-    const span: []const u8 = if (clamped_end > clamped_start) live_bytes[clamped_start..clamped_end] else &.{};
-    return Value.obj(try blobMake(self, "Blob", span, ty));
+    const span_copy: []const u8 = if (clamped_end > clamped_start) try tmp.dupe(u8, live_bytes[clamped_start..clamped_end]) else &.{};
+    return Value.obj(try blobMake(self, "Blob", span_copy, ty));
 }
 fn blobTextFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!blobIsBlob(this)) return self.throwError("TypeError", "Illegal invocation");
     if (!blobHasBytes(this.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
-    // The stored bytes are UTF-8; expose them as a JS string.
-    const s = try Value.strAlloc(self.arena, blobBytesOf(this.asObj()));
-    return try promiseResolveValue(self, s);
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    // Strip UTF-8 BOM and decode with U+FFFD replacement per File API spec (#319).
+    const raw = blobBytesOf(frame.slot(0).*.asObj());
+    const text_bytes = if (raw.len >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF) raw[3..] else raw;
+    const decoded = try utf8DecodeReplacingIn(tmp, text_bytes);
+    frame.slot(1).* = try Value.strAlloc(self.arena, decoded);
+    return try promiseResolveValue(self, frame.slot(1).*);
 }
 fn blobArrayBufferFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!blobIsBlob(this)) return self.throwError("TypeError", "Illegal invocation");
     if (!blobHasBytes(this.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
-    const bytes = blobBytesOf(this.asObj());
-    const buf = try self.makeArrayBuffer(bytes.len);
-    if (bytes.len > 0) @memcpy(buf.arrayBuffer().?.bytes()[0..bytes.len], bytes);
-    return try promiseResolveValue(self, Value.obj(buf));
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    const byte_len = blobBytesOf(frame.slot(0).*.asObj()).len;
+    const buf = try self.makeArrayBuffer(byte_len);
+    frame.slot(1).* = Value.obj(buf);
+    const live_bytes = blobBytesOf(frame.slot(0).*.asObj());
+    const copy_len = @min(byte_len, live_bytes.len);
+    if (copy_len > 0) @memcpy(frame.slot(1).*.asObj().arrayBuffer().?.bytes()[0..copy_len], live_bytes[0..copy_len]);
+    return try promiseResolveValue(self, frame.slot(1).*);
 }
 fn blobBytesFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (!blobIsBlob(this)) return self.throwError("TypeError", "Illegal invocation");
     if (!blobHasBytes(this.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
-    const ta = try newTypedArray(self, .u8, blobBytesOf(this.asObj()).len);
-    const bytes = blobBytesOf(this.asObj());
-    if (bytes.len > 0) @memcpy(ta.typedArray().?.buffer.arrayBuffer().?.bytes()[0..bytes.len], bytes);
-    return try promiseResolveValue(self, Value.obj(ta));
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    const byte_len = blobBytesOf(frame.slot(0).*.asObj()).len;
+    const ta = try newTypedArray(self, .u8, byte_len);
+    frame.slot(1).* = Value.obj(ta);
+    const live_bytes = blobBytesOf(frame.slot(0).*.asObj());
+    const copy_len = @min(byte_len, live_bytes.len);
+    if (copy_len > 0) @memcpy(frame.slot(1).*.asObj().typedArray().?.buffer.arrayBuffer().?.bytes()[0..copy_len], live_bytes[0..copy_len]);
+    return try promiseResolveValue(self, frame.slot(1).*);
+}
+fn blobStreamFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
+    _ = args;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (!blobIsBlob(this)) return self.throwError("TypeError", "Illegal invocation");
+    if (!blobHasBytes(this.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
+    var frame: OperandFrame(2) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    frame.slot(0).* = this;
+    const byte_len = blobBytesOf(frame.slot(0).*.asObj()).len;
+    if (byte_len == 0) return Value.obj(try rsClosedStreamFromChunk(self, null));
+    const ta = try newTypedArray(self, .u8, byte_len);
+    frame.slot(1).* = Value.obj(ta);
+    const live_bytes = blobBytesOf(frame.slot(0).*.asObj());
+    const copy_len = @min(byte_len, live_bytes.len);
+    if (copy_len > 0) @memcpy(frame.slot(1).*.asObj().typedArray().?.buffer.arrayBuffer().?.bytes()[0..copy_len], live_bytes[0..copy_len]);
+    return Value.obj(try rsClosedStreamFromChunk(self, frame.slot(1).*));
 }
 fn fileConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (self.new_target.isUndefined()) return self.throwError("TypeError", "Failed to construct 'File': Please use the 'new' operator");
     if (args.len < 2) return self.throwError("TypeError", "Failed to construct 'File': 2 arguments required");
+    var frame: OperandFrame(6) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
+    // 0: parts, 1: name_arg, 2: options, 3: text_root, 4: proto / obj, 5: filename_str
+    frame.slot(0).* = args[0];
+    frame.slot(1).* = args[1];
+    frame.slot(2).* = if (args.len > 2) args[2] else Value.undef();
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const bytes = try blobConcatPartsIn(self, tmp, args[0]);
-    var text_roots: OperandFrame(2) = .{};
-    text_roots.enter(self);
-    defer text_roots.leave(self);
-    const name = try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, args[1], text_roots.slot(0)));
+    const bytes = try blobConcatPartsIn(self, tmp, frame.slot(0).*);
+    const name = try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, frame.slot(1).*, frame.slot(3)));
     var ty: []const u8 = "";
-    var last_mod: f64 = 0;
-    if (args.len > 2 and args[2].isObject()) {
-        const tv = try self.getProperty(args[2], "type");
-        if (!tv.isUndefined()) ty = try blobNormalizeTypeIn(tmp, try self.toStringWtf8RootedIn(tmp, tv, text_roots.slot(1)));
-        const lm = try self.getProperty(args[2], "lastModified");
-        if (!lm.isUndefined()) last_mod = try self.toNumberV(lm);
+    var last_mod: f64 = agent.wallNowMs();
+    if (!frame.slot(2).*.isUndefined() and !frame.slot(2).*.isNull()) {
+        if (!builtins.isRealObject(frame.slot(2).*))
+            return self.throwError("TypeError", "Failed to construct 'File': options must be an object");
+        const tv = try self.getProperty(frame.slot(2).*, "type");
+        if (!tv.isUndefined()) ty = try blobNormalizeTypeIn(tmp, try self.toStringWtf8RootedIn(tmp, tv, frame.slot(3)));
+        const lm = try self.getProperty(frame.slot(2).*, "lastModified");
+        if (!lm.isUndefined()) last_mod = try toWebIdlLongLong(self, lm);
     }
+    const proto = try self.protoFromCtor("File");
+    if (proto) |p| frame.slot(3).* = Value.obj(p) else frame.slot(3).* = Value.undef();
     const obj = try blobMake(self, "File", bytes, ty);
-    try obj.setOwn(self.arena, self.root_shape, "\x00filename", try Value.strAlloc(self.arena, name));
-    try obj.setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(last_mod));
-    return Value.obj(obj);
+    frame.slot(4).* = Value.obj(obj);
+    if (frame.slot(3).*.isObject()) frame.slot(4).*.asObj().setProtoAtomic(frame.slot(3).*.asObj());
+    frame.slot(5).* = try Value.strAlloc(self.arena, name);
+    try frame.slot(4).*.asObj().setOwn(self.arena, self.root_shape, "\x00filename", frame.slot(5).*);
+    try frame.slot(4).*.asObj().setOwn(self.arena, self.root_shape, "\x00filemod", Value.num(last_mod));
+    return frame.slot(4).*;
 }
 fn fileNameGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
@@ -65307,7 +65460,8 @@ fn installBlob(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalE
     try proto.setAttr(a, "size", .{ .enumerable = true, .configurable = true });
     try setNativeGetter(a, rs, proto, "type", blobTypeGet);
     try proto.setAttr(a, "type", .{ .enumerable = true, .configurable = true });
-    try setNative(a, rs, proto, "slice", 2, blobSliceFn);
+    try setNative(a, rs, proto, "slice", 0, blobSliceFn);
+    try setNative(a, rs, proto, "stream", 0, blobStreamFn);
     try setNative(a, rs, proto, "text", 0, blobTextFn);
     try setNative(a, rs, proto, "arrayBuffer", 0, blobArrayBufferFn);
     try setNative(a, rs, proto, "bytes", 0, blobBytesFn);
@@ -65336,7 +65490,7 @@ fn installBlob(env: *Environment, rs: *Shape, object_proto: *value.Object) EvalE
     }
     const file_ctor = try gc_mod.allocObj(a);
     file_ctor.* = .{ .native = fileConstructorFn, .native_ctor = true };
-    try installNativeProps(a, rs, file_ctor, "File", 0);
+    try installNativeProps(a, rs, file_ctor, "File", 2);
     try file_ctor.setOwn(a, rs, "prototype", Value.obj(file_proto));
     try file_ctor.setAttr(a, "prototype", .{ .writable = false, .enumerable = false, .configurable = false });
     try setConstructor(a, rs, file_proto, file_ctor);
@@ -66392,12 +66546,16 @@ fn rscBufferSourceDetached(input: Value) bool {
 fn rscNormalizeChunk(self: *Interpreter, input: Value) EvalError!Value {
     if (input.isString()) return try Value.strAlloc(self.arena, try input.asWtf8(self.arena));
     if (rscBufferSourceDetached(input)) return self.throwError("TypeError", "ReadableStream chunk views a detached ArrayBuffer");
-    if (bufferSourceBytes(input)) |bytes| {
-        const copy = try self.makeArrayBuffer(bytes.len);
-        if (bytes.len != 0) @memcpy(copy.arrayBuffer().?.bytes()[0..bytes.len], bytes);
-        return Value.obj(copy);
-    }
-    return self.throwError("TypeError", "ReadableStream chunk must be a string or BufferSource");
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    const bytes = snapshotBufferSourceBytes(scratch.allocator(), input, true) catch |err| switch (err) {
+        error.NotBufferSource => return self.throwError("TypeError", "ReadableStream chunk must be a string or BufferSource"),
+        error.SharedBufferNotAllowed => unreachable,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    const copy = try self.makeArrayBuffer(bytes.len);
+    if (bytes.len != 0) @memcpy(copy.arrayBuffer().?.bytes()[0..bytes.len], bytes);
+    return Value.obj(copy);
 }
 
 fn rscMeasureBytes(self: *Interpreter, chunks: *value.Object) EvalError!usize {
@@ -66539,7 +66697,12 @@ fn rscParseMultipart(self: *Interpreter, bytes: []const u8, content_type: []cons
 fn rscContentTypeIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value) EvalError![]const u8 {
     if (input.isUndefined() or input.isNull()) return "";
     if (rscBufferSourceDetached(input)) return self.throwError("TypeError", "FormData content type views a detached ArrayBuffer");
-    if (bufferSourceBytes(input)) |bytes| return bytes;
+    const maybe_bytes: ?[]u8 = snapshotBufferSourceBytes(allocator, input, true) catch |err| switch (err) {
+        error.NotBufferSource => null,
+        error.SharedBufferNotAllowed => unreachable,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (maybe_bytes) |bytes| return bytes;
     var slot: Value = Value.undef();
     return wtf8ToUtf8Bytes(allocator, try self.toStringWtf8RootedIn(allocator, input, &slot));
 }
@@ -66589,10 +66752,9 @@ fn rscFinalize(self: *Interpreter, state: *value.Object) EvalError!Value {
     const text_bytes = if (bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF) bytes[3..] else bytes;
     frame.slot(2).* = try Value.strAlloc(self.arena, try utf8DecodeReplacingIn(tmp, text_bytes));
     if (std.mem.eql(u8, kind_name, "text")) return frame.slot(2).*;
-    const json = self.env.get("JSON") orelse return self.throwError("Error", "JSON is unavailable");
-    frame.slot(3).* = json;
-    const parse = try self.getProperty(frame.slot(3).*, "parse");
-    return self.callValueWithThis(parse, &.{frame.slot(2).*}, frame.slot(3).*);
+    // Call intrinsic JSON.parse directly so mutated globalThis.JSON cannot hijack
+    // Response.prototype.json() / Request.prototype.json() (#324).
+    return builtins.jsonParse(@ptrCast(self), Value.undef(), &.{frame.slot(2).*});
 }
 
 fn rscStep(self: *Interpreter, state: *value.Object) EvalError!void {
@@ -66757,19 +66919,88 @@ const BodyExtract = struct { bytes: ?[]const u8, stream: ?Value = null, ctype: ?
 /// transcoded into `allocator`; `text_slot` is the caller's operand-root slot
 /// that keeps the coerced String cell alive until the caller has stored the
 /// body.
+fn fetchAppendMultipartEscaped(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), text: []const u8) EvalError!void {
+    for (text) |c| {
+        switch (c) {
+            '\n' => try out.appendSlice(allocator, "%0A"),
+            '\r' => try out.appendSlice(allocator, "%0D"),
+            '"' => try out.appendSlice(allocator, "%22"),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+fn fetchSerializeFormDataIn(self: *Interpreter, allocator: std.mem.Allocator, form: Value) EvalError!BodyExtract {
+    var rand: [8]u8 = undefined;
+    agent.engineIo().randomSecure(&rand) catch {
+        @memset(&rand, 0x5a);
+    };
+    const hex = "0123456789abcdef";
+    var boundary_buf: [35]u8 = undefined;
+    @memcpy(boundary_buf[0..19], "----zigjsFormBound_");
+    for (rand, 0..) |b, i| {
+        boundary_buf[19 + i * 2] = hex[b >> 4];
+        boundary_buf[19 + i * 2 + 1] = hex[b & 0x0f];
+    }
+    const boundary = boundary_buf[0..];
+    const ctype = try std.fmt.allocPrint(allocator, "multipart/form-data; boundary={s}", .{boundary});
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    const list = try fdList(self, form);
+    const items = try list.internalElementsSnapshot(allocator);
+    for (items) |pair| {
+        const entry = try fdPairIn(allocator, pair);
+        try out.appendSlice(allocator, "--");
+        try out.appendSlice(allocator, boundary);
+        try out.appendSlice(allocator, "\r\nContent-Disposition: form-data; name=\"");
+        try fetchAppendMultipartEscaped(allocator, &out, entry.name);
+        if (blobIsBlob(entry.value)) {
+            if (!blobHasBytes(entry.value.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
+            const fn_val = entry.value.asObj().getOwn("\x00filename");
+            const filename = if (fn_val != null and fn_val.?.isString()) try fn_val.?.asWtf8(allocator) else "blob";
+            try out.appendSlice(allocator, "\"; filename=\"");
+            try fetchAppendMultipartEscaped(allocator, &out, filename);
+            const tv = entry.value.asObj().getOwn("\x00blobtype");
+            const mime = if (tv != null and tv.?.isString() and tv.?.asStr().len > 0) tv.?.asStr() else "application/octet-stream";
+            try out.appendSlice(allocator, "\"\r\nContent-Type: ");
+            try out.appendSlice(allocator, mime);
+            try out.appendSlice(allocator, "\r\n\r\n");
+            try out.appendSlice(allocator, blobBytesOf(entry.value.asObj()));
+            try out.appendSlice(allocator, "\r\n");
+        } else {
+            try out.appendSlice(allocator, "\"\r\n\r\n");
+            const val_str = if (entry.value.isString()) try entry.value.asWtf8(allocator) else "";
+            try out.appendSlice(allocator, val_str);
+            try out.appendSlice(allocator, "\r\n");
+        }
+    }
+    try out.appendSlice(allocator, "--");
+    try out.appendSlice(allocator, boundary);
+    try out.appendSlice(allocator, "--\r\n");
+    return .{ .bytes = out.items, .ctype = ctype };
+}
+
 fn fetchExtractBody(self: *Interpreter, allocator: std.mem.Allocator, body_v: Value, text_slot: *Value) EvalError!BodyExtract {
     if (body_v.isUndefined() or body_v.isNull()) return .{ .bytes = null, .ctype = null };
     if (rsIsStream(body_v)) return .{ .bytes = null, .stream = body_v, .ctype = null };
+    if (formDataIsInstance(body_v)) return fetchSerializeFormDataIn(self, allocator, body_v);
     if (blobIsBlob(body_v)) {
         if (!blobHasBytes(body_v.asObj())) return self.throwError("TypeError", "Native Blob data is unavailable");
         const tv = body_v.asObj().getOwn("\x00blobtype");
-        const ct: ?[]const u8 = if (tv != null and tv.?.isString() and tv.?.asStr().len > 0) tv.?.asStr() else null;
-        return .{ .bytes = blobBytesOf(body_v.asObj()), .ctype = ct };
+        const ct: ?[]const u8 = if (tv != null and tv.?.isString() and tv.?.asStr().len > 0) try allocator.dupe(u8, tv.?.asStr()) else null;
+        // Copy bytes into caller scratch so moving GC cannot invalidate the slice (#312).
+        return .{ .bytes = try allocator.dupe(u8, blobBytesOf(body_v.asObj())), .ctype = ct };
     }
     if (body_v.isObject() and body_v.asObj().getOwn("\x00usp") != null) {
         return .{ .bytes = try uspToStringIn(self, allocator, body_v), .ctype = "application/x-www-form-urlencoded;charset=UTF-8" };
     }
-    if (bufferSourceBytes(body_v)) |b| return .{ .bytes = b, .ctype = null };
+    // Fetch BodyInit is non-[AllowShared]: reject SharedArrayBuffer and snapshot
+    // resizable/non-shared buffers safely under lockBuffer (#312, #313).
+    const maybe_bytes: ?[]u8 = snapshotBufferSourceBytes(allocator, body_v, false) catch |err| switch (err) {
+        error.NotBufferSource => null,
+        error.SharedBufferNotAllowed => return self.throwError("TypeError", "SharedArrayBuffer is not allowed as a Fetch body"),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (maybe_bytes) |b| return .{ .bytes = b, .ctype = null };
     return .{ .bytes = try wtf8ToUtf8Bytes(allocator, try self.toStringWtf8RootedIn(allocator, body_v, text_slot)), .ctype = "text/plain;charset=UTF-8" };
 }
 fn fetchMakeHeaders(self: *Interpreter, init_v: Value, guard: fetch_headers.Guard) EvalError!*value.Object {
@@ -66834,15 +67065,20 @@ fn fetchRejectedBodyPromise(self: *Interpreter, message: []const u8) EvalError!V
     return Value.obj(try promise.newRejectedPromise(self, try self.makeError("TypeError", message)));
 }
 fn fetchConsumeBody(self: *Interpreter, this: Value, kind: ReadableStreamConsumeKind) EvalError!Value {
+    var frame: OperandFrame(3) = .{};
+    frame.enter(self);
+    defer frame.leave(self);
     const object = try fetchBodyObject(self, this);
-    const stored = fetchBodyValue(object);
+    frame.slot(0).* = Value.obj(object);
+    const stored = fetchBodyValue(frame.slot(0).*.asObj());
     const has_body = !stored.isNull() and !stored.isUndefined();
-    if (has_body and fetchBodyIsUsed(object)) return fetchRejectedBodyPromise(self, "Body has already been consumed");
+    if (has_body and fetchBodyIsUsed(frame.slot(0).*.asObj())) return fetchRejectedBodyPromise(self, "Body has already been consumed");
     if (rsIsStream(stored) and rsReader(stored.asObj()) != null)
         return fetchRejectedBodyPromise(self, "Body stream is locked");
-    const stream = (try fetchEnsureBodyStream(self, object)) orelse try rsClosedStreamFromChunk(self, null);
-    const content_type = if (kind == .blob or kind == .form_data) try fetchBodyContentType(self, object) else Value.undef();
-    return readableStreamConsume(self, Value.obj(stream), kind, content_type);
+    const stream = (try fetchEnsureBodyStream(self, frame.slot(0).*.asObj())) orelse try rsClosedStreamFromChunk(self, null);
+    frame.slot(1).* = Value.obj(stream);
+    frame.slot(2).* = if (kind == .blob or kind == .form_data) try fetchBodyContentType(self, frame.slot(0).*.asObj()) else Value.undef();
+    return readableStreamConsume(self, frame.slot(1).*, kind, frame.slot(2).*);
 }
 fn fetchBodyMethod(comptime kind: ReadableStreamConsumeKind) value.NativeFn {
     return struct {
@@ -66904,26 +67140,44 @@ fn wasmStreamingResponseObject(self: *Interpreter, response: Value) EvalError!*v
         return self.throwError("TypeError", "WebAssembly streaming response body is locked");
     return object;
 }
-fn fetchSlotStrGetter(comptime slot: []const u8, comptime dflt: []const u8) value.NativeFn {
+fn fetchSlotStrGetter(comptime brand: []const u8, comptime slot: []const u8, comptime dflt: []const u8) value.NativeFn {
     return struct {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
+            if (!this.isObject() or this.asObj().getOwn(brand) == null)
+                return self.throwError("TypeError", "Illegal invocation");
             if (this.asObj().getOwn(slot)) |v| return v;
             return Value.str(dflt);
         }
     }.call;
 }
-fn fetchBoolSlotGetter(comptime slot: []const u8) value.NativeFn {
+fn fetchBoolSlotGetter(comptime brand: []const u8, comptime slot: []const u8) value.NativeFn {
     return struct {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
+            if (!this.isObject() or this.asObj().getOwn(brand) == null)
+                return self.throwError("TypeError", "Illegal invocation");
             return Value.boolVal(if (this.asObj().getOwn(slot)) |v| v.toBoolean() else false);
         }
     }.call;
+}
+/// Validate a Fetch Response `statusText` ByteString per RFC 9110 reason-phrase
+/// (`HTAB / SP / VCHAR / obs-text`, no code units > 0xFF) (#324).
+fn validateFetchStatusTextIn(self: *Interpreter, allocator: std.mem.Allocator, input: Value, root_slot: *Value) EvalError![]const u8 {
+    const string = try self.toStringValue(input);
+    root_slot.* = string;
+    var units = Interpreter.StringCodeUnitIterator.initValue(string);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    while (units.next()) |unit| {
+        if (unit.unit > 0xff) return self.throwError("TypeError", "Invalid Response statusText");
+        const b: u8 = @intCast(unit.unit);
+        if (b != 0x09 and (b < 0x20 or b == 0x7f))
+            return self.throwError("TypeError", "Invalid Response statusText");
+        try out.append(allocator, b);
+    }
+    return out.items;
 }
 /// WebIDL `unsigned short` conversion for Fetch Response status codes:
 /// converts non-finite numbers to 0 (rejected by [200, 599]) and wraps finite
@@ -66987,11 +67241,13 @@ fn responseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     var scratch = self.stringScratch();
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    if (args.len > 1 and frame.slot(1).*.isObject()) {
+    if (args.len > 1 and !frame.slot(1).*.isUndefined() and !frame.slot(1).*.isNull()) {
+        if (!builtins.isRealObject(frame.slot(1).*))
+            return self.throwError("TypeError", "Failed to construct 'Response': init must be an object");
         const sv = try self.getProperty(frame.slot(1).*, "status");
         if (!sv.isUndefined()) st = try parseFetchStatusCode(self, sv);
         const stv = try self.getProperty(frame.slot(1).*, "statusText");
-        if (!stv.isUndefined()) status_text = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, stv, frame.slot(2)));
+        if (!stv.isUndefined()) status_text = try validateFetchStatusTextIn(self, tmp, stv, frame.slot(2));
         frame.slot(4).* = try self.getProperty(frame.slot(1).*, "headers");
     }
     if (st < 200 or st > 599) return self.throwError("RangeError", "Failed to construct 'Response': The status provided is outside the range [200, 599].");
@@ -67007,23 +67263,26 @@ fn responseConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) valu
 fn responseStatusGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    return this.asObj().getOwn("\x00Rstatus") orelse Value.num(200);
+    if (!this.isObject() or this.asObj().getOwn("\x00Rstatus") == null)
+        return self.throwError("TypeError", "Illegal invocation");
+    return this.asObj().getOwn("\x00Rstatus").?;
 }
 fn responseOkGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
-    const s = if (this.asObj().getOwn("\x00Rstatus")) |v| v.asNum() else 200;
+    if (!this.isObject() or this.asObj().getOwn("\x00Rstatus") == null)
+        return self.throwError("TypeError", "Illegal invocation");
+    const s = this.asObj().getOwn("\x00Rstatus").?.asNum();
     return Value.boolVal(s >= 200 and s <= 299);
 }
 fn responseHeadersGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
+    if (!this.isObject() or this.asObj().getOwn("\x00Rstatus") == null)
+        return self.throwError("TypeError", "Illegal invocation");
     return this.asObj().getOwn("\x00Rheaders") orelse Value.undef();
 }
-fn fetchCloneBody(self: *Interpreter, source: *value.Object) EvalError!BodyExtract {
+fn fetchCloneBody(self: *Interpreter, allocator: std.mem.Allocator, source: *value.Object) EvalError!BodyExtract {
     var frame: OperandFrame(3) = .{};
     frame.enter(self);
     defer frame.leave(self);
@@ -67041,8 +67300,15 @@ fn fetchCloneBody(self: *Interpreter, source: *value.Object) EvalError!BodyExtra
         try live_source.setOwn(self.arena, self.root_shape, slot, frame.slot(1).*);
         return .{ .bytes = null, .stream = frame.slot(2).*, .ctype = null };
     }
-    if (body.isObject()) if (body.asObj().arrayBuffer()) |buffer|
-        return .{ .bytes = buffer.bytes(), .ctype = null };
+    if (body.isObject()) if (body.asObj().arrayBuffer()) |buffer| {
+        // Copy bytes into caller scratch under lockBuffer so moving GC across
+        // responseMake / requestCloneFn cannot dangle the slice (#312).
+        const locked = buffer.needsElementLock();
+        if (locked) buffer.lockBuffer();
+        defer if (locked) buffer.unlockBuffer();
+        const copied = try allocator.dupe(u8, if (buffer.isDetached()) &.{} else buffer.bytes());
+        return .{ .bytes = copied, .ctype = null };
+    };
     return self.throwError("TypeError", "Cannot clone invalid body storage");
 }
 fn responseCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
@@ -67070,7 +67336,7 @@ fn responseCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Host
     const st_text_copy = if (status_text.isString()) try tmp.dupe(u8, try status_text.asWtf8(tmp)) else "";
     const rtype_copy = if (response_type.isString()) try tmp.dupe(u8, response_type.asStr()) else "default";
     const url_copy = if (url.isString()) try tmp.dupe(u8, url.asStr()) else "";
-    var cloned_body = try fetchCloneBody(self, frame.slot(0).*.asObj());
+    var cloned_body = try fetchCloneBody(self, tmp, frame.slot(0).*.asObj());
     if (cloned_body.stream) |stream| frame.slot(2).* = stream;
     if (cloned_body.stream != null) cloned_body.stream = frame.slot(2).*;
     return Value.obj(try responseMake(
@@ -67098,9 +67364,8 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
     defer frame.leave(self);
     // 0: init_arg, 1: bytes_root, 2: status_text_root, 3: headers_init, 4: headers, 5: jstr
     frame.slot(0).* = if (args.len > 1) args[1] else Value.undef();
-    const json = self.env.get("JSON") orelse return self.throwError("Error", "JSON unavailable");
-    const stringify = try self.getProperty(json, "stringify");
-    frame.slot(5).* = try self.callValue(stringify, &.{if (args.len > 0) args[0] else Value.undef()});
+    // Call intrinsic JSON.stringify directly so mutable globalThis.JSON cannot hijack (#324).
+    frame.slot(5).* = try builtins.jsonStringify(@ptrCast(self), Value.undef(), &.{if (args.len > 0) args[0] else Value.undef()});
     if (frame.slot(5).*.isUndefined()) return self.throwError("TypeError", "The data is not JSON serializable");
     var scratch = self.stringScratch();
     defer scratch.deinit();
@@ -67108,11 +67373,13 @@ fn responseJsonStaticFn(ctx: *anyopaque, this: Value, args: []const Value) value
     const bytes = try tmp.dupe(u8, try wtf8ToUtf8Bytes(tmp, try self.toStringWtf8RootedIn(tmp, frame.slot(5).*, frame.slot(1))));
     var status: u16 = 200;
     var status_text: []const u8 = "";
-    if (args.len > 1 and frame.slot(0).*.isObject()) {
+    if (args.len > 1 and !frame.slot(0).*.isUndefined() and !frame.slot(0).*.isNull()) {
+        if (!builtins.isRealObject(frame.slot(0).*))
+            return self.throwError("TypeError", "Failed to execute 'json' on 'Response': init must be an object");
         const sv = try self.getProperty(frame.slot(0).*, "status");
         if (!sv.isUndefined()) status = try parseFetchStatusCode(self, sv);
         const stv = try self.getProperty(frame.slot(0).*, "statusText");
-        if (!stv.isUndefined()) status_text = try tmp.dupe(u8, try self.toStringWtf8RootedIn(tmp, stv, frame.slot(2)));
+        if (!stv.isUndefined()) status_text = try validateFetchStatusTextIn(self, tmp, stv, frame.slot(2));
         frame.slot(3).* = try self.getProperty(frame.slot(0).*, "headers");
     }
     if (status < 200 or status > 599)
@@ -67228,6 +67495,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
     var referrer_policy: []const u8 = "";
     var priority: []const u8 = "auto";
     var body_override: ?BodyExtract = null;
+    var has_body_override = false;
     var has_headers_override = false;
     var has_inherited_source = false;
     var has_signal_source = false;
@@ -67276,6 +67544,7 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         const bv = try self.getProperty(req_roots.slot(3).*, "body");
         if (!bv.isUndefined()) {
             init_nonempty = true;
+            has_body_override = true;
             req_roots.slot(2).* = bv;
             if (!bv.isNull()) body_override = try fetchExtractBody(self, tmp, req_roots.slot(2).*, req_roots.slot(1));
         }
@@ -67412,14 +67681,20 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         (try headersRecord(self, req_roots.slot(10).*)).clear();
         try fetchHeadersFill(self, req_roots.slot(10).*, self.tempRoot(fill_root, fill_source));
     }
-    const has_body = body_override != null or (!req_roots.slot(6).*.isUndefined() and !req_roots.slot(6).*.isNull());
+    const has_body = if (has_body_override)
+        body_override != null
+    else
+        (!req_roots.slot(6).*.isUndefined() and !req_roots.slot(6).*.isNull());
     if ((std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD")) and has_body)
         return self.throwError("TypeError", "Request with GET/HEAD method cannot have body");
-    const using_inherited_body = body_override == null and !req_roots.slot(6).*.isUndefined() and !req_roots.slot(6).*.isNull();
-    var be = if (body_override) |configured| blk: {
-        var b = configured;
-        if (b.stream != null) b.stream = req_roots.slot(2).*;
-        break :blk b;
+    const using_inherited_body = !has_body_override and !req_roots.slot(6).*.isUndefined() and !req_roots.slot(6).*.isNull();
+    var be = if (has_body_override) blk: {
+        if (body_override) |configured| {
+            var b = configured;
+            if (b.stream != null) b.stream = req_roots.slot(2).*;
+            break :blk b;
+        }
+        break :blk BodyExtract{ .bytes = null, .ctype = null };
     } else if (!req_roots.slot(6).*.isUndefined())
         try fetchExtractBody(self, tmp, req_roots.slot(6).*, req_roots.slot(1))
     else
@@ -67440,6 +67715,15 @@ fn requestConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) value
         if (fetchBodyIsUsed(source) or (rsIsStream(inh) and rsReader(inh.asObj()) != null))
             return self.throwError("TypeError", "Cannot construct a Request from an unusable body");
         try source.setOwn(self.arena, self.root_shape, "\x00QbodyUsed", Value.boolVal(true));
+        if (rsIsStream(req_roots.slot(6).*)) {
+            // Disturb and lock the source stream and hand the new Request a
+            // fresh ReadableStream object backed by the source (#325).
+            try req_roots.slot(6).*.asObj().setOwn(self.arena, self.root_shape, "\x00rsDisturbed", Value.boolVal(true));
+            const branches = try rsTeeStreams(self, req_roots.slot(6).*.asObj());
+            req_roots.slot(2).* = Value.obj(branches[1]);
+            _ = try rsCancelInternal(self, branches[0], Value.undef());
+            be.stream = req_roots.slot(2).*;
+        }
     }
     if (be.ctype) |ct| {
         if (!try fetchHeadersHasName(self, req_roots.slot(10).*.asObj(), "content-type"))
@@ -67473,7 +67757,8 @@ fn requestSlotGetter(comptime slot: []const u8) value.NativeFn {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
             _ = args;
             const self: *Interpreter = @ptrCast(@alignCast(ctx));
-            if (!this.isObject()) return self.throwError("TypeError", "Illegal invocation");
+            if (!this.isObject() or this.asObj().getOwn("\x00Qurl") == null)
+                return self.throwError("TypeError", "Illegal invocation");
             return this.asObj().getOwn(slot) orelse Value.undef();
         }
     }.call;
@@ -67483,7 +67768,7 @@ fn requestCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     const source = try fetchBodyObject(self, this);
     if (source.getOwn("\x00Qurl") == null) return self.throwError("TypeError", "Request.clone called on an incompatible receiver");
-    var frame: OperandFrame(4) = .{};
+    var frame: OperandFrame(5) = .{};
     frame.enter(self);
     defer frame.leave(self);
     frame.slot(0).* = Value.obj(source);
@@ -67517,7 +67802,13 @@ fn requestCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostE
     frame.slot(3).* = try fetchHeadersCloneWithGuard(self, source_headers, guard);
     try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00Qheaders", frame.slot(3).*);
     try frame.slot(1).*.asObj().setOwn(self.arena, self.root_shape, "\x00QbodyUsed", Value.boolVal(false));
-    const cloned_body = try fetchCloneBody(self, frame.slot(0).*.asObj());
+    var scratch = self.stringScratch();
+    defer scratch.deinit();
+    var cloned_body = try fetchCloneBody(self, scratch.allocator(), frame.slot(0).*.asObj());
+    if (cloned_body.stream) |stream| {
+        frame.slot(4).* = stream;
+        cloned_body.stream = frame.slot(4).*;
+    }
     try fetchStoreBody(self, frame.slot(1).*.asObj(), "\x00Qbody", cloned_body);
     return frame.slot(1).*;
 }
@@ -67536,11 +67827,11 @@ fn installFetchTypes(env: *Environment, rs: *Shape, object_proto: *value.Object)
     rp.* = .{ .proto = object_proto };
     try setNativeGetter(a, rs, rp, "status", responseStatusGet);
     try setNativeGetter(a, rs, rp, "ok", responseOkGet);
-    try setNativeGetter(a, rs, rp, "statusText", fetchSlotStrGetter("\x00RstatusText", ""));
+    try setNativeGetter(a, rs, rp, "statusText", fetchSlotStrGetter("\x00Rstatus", "\x00RstatusText", ""));
     try setNativeGetter(a, rs, rp, "headers", responseHeadersGet);
-    try setNativeGetter(a, rs, rp, "type", fetchSlotStrGetter("\x00Rtype", "default"));
-    try setNativeGetter(a, rs, rp, "url", fetchSlotStrGetter("\x00Rurl", ""));
-    try setNativeGetter(a, rs, rp, "redirected", fetchBoolSlotGetter("\x00Rredirected"));
+    try setNativeGetter(a, rs, rp, "type", fetchSlotStrGetter("\x00Rstatus", "\x00Rtype", "default"));
+    try setNativeGetter(a, rs, rp, "url", fetchSlotStrGetter("\x00Rstatus", "\x00Rurl", ""));
+    try setNativeGetter(a, rs, rp, "redirected", fetchBoolSlotGetter("\x00Rstatus", "\x00Rredirected"));
     try setNativeGetter(a, rs, rp, "body", fetchBodyGet);
     try setNativeGetter(a, rs, rp, "bodyUsed", fetchBodyUsedGet);
     inline for (.{ "status", "ok", "statusText", "headers", "type", "url", "redirected", "body", "bodyUsed" }) |g| {
@@ -67575,19 +67866,19 @@ fn installFetchTypes(env: *Environment, rs: *Shape, object_proto: *value.Object)
     try setNativeGetter(a, rs, qp, "headers", requestSlotGetter("\x00Qheaders"));
     try setNativeGetter(a, rs, qp, "body", fetchBodyGet);
     try setNativeGetter(a, rs, qp, "bodyUsed", fetchBodyUsedGet);
-    try setNativeGetter(a, rs, qp, "cache", fetchSlotStrGetter("\x00Qcache", "default"));
-    try setNativeGetter(a, rs, qp, "credentials", fetchSlotStrGetter("\x00Qcredentials", "same-origin"));
-    try setNativeGetter(a, rs, qp, "mode", fetchSlotStrGetter("\x00Qmode", "cors"));
-    try setNativeGetter(a, rs, qp, "redirect", fetchSlotStrGetter("\x00Qredirect", "follow"));
-    try setNativeGetter(a, rs, qp, "integrity", fetchSlotStrGetter("\x00Qintegrity", ""));
-    try setNativeGetter(a, rs, qp, "keepalive", fetchBoolSlotGetter("\x00Qkeepalive"));
-    try setNativeGetter(a, rs, qp, "destination", fetchSlotStrGetter("\x00__none", ""));
-    try setNativeGetter(a, rs, qp, "referrer", fetchSlotStrGetter("\x00Qreferrer", "about:client"));
-    try setNativeGetter(a, rs, qp, "referrerPolicy", fetchSlotStrGetter("\x00QreferrerPolicy", ""));
-    try setNativeGetter(a, rs, qp, "isReloadNavigation", fetchBoolSlotGetter("\x00QreloadNavigation"));
-    try setNativeGetter(a, rs, qp, "isHistoryNavigation", fetchBoolSlotGetter("\x00QhistoryNavigation"));
+    try setNativeGetter(a, rs, qp, "cache", fetchSlotStrGetter("\x00Qurl", "\x00Qcache", "default"));
+    try setNativeGetter(a, rs, qp, "credentials", fetchSlotStrGetter("\x00Qurl", "\x00Qcredentials", "same-origin"));
+    try setNativeGetter(a, rs, qp, "mode", fetchSlotStrGetter("\x00Qurl", "\x00Qmode", "cors"));
+    try setNativeGetter(a, rs, qp, "redirect", fetchSlotStrGetter("\x00Qurl", "\x00Qredirect", "follow"));
+    try setNativeGetter(a, rs, qp, "integrity", fetchSlotStrGetter("\x00Qurl", "\x00Qintegrity", ""));
+    try setNativeGetter(a, rs, qp, "keepalive", fetchBoolSlotGetter("\x00Qurl", "\x00Qkeepalive"));
+    try setNativeGetter(a, rs, qp, "destination", fetchSlotStrGetter("\x00Qurl", "\x00__none", ""));
+    try setNativeGetter(a, rs, qp, "referrer", fetchSlotStrGetter("\x00Qurl", "\x00Qreferrer", "about:client"));
+    try setNativeGetter(a, rs, qp, "referrerPolicy", fetchSlotStrGetter("\x00Qurl", "\x00QreferrerPolicy", ""));
+    try setNativeGetter(a, rs, qp, "isReloadNavigation", fetchBoolSlotGetter("\x00Qurl", "\x00QreloadNavigation"));
+    try setNativeGetter(a, rs, qp, "isHistoryNavigation", fetchBoolSlotGetter("\x00Qurl", "\x00QhistoryNavigation"));
     try setNativeGetter(a, rs, qp, "signal", requestSlotGetter("\x00Qsignal"));
-    try setNativeGetter(a, rs, qp, "duplex", fetchSlotStrGetter("\x00__duplex", "half"));
+    try setNativeGetter(a, rs, qp, "duplex", fetchSlotStrGetter("\x00Qurl", "\x00__duplex", "half"));
     inline for (.{
         "url",
         "method",

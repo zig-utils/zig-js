@@ -708,12 +708,14 @@ pub const Record = struct {
         return s;
     }
 
-    fn appendWithKnownLocked(self: *Record, name: []const u8, value: []const u8, known_index: ?u8, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
+    fn appendWithKnownLocked(self: *Record, name: []const u8, value: []const u8, known_index: ?u8, preseeded: ?[UncommonSipHash.key_length]u8, cookie_semicolon: bool) Error!void {
         if (known_index) |ki| {
             if (ki != set_cookie_index) {
                 if (self.findKnownLocked(ki)) |index| {
                     const entry = &self.entries.items[index];
-                    const separator: []const u8 = if (ki == cookie_index) "; " else ", ";
+                    // Fetch spec joins Cookie headers with `, ` on JS Headers;
+                    // privileged WebCore HTTPHeaderMap ABI uses `; ` (#314).
+                    const separator: []const u8 = if (ki == cookie_index and cookie_semicolon) "; " else ", ";
                     const joined = std.mem.concat(self.allocator, u8, &.{ entry.value, separator, value }) catch return error.OutOfMemory;
                     self.allocator.free(entry.value);
                     entry.value = joined;
@@ -740,7 +742,7 @@ pub const Record = struct {
     }
 
     fn appendLocked(self: *Record, name: []const u8, value: []const u8, preseeded: ?[UncommonSipHash.key_length]u8) Error!void {
-        return self.appendWithKnownLocked(name, value, knownNameIndex(name), preseeded);
+        return self.appendWithKnownLocked(name, value, knownNameIndex(name), preseeded, true);
     }
 
     /// Privileged mutation of the underlying header list. Network and private
@@ -753,7 +755,7 @@ pub const Record = struct {
         const preseeded = self.maybePreseedUncommon(known_index);
         self.lock();
         defer self.mutex.unlock();
-        try self.appendWithKnownLocked(name, value, known_index, preseeded);
+        try self.appendWithKnownLocked(name, value, known_index, preseeded, true);
     }
 
     pub fn appendGuarded(self: *Record, name: []const u8, raw_value: []const u8) Error!void {
@@ -792,7 +794,7 @@ pub const Record = struct {
             } else value;
             if (!corsSafelistedRequestHeader(name, combined)) return;
         }
-        try self.appendWithKnownLocked(name, value, known_index, preseeded);
+        try self.appendWithKnownLocked(name, value, known_index, preseeded, false);
         if (self.guard == .request_no_cors) self.removePrivilegedNoCorsLocked();
     }
 
@@ -802,7 +804,7 @@ pub const Record = struct {
         if (!validValue(value)) return error.InvalidValue;
         self.lock();
         defer self.mutex.unlock();
-        try self.appendWithKnownLocked(name, value, index, null);
+        try self.appendWithKnownLocked(name, value, index, null, true);
     }
 
     /// Import a header row that has already been parsed by an HTTP parser.
@@ -1124,6 +1126,67 @@ pub const Record = struct {
             }
         }.lessThan);
         return .{ .rows = rows };
+    }
+
+    /// Snapshot sorted strictly alphabetically by lowercase name per WHATWG
+    /// Fetch spec (`Headers` iteration), preserving insertion order among
+    /// multiple `set-cookie` entries (#315).
+    pub fn snapshotFetchSorted(self: *Record, allocator: std.mem.Allocator) Error!Snapshot {
+        const rows = blk: {
+            self.lock();
+            defer self.mutex.unlock();
+            const out = allocator.alloc(Row, self.live_count) catch return error.OutOfMemory;
+            var initialized: usize = 0;
+            errdefer {
+                for (out[0..initialized]) |row| row.deinit(allocator);
+                allocator.free(out);
+            }
+            for (self.entries.items) |entry| {
+                if (entry.deleted) continue;
+                const name = allocator.dupe(u8, entry.lower_name) catch return error.OutOfMemory;
+                const header_value = allocator.dupe(u8, entry.value) catch {
+                    allocator.free(name);
+                    return error.OutOfMemory;
+                };
+                out[initialized] = .{ .name = name, .value = header_value };
+                initialized += 1;
+            }
+            std.debug.assert(initialized == out.len);
+            break :blk out;
+        };
+        std.sort.block(Row, rows, {}, struct {
+            fn lessThan(_: void, left: Row, right: Row) bool {
+                return std.ascii.orderIgnoreCase(left.name, right.name) == .lt;
+            }
+        }.lessThan);
+        return .{ .rows = rows };
+    }
+
+    /// O(1)-absent copy of all `set-cookie` values in insertion order (#316).
+    /// Caller owns each returned slice and the outer slice.
+    pub fn getSetCookieCopy(self: *Record, allocator: std.mem.Allocator) Error![][]u8 {
+        self.lock();
+        defer self.mutex.unlock();
+        if ((self.known_present_mask & knownBit(set_cookie_index)) == 0) {
+            return allocator.alloc([]u8, 0) catch return error.OutOfMemory;
+        }
+        var sc_count: usize = 0;
+        for (self.entries.items) |entry| {
+            if (!entry.deleted and entry.known_index == set_cookie_index) sc_count += 1;
+        }
+        const out = allocator.alloc([]u8, sc_count) catch return error.OutOfMemory;
+        var initialized: usize = 0;
+        errdefer {
+            for (out[0..initialized]) |s| allocator.free(s);
+            allocator.free(out);
+        }
+        for (self.entries.items) |entry| {
+            if (!entry.deleted and entry.known_index == set_cookie_index) {
+                out[initialized] = allocator.dupe(u8, entry.value) catch return error.OutOfMemory;
+                initialized += 1;
+            }
+        }
+        return out;
     }
 
     /// Snapshot in the order used by Bun 4982b91e's response adapters:
