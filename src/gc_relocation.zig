@@ -176,9 +176,10 @@ pub fn rewriteOptionalValueSlot(v: anytype, slot: *?Value) void {
 }
 
 pub fn rewriteAtomicValueSlot(v: anytype, slot: *std.atomic.Value(u64)) void {
-    var rewritten = Value.fromRawBits(slot.load(.acquire));
+    const old_bits = slot.load(.acquire);
+    var rewritten = Value.fromRawBits(old_bits);
     rewriteValueSlot(v, &rewritten);
-    slot.store(rewritten.rawBits(), .release);
+    if (rewritten.rawBits() != old_bits) slot.store(rewritten.rawBits(), .release);
 }
 
 pub fn rewriteInteriorSlot(v: anytype, old_base: *anyopaque, address: *usize) void {

@@ -3322,7 +3322,7 @@ fn instantiateModuleObject(
     const obj_root = try self.pushTempRoot(Value.obj(object));
     const live_pre_obj = self.tempRoot(obj_root, Value.obj(object)).asObj();
     const state = try live_pre_obj.wasmInstanceState(self.arena);
-    const global_refs = try self.arena.alloc(*std.atomic.Value(u64), module.totalGlobals());
+    const global_refs = try self.arena.alloc(*value.WasmGlobalRefCell, module.totalGlobals());
     const gc_state = try self.arena.create(value.WasmInstanceGcState);
     if (self.gc != null) {
         for (resolved.values, 0..) |*v, i| v.* = self.gc_temp_roots.items[resolved_vals_mark + i];

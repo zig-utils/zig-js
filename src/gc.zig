@@ -981,7 +981,30 @@ fn traceWasmException(v: anytype, exception: *const value.WasmException) void {
     };
 }
 
+inline fn relocateWasmGcRef(v: anytype, reference: *value.WasmGcRef, rewrite_fn: value.WasmGcRewriteValueFn) void {
+    const epoch = current_relocate_epoch;
+    if (epoch != 0) {
+        if (reference.gc_relocate_epoch == epoch) return;
+        reference.gc_relocate_epoch = epoch;
+    }
+    reference.relocate(reference, @ptrCast(@constCast(v)), rewrite_fn);
+}
+
+inline fn relocateWasmGlobalRefCell(v: anytype, cell: *value.WasmGlobalRefCell) void {
+    const epoch = current_relocate_epoch;
+    if (epoch != 0) {
+        if (cell.gc_relocate_epoch == epoch) return;
+        cell.gc_relocate_epoch = epoch;
+    }
+    gc_relocation.rewriteAtomicValueSlot(v, &cell.bits);
+}
+
 fn relocateWasmException(v: anytype, exception: *value.WasmException) void {
+    const epoch = current_relocate_epoch;
+    if (epoch != 0) {
+        if (exception.gc_relocate_epoch == epoch) return;
+        exception.gc_relocate_epoch = epoch;
+    }
     const Rewriter = struct {
         fn rewrite(raw: *anyopaque, slot: *Value) void {
             const visitor: @TypeOf(v) = @ptrCast(@alignCast(raw));
@@ -1000,8 +1023,8 @@ fn relocateWasmException(v: anytype, exception: *value.WasmException) void {
     for (@constCast(exception.payload)) |*slot| switch (slot.*) {
         .externref, .hostref => |*root| gc_relocation.rewriteValueSlot(v, root),
         .gcref => |reference| if (reference) |root|
-            root.relocate(root, @ptrCast(@constCast(v)), Rewriter.rewrite),
-        .externalized_gcref => |root| root.relocate(root, @ptrCast(@constCast(v)), Rewriter.rewrite),
+            relocateWasmGcRef(v, root, Rewriter.rewrite),
+        .externalized_gcref => |root| relocateWasmGcRef(v, root, Rewriter.rewrite),
         .exnref => |nested| if (nested) |child| relocateWasmException(v, child),
         .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
     };
@@ -1009,6 +1032,7 @@ fn relocateWasmException(v: anytype, exception: *value.WasmException) void {
 
 pub fn relocateObjectWasmState(o: *Object, v: anytype) void {
     const cold = o.coldState() orelse return;
+    const epoch = current_relocate_epoch;
     const Rewriter = struct {
         fn rewrite(raw: *anyopaque, slot: *Value) void {
             const visitor: @TypeOf(v) = @ptrCast(@alignCast(raw));
@@ -1023,37 +1047,52 @@ pub fn relocateObjectWasmState(o: *Object, v: anytype) void {
                 gc_relocation.rewriteValueSlot(v, import_value);
             gc_relocation.rewriteOptionalSlot(v, Object, &state.exports_obj);
             if (state.gc_state) |gc_state| {
-                for (gc_state.global_refs) |reference|
-                    gc_relocation.rewriteAtomicValueSlot(v, reference);
-                if (gc_state.relocate) |relocate| if (gc_state.context) |context|
-                    relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
+                if (epoch == 0 or gc_state.gc_relocate_epoch != epoch) {
+                    if (epoch != 0) gc_state.gc_relocate_epoch = epoch;
+                    for (gc_state.global_refs) |reference|
+                        relocateWasmGlobalRefCell(v, reference);
+                    if (gc_state.relocate) |relocate| if (gc_state.context) |context|
+                        relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
+                }
             }
         },
         .wasm_memory => {
             const state = &cold.rare.wasm_memory;
             gc_relocation.rewriteOptionalSlot(v, Object, &state.buffer_obj);
             gc_relocation.rewriteOptionalSlot(v, Object, &state.owner_obj);
-            if (state.gc_state) |gc_state|
-                if (gc_state.relocate) |relocate| if (gc_state.context) |context|
-                    relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
+            if (state.gc_state) |gc_state| {
+                if (epoch == 0 or gc_state.gc_relocate_epoch != epoch) {
+                    if (epoch != 0) gc_state.gc_relocate_epoch = epoch;
+                    if (gc_state.relocate) |relocate| if (gc_state.context) |context|
+                        relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
+                }
+            }
         },
         .wasm_table => {
             const state = &cold.rare.wasm_table;
             for (@constCast(state.refs)) |*reference|
                 gc_relocation.rewriteAtomicValueSlot(v, reference);
             gc_relocation.rewriteOptionalSlot(v, Object, &state.owner_obj);
-            if (state.gc_state) |gc_state|
-                if (gc_state.relocate) |relocate| if (gc_state.context) |context|
-                    relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
+            if (state.gc_state) |gc_state| {
+                if (epoch == 0 or gc_state.gc_relocate_epoch != epoch) {
+                    if (epoch != 0) gc_state.gc_relocate_epoch = epoch;
+                    if (gc_state.relocate) |relocate| if (gc_state.context) |context|
+                        relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
+                }
+            }
         },
         .wasm_global => {
             const state = &cold.rare.wasm_global;
             if (state.ref) |reference|
-                gc_relocation.rewriteAtomicValueSlot(v, reference);
+                relocateWasmGlobalRefCell(v, reference);
             gc_relocation.rewriteOptionalSlot(v, Object, &state.owner_obj);
-            if (state.gc_state) |gc_state|
-                if (gc_state.relocate) |relocate| if (gc_state.context) |context|
-                    relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
+            if (state.gc_state) |gc_state| {
+                if (epoch == 0 or gc_state.gc_relocate_epoch != epoch) {
+                    if (epoch != 0) gc_state.gc_relocate_epoch = epoch;
+                    if (gc_state.relocate) |relocate| if (gc_state.context) |context|
+                        relocate(context, @ptrCast(@constCast(v)), Rewriter.rewrite);
+                }
+            }
         },
         .wasm_function => gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.wasm_function.owner_obj),
         .wasm_tag => gc_relocation.rewriteOptionalSlot(v, Object, &cold.rare.wasm_tag.owner_obj),
@@ -1065,7 +1104,7 @@ pub fn relocateObjectWasmState(o: *Object, v: anytype) void {
             gc_relocation.rewriteOptionalSlot(v, Object, &state.owner_obj);
         },
         .wasm_gc_ref => if (cold.rare.wasm_gc_ref.reference) |reference|
-            reference.relocate(reference, @ptrCast(@constCast(v)), Rewriter.rewrite),
+            relocateWasmGcRef(v, reference, Rewriter.rewrite),
         .none,
         .primitive,
         .error_state,
@@ -1388,12 +1427,22 @@ pub fn relocateEnv(e: *Environment, v: anytype) void {
             gc_relocation.rewriteOptionalSlot(v, Object, &activation.frame.mapped_arguments);
             const owner_frame: *vm.Frame = @ptrCast(@alignCast(owner));
             // `relocateCapturedFrame` already rewrote `owner_frame.slots` for
-            // all captured slots; only rewrite `activation.frame.slots` when it
-            // does not alias `owner_frame.slots` (#134).
+            // all captured slots; when `activation.frame.slots` aliases
+            // `owner_frame.slots`, also rewrite any uncaptured direct-eval
+            // slots (guarded by `gc_relocate_uncaptured_epoch` so a live owning
+            // `Exec` never double-relocates them).
             if (activation.frame.slots.ptr != owner_frame.slots.ptr) {
                 for (activation.bindings) |binding| {
                     if (binding.slot < activation.frame.slots.len)
                         gc_relocation.rewriteValueSlot(v, &activation.frame.slots[binding.slot]);
+                }
+            } else if (epoch == 0 or owner_frame.gc_relocate_uncaptured_epoch != epoch) {
+                if (epoch != 0) owner_frame.gc_relocate_uncaptured_epoch = epoch;
+                if (owner_frame.capture_layout) |layout| {
+                    for (layout.uncaptured_slots) |slot_index| {
+                        if (slot_index < owner_frame.slots.len)
+                            gc_relocation.rewriteValueSlot(v, &owner_frame.slots[slot_index]);
+                    }
                 }
             }
         } else {
@@ -3232,10 +3281,16 @@ pub fn traceModuleGraph(cache: *ContextMod.Context.ModuleCache, v: anytype) void
 }
 
 pub fn relocateModuleGraph(cache: *ContextMod.Context.ModuleCache, v: anytype) void {
+    const epoch = current_relocate_epoch;
     var it = cache.valueIterator();
     while (it.next()) |module_pointer| {
         const module = module_pointer.*;
+        if (epoch != 0) {
+            if (module.gc_relocate_epoch == epoch) continue;
+            module.gc_relocate_epoch = epoch;
+        }
         gc_relocation.rewriteRequiredSlot(v, Environment, &module.env);
+        if (!module.env.gc_managed) relocateEnv(module.env, v);
         gc_relocation.rewriteOptionalSlot(v, Object, &module.ns);
         gc_relocation.rewriteOptionalSlot(v, Object, &module.deferred_ns);
         relocateImportMetaSlot(&module.import_meta_slot, v);
@@ -3431,6 +3486,11 @@ fn traceActiveNativeRoots(machine: *interp.Interpreter, v: anytype) void {
 }
 
 fn relocateExecRoots(exec: *vm.Exec, v: anytype) void {
+    const epoch = current_relocate_epoch;
+    if (epoch != 0) {
+        if (exec.gc_relocate_epoch == epoch) return;
+        exec.gc_relocate_epoch = epoch;
+    }
     if (exec.chunk) |chunk| relocateChunk(chunk, v);
     for (exec.stack.items) |*slot| gc_relocation.rewriteValueSlot(v, slot);
     gc_relocation.rewriteValueSlot(v, &exec.acc);
@@ -3438,7 +3498,10 @@ fn relocateExecRoots(exec: *vm.Exec, v: anytype) void {
     if (exec.parameter_rest_arguments) |arguments|
         for (arguments) |*argument| gc_relocation.rewriteValueSlot(v, argument);
     for (exec.binding_references) |*reference| switch (reference.*) {
-        .environment => |*environment| gc_relocation.rewriteRequiredSlot(v, Environment, environment),
+        .environment => |*environment| {
+            gc_relocation.rewriteRequiredSlot(v, Environment, environment);
+            if (!environment.*.gc_managed) relocateEnv(environment.*, v);
+        },
         .with_object, .global_object => |*object| gc_relocation.rewriteRequiredSlot(v, Object, object),
         .empty, .static, .unresolvable => {},
     };
@@ -3473,7 +3536,9 @@ fn relocateActiveNativeRoots(machine: *interp.Interpreter, v: anytype) void {
             if (active.frame.bytecode_execution) |raw|
                 relocateExecRoots(@ptrCast(@alignCast(raw)), v);
             const map = active.currentMap() orelse continue;
-            if (active.frame.slots) |slots| {
+            // When `bytecode_frame != null`, `active.frame.slots` aliases the
+            // bytecode Frame's slots already relocated by `relocateExecRoots`.
+            if (active.frame.bytecode_frame == null) if (active.frame.slots) |slots| {
                 var candidates = map.frame_pointer_slots;
                 while (candidates != 0) {
                     const slot: u6 = @intCast(@ctz(candidates));
@@ -3481,7 +3546,7 @@ fn relocateActiveNativeRoots(machine: *interp.Interpreter, v: anytype) void {
                     gc_relocation.rewriteValueSlot(v, value_slot);
                     candidates &= candidates - 1;
                 }
-            }
+            };
             var results = map.operation_result_pointer_slots;
             while (results != 0) {
                 const slot: u2 = @intCast(@ctz(results));
@@ -4472,8 +4537,8 @@ fn relocateWasmSlot(slot: *value.WasmSlot, v: anytype) void {
         .externref, .hostref => |*root| gc_relocation.rewriteValueSlot(v, root),
         .exnref => |exception| if (exception) |root| relocateWasmException(v, root),
         .gcref => |reference| if (reference) |root|
-            root.relocate(root, @ptrCast(@constCast(v)), Rewriter.rewrite),
-        .externalized_gcref => |root| root.relocate(root, @ptrCast(@constCast(v)), Rewriter.rewrite),
+            relocateWasmGcRef(v, root, Rewriter.rewrite),
+        .externalized_gcref => |root| relocateWasmGcRef(v, root, Rewriter.rewrite),
         .numeric, .vector, .funcref, .i31ref, .externalized_i31 => {},
     }
 }
@@ -4589,10 +4654,32 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     for (&ctx.c_api_builtin_constructors) |*constructor|
         gc_relocation.rewriteValueSlot(v, constructor);
     gc_relocation.rewriteOptionalValueSlot(v, &ctx.reserved_thread_oom_error);
+    var exc_slots: [4]*Value = undefined;
+    var exc_slot_count: usize = 0;
     for ([_]?ContextMod.Context.PrivateExceptionRoot{ ctx.private_pending_exception_root, ctx.private_termination_exception_root }) |maybe_root| {
         if (maybe_root) |root| {
-            gc_relocation.rewriteValueSlot(v, root.value);
-            if (root.encoded_value) |slot| gc_relocation.rewriteValueSlot(v, slot);
+            var seen_val = false;
+            for (exc_slots[0..exc_slot_count]) |prev| if (prev == root.value) {
+                seen_val = true;
+                break;
+            };
+            if (!seen_val) {
+                gc_relocation.rewriteValueSlot(v, root.value);
+                exc_slots[exc_slot_count] = root.value;
+                exc_slot_count += 1;
+            }
+            if (root.encoded_value) |slot| {
+                var seen_enc = false;
+                for (exc_slots[0..exc_slot_count]) |prev| if (prev == slot) {
+                    seen_enc = true;
+                    break;
+                };
+                if (!seen_enc) {
+                    gc_relocation.rewriteValueSlot(v, slot);
+                    exc_slots[exc_slot_count] = slot;
+                    exc_slot_count += 1;
+                }
+            }
         }
     }
     gc_relocation.rewriteValueSlot(v, &ctx.private_async_context);
@@ -4629,10 +4716,25 @@ pub fn relocateContextRoots(ctx: *ContextMod.Context, v: anytype) void {
     for (ctx.c_api_class_prototypes.items) |prototype|
         gc_relocation.rewriteRequiredSlot(v, Object, &prototype.object);
     for (ctx.c_api_handles.items) |handle| {
-        // Each stable Boxed handle aliases its first field (`Value`).
+        // Each stable Boxed handle aliases its first field (`Value`). Skip any
+        // slot already rewritten via the pending/termination exception roots.
         const slot: *Value = @ptrCast(@alignCast(handle.ref));
-        gc_relocation.rewriteValueSlot(v, slot);
-        if (handle.encoded_value) |alias| gc_relocation.rewriteValueSlot(v, alias);
+        var slot_seen = false;
+        for (exc_slots[0..exc_slot_count]) |prev| if (prev == slot) {
+            slot_seen = true;
+            break;
+        };
+        if (!slot_seen) gc_relocation.rewriteValueSlot(v, slot);
+        if (handle.encoded_value) |alias| {
+            var alias_seen = (alias == slot);
+            if (!alias_seen) {
+                for (exc_slots[0..exc_slot_count]) |prev| if (prev == alias) {
+                    alias_seen = true;
+                    break;
+                };
+            }
+            if (!alias_seen) gc_relocation.rewriteValueSlot(v, alias);
+        }
     }
     for (ctx.protected_values.items) |handle|
         gc_relocation.rewriteValueSlot(v, &handle.value);
@@ -4932,8 +5034,30 @@ pub const Binding = struct {
         defer state.realms.release();
         relocateContextRoots(state.realms.owner, v);
         for (state.realms.siblings.items) |realm| relocateContextRoots(realm, v);
-        // Retiring realms may still hold live weak roots whose targets moved (#133).
+        for (state.realms.bootstrapping.items) |realm| {
+            if (realm.gc_bootstrap_roots_ready.load(.acquire)) relocateContextRoots(realm, v);
+        }
+        // Retiring realms may still hold protected handles, C-API handles,
+        // timeout owners, and weak roots across `error.RealmCellsRemain` retries.
         for (state.realms.retiring.items) |realm| {
+            for (realm.protected_values.items) |handle|
+                gc_relocation.rewriteValueSlot(v, &handle.value);
+            for (realm.c_api_handles.items) |handle| {
+                const slot: *Value = @ptrCast(@alignCast(handle.ref));
+                gc_relocation.rewriteValueSlot(v, slot);
+                if (handle.encoded_value) |alias| if (alias != slot) gc_relocation.rewriteValueSlot(v, alias);
+            }
+            for (realm.abort_signal_timeout_owners.items) |owner| {
+                if (!owner.rooted and owner.weak_object.load(.acquire) == null) {
+                    owner.root.value = Value.undef();
+                    if (owner.timeout) |timeout| timeout.signal = null;
+                    continue;
+                }
+                gc_relocation.rewriteRequiredSlot(v, Object, &owner.object);
+                owner.weak_object.store(@ptrCast(owner.object), .release);
+                if (!owner.rooted) owner.root.value = Value.obj(owner.object);
+                if (owner.timeout) |timeout| timeout.signal = @ptrCast(owner.object);
+            }
             for (realm.private_weak_roots.items) |root|
                 gc_relocation.rewriteAtomicPointerSlot(v, &root.target);
         }
@@ -4986,10 +5110,22 @@ pub const Binding = struct {
         defer state.realms.release();
         traceRealmRoots(state.realms.owner, v);
         for (state.realms.siblings.items) |realm| traceRealmRoots(realm, v);
-        // Retiring realms keep weak roots registered until their cells drain;
-        // trace them as weak so dead targets clear instead of dangling (#133).
+        for (state.realms.bootstrapping.items) |realm| {
+            if (realm.gc_bootstrap_roots_ready.load(.acquire)) traceRealmRoots(realm, v);
+        }
+        // Retiring realms may retain live host handles and weak roots across
+        // `error.RealmCellsRemain` retries; keep them traced until drained.
         for (state.realms.retiring.items) |realm| {
             realm.realmLock();
+            for (realm.protected_values.items) |handle| markValue(v, handle.value);
+            for (realm.c_api_handles.items) |handle| {
+                const slot: *const Value = @ptrCast(@alignCast(handle.ref));
+                markValue(v, slot.*);
+                if (handle.encoded_value) |alias| markValue(v, alias.*);
+            }
+            for (realm.abort_signal_timeout_owners.items) |owner| {
+                if (owner.rooted) v.mark(owner.object) else v.markWeakAtomic(&owner.weak_object);
+            }
             for (realm.private_weak_roots.items) |root| v.markWeakAtomic(&root.target);
             realm.realmUnlock();
         }

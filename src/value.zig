@@ -79,6 +79,7 @@ pub const WasmException = struct {
     next: ?*WasmException = null,
     published: bool = false,
     host_trace_epoch: u64 = 0,
+    gc_relocate_epoch: u64 = 0,
     host_trace_next: ?*WasmException = null,
 };
 
@@ -95,6 +96,20 @@ pub const WasmGcRef = struct {
     context: *anyopaque,
     trace: *const fn (*WasmGcRef, *anyopaque, WasmGcMarkValueFn) void,
     relocate: *const fn (*WasmGcRef, *anyopaque, WasmGcRewriteValueFn) void,
+    gc_relocate_epoch: u64 = 0,
+};
+
+pub const WasmGlobalRefCell = struct {
+    bits: std.atomic.Value(u64) = .init(Value.undef().bits),
+    gc_relocate_epoch: u64 = 0,
+
+    pub inline fn load(self: *const WasmGlobalRefCell, comptime order: std.builtin.AtomicOrder) u64 {
+        return self.bits.load(order);
+    }
+
+    pub inline fn store(self: *WasmGlobalRefCell, raw: u64, comptime order: std.builtin.AtomicOrder) void {
+        self.bits.store(raw, order);
+    }
 };
 
 pub const WasmSlot = union(enum) {
@@ -2741,7 +2756,7 @@ pub const ObjectRareState = union(ObjectRareTag) {
     }, // *wasm/api.TableOwner
     wasm_global: struct {
         glob: ?*anyopaque = null,
-        ref: ?*std.atomic.Value(u64) = null,
+        ref: ?*WasmGlobalRefCell = null,
         owner_obj: ?*Object = null,
         gc_state: ?*WasmOwnerGcState = null,
     }, // *wasm/api.GlobalOwner
@@ -2956,10 +2971,11 @@ pub const ObjectRegexState = struct {
 /// Instance-only tracing metadata lives behind one arena-owned pointer so the
 /// largest WebAssembly rare state does not widen every Object cold sidecar.
 pub const WasmInstanceGcState = struct {
-    global_refs: []const *std.atomic.Value(u64) = &.{},
+    global_refs: []const *WasmGlobalRefCell = &.{},
     context: ?*anyopaque = null,
     trace: ?WasmGcTraceRootsFn = null,
     relocate: ?WasmGcRelocateRootsFn = null,
+    gc_relocate_epoch: u64 = 0,
 };
 
 /// Table/Global owner tracing callbacks are uncommon and owner-lifetime data.
@@ -2970,6 +2986,7 @@ pub const WasmOwnerGcState = struct {
     trace: ?WasmGcTraceRootsFn = null,
     verify: ?WasmGcTraceRootsFn = null,
     relocate: ?WasmGcRelocateRootsFn = null,
+    gc_relocate_epoch: u64 = 0,
 };
 
 pub const ObjectBackingFlags = packed struct(u32) {
@@ -3907,8 +3924,8 @@ pub const Object = struct {
         module_obj: ?*Object = null,
         import_vals: []const Value = &.{},
         table_refs: []const std.atomic.Value(u64) = &.{},
-        global_refs: []const *std.atomic.Value(u64) = &.{},
-        global_ref: ?*std.atomic.Value(u64) = null,
+        global_refs: []const *WasmGlobalRefCell = &.{},
+        global_ref: ?*WasmGlobalRefCell = null,
         exception: ?*WasmException = null,
         exports_obj: ?*Object = null,
         buffer_obj: ?*Object = null,

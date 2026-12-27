@@ -4622,6 +4622,7 @@ pub const Context = struct {
     /// completed. Allocation failure during this window must propagate as OOM
     /// rather than attempting a collection over partially initialized roots.
     gc_bootstrapping: bool = true,
+    gc_bootstrap_roots_ready: std.atomic.Value(bool) = .init(false),
     /// Non-threaded Contexts are creator-thread-affine. Threaded contexts admit
     /// registered shared-realm `Thread`s and use either dedicated no-GIL
     /// synchronization or the explicit `.gil = true` fallback. Debug builds
@@ -5924,6 +5925,7 @@ pub const Context = struct {
         const tdz = try gc_mod.allocObj(a);
         tdz.* = .{};
         self.tdz_marker = tdz;
+        self.gc_bootstrap_roots_ready.store(true, .release);
 
         const parent_symbol: ?*value.Object = if (primary.env.get("Symbol")) |symbol|
             if (symbol.isObject()) symbol.asObj() else null
@@ -6252,6 +6254,7 @@ pub const Context = struct {
         const tdz = try gc_mod.allocObj(a);
         tdz.* = .{};
         self.tdz_marker = tdz;
+        self.gc_bootstrap_roots_ready.store(true, .release);
 
         const parent_symbol: ?*value.Object = if (shared_owner) |owner|
             if (owner.env.get("Symbol")) |sym| (if (sym.isObject()) sym.asObj() else null) else null
@@ -11767,6 +11770,7 @@ pub const Context = struct {
         // Null for an ordinary JS module (`items` holds its AST instead).
         syn_source: ?[]const u8 = null,
         syn_type: []const u8 = "",
+        gc_relocate_epoch: u64 = 0,
     };
 
     const ModuleAwait = union(enum) {

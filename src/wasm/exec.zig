@@ -284,7 +284,7 @@ pub const TableHost = struct {
 pub const GlobalInst = struct {
     type: types.GlobalType,
     value: ValueSlot,
-    ref_root: std.atomic.Value(u64) = .init(js_value.Value.undef().bits),
+    ref_root: js_value.WasmGlobalRefCell = .{},
     barrier_ctx: ?*anyopaque = null,
     barrier: ?*const fn (*anyopaque, ValueSlot) void = null,
     owner_instance: ?*Instance = null,

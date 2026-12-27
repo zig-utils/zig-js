@@ -393,6 +393,10 @@ pub const Exec = struct {
     /// suspended or recursively nested activation cannot lose or overwrite the
     /// exact Environment/Object selected by ResolveBinding.
     binding_references: []interp.BindingReference = &.{},
+    /// Per-relocation-pass dedup stamp so `relocateInterpreterRootsWithContext`
+    /// (`gc_execs`) and `relocateActiveNativeRoots` (`bytecode_execution`) never
+    /// double-relocate the same Exec.
+    gc_relocate_epoch: u64 = 0,
     /// Invocation-owned declaration eligibility. Immutable after the entry
     /// opcode; suspended generators retain it in their existing Exec.
     annex_b_enabled: []bool = &.{},
