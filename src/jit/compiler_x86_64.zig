@@ -866,6 +866,8 @@ pub fn compileNumericCode(
         try asm_.store64(Mem.baseDisp(.r10, 0), .r12);
         try asm_.movImm64(.rax, ip);
         try asm_.store64(frameMem("exit_ip"), .rax);
+        try asm_.movImm32(.rax, 1024);
+        try asm_.store64(frameMem("steps_until_checkpoint"), .rax);
         try asm_.movReg64(arg0Reg(abi), .rbx);
         try asm_.load64(.rax, frameMem("checkpoint"));
         try asm_.testReg64(.rax, .rax);
@@ -887,7 +889,10 @@ pub fn compileNumericCode(
                 try asm_.store64(stackMem(slot), .rax);
             }
         };
-        try asm_.movImm32(.r13, 1024);
+        // Reload both counters from `NativeFrame` so budget wraparound cannot
+        // persist across checkpoint return.
+        try asm_.load64(.r13, frameMem("steps_until_checkpoint"));
+        try asm_.load64(.r14, frameMem("steps_until_budget"));
         const resume_br = try asm_.jmpPlaceholder();
         try asm_.patchRel32(resume_br, operation_offsets[ip]);
     }

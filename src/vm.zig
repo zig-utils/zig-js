@@ -2928,8 +2928,14 @@ fn nativeCheckpoint(frame: *jit.NativeFrame) callconv(.c) u32 {
         return @backingInt(if (abrupt == error.Throw) jit.ExitStatus.throw else jit.ExitStatus.stop);
     }
     // A budget island can share this callback with an ordinary 1024-step
-    // checkpoint. When neither condition applies there is no runtime work.
-    if ((steps & 1023) != 0) return 0;
+    // checkpoint. Refresh both remaining counters before returning 0 so the
+    // baseline JIT reloads exact post-checkpoint distances (and never resumes
+    // with a wrapped u64::MAX budget counter).
+    if ((steps & 1023) != 0) {
+        frame.steps_until_checkpoint = 1024 - (steps & 1023);
+        frame.steps_until_budget = if (steps <= vm.step_budget) vm.step_budget - steps else 0;
+        return 0;
+    }
     // CPU profiling observes the active execution tier. The baseline compiler
     // publishes the exact instruction that triggered this checkpoint in
     // `exit_ip`; resolve it through the same statement registry as bytecode.
@@ -2988,6 +2994,8 @@ fn nativeCheckpoint(frame: *jit.NativeFrame) callconv(.c) u32 {
         vm.handoffRuntimeSlotIfContended();
         vm.serviceGcSafepoint();
     } else vm.handoffRuntimeSlotIfContended();
+    frame.steps_until_checkpoint = 1024 - (steps & 1023);
+    frame.steps_until_budget = if (steps <= vm.step_budget) vm.step_budget - steps else 0;
     return 0;
 }
 

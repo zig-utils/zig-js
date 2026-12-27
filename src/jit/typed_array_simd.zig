@@ -394,6 +394,22 @@ fn compileAarch64(
         empty_minmax_branch = try a.branchZero64Placeholder(4);
     }
 
+    // Null-pointer guards when len > 0 (after zero-length early exits).
+    const skip_null_chk = try a.branchZero64Placeholder(4);
+    if (writes_dst) {
+        try a.compareImmediate64(1, 0);
+        try trap_oob.append(allocator, try a.branchConditionPlaceholder(.eq));
+    }
+    if (reads_a) {
+        try a.compareImmediate64(2, 0);
+        try trap_oob.append(allocator, try a.branchConditionPlaceholder(.eq));
+    }
+    if (reads_b) {
+        try a.compareImmediate64(3, 0);
+        try trap_oob.append(allocator, try a.branchConditionPlaceholder(.eq));
+    }
+    try a.patchCompareBranch(skip_null_chk, a.position());
+
     // total_bytes = len << shift (guaranteed not to overflow after bounds check).
     try emitLslImm64(&a, 5, 4, shift);
 
@@ -988,6 +1004,23 @@ fn compileX86_64(
         try asm_.testReg64(.rcx, .rcx);
         empty_minmax_branch = try asm_.jccPlaceholder(.e);
     }
+
+    // Null-pointer guards when len > 0 (after zero-length early exits).
+    try asm_.testReg64(.rcx, .rcx);
+    const skip_null_chk = try asm_.jccPlaceholder(.e);
+    if (writes_dst) {
+        try asm_.testReg64(.r8, .r8);
+        try trap_oob.append(allocator, try asm_.jccPlaceholder(.e));
+    }
+    if (reads_a) {
+        try asm_.testReg64(.r9, .r9);
+        try trap_oob.append(allocator, try asm_.jccPlaceholder(.e));
+    }
+    if (reads_b) {
+        try asm_.testReg64(.r10, .r10);
+        try trap_oob.append(allocator, try asm_.jccPlaceholder(.e));
+    }
+    try asm_.patchRel32(skip_null_chk, asm_.position());
 
     // rdx = total_bytes = len << shift
     try asm_.movReg64(.rdx, .rcx);
@@ -1691,6 +1724,8 @@ fn compileDataViewAarch64(
     const width: u12 = elem.byteWidth();
     try a.compareImmediate64(3, width);
     try trap_oob.append(allocator, try a.branchConditionPlaceholder(.lo));
+    try a.compareImmediate64(1, 0);
+    try trap_oob.append(allocator, try a.branchConditionPlaceholder(.eq));
     try a.subtractImmediate64(3, 3, width); // max_offset = byte_length - width (no underflow)
     try a.compareRegister64(2, 3); // cmp byte_offset, max_offset
     try trap_oob.append(allocator, try a.branchConditionPlaceholder(.hi));
@@ -1835,6 +1870,8 @@ fn compileDataViewX86_64(
     const width: i32 = elem.byteWidth();
     try asm_.aluImm64(.cmp, .rdx, width);
     try trap_oob.append(allocator, try asm_.jccPlaceholder(.b));
+    try asm_.testReg64(.r8, .r8);
+    try trap_oob.append(allocator, try asm_.jccPlaceholder(.e));
     try asm_.aluImm64(.sub, .rdx, width); // max_offset = byte_length - width
     try asm_.aluReg64(.cmp, .rcx, .rdx); // cmp byte_offset, max_offset
     try trap_oob.append(allocator, try asm_.jccPlaceholder(.a));

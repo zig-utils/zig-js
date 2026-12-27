@@ -502,6 +502,9 @@ fn emitDirectNamedPropertyValueLoad(
         try asm_.load64(.r10, try objectStorageMem(.r10, "slots"));
         try asm_.testReg64(.r10, .r10);
         const no_slots = try asm_.jccPlaceholder(.e);
+        try asm_.load64(.r11, try objectSlotsMem(.r10, "len"));
+        try asm_.aluImm64(.cmp, .r11, @intCast(slot));
+        try direct.addFallback(try asm_.jccPlaceholder(.be));
         try asm_.load64(.r10, try objectSlotsMem(.r10, "items"));
         try asm_.load64(.rax, Mem.baseDisp(.r10, @intCast(byte_offset)));
         const loaded = try asm_.jmpPlaceholder();
@@ -747,6 +750,21 @@ fn emitDirectNamedPropertyWrite(
                 try asm_.aluReg64(.cmp, .r11, .rax);
             }
             try direct.addFallback(try asm_.jccPlaceholder(.be));
+        } else {
+            // Even when `slot < Object.inline_slot_capacity`, if `storage.slots`
+            // is allocated, verify `slot < slots.len` before invoking the write barrier.
+            try asm_.load64(.r10, try objectMem(.r8, "storage"));
+            try asm_.testReg64(.r10, .r10);
+            const pre_no_storage = try asm_.jccPlaceholder(.e);
+            try asm_.load64(.r10, try objectStorageMem(.r10, "slots"));
+            try asm_.testReg64(.r10, .r10);
+            const pre_no_slots = try asm_.jccPlaceholder(.e);
+            try asm_.load64(.r11, try objectSlotsMem(.r10, "len"));
+            try asm_.aluImm64(.cmp, .r11, @intCast(slot));
+            try direct.addFallback(try asm_.jccPlaceholder(.be));
+            const pre_ok = asm_.position();
+            try asm_.patchRel32(pre_no_storage, pre_ok);
+            try asm_.patchRel32(pre_no_slots, pre_ok);
         }
         try asm_.load64(.r10, frameMem("property_write_barrier"));
         try asm_.testReg64(.r10, .r10);
@@ -1918,6 +1936,11 @@ fn emitOperation(
                 try asm_.movReg64(arg0Reg(abi), .rax);
                 try asm_.movImm32(arg1Reg(abi), 0);
                 try asm_.load64(.r10, frameMem("evaluate_branch_predicate"));
+                try asm_.testReg64(.r10, .r10);
+                const eval_present = try asm_.jccPlaceholder(.ne);
+                try asm_.movImm32(.rax, @backingInt(jit.ExitStatus.operation_trap));
+                try returns.emit(asm_);
+                try asm_.patchRel32(eval_present, asm_.position());
                 try asm_.callReg(.r10);
                 const slow_done = try asm_.jmpPlaceholder();
 

@@ -1715,6 +1715,11 @@ fn compileNumeric(
         try assembler.store64(19, 9, 0);
         try assembler.movImmediate64(9, ip);
         try assembler.store64(9, 21, frameOffset("exit_ip"));
+        // Seed default post-checkpoint distance before calling `checkpoint` so
+        // custom callbacks that don't rewrite the field still resume at 1024,
+        // while `nativeCheckpoint` overwrites both counters with exact values.
+        try assembler.movImmediate32(9, 1024);
+        try assembler.store64(9, 21, frameOffset("steps_until_checkpoint"));
         try assembler.moveRegister64(0, 21);
         try assembler.load64(16, 21, frameOffset("checkpoint"));
         const chk_present = try assembler.branchNotZero64Placeholder(16);
@@ -1732,7 +1737,10 @@ fn compileNumeric(
                 try assembler.convertFloat64ToUnsigned64(try integerStackRegister(slot), 0);
             } else try assembler.moveFloatFromRegister64(try numericRegister(slot), 9);
         };
-        try assembler.movImmediate32(24, 1024);
+        // Reload both counters from `NativeFrame` so budget wraparound cannot
+        // persist across checkpoint return.
+        try assembler.load64(24, 21, frameOffset("steps_until_checkpoint"));
+        try assembler.load64(25, 21, frameOffset("steps_until_budget"));
         const resume_branch = try assembler.branchPlaceholder();
         try assembler.patchBranch(resume_branch, operation_offsets[ip]);
     }

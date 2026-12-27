@@ -1966,7 +1966,7 @@ fn lowerLoopOsr(chunk: *const bc.Chunk, plan: *const optimizer.Plan, allocator: 
 
     var types: [jit.numeric_scratch_capacity]ValueType = @splat(.other);
     var initialized: [jit.numeric_scratch_capacity]bool = @splat(false);
-    const required_numeric = try numericRequirements(graph);
+    const required_numeric = try numericRequirements(graph, plan.blocks.len, allocator);
     for (osr.imports[entry.first_import + entry.local_count .. entry.first_import + entry.local_count + entry.stack_count]) |import|
         if (import.source != .stack_slot or import.destination >= required_numeric.len or required_numeric[import.destination])
             return error.UnsupportedChunk;
@@ -2353,7 +2353,7 @@ fn lowerRegionOsr(
 
     var types: [jit.numeric_scratch_capacity]ValueType = @splat(.other);
     var initialized: [jit.numeric_scratch_capacity]bool = @splat(false);
-    const required_numeric = try numericRequirements(graph);
+    const required_numeric = try numericRequirements(graph, plan.blocks.len, allocator);
     for (osr.imports[entry.first_import + entry.local_count .. entry.first_import + entry.local_count + entry.stack_count]) |import|
         if (import.source != .stack_slot or import.destination >= required_numeric.len or required_numeric[import.destination])
             return error.UnsupportedChunk;
@@ -2879,7 +2879,11 @@ fn appendPrimitiveLeaves(
     };
 }
 
-fn numericRequirements(graph: *const optimizer.ValueGraph) error{UnsupportedChunk}![jit.numeric_scratch_capacity]bool {
+fn numericRequirements(
+    graph: *const optimizer.ValueGraph,
+    block_count: usize,
+    allocator: std.mem.Allocator,
+) error{ OutOfMemory, UnsupportedChunk }![jit.numeric_scratch_capacity]bool {
     var required: [jit.numeric_scratch_capacity]bool = @splat(false);
     for (graph.nodes) |node| switch (node.kind) {
         .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge, .eq, .neq, .eq_strict, .neq_strict => {
@@ -2891,8 +2895,12 @@ fn numericRequirements(graph: *const optimizer.ValueGraph) error{UnsupportedChun
     };
 
     // Precompute block_argument ordinals in O(N) before the fixed-point loop.
+    // Size `per_block_counts` dynamically to `block_count` so compacted OSR
+    // loops whose original header block ID >= 128 are never rejected.
     var arg_ordinals: [jit.numeric_scratch_capacity]u16 = @splat(0);
-    var per_block_counts: [jit.numeric_scratch_capacity]u16 = @splat(0);
+    const per_block_counts = try allocator.alloc(u16, block_count);
+    defer allocator.free(per_block_counts);
+    @memset(per_block_counts, 0);
     for (graph.nodes) |node| if (node.kind == .block_argument) {
         if (node.id >= arg_ordinals.len or node.block >= per_block_counts.len) return error.UnsupportedChunk;
         arg_ordinals[node.id] = per_block_counts[node.block];
@@ -3858,9 +3866,9 @@ fn compileAarch64WithAllocator(
         try pc_map.mark(loop_top, program.deopt_points[entry_deopt_index].exit_ip);
         const invalidated = try emitInvalidationSideExitPoll(&assembler);
         try assembler.compareImmediate64(22, branch.true_steps);
-        const checkpoint_exit = try assembler.branchConditionPlaceholder(.ls);
+        const checkpoint_exit = try emitFarConditionBranchPlaceholder(&assembler, .ls);
         try assembler.compareImmediate64(23, branch.true_steps);
-        const budget_exit = try assembler.branchConditionPlaceholder(.lo);
+        const budget_exit = try emitFarConditionBranchPlaceholder(&assembler, .lo);
         for (program.operations) |operation| if (operation.block == program.execution_block)
             try emitMappedOperation(&assembler, &returns, program, operation, &pc_map, &unlowered_runtime_ops);
         if (program.loop_region_blocks.len != 0) {
@@ -3874,7 +3882,7 @@ fn compileAarch64WithAllocator(
         try assembler.load64(9, 21, try slotOffset(branch.condition));
         try assembler.movImmediate64(10, Value.boolVal(false).rawBits());
         try assembler.compareRegister64(9, 10);
-        const false_jump = try assembler.branchConditionPlaceholder(.eq);
+        const false_jump = try emitFarConditionBranchPlaceholder(&assembler, .eq);
         if (program.loop_region_blocks.len != 0) {
             var patches: std.ArrayListUnmanaged(LoopRegionPatch) = .empty;
             defer patches.deinit(scratch_allocator);
@@ -3891,9 +3899,9 @@ fn compileAarch64WithAllocator(
                 if (program.loop_region_dynamic_checks) {
                     region_invalidated = try emitInvalidationSideExitPoll(&assembler);
                     try assembler.compareImmediate64(22, region.steps);
-                    region_checkpoint = try assembler.branchConditionPlaceholder(.ls);
+                    region_checkpoint = try emitFarConditionBranchPlaceholder(&assembler, .ls);
                     try assembler.compareImmediate64(23, region.steps);
-                    region_budget = try assembler.branchConditionPlaceholder(.lo);
+                    region_budget = try emitFarConditionBranchPlaceholder(&assembler, .lo);
                 }
                 try emitBlockOperations(&assembler, &returns, program, region.block, &pc_map, &unlowered_runtime_ops);
                 if (region.runtime_steps > region.steps) return error.UnsupportedChunk;
@@ -3926,7 +3934,7 @@ fn compileAarch64WithAllocator(
                     try assembler.load64(9, 21, try slotOffset(region.condition));
                     try assembler.movImmediate64(10, Value.boolVal(false).rawBits());
                     try assembler.compareRegister64(9, 10);
-                    const false_edge = try assembler.branchConditionPlaceholder(.eq);
+                    const false_edge = try emitFarConditionBranchPlaceholder(&assembler, .eq);
                     try emitLoopRegionTarget(
                         &assembler,
                         &returns,
@@ -3939,7 +3947,7 @@ fn compileAarch64WithAllocator(
                         &unlowered_runtime_ops,
                         scratch_allocator,
                     );
-                    try assembler.patchConditionBranch(false_edge, assembler.position());
+                    try assembler.patchBranch(false_edge, assembler.position());
                     try emitLoopRegionTarget(
                         &assembler,
                         &returns,
@@ -3955,9 +3963,9 @@ fn compileAarch64WithAllocator(
                 }
                 if (program.loop_region_dynamic_checks) {
                     const region_poll_exit = assembler.position();
-                    try assembler.patchConditionBranch(region_invalidated.?, region_poll_exit);
-                    try assembler.patchConditionBranch(region_checkpoint.?, region_poll_exit);
-                    try assembler.patchConditionBranch(region_budget.?, region_poll_exit);
+                    try assembler.patchBranch(region_invalidated.?, region_poll_exit);
+                    try assembler.patchBranch(region_checkpoint.?, region_poll_exit);
+                    try assembler.patchBranch(region_budget.?, region_poll_exit);
                     try pc_map.mark(region_poll_exit, program.deopt_points[region.entry_deopt_index].exit_ip);
                     try emitSideExit(
                         &assembler,
@@ -3983,7 +3991,8 @@ fn compileAarch64WithAllocator(
                 try assembler.load64(9, 21, try slotOffset(guard.condition));
                 try assembler.movImmediate64(10, Value.boolVal(false).rawBits());
                 try assembler.compareRegister64(9, 10);
-                const continue_jump = try assembler.branchConditionPlaceholder(
+                const continue_jump = try emitFarConditionBranchPlaceholder(
+                    &assembler,
                     if (guard.exit_on_true) .eq else .ne,
                 );
                 if (guard.exit_from != guard.entry_block)
@@ -3997,7 +4006,7 @@ fn compileAarch64WithAllocator(
                     program.deopt_points[guard.exit_deopt_index].exit_ip,
                 );
                 const continue_target = assembler.position();
-                try assembler.patchConditionBranch(continue_jump, continue_target);
+                try assembler.patchBranch(continue_jump, continue_target);
                 try pc_map.mark(continue_target, null);
             }
             for (program.loop_latch_guards) |guard| {
@@ -4006,7 +4015,8 @@ fn compileAarch64WithAllocator(
                 try assembler.load64(9, 21, try slotOffset(guard.condition));
                 try assembler.movImmediate64(10, Value.boolVal(false).rawBits());
                 try assembler.compareRegister64(9, 10);
-                const continue_jump = try assembler.branchConditionPlaceholder(
+                const continue_jump = try emitFarConditionBranchPlaceholder(
+                    &assembler,
                     if (guard.backedge_on_true) .eq else .ne,
                 );
                 try emitBlockOperations(&assembler, &returns, program, guard.operations_block, &pc_map, &unlowered_runtime_ops);
@@ -4019,7 +4029,7 @@ fn compileAarch64WithAllocator(
                 const guarded_backedge = try assembler.branchPlaceholder();
                 try assembler.patchBranch(guarded_backedge, loop_top);
                 const continue_target = assembler.position();
-                try assembler.patchConditionBranch(continue_jump, continue_target);
+                try assembler.patchBranch(continue_jump, continue_target);
                 try pc_map.mark(continue_target, null);
             }
             if (program.loop_branches.len != 0) {
@@ -4032,7 +4042,7 @@ fn compileAarch64WithAllocator(
                     try assembler.load64(9, 21, try slotOffset(segment.condition));
                     try assembler.movImmediate64(10, Value.boolVal(false).rawBits());
                     try assembler.compareRegister64(9, 10);
-                    const segment_false_jump = try assembler.branchConditionPlaceholder(.eq);
+                    const segment_false_jump = try emitFarConditionBranchPlaceholder(&assembler, .eq);
 
                     try emitBlockOperations(&assembler, &returns, program, segment.true_block, &pc_map, &unlowered_runtime_ops);
                     if (segment.emit_merge) if (segment.merge_block) |merge_block|
@@ -4043,7 +4053,7 @@ fn compileAarch64WithAllocator(
                     const true_join = try assembler.branchPlaceholder();
 
                     const false_target = assembler.position();
-                    try assembler.patchConditionBranch(segment_false_jump, false_target);
+                    try assembler.patchBranch(segment_false_jump, false_target);
                     try pc_map.mark(false_target, null);
                     try emitBlockOperations(&assembler, &returns, program, segment.false_block, &pc_map, &unlowered_runtime_ops);
                     if (segment.emit_merge) if (segment.merge_block) |merge_block|
@@ -4074,15 +4084,15 @@ fn compileAarch64WithAllocator(
         }
 
         const false_target = assembler.position();
-        try assembler.patchConditionBranch(false_jump, false_target);
+        try assembler.patchBranch(false_jump, false_target);
         try pc_map.mark(false_target, program.deopt_points[branch.false_deopt_index].exit_ip);
         if (program.loop_region_blocks.len == 0) try emitStepIncrement(&assembler, branch.false_steps);
         try emitSideExit(&assembler, &returns, branch.false_deopt_index, program.deopt_points[branch.false_deopt_index].exit_ip);
 
         const poll_exit = assembler.position();
-        try assembler.patchConditionBranch(invalidated, poll_exit);
-        try assembler.patchConditionBranch(checkpoint_exit, poll_exit);
-        try assembler.patchConditionBranch(budget_exit, poll_exit);
+        try assembler.patchBranch(invalidated, poll_exit);
+        try assembler.patchBranch(checkpoint_exit, poll_exit);
+        try assembler.patchBranch(budget_exit, poll_exit);
         try pc_map.mark(poll_exit, program.deopt_points[entry_deopt_index].exit_ip);
         try emitSideExit(&assembler, &returns, entry_deopt_index, program.deopt_points[entry_deopt_index].exit_ip);
     } else {
@@ -4509,6 +4519,10 @@ fn emitOperation(
 
                 try assembler.movImmediate64(1, 0);
                 try assembler.load64(17, 19, frameOffset("evaluate_branch_predicate"));
+                const eval_present = try assembler.branchNotZero64Placeholder(17);
+                try assembler.movImmediate32(0, @backingInt(jit.ExitStatus.operation_trap));
+                try emitReturn(assembler, returns);
+                try assembler.patchCompareBranch(eval_present, assembler.position());
                 try assembler.branchLinkRegister(17);
                 const slow_done = try assembler.branchPlaceholder();
 
@@ -4651,6 +4665,9 @@ fn emitDirectNamedPropertyValueLoad(
         const inline_without_storage = try assembler.branchZero64Placeholder(10);
         try assembler.load64(10, 10, try objectStorageByteOffset("slots"));
         const inline_without_slots = try assembler.branchZero64Placeholder(10);
+        try assembler.load64(17, 10, try objectSlotsByteOffset("len"));
+        try assembler.compareImmediate64(17, @intCast(slot));
+        try direct.addFallback(try assembler.branchConditionPlaceholder(.ls), false);
         try assembler.load64(10, 10, try objectSlotsByteOffset("items"));
         try assembler.load64(10, 10, @as(u15, @intCast(byte_offset)));
         const loaded = try assembler.branchPlaceholder();
@@ -4945,6 +4962,17 @@ fn emitDirectNamedPropertyWrite(
                 try assembler.compareRegister64(17, 1);
             }
             try direct.addFallback(try assembler.branchConditionPlaceholder(.ls), false);
+        } else {
+            try assembler.load64(10, 9, try objectByteOffset("storage"));
+            const pre_no_storage = try assembler.branchZero64Placeholder(10);
+            try assembler.load64(10, 10, try objectStorageByteOffset("slots"));
+            const pre_no_slots = try assembler.branchZero64Placeholder(10);
+            try assembler.load64(17, 10, try objectSlotsByteOffset("len"));
+            try assembler.compareImmediate64(17, @intCast(slot));
+            try direct.addFallback(try assembler.branchConditionPlaceholder(.ls), false);
+            const pre_ok = assembler.position();
+            try assembler.patchCompareBranch(pre_no_storage, pre_ok);
+            try assembler.patchCompareBranch(pre_no_slots, pre_ok);
         }
         try assembler.load64(17, 19, frameOffset("property_write_barrier"));
         try assembler.compareImmediate64(17, 0);
@@ -6044,6 +6072,13 @@ fn emitInvalidationPoll(assembler: *aarch64.Assembler, returns: *aarch64.ReturnB
     try assembler.patchConditionBranch(current, assembler.position());
 }
 
+fn emitFarConditionBranchPlaceholder(assembler: *aarch64.Assembler, condition: aarch64.Condition) !usize {
+    const skip = try assembler.branchConditionPlaceholder(condition.inverted());
+    const jump = try assembler.branchPlaceholder();
+    try assembler.patchConditionBranch(skip, assembler.position());
+    return jump;
+}
+
 fn emitInvalidationSideExitPoll(assembler: *aarch64.Assembler) !usize {
     try assembler.load64(9, 19, frameOffset("invalidation_generation"));
     try assembler.compareImmediate64(9, 0);
@@ -6051,7 +6086,7 @@ fn emitInvalidationSideExitPoll(assembler: *aarch64.Assembler) !usize {
     try assembler.loadAcquire64(10, 9);
     try assembler.load64(11, 19, frameOffset("expected_invalidation_generation"));
     try assembler.compareRegister64(10, 11);
-    const invalidated = try assembler.branchConditionPlaceholder(.ne);
+    const invalidated = try emitFarConditionBranchPlaceholder(assembler, .ne);
     try assembler.patchConditionBranch(no_owner, assembler.position());
     return invalidated;
 }

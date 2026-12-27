@@ -137,6 +137,10 @@ pub const StackMap = struct {
     native_offset: u32,
     frame_slots: u16,
     ref_bitmap: u64,
+    /// Callee-/caller-saved GPR mask holding live managed roots at this safepoint.
+    managed_gpr_mask: u32 = 0,
+    /// Number of additional managed spill roots at slot indices >= 64.
+    overflow_root_count: u16 = 0,
 };
 
 pub const VerificationError = error{

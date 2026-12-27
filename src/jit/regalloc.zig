@@ -250,7 +250,15 @@ pub const SafepointMap = struct {
             .native_offset = native_offset,
             .frame_slots = total_frame_slots,
             .ref_bitmap = self.managed_spill_mask,
+            .managed_gpr_mask = self.managed_gpr_mask,
+            .overflow_root_count = self.managed_spill_overflow_count,
         };
+    }
+
+    pub fn toContractStackMapStrict(self: SafepointMap, native_offset: u32, total_frame_slots: u16) error{UnsupportedStackMapRoots}!backend_contract.StackMap {
+        if (self.managed_gpr_mask != 0 or self.managed_spill_overflow_count != 0)
+            return error.UnsupportedStackMapRoots;
+        return self.toContractStackMap(native_offset, total_frame_slots);
     }
 };
 
@@ -913,8 +921,19 @@ pub fn allocate(
     const iv_end = try allocator.alloc(u32, n_nodes);
     defer allocator.free(iv_end);
     for (plan.graph.nodes) |node| {
-        iv_start[node.id] = node_pos[node.id];
-        iv_end[node.id] = node_pos[node.id] + 1;
+        const is_pure_const = switch (node.kind) {
+            .constant, .undefined, .null, .true, .false => true,
+            else => false,
+        };
+        if (is_pure_const) {
+            // Defer pure constant live intervals to their first use instead of
+            // pinning them from position 0 across earlier call safepoints.
+            iv_start[node.id] = std.math.maxInt(u32);
+            iv_end[node.id] = 0;
+        } else {
+            iv_start[node.id] = node_pos[node.id];
+            iv_end[node.id] = node_pos[node.id] + 1;
+        }
     }
 
     const extendEnd = struct {
@@ -954,6 +973,13 @@ pub fn allocate(
         const fs_pos = frameStatePosition(plan, fs, block_start, block_end, node_pos);
         const slice = plan.graph.frame_state_values[fs.first_value .. fs.first_value + fs.local_count + fs.stack_count];
         for (slice) |v| extendEnd(iv_start, iv_end, v, fs_pos + 1);
+    }
+    // Normalize any unreferenced pure constant interval to its nominal position.
+    for (plan.graph.nodes) |node| {
+        if (iv_start[node.id] > iv_end[node.id]) {
+            iv_start[node.id] = node_pos[node.id];
+            iv_end[node.id] = node_pos[node.id] + 1;
+        }
     }
 
     // Extend intervals for cross-block & back-edge live_out sets.

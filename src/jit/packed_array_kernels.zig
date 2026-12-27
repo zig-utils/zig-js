@@ -117,8 +117,14 @@ pub const CompiledArrayKernel = struct {
         };
     }
 
-    fn hostSupportsRequiredIsa() bool {
+    fn hostSupportsRequiredIsa(op: ArrayOp) bool {
         if (comptime builtin.cpu.arch != .x86_64) return true;
+        // `fill_packed` and `sum_packed_numbers` use baseline SSE2 only;
+        // only `index_of`/`includes`/`validate_all_numbers` require SSE4.1 (`pcmpeqq`).
+        switch (op) {
+            .fill_packed, .sum_packed_numbers => return true,
+            .index_of, .includes, .validate_all_numbers => {},
+        }
         var ecx: u32 = 0;
         asm volatile ("cpuid"
             : [ecx] "={ecx}" (ecx),
@@ -131,7 +137,7 @@ pub const CompiledArrayKernel = struct {
     pub fn publishHost(self: *const CompiledArrayKernel) !PublishedArrayKernel {
         const host = TargetAbi.host() orelse return error.UnsupportedTarget;
         if (host != self.abi) return error.UnsupportedTarget;
-        if (!hostSupportsRequiredIsa()) return error.UnsupportedTarget;
+        if (!hostSupportsRequiredIsa(self.op)) return error.UnsupportedTarget;
         const pub_art = try self.envelope().publishVerified();
         return .{
             .memory = pub_art.memory,
@@ -247,8 +253,12 @@ fn compileAarch64(
     try a.compareRegister64(2, 3); // start > end -> OOB
     try br_oob.append(allocator, try a.branchConditionPlaceholder(.hi));
 
-    // rem (x4) = end - start; ptr (x1) = elements + (start << 3)
+    // rem (x4) = end - start; null-pointer guard when rem > 0; ptr (x1) = elements + (start << 3)
     try a.subtractRegister64(4, 3, 2);
+    const skip_null_chk = try a.branchZero64Placeholder(4);
+    try a.compareImmediate64(1, 0);
+    try br_oob.append(allocator, try a.branchConditionPlaceholder(.eq));
+    try a.patchCompareBranch(skip_null_chk, a.position());
     try emitLslImm64(&a, 12, 2, 3);
     try a.addRegister64(1, 1, 12);
 
@@ -637,9 +647,14 @@ fn compileX86_64(
     try asm_.aluReg64(.cmp, .r9, .rcx);
     try br_oob.append(allocator, try asm_.jccPlaceholder(.a));
 
-    // rcx = rem = end - start; r8 = elements + (start << 3)
+    // rcx = rem = end - start; null-pointer guard when rem > 0; r8 = elements + (start << 3)
     try asm_.aluReg64(.sub, .rcx, .r9);
     try asm_.load64(.r8, arrArgMem("elements"));
+    try asm_.testReg64(.rcx, .rcx);
+    const skip_null_chk = try asm_.jccPlaceholder(.e);
+    try asm_.testReg64(.r8, .r8);
+    try br_oob.append(allocator, try asm_.jccPlaceholder(.e));
+    try asm_.patchRel32(skip_null_chk, asm_.position());
     try asm_.movReg64(.rax, .r9);
     try asm_.shiftImm64(.shl, .rax, 3);
     try asm_.aluReg64(.add, .r8, .rax);

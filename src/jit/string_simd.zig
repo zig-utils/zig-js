@@ -615,11 +615,22 @@ fn compileAarch64(
 
         .ascii_to_lower, .ascii_to_upper => {
             const base_letter: u12 = if (op == .ascii_to_lower) 'A' else 'a';
+            // Honor `args.start`: check `start <= len`, then operate on `[start..len]`.
+            try a.compareRegister64(3, 2);
+            try br_oob.append(allocator, try a.branchConditionPlaceholder(.hi));
             try a.load64(7, 0, @offsetOf(StringKernelArgs, "dst"));
-            // x4 = src_ptr, x7 = dst_ptr, x5 = idx = 0, x6 = rem = len
-            try a.moveRegister64(4, 1);
-            try a.movImmediate32(5, 0);
-            try a.moveRegister64(6, 2);
+            // x4 = src + start, x7 = dst, x5 = idx = start, x6 = rem = len - start
+            try a.addRegister64(4, 1, 3);
+            try a.moveRegister64(5, 3);
+            try a.subtractRegister64(6, 2, 3);
+
+            // Null-pointer guards when rem > 0.
+            const skip_null_chk = try a.branchZero64Placeholder(6);
+            try a.compareImmediate64(1, 0);
+            try br_oob.append(allocator, try a.branchConditionPlaceholder(.eq));
+            try a.compareImmediate64(7, 0);
+            try br_oob.append(allocator, try a.branchConditionPlaceholder(.eq));
+            try a.patchCompareBranch(skip_null_chk, a.position());
 
             // Allow only exact in-place (`dst == src`) or disjoint ranges
             // (`|dst - src| >= len`); reject all partial overlaps (both forward
@@ -708,16 +719,20 @@ fn compileAarch64(
             try br_non_ascii.append(allocator, try a.branchPlaceholder());
 
             try a.patchCompareBranch(tail_done, a.position());
-            try a.store64(2, 0, @offsetOf(StringKernelArgs, "out_value"));
+            try a.subtractRegister64(10, 2, 3); // rem = len - start
+            try a.store64(10, 0, @offsetOf(StringKernelArgs, "out_value"));
             try a.movImmediate32(0, @intFromEnum(Status.ok));
             try ret_branches.emit(&a);
         },
 
         .count_utf8_codepoints_bmp => {
-            // x4 = ptr, x5 = idx = 0, x6 = rem = len, x7 = count = 0, x8 = pending_cont = 0
-            try a.moveRegister64(4, 1);
-            try a.movImmediate32(5, 0);
-            try a.moveRegister64(6, 2);
+            // Honor `args.start`: require `start <= len`.
+            try a.compareRegister64(3, 2);
+            try br_oob.append(allocator, try a.branchConditionPlaceholder(.hi));
+            // x4 = src + start, x5 = idx = start, x6 = rem = len - start, x7 = count = 0, x8 = state = 0
+            try a.addRegister64(4, 1, 3);
+            try a.moveRegister64(5, 3);
+            try a.subtractRegister64(6, 2, 3);
             try a.movImmediate32(7, 0);
             try a.movImmediate32(8, 0);
 
@@ -726,7 +741,7 @@ fn compileAarch64(
             try emitA64Dup16B(&a, 1, 10);
 
             const vec_loop = a.position();
-            // Pure-ASCII 16-byte fast path applies whenever pending == 0 and rem >= 16.
+            // Pure-ASCII 16-byte fast path applies whenever state == 0 and rem >= 16.
             const need_cont = try a.branchNotZero64Placeholder(8);
             try a.compareImmediate64(6, 16);
             const to_scalar = try a.branchConditionPlaceholder(.lo);
@@ -742,10 +757,12 @@ fn compileAarch64(
             try a.subtractImmediate64(6, 6, 16);
             try a.patchBranch(try a.branchPlaceholder(), vec_loop);
 
-            // Exact RFC-3629 BMP UTF-8 state machine for non-ASCII bytes and tail:
-            // validates 2-byte and 3-byte lead/continuation counts, rejects stray/extra
-            // continuations, overlongs (0xC0..0xC1, 0xE0), surrogates (0xED), >= 0xF0,
-            // and trailing truncated sequences.
+            // Exact RFC-3629 BMP UTF-8 state machine:
+            //   state 0: expecting lead byte
+            //   state 1: expecting 1 normal continuation (0x80..0xBF) -> 0
+            //   state 2: expecting 2 normal continuations (0x80..0xBF) -> 1
+            //   state 3: 1st byte after 0xE0 -> require 0xA0..0xBF -> 1
+            //   state 4: 1st byte after 0xED -> require 0x80..0x9F -> 1
             const scalar_pos = a.position();
             try a.patchCompareBranch(need_cont, scalar_pos);
             try a.patchConditionBranch(to_scalar, scalar_pos);
@@ -754,7 +771,11 @@ fn compileAarch64(
             try a.load8(10, 4, 0);
             const expect_lead = try a.branchZero64Placeholder(8);
 
-            // pending > 0: require continuation byte `(b & 0xC0) == 0x80`.
+            // state > 0: check E0 (3) / ED (4) / normal (1 or 2).
+            try a.compareImmediate32(8, 3);
+            const is_e0_cont = try a.branchConditionPlaceholder(.eq);
+            try a.compareImmediate32(8, 4);
+            const is_ed_cont = try a.branchConditionPlaceholder(.eq);
             try a.movImmediate32(11, 0xc0);
             try a.andRegister32(11, 10, 11);
             try a.compareImmediate32(11, 0x80);
@@ -762,7 +783,23 @@ fn compileAarch64(
             try a.subtractImmediate64(8, 8, 1);
             const adv_after_cont = try a.branchPlaceholder();
 
-            // pending == 0: dispatch ASCII / 2-byte lead / 3-byte lead / invalid.
+            try a.patchConditionBranch(is_e0_cont, a.position());
+            try a.compareImmediate32(10, 0xa0);
+            const bail_e0_lo = try a.branchConditionPlaceholder(.lo);
+            try a.compareImmediate32(10, 0xc0);
+            const bail_e0_hi = try a.branchConditionPlaceholder(.hs);
+            try a.movImmediate32(8, 1);
+            const adv_after_e0 = try a.branchPlaceholder();
+
+            try a.patchConditionBranch(is_ed_cont, a.position());
+            try a.compareImmediate32(10, 0x80);
+            const bail_ed_lo = try a.branchConditionPlaceholder(.lo);
+            try a.compareImmediate32(10, 0xa0);
+            const bail_ed_hi = try a.branchConditionPlaceholder(.hs);
+            try a.movImmediate32(8, 1);
+            const adv_after_ed = try a.branchPlaceholder();
+
+            // state == 0: dispatch ASCII / 2-byte / 0xE0 / 0xED / other 3-byte / invalid.
             try a.patchCompareBranch(expect_lead, a.position());
             try a.compareImmediate32(10, 0x80);
             const is_ascii_b = try a.branchConditionPlaceholder(.lo);
@@ -770,13 +807,21 @@ fn compileAarch64(
             const bail_low = try a.branchConditionPlaceholder(.lo);
             try a.compareImmediate32(10, 0xe0);
             const is_lead2 = try a.branchConditionPlaceholder(.lo);
-            const bail_e0 = try a.branchConditionPlaceholder(.eq);
+            const is_lead_e0 = try a.branchConditionPlaceholder(.eq);
             try a.compareImmediate32(10, 0xed);
-            const bail_ed = try a.branchConditionPlaceholder(.eq);
+            const is_lead_ed = try a.branchConditionPlaceholder(.eq);
             try a.compareImmediate32(10, 0xf0);
             const bail_f0 = try a.branchConditionPlaceholder(.hs);
             try a.movImmediate32(8, 2);
             const to_count_3 = try a.branchPlaceholder();
+
+            try a.patchConditionBranch(is_lead_e0, a.position());
+            try a.movImmediate32(8, 3);
+            const to_count_e0 = try a.branchPlaceholder();
+
+            try a.patchConditionBranch(is_lead_ed, a.position());
+            try a.movImmediate32(8, 4);
+            const to_count_ed = try a.branchPlaceholder();
 
             try a.patchConditionBranch(is_lead2, a.position());
             try a.movImmediate32(8, 1);
@@ -784,16 +829,20 @@ fn compileAarch64(
             const count_inc = a.position();
             try a.patchConditionBranch(is_ascii_b, count_inc);
             try a.patchBranch(to_count_3, count_inc);
+            try a.patchBranch(to_count_e0, count_inc);
+            try a.patchBranch(to_count_ed, count_inc);
             try a.addImmediate64(7, 7, 1);
 
             const adv_one = a.position();
             try a.patchBranch(adv_after_cont, adv_one);
+            try a.patchBranch(adv_after_e0, adv_one);
+            try a.patchBranch(adv_after_ed, adv_one);
             try a.addImmediate64(4, 4, 1);
             try a.addImmediate64(5, 5, 1);
             try a.subtractImmediate64(6, 6, 1);
             try a.patchBranch(try a.branchPlaceholder(), vec_loop);
 
-            // End of buffer: reject truncated multi-byte sequence if pending != 0.
+            // End of buffer: reject truncated multi-byte sequence if state != 0.
             try a.patchCompareBranch(end_check, a.position());
             const bail_trunc = try a.branchNotZero64Placeholder(8);
             try a.store64(7, 0, @offsetOf(StringKernelArgs, "out_value"));
@@ -802,9 +851,11 @@ fn compileAarch64(
 
             const bail_pos = a.position();
             try a.patchConditionBranch(bail_bad_cont, bail_pos);
+            try a.patchConditionBranch(bail_e0_lo, bail_pos);
+            try a.patchConditionBranch(bail_e0_hi, bail_pos);
+            try a.patchConditionBranch(bail_ed_lo, bail_pos);
+            try a.patchConditionBranch(bail_ed_hi, bail_pos);
             try a.patchConditionBranch(bail_low, bail_pos);
-            try a.patchConditionBranch(bail_e0, bail_pos);
-            try a.patchConditionBranch(bail_ed, bail_pos);
             try a.patchConditionBranch(bail_f0, bail_pos);
             try a.patchCompareBranch(bail_trunc, bail_pos);
             try a.store64(5, 0, @offsetOf(StringKernelArgs, "out_value"));
@@ -1019,34 +1070,32 @@ fn compileX86_64(
             try a.aluImm64(.cmp, .r10, 16);
             const to_tail = try a.jccPlaceholder(.b);
 
-            // Build 16-bit escape mask in rdx via pmovmskb per predicate (strictly volatile xmm0..xmm5).
-            // 1) ctrl: (0x20 ^ 0x80) > (b ^ 0x80) signed <=> b < 0x20 unsigned.
-            try a.loadDqu(.xmm0, XMem.baseDisp(.r9, 0));
-            try a.movdqa(.xmm1, .xmm0);
-            try a.pxor(.xmm1, .xmm2);
-            try a.movdqa(.xmm0, .xmm3);
-            try a.pcmpgtb(.xmm0, .xmm1); // xmm0 = ctrl mask
-            try a.pmovmskb(.rdx, .xmm0);
-
-            // 2) reload raw into xmm0; quote & backslash
+            // Single unaligned load per 16-byte iteration (strictly volatile xmm0..xmm5):
+            // 1) quote & backslash
             try a.loadDqu(.xmm0, XMem.baseDisp(.r9, 0));
             try a.movdqa(.xmm1, .xmm0);
             try a.pcmpeqb(.xmm1, .xmm4); // '"'
-            try a.pmovmskb(.rax, .xmm1);
-            try a.aluReg32(.or_, .rdx, .rax);
+            try a.pmovmskb(.rdx, .xmm1);
 
             try a.movdqa(.xmm1, .xmm0);
             try a.pcmpeqb(.xmm1, .xmm5); // '\\'
             try a.pmovmskb(.rax, .xmm1);
             try a.aluReg32(.or_, .rdx, .rax);
 
-            // 3) optional flag_strict_ascii: MSB of raw xmm0 directly!
+            // 2) optional flag_strict_ascii: MSB of raw xmm0 directly!
             try a.load64(.rax, argsMem("flags"));
             try a.aluImm64(.and_, .rax, flag_strict_ascii);
             const skip_ascii_vec = try a.jccPlaceholder(.e);
             try a.pmovmskb(.rax, .xmm0);
             try a.aluReg32(.or_, .rdx, .rax);
             try a.patchRel32(skip_ascii_vec, a.position());
+
+            // 3) ctrl: (0x20 ^ 0x80) > (b ^ 0x80) signed <=> b < 0x20 unsigned (consumes xmm0 last).
+            try a.pxor(.xmm0, .xmm2);
+            try a.movdqa(.xmm1, .xmm3);
+            try a.pcmpgtb(.xmm1, .xmm0);
+            try a.pmovmskb(.rax, .xmm1);
+            try a.aluReg32(.or_, .rdx, .rax);
 
             try a.testReg32(.rdx, .rdx);
             const hit_vec = try a.jccPlaceholder(.ne);
@@ -1340,7 +1389,18 @@ fn compileX86_64(
             try a.load64(.r9, argsMem("src"));
             try a.load64(.rdx, argsMem("dst"));
             try a.load64(.r10, argsMem("len"));
-            try a.movImm32(.rcx, 0); // idx = 0
+            try a.load64(.rcx, argsMem("start"));
+            try a.aluReg64(.cmp, .rcx, .r10);
+            try br_oob.append(allocator, try a.jccPlaceholder(.a));
+            try a.aluReg64(.sub, .r10, .rcx); // rem = len - start
+            try a.testReg64(.r10, .r10);
+            const skip_null_chk = try a.jccPlaceholder(.e);
+            try a.testReg64(.r9, .r9);
+            try br_oob.append(allocator, try a.jccPlaceholder(.e));
+            try a.testReg64(.rdx, .rdx);
+            try br_oob.append(allocator, try a.jccPlaceholder(.e));
+            try a.patchRel32(skip_null_chk, a.position());
+            try a.aluReg64(.add, .r9, .rcx); // src + start
 
             // Allow only exact in-place (`dst == src`) or disjoint ranges
             // (`|dst - src| >= len`); reject all partial overlaps (both forward
@@ -1430,6 +1490,8 @@ fn compileX86_64(
 
             try a.patchRel32(tail_done, a.position());
             try a.load64(.rax, argsMem("len"));
+            try a.load64(.rcx, argsMem("start"));
+            try a.aluReg64(.sub, .rax, .rcx);
             try a.store64(argsMem("out_value"), .rax);
             try a.movImm32(.rax, @intFromEnum(Status.ok));
             try ret_branches.emit(&a);
@@ -1442,12 +1504,16 @@ fn compileX86_64(
         .count_utf8_codepoints_bmp => {
             try a.load64(.r9, argsMem("src"));
             try a.load64(.r10, argsMem("len"));
-            try a.movImm32(.rcx, 0); // idx = 0
+            try a.load64(.rcx, argsMem("start"));
+            try a.aluReg64(.cmp, .rcx, .r10);
+            try br_oob.append(allocator, try a.jccPlaceholder(.a));
+            try a.aluReg64(.add, .r9, .rcx); // src + start
+            try a.aluReg64(.sub, .r10, .rcx); // rem = len - start
             try a.movImm32(.rdx, 0); // count = 0
-            try a.movImm32(.r11, 0); // pending_cont = 0
+            try a.movImm32(.r11, 0); // state = 0
 
             const vec_loop = a.position();
-            // Pure-ASCII 16-byte SIMD fast path whenever pending == 0 and rem >= 16.
+            // Pure-ASCII 16-byte SIMD fast path whenever state == 0 and rem >= 16.
             try a.testReg64(.r11, .r11);
             const need_cont = try a.jccPlaceholder(.ne);
             try a.aluImm64(.cmp, .r10, 16);
@@ -1463,7 +1529,8 @@ fn compileX86_64(
             try a.aluImm64(.sub, .r10, 16);
             try a.patchRel32(try a.jmpPlaceholder(), vec_loop);
 
-            // Exact RFC-3629 BMP UTF-8 state machine for non-ASCII bytes and tail.
+            // Exact RFC-3629 BMP UTF-8 state machine (states 0..4, validating
+            // 0xE0 second byte 0xA0..0xBF and 0xED second byte 0x80..0x9F).
             const scalar_pos = a.position();
             try a.patchRel32(need_cont, scalar_pos);
             try a.patchRel32(to_scalar, scalar_pos);
@@ -1474,14 +1541,33 @@ fn compileX86_64(
             try a.testReg64(.r11, .r11);
             const expect_lead = try a.jccPlaceholder(.e);
 
-            // pending > 0: require continuation byte `(b & 0xC0) == 0x80`.
+            try a.aluImm64(.cmp, .r11, 3);
+            const is_e0_cont = try a.jccPlaceholder(.e);
+            try a.aluImm64(.cmp, .r11, 4);
+            const is_ed_cont = try a.jccPlaceholder(.e);
             try a.aluImm32(.and_, .rax, 0xc0);
             try a.aluImm32(.cmp, .rax, 0x80);
             const bail_bad_cont = try a.jccPlaceholder(.ne);
             try a.aluImm64(.sub, .r11, 1);
             const adv_after_cont = try a.jmpPlaceholder();
 
-            // pending == 0: dispatch ASCII / 2-byte lead / 3-byte lead / invalid.
+            try a.patchRel32(is_e0_cont, a.position());
+            try a.aluImm32(.cmp, .rax, 0xa0);
+            const bail_e0_lo = try a.jccPlaceholder(.b);
+            try a.aluImm32(.cmp, .rax, 0xc0);
+            const bail_e0_hi = try a.jccPlaceholder(.ae);
+            try a.movImm32(.r11, 1);
+            const adv_after_e0 = try a.jmpPlaceholder();
+
+            try a.patchRel32(is_ed_cont, a.position());
+            try a.aluImm32(.cmp, .rax, 0x80);
+            const bail_ed_lo = try a.jccPlaceholder(.b);
+            try a.aluImm32(.cmp, .rax, 0xa0);
+            const bail_ed_hi = try a.jccPlaceholder(.ae);
+            try a.movImm32(.r11, 1);
+            const adv_after_ed = try a.jmpPlaceholder();
+
+            // state == 0: dispatch ASCII / 2-byte / 0xE0 / 0xED / other 3-byte / invalid.
             try a.patchRel32(expect_lead, a.position());
             try a.aluImm32(.cmp, .rax, 0x80);
             const is_ascii_b = try a.jccPlaceholder(.b);
@@ -1489,13 +1575,21 @@ fn compileX86_64(
             const bail_low = try a.jccPlaceholder(.b);
             try a.aluImm32(.cmp, .rax, 0xe0);
             const is_lead2 = try a.jccPlaceholder(.b);
-            const bail_e0 = try a.jccPlaceholder(.e);
+            const is_lead_e0 = try a.jccPlaceholder(.e);
             try a.aluImm32(.cmp, .rax, 0xed);
-            const bail_ed = try a.jccPlaceholder(.e);
+            const is_lead_ed = try a.jccPlaceholder(.e);
             try a.aluImm32(.cmp, .rax, 0xf0);
             const bail_f0 = try a.jccPlaceholder(.ae);
             try a.movImm32(.r11, 2);
             const to_count_3 = try a.jmpPlaceholder();
+
+            try a.patchRel32(is_lead_e0, a.position());
+            try a.movImm32(.r11, 3);
+            const to_count_e0 = try a.jmpPlaceholder();
+
+            try a.patchRel32(is_lead_ed, a.position());
+            try a.movImm32(.r11, 4);
+            const to_count_ed = try a.jmpPlaceholder();
 
             try a.patchRel32(is_lead2, a.position());
             try a.movImm32(.r11, 1);
@@ -1503,16 +1597,20 @@ fn compileX86_64(
             const count_inc = a.position();
             try a.patchRel32(is_ascii_b, count_inc);
             try a.patchRel32(to_count_3, count_inc);
+            try a.patchRel32(to_count_e0, count_inc);
+            try a.patchRel32(to_count_ed, count_inc);
             try a.aluImm64(.add, .rdx, 1);
 
             const adv_one = a.position();
             try a.patchRel32(adv_after_cont, adv_one);
+            try a.patchRel32(adv_after_e0, adv_one);
+            try a.patchRel32(adv_after_ed, adv_one);
             try a.aluImm64(.add, .r9, 1);
             try a.aluImm64(.add, .rcx, 1);
             try a.aluImm64(.sub, .r10, 1);
             try a.patchRel32(try a.jmpPlaceholder(), vec_loop);
 
-            // End of buffer: reject truncated trailing sequence if pending != 0.
+            // End of buffer: reject truncated trailing sequence if state != 0.
             try a.patchRel32(end_check, a.position());
             try a.testReg64(.r11, .r11);
             const bail_trunc = try a.jccPlaceholder(.ne);
@@ -1522,9 +1620,11 @@ fn compileX86_64(
 
             const bail_pos = a.position();
             try a.patchRel32(bail_bad_cont, bail_pos);
+            try a.patchRel32(bail_e0_lo, bail_pos);
+            try a.patchRel32(bail_e0_hi, bail_pos);
+            try a.patchRel32(bail_ed_lo, bail_pos);
+            try a.patchRel32(bail_ed_hi, bail_pos);
             try a.patchRel32(bail_low, bail_pos);
-            try a.patchRel32(bail_e0, bail_pos);
-            try a.patchRel32(bail_ed, bail_pos);
             try a.patchRel32(bail_f0, bail_pos);
             try a.patchRel32(bail_trunc, bail_pos);
             try a.store64(argsMem("out_value"), .rcx);
@@ -1627,11 +1727,20 @@ fn oracleAsciiCase(src: []const u8, dst: []u8, to_lower: bool, strict_ascii: boo
 
 fn oracleCountUtf8Bmp(buf: []const u8) struct { status: Status, out: u64 } {
     var count: u64 = 0;
-    var pending: u8 = 0;
+    // state: 0 = lead, 1 = 1 cont, 2 = 2 conts, 3 = E0 2nd byte (A0..BF), 4 = ED 2nd byte (80..9F)
+    var state: u8 = 0;
     for (buf, 0..) |b, i| {
-        if (pending > 0) {
+        if (state == 3) {
+            if (b < 0xa0 or b > 0xbf) return .{ .status = .fallback_non_bmp, .out = i };
+            state = 1;
+            continue;
+        } else if (state == 4) {
+            if (b < 0x80 or b > 0x9f) return .{ .status = .fallback_non_bmp, .out = i };
+            state = 1;
+            continue;
+        } else if (state > 0) {
             if ((b & 0xc0) != 0x80) return .{ .status = .fallback_non_bmp, .out = i };
-            pending -= 1;
+            state -= 1;
             continue;
         }
         if (b < 0x80) {
@@ -1640,15 +1749,21 @@ fn oracleCountUtf8Bmp(buf: []const u8) struct { status: Status, out: u64 } {
             return .{ .status = .fallback_non_bmp, .out = i };
         } else if (b < 0xe0) {
             count += 1;
-            pending = 1;
-        } else if (b == 0xe0 or b == 0xed or b >= 0xf0) {
+            state = 1;
+        } else if (b == 0xe0) {
+            count += 1;
+            state = 3;
+        } else if (b == 0xed) {
+            count += 1;
+            state = 4;
+        } else if (b >= 0xf0) {
             return .{ .status = .fallback_non_bmp, .out = i };
         } else {
             count += 1;
-            pending = 2;
+            state = 2;
         }
     }
-    if (pending != 0) return .{ .status = .fallback_non_bmp, .out = buf.len };
+    if (state != 0) return .{ .status = .fallback_non_bmp, .out = buf.len };
     return .{ .status = .ok, .out = count };
 }
 
