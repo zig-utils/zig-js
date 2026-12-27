@@ -4639,6 +4639,9 @@ pub const Interpreter = struct {
     mutator_stop_ctx: ?*anyopaque = null,
     mutator_stop_fn: ?*const fn (ctx: *anyopaque, machine: *anyopaque) void = null,
     mutator_stop_published_gen: std.atomic.Value(u64) = .init(0),
+    gc_par_request: ?*const std.atomic.Value(u64) = null,
+    gc_par_collector: ?*const std.atomic.Value(?*Interpreter) = null,
+    gc_cooperative_enabled: bool = false,
     /// True only while a specialized VM path services a checkpoint after
     /// materializing every live managed value into registered Exec/frame roots.
     /// The Context may then skip conservative native-stack scanning for that
@@ -15662,21 +15665,44 @@ pub const Interpreter = struct {
             // is still waiting for this thread: resume and join at the next
             // statement rather than mid-expression.
             const mid_operation = self.gc_parked_mid_operation.load(.acquire);
-            if (request == 0 or owns_stop or mid_operation) {
-                self.gc_parked_mid_operation.store(false, .release);
-                self.gc_moving_parked.store(false, .monotonic);
-                self.gc_parked.store(false, .release);
+            if (request != 0 and !owns_stop and !mid_operation) {
+                self.mutator_stop_published_gen.store(request, .release);
                 self.unlockGcRoots();
-                return;
-            }
-            self.mutator_stop_published_gen.store(request, .release);
-            self.unlockGcRoots();
 
-            const request_word = self.mutator_stop_request orelse unreachable;
-            var spins: usize = 0;
-            while (request_word.load(.acquire) == request) : (spins += 1) {
-                if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                const request_word = self.mutator_stop_request orelse unreachable;
+                var blocking = runtime_threads.beginBlocking();
+                defer blocking.end();
+                var spins: usize = 0;
+                while (request_word.load(.acquire) == request) : (spins += 1) {
+                    if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                }
+                continue;
             }
+            const par_request = if (self.gc_par_request) |par_word| par_word.load(.acquire) else 0;
+            const owns_par = if (self.gc_par_collector) |collector| collector.load(.acquire) == self else false;
+            if (par_request != 0 and !owns_par) {
+                if (self.gc_cooperative_enabled) {
+                    self.gc_published_gen.store(par_request, .release);
+                    self.unlockGcRoots();
+
+                    const par_word = self.gc_par_request orelse unreachable;
+                    var blocking = runtime_threads.beginBlocking();
+                    defer blocking.end();
+                    var spins: usize = 0;
+                    while (par_word.load(.acquire) == par_request) : (spins += 1) {
+                        if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                    }
+                    continue;
+                } else if (self.gc_published_gen.load(.acquire) != par_request) {
+                    gc_mod.publishInterpreterRoots(self, par_request);
+                    self.gc_published_gen.store(par_request, .release);
+                }
+            }
+            self.gc_parked_mid_operation.store(false, .release);
+            self.gc_moving_parked.store(false, .monotonic);
+            self.gc_parked.store(false, .release);
+            self.unlockGcRoots();
+            return;
         }
     }
 

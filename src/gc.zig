@@ -5103,15 +5103,19 @@ pub const Binding = struct {
     /// Interpreter execution roots at quiescent checkpoints.
     pub fn traceRoots(self: *Binding, v: anytype) void {
         const state = self.context.gc_state orelse {
-            traceRealmRoots(self.context, v);
+            traceRealmRoots(self.context, v, self.context.gc_par_collector.load(.acquire), self.context.gc_scan_native_stack);
             return;
         };
         state.realms.acquire();
         defer state.realms.release();
-        traceRealmRoots(state.realms.owner, v);
-        for (state.realms.siblings.items) |realm| traceRealmRoots(realm, v);
+        const heap_owner = state.realms.owner;
+        const owner_par = heap_owner.gc_par_collector.load(.acquire);
+        // Scan the collecting thread's native stack once per `traceRoots` on the
+        // heap owner rather than re-scanning it for each sibling realm.
+        traceRealmRoots(heap_owner, v, owner_par, heap_owner.gc_scan_native_stack);
+        for (state.realms.siblings.items) |realm| traceRealmRoots(realm, v, owner_par, false);
         for (state.realms.bootstrapping.items) |realm| {
-            if (realm.gc_bootstrap_roots_ready.load(.acquire)) traceRealmRoots(realm, v);
+            if (realm.gc_bootstrap_roots_ready.load(.acquire)) traceRealmRoots(realm, v, owner_par, false);
         }
         // Retiring realms may retain live host handles and weak roots across
         // `error.RealmCellsRemain` retries; keep them traced until drained.
@@ -5131,16 +5135,15 @@ pub const Binding = struct {
         }
     }
 
-    fn traceRealmRoots(ctx: *ContextMod.Context, v: anytype) void {
+    fn traceRealmRoots(ctx: *ContextMod.Context, v: anytype, par: ?*interp.Interpreter, scan_native_stack: bool) void {
         @setEvalBranchQuota(10_000);
         // Mid-script collection: conservatively root the collecting thread's
         // live native stack + spilled callee-saved registers, which hold the
         // tree-walker's `Value` locals and the VM's transient accumulator. Only
-        // enabled (`gc_scan_native_stack`) for a guarded mid-script collect;
+        // enabled (`scan_native_stack`) for a guarded mid-script collect;
         // quiescent collection keeps it off and stays precise. See
         // `stack_scan.zig` and docs/threads/P7-gc-design.md.
-        const par: ?*interp.Interpreter = ctx.gc_par_collector.load(.acquire);
-        if (ctx.gc_scan_native_stack) {
+        if (scan_native_stack) {
             _ = stack_scan.scan(v);
             // Plus every parked peer thread's published range (the multi-thread
             // safepoint protocol): their stacks are frozen. Cooperative no-GIL

@@ -34,6 +34,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const runtime_threads = @import("runtime_threads.zig");
 
 /// Process-global source of unique cycle ids. Starts at 1 so 0 means "no
 /// request" / "never published".
@@ -96,7 +97,6 @@ pub const RootHandshake = struct {
     /// scalar ids (never raw `*const RootHandshake` pointers), preventing UAF
     /// when earlier `Context`s are destroyed (#152).
     threadlocal var published: [64]PublishedEntry = @splat(.{});
-    threadlocal var published_next: usize = 0;
 
     fn ensureId(self: *RootHandshake) u64 {
         const existing = self.id.load(.acquire);
@@ -127,9 +127,17 @@ pub const RootHandshake = struct {
             }
         }
         const slot = free_slot orelse blk: {
-            const s = published_next & (published.len - 1);
-            published_next +%= 1;
-            break :blk s;
+            // Evict the entry with the oldest (smallest) monotonic cycle id so
+            // an active cycle can never be displaced by stale historical entries.
+            var oldest_idx: usize = 0;
+            var oldest_cycle: u64 = published[0].cycle;
+            for (published[1..], 1..) |entry, idx| {
+                if (entry.cycle < oldest_cycle) {
+                    oldest_cycle = entry.cycle;
+                    oldest_idx = idx;
+                }
+            }
+            break :blk oldest_idx;
         };
         published[slot] = .{ .handshake_id = hid, .cycle = req };
     }
@@ -193,8 +201,12 @@ pub const RootHandshake = struct {
     /// their roots are published via the park-record path instead.
     pub fn waitForRoots(self: *const RootHandshake) void {
         const expected_count = self.expected.load(.acquire);
-        while (self.ackCount() < expected_count)
-            std.atomic.spinLoopHint();
+        var blocking = runtime_threads.beginBlocking();
+        defer blocking.end();
+        var spins: usize = 0;
+        while (self.ackCount() < expected_count) : (spins += 1) {
+            if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
     }
 
     /// Whether all expected mutators have published (non-blocking poll).

@@ -5984,7 +5984,7 @@ pub const Context = struct {
     /// lifecycle. Arena C context groups deliberately keep their existing path.
     pub fn createSharedPreciseRealm(primary: *Context) !*Context {
         if (primary.gc == null or primary.gc_state == null or primary.shared_jit_owner != null or
-            primary.gil != null or primary.parallel_js)
+            primary.gil != null or primary.parallel_js or primary.gc_concurrent)
             return error.UnsupportedSharedRuntime;
         primary.assertOwnerThread();
         return createWithTestingOptionsForSharedOwner(primary.host_gpa, .{
@@ -6559,6 +6559,9 @@ pub const Context = struct {
             .mutator_stop_owner = if (self.parallel_js) &self.mutator_stop_owner else null,
             .mutator_stop_ctx = if (self.parallel_js) self else null,
             .mutator_stop_fn = if (self.parallel_js) joinMutatorStop else null,
+            .gc_par_request = if (self.parallel_js) &self.gc_par_request else null,
+            .gc_par_collector = if (self.parallel_js) &self.gc_par_collector else null,
+            .gc_cooperative_enabled = self.gc_cooperative_enabled,
             .parallel_worker_count = if (self.parallel_js) &self.parallel_worker_count else null,
             .private_name_serial = &self.private_name_serial,
             .wasm_store_ctx = self,
@@ -9462,8 +9465,9 @@ pub const Context = struct {
     /// its generation and jettisons tiers before this scope reopens either
     /// native entry or a later collection publication window.
     pub fn clearJitCode(self: *Context) void {
-        self.enterJitGcConductor();
-        defer self.leaveJitGcConductor();
+        const entered = !self.holdsJitGcConductor();
+        if (entered) self.enterJitGcConductor();
+        defer if (entered) self.leaveJitGcConductor();
         (self.shared_jit_owner orelse &self.jit_owner).clear();
         _ = self.jitGcConductor().class_a_stops.fetchAdd(1, .monotonic);
     }
@@ -9514,6 +9518,13 @@ pub const Context = struct {
         const pressure_code = owns_native_code and self.enable_jit and jit.supported and
             (native_before.live_artifacts != 0 or native_before.retired_artifacts != 0);
         if (!pressure_heap and !pressure_code) return result;
+        // Decline reentrant calls from a post-sweep finalizer already inside
+        // the conductor gate rather than self-deadlocking on conductor.lock.
+        if (self.holdsJitGcConductor()) {
+            if (pressure_heap) result.heap_status = .unsafe;
+            if (pressure_code) result.native_code_status = .unsafe;
+            return result;
+        }
 
         self.enterJitGcConductor();
         defer self.leaveJitGcConductor();
@@ -9558,8 +9569,9 @@ pub const Context = struct {
 
     fn clearJitCodeFromInterpreter(raw_context: *anyopaque, machine: *interp.Interpreter, shape_token: usize) void {
         const self: *Context = @ptrCast(@alignCast(raw_context));
-        self.enterJitGcConductorFromInterpreter(machine);
-        defer self.leaveJitGcConductor();
+        const entered = !self.holdsJitGcConductor();
+        if (entered) self.enterJitGcConductorFromInterpreter(machine);
+        defer if (entered) self.leaveJitGcConductor();
         if ((self.shared_jit_owner orelse &self.jit_owner).clearShape(shape_token))
             _ = self.jitGcConductor().class_a_stops.fetchAdd(1, .monotonic);
     }
@@ -9573,6 +9585,9 @@ pub const Context = struct {
     /// skips, because a peer may hold an unscanned native-stack root. No-op when
     /// the GC is off.
     pub fn collectGarbage(self: *Context) void {
+        if (self.gc_state) |state| {
+            if (state.realms.owner != self) return state.realms.owner.collectGarbage();
+        }
         const h = self.gc orelse return;
         // A requested shell/host collection is precise only at a realm
         // quiescent point. If spawned threads are still alive, or a
@@ -9863,6 +9878,9 @@ pub const Context = struct {
     /// schedules one guarded moving pass and records whether the same movement
     /// gates accepted it.
     pub fn collectQuiescentGarbage(self: *Context) void {
+        if (self.gc_state) |state| {
+            if (state.realms.owner != self) return state.realms.owner.collectQuiescentGarbage();
+        }
         const h = self.gc orelse return;
         if (self.hasRunningJsThreads()) return;
         if (self.gc_par_collector.load(.acquire) != null) return;
@@ -9941,6 +9959,9 @@ pub const Context = struct {
 
     pub fn collectForAllocationFailure(self: *Context, machine: ?*interp.Interpreter) bool {
         if (self.gc_bootstrapping) return false;
+        if (self.gc_state) |state| {
+            if (state.realms.owner != self) return state.realms.owner.collectForAllocationFailure(machine);
+        }
         const h = self.gc orelse return false;
         if ((self.parallel_js or self.gil != null or h.parallel or self.gc_marker != null or h.concurrent.load(.acquire)) and
             gc_runtime.inTraceSensitiveLock())
@@ -10096,6 +10117,9 @@ pub const Context = struct {
     /// reclamation is deliberately deferred until a caller reaches a boundary
     /// with no registered interpreter roots.
     fn finishConcurrentGCIfActive(self: *Context) ConcurrentGcFinishResult {
+        if (self.gc_state) |state| {
+            if (state.realms.owner != self) return state.realms.owner.finishConcurrentGCIfActive();
+        }
         const h = self.gc orelse return .inactive;
         const entered_conductor = !self.holdsJitGcConductor();
         if (entered_conductor) self.enterJitGcConductor();
@@ -10116,6 +10140,7 @@ pub const Context = struct {
                 // fresh precise collection if the caller still wants one.
                 if (self.gc_par_collector.load(.acquire) != null) return .deferred;
                 h.abortConcurrentMarkParallel();
+                self.endConcurrentEnvironmentTrace();
                 _ = self.markWorkCollectionAborted(h);
                 return .aborted;
             }
@@ -10276,12 +10301,16 @@ pub const Context = struct {
         for (self.active_interpreters.items) |machine| {
             if (machine == me) continue;
             if (!machine.gc_parked.load(.acquire)) return false;
-            // `gc_parked` can still be true while a peer leaves the preceding
-            // request (or while it waits in an unrelated native park). Require
-            // this exact generation's publication before treating the peer as
-            // stopped; otherwise back-to-back minors can sweep while that peer
-            // clears the stale park flag and resumes JavaScript.
-            if (machine.gc_published_gen.load(.acquire) != request) return false;
+            if (machine.gc_published_gen.load(.acquire) == request) continue;
+            // A peer parked in a long native wait holds `gc_parked == true`;
+            // synchronize under `gc_root_lock` with `leaveGcPark` so the peer
+            // either stays parked until `gc_par_request != request` or has
+            // already unparked (returning false so we wait for its safepoint).
+            machine.lockGcRoots();
+            const still_parked = machine.gc_parked.load(.acquire);
+            if (still_parked) machine.gc_published_gen.store(request, .release);
+            machine.unlockGcRoots();
+            if (!still_parked) return false;
         }
         return true;
     }
@@ -10458,7 +10487,19 @@ pub const Context = struct {
             }
             if (moving_nursery_request) {
                 const result = self.collectYoungAfterRootValidation(h);
-                if (result.status == .unsupported) h.collectYoung();
+                if (result.status == .unsupported) {
+                    if (!stack_scan.supported) {
+                        self.deferParallelGcRetry();
+                        return;
+                    }
+                    self.gc_scan_native_stack = true;
+                    self.gc_scan_parked_stacks = true;
+                    defer {
+                        self.gc_scan_parked_stacks = false;
+                        self.gc_scan_native_stack = false;
+                    }
+                    h.collectYoung();
+                }
                 if (self.markWorkCollectionAborted(h)) {
                     self.deferParallelGcRetry();
                     return;
@@ -10777,10 +10818,23 @@ pub const Context = struct {
         defer self.unlockActiveInterpreters();
         for (self.active_interpreters.items) |m| {
             if (m == me) continue;
-            // A parked peer is frozen and traced directly by the collector, so it
-            // need not publish; only running peers must reach the generation.
-            if (m.gc_parked.load(.acquire)) continue;
-            if (m.gc_published_gen.load(.acquire) != gen) return false;
+            if (m.gc_published_gen.load(.acquire) == gen) continue;
+            if (m.gc_parked.load(.acquire)) {
+                // A peer that was running during `beginConcurrentMarkParallel`
+                // and then parked without publishing `gen` must have its frozen
+                // roots published under `gc_root_lock` before we count it done,
+                // otherwise it could wake before finish without ever being traced.
+                m.lockGcRoots();
+                const still_parked = m.gc_parked.load(.acquire);
+                if (still_parked and m.gc_published_gen.load(.acquire) != gen) {
+                    gc_mod.publishInterpreterRoots(m, gen);
+                    m.gc_published_gen.store(gen, .release);
+                }
+                const published = still_parked or m.gc_published_gen.load(.acquire) == gen;
+                m.unlockGcRoots();
+                if (published) continue;
+            }
+            return false;
         }
         return true;
     }

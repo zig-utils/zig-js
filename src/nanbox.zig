@@ -59,8 +59,16 @@ pub const NanBox = enum(u64) {
         return @enumFromInt(b);
     }
 
+    pub inline fn pointerFits48Bits(ptr: *const anyopaque) bool {
+        return (@intFromPtr(ptr) & ~PAYLOAD_MASK) == 0;
+    }
+
+    pub inline fn validatePointerRange(ptr: *const anyopaque) error{OutOfMemory}!void {
+        if (!pointerFits48Bits(ptr)) return error.OutOfMemory;
+    }
+
     inline fn boxed(t: Tag, payload: u64) NanBox {
-        std.debug.assert(payload & ~PAYLOAD_MASK == 0); // payload fits in 48 bits
+        if (payload & ~PAYLOAD_MASK != 0) @panic("NanBox pointer exceeds 48-bit payload mask");
         return from(BOX_MASK | (@as(u64, @intFromEnum(t)) << TAG_SHIFT) | payload);
     }
 

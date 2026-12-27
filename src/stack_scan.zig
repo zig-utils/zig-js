@@ -211,6 +211,10 @@ pub fn parkRecord() *ParkScan {
 /// functions may hold live values without adjusting `%rsp` (#162).
 const sysv_red_zone_bytes: usize = if (builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows) 128 else 0;
 
+noinline fn forceCallerSavedSpill() void {
+    asm volatile ("" ::: .{ .memory = true });
+}
+
 pub inline fn beginPark() void {
     // Nested parks (e.g. a contended `Gil.acquire()` inside an already-parked
     // waiter) must not overwrite the published `ParkScan` while a collector may
@@ -218,6 +222,10 @@ pub inline fn beginPark() void {
     const depth = tl_park_depth;
     tl_park_depth = depth + 1;
     if (depth > 0) return;
+    // Force any live Values in caller-saved registers onto the caller's stack
+    // frame (or into callee-saved registers) before capturing callee-saved regs
+    // and stack bounds below.
+    @call(.never_inline, forceCallerSavedSpill, .{});
     // Ensure OS stack bounds are populated even for embedder/worker threads
     // that park before entering JS via `enter()`.
     registerThreadBounds();
@@ -442,6 +450,7 @@ pub const conservative_nesting_depth: usize = 256;
 /// and by thread: a fixed limit safe for all of them would reject valid code.
 pub fn nestingExhausted(depth: usize) bool {
     if (depth < nesting_check_floor or depth & (nesting_probe_interval - 1) != 0) return false;
+    if (supported and os_stack_limit == 0) registerThreadBounds();
     const limit = if (supported) os_stack_limit else 0;
     if (limit == 0) return depth >= conservative_nesting_depth;
     return currentSp() <= limit +| nesting_redzone;
