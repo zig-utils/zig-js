@@ -300,6 +300,10 @@ const SlotBinding = struct {
 /// performs InitializeBinding.
 const FnScope = struct {
     parent: ?*FnScope,
+    /// Named function expression self-binding name (ECMA-262 15.2.5): bound in
+    /// the runtime closure environment between this function's own scope and
+    /// `parent`. Must shadow outer locals/upvalues of the same name.
+    self_name: []const u8 = "",
     function_body: ?*const Node = null,
     /// Exact declaration identity -> the distinct Annex B variable slot.
     /// This plan is compiler-owned and immutable before bytecode publication.
@@ -798,9 +802,11 @@ pub const LazyFunction = struct {
             else => |e| return e,
         };
         const scope = try arena.create(FnScope);
-        const self_environment_depth: u32 = @intFromBool(self.named_expr and fnode.has_name_binding and !fnode.is_arrow);
+        const has_self_binding = self.named_expr and fnode.has_name_binding and !fnode.is_arrow;
+        const self_environment_depth: u32 = @intFromBool(has_self_binding);
         scope.* = .{
             .parent = self.parent,
+            .self_name = if (has_self_binding) fnode.name else "",
             .parent_binding_phase = self.parent_binding_phase,
             .hash_state = hash_state,
             .names = .{ .state = hash_state },
@@ -3623,6 +3629,14 @@ pub const Compiler = struct {
                     .depth = depth,
                     .environment_depth = environment_depth - resolved_binding.lexical_environment_depth,
                     .binding = resolved_binding,
+                } }, .with_depth = with_depth };
+            }
+            if (sc.self_name.len > 0 and std.mem.eql(u8, name, sc.self_name)) {
+                return .{ .resolved = .{ .environment = .{
+                    .slot = 0,
+                    .lexical = true,
+                    .immutable = true,
+                    .environment = true,
                 } }, .with_depth = with_depth };
             }
             environment_depth += sc.parent_environment_depth;
@@ -8118,7 +8132,8 @@ pub const Compiler = struct {
         // function-scoped declaration in the body (not descending into nested
         // functions). The scope chains to the enclosing function for upvalues.
         const scope = try self.arena.create(FnScope);
-        const self_environment_depth: u32 = @intFromBool(named_expr and fnode.has_name_binding and !fnode.is_arrow);
+        const has_self_binding = named_expr and fnode.has_name_binding and !fnode.is_arrow;
+        const self_environment_depth: u32 = @intFromBool(has_self_binding);
         const parent_direct_eval_environment_depth = std.math.add(
             u32,
             self.environment_depth,
@@ -8127,6 +8142,7 @@ pub const Compiler = struct {
         const tdz: TdzChecks = if (fnode.is_generator or !fnode.is_async) .none else try functionTdzChecks(self.arena, self.hash_state, fnode, self.stack_floor);
         scope.* = .{
             .parent = self.scope,
+            .self_name = if (has_self_binding) fnode.name else "",
             .parent_binding_phase = self.function_binding_phase,
             .hash_state = self.hash_state,
             .names = .{ .state = self.hash_state },
@@ -11619,3 +11635,44 @@ test "deferred function bodies compile to the chunks an eager compile emits" {
         try expectChunkLayoutEqual(eager, deferred);
     }
 }
+
+test "named function expression self-name shadows outer bindings in eager and deferred compilation" {
+    const source =
+        \\"use strict";
+        \\function outer() {
+        \\  const W = 123;
+        \\  return (function W() {
+        \\    const self = W;
+        \\    const nested = () => W;
+        \\    return [self, nested];
+        \\  });
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var eager_parser = try @import("parser.zig").Parser.init(allocator, source);
+    const eager = try Compiler.compileProgram(allocator, try eager_parser.parseProgram());
+    var lazy_parser = try @import("parser.zig").Parser.init(allocator, source);
+    const deferred = switch (try Compiler.admitProgramLazy(allocator, try lazy_parser.parseProgram())) {
+        .compiled => |chunk| chunk,
+        .rejected => return error.TestUnexpectedResult,
+    };
+    try compileDeferredBodies(deferred);
+    try expectChunkLayoutEqual(eager, deferred);
+
+    // Outer -> NFE `W` -> arrow `nested`: neither NFE nor arrow may resolve `W`
+    // as an upvalue to outer's `const W`.
+    const outer_chunk = eager.fns.items[0].chunk.?;
+    const nfe_chunk = outer_chunk.fns.items[0].chunk.?;
+    const arrow_chunk = nfe_chunk.fns.items[0].chunk.?;
+    for ([_]*const Chunk{ nfe_chunk, arrow_chunk }) |chunk| {
+        var saw_load_var = false;
+        for (chunk.code.items) |inst| {
+            try std.testing.expect(inst.op != .load_upval and inst.op != .load_upval_lexical);
+            if (inst.op == .load_var) saw_load_var = true;
+        }
+        try std.testing.expect(saw_load_var);
+    }
+}
+
