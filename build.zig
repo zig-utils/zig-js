@@ -126,6 +126,33 @@ pub fn build(b: *std.Build) void {
     docs_link_check_step.dependOn(&run_docs_link_check.step);
     docs_link_check_step.dependOn(&run_docs_link_check_tests.step);
 
+    // What the registry receives: the `.paths` of build.zig.zon without the unit
+    // tests, which never run for a consumer. CI builds its package consumer from
+    // the same directory the release uploads.
+    const package_source = b.addExecutable(.{
+        .name = "package-source",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/package_source.zig"),
+            .target = target,
+            .optimize = std.builtin.OptimizeMode.debug,
+        }),
+    });
+    const run_package_source = b.addRunArtifact(package_source);
+    run_package_source.setCwd(b.path("."));
+    run_package_source.has_side_effects = true;
+    run_package_source.addPassthruArgs();
+    const package_source_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/package_source.zig"),
+            .target = target,
+            .optimize = std.builtin.OptimizeMode.debug,
+        }),
+    });
+    const run_package_source_tests = b.addRunArtifact(package_source_tests);
+    run_package_source.step.dependOn(&run_package_source_tests.step);
+    const package_step = b.step("package", "Assemble the published package in a new directory: zig build package -- <directory>");
+    package_step.dependOn(&run_package_source.step);
+
     // The Linux process/proc observer is a standalone native platform tool.
     // Its harmless-child tests run with the unchanged dependency audit so a
     // new interpreter cannot silently re-enter the completed tool migration.
