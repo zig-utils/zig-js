@@ -65309,6 +65309,11 @@ fn blobBytesOf(o: *value.Object) []const u8 {
     if (o.getOwn("\x00blobbuf")) |bv| if (bv.isObject()) if (bv.asObj().arrayBuffer()) |ab| return ab.bytes();
     return &.{};
 }
+/// A Blob's bytes, borrowed; null when `v` is no Blob or its bytes are the host's.
+pub fn blobBytes(v: Value) ?[]const u8 {
+    if (!blobIsBlob(v) or !blobHasBytes(v.asObj())) return null;
+    return blobBytesOf(v.asObj());
+}
 /// Valid Blob/File type: all chars in U+0020..U+007E; lowercased, else "".
 fn blobNormalizeTypeIn(allocator: std.mem.Allocator, t: []const u8) EvalError![]const u8 {
     for (t) |c| if (c < 0x20 or c > 0x7E) return "";

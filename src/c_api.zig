@@ -22755,6 +22755,19 @@ export fn ZJSValueIsPromise(ctx: JSContextRef, v: JSValueRef) callconv(.c) bool 
     return promise.promiseOf(uv) != null;
 }
 
+/// zig-js extension: copy up to `capacity` of a Blob's bytes into `out` and
+/// return how many the Blob has, or `maxInt(usize)` for anything else.
+export fn ZJSBlobCopyBytes(ctx: JSContextRef, v: JSValueRef, out: ?[*]u8, capacity: usize) callconv(.c) usize {
+    const none = std.math.maxInt(usize);
+    const c = ctxForHandleInspection(ctx) orelse return none;
+    const bytes = interp.blobBytes(valueFromContext(c, v) orelse return none) orelse return none;
+    if (out) |target| {
+        const count = @min(bytes.len, capacity);
+        @memcpy(target[0..count], bytes[0..count]);
+    }
+    return bytes.len;
+}
+
 export fn ZJSValueIsProxy(ctx: JSContextRef, v: JSValueRef) callconv(.c) bool {
     const c = ctxForHandleInspection(ctx) orelse return false;
     const uv = valueFromContext(c, v) orelse return false;
@@ -32039,6 +32052,37 @@ test "C-API: an import handler serves import() in code made at runtime" {
         try std.testing.expect(try Harness.holds(ctx, "log.length === 9 && log.every((line) => line.includes('!'))"));
     }
     try std.testing.expect(!ZJSContextSetImportHandler(null, null));
+}
+
+test "C-API: a host reads a Blob without waiting for a promise" {
+    const Harness = struct {
+        fn eval(ctx: JSContextRef, source: [*:0]const u8) !JSValueRef {
+            const script = JSStringCreateWithUTF8CString(source) orelse return error.StringInitFailed;
+            defer JSStringRelease(script);
+            var exception: JSValueRef = null;
+            const result = JSEvaluateScript(ctx, script, null, null, 1, &exception);
+            if (exception != null) return error.EvalFailed;
+            return result;
+        }
+    };
+    const ctx = JSGlobalContextCreate(null) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    const none = std.math.maxInt(usize);
+    var out: [8]u8 = @splat(0);
+
+    const blob = try Harness.eval(ctx, "new Blob([new Uint8Array([1, 2, 3, 4])]).slice(1)");
+    try std.testing.expectEqual(3, ZJSBlobCopyBytes(ctx, blob, null, 0));
+    try std.testing.expectEqual(3, ZJSBlobCopyBytes(ctx, blob, &out, out.len));
+    try std.testing.expectEqualSlices(u8, &.{ 2, 3, 4, 0 }, out[0..4]);
+    // A small buffer is filled, never overrun.
+    out = @splat(0);
+    try std.testing.expectEqual(3, ZJSBlobCopyBytes(ctx, blob, &out, 1));
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0 }, out[0..2]);
+
+    try std.testing.expectEqual(0, ZJSBlobCopyBytes(ctx, try Harness.eval(ctx, "new File([], 'empty')"), &out, out.len));
+    for ([_][:0]const u8{ "({})", "'text'", "Blob.prototype", "new Uint8Array(3)" }) |other|
+        try std.testing.expectEqual(none, ZJSBlobCopyBytes(ctx, try Harness.eval(ctx, other), &out, out.len));
+    try std.testing.expectEqual(none, ZJSBlobCopyBytes(null, blob, &out, out.len));
 }
 
 test "C-API: a host sets how long one call may run" {

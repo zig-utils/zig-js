@@ -165,7 +165,7 @@
     "ZJSContextRequestGarbageCompaction", "ZJSContextCompactGarbage",
     "ZJSValueProtect", "ZJSValueUnprotect",
     "ZJSValueObjectIdentity",
-    "ZJSValueIsPromise", "ZJSValueIsProxy",
+    "ZJSValueIsPromise", "ZJSValueIsProxy", "ZJSBlobCopyBytes",
     "ZJSContextGetCollectionEpoch", "ZJSValueIsReachable",
     "ZJSWeakRefCreate", "ZJSWeakRefDeref",
     "ZJSContextTakeUnhandledRejection",

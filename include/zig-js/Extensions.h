@@ -92,6 +92,10 @@ JS_EXPORT JSValueRef ZJSContextGetAsyncContext(JSContextRef ctx, JSValueRef* exc
 JS_EXPORT JSValueRef ZJSContextSwapAsyncContext(JSContextRef ctx,
     JSValueRef next, JSValueRef* exception);
 
+/* Copy up to `capacity` of a Blob's bytes into `out`, which may be NULL, and
+ * return how many the Blob has. Anything but a Blob gives SIZE_MAX. */
+JS_EXPORT size_t ZJSBlobCopyBytes(JSContextRef ctx, JSValueRef blob, uint8_t* out, size_t capacity);
+
 /* Monotonic explicit-collection epoch shared by every realm in a context group. */
 JS_EXPORT uint64_t ZJSContextGetCollectionEpoch(JSContextRef ctx);
 JS_EXPORT bool ZJSValueIsReachable(JSContextRef ctx, JSValueRef value);
