@@ -24868,6 +24868,39 @@ test "String positions agree with code units in long text" {
     )).asBool());
 }
 
+test "RegExp positions agree with a short text's in long text" {
+    // Every match in the long text is one of the unit's, moved along, so the
+    // unit is short enough to be scanned without an index.
+    try std.testing.expect((try evalIn(
+        \\var astral = String.fromCodePoint(0x1F4A9);
+        \\var wrong = 0;
+        \\for (var unit of ["ab\u2019c \u00E9x", "ab" + astral + "c\u2019", "\u2019\uD83Dab\uDCA9c", "ab\u00E9c"]) {
+        \\  var text = unit.repeat(60);
+        \\  for (var flags of ["g", "gu", "gd", "y"]) {
+        \\    for (var source of ["a(b)", "[^a]", "(?<=b)(.)", "c|\u2019", "$"]) {
+        \\      var one = new RegExp(source, flags), many = new RegExp(source, flags);
+        \\      for (var at = 0; at < unit.length; at++) {
+        \\        one.lastIndex = at;
+        \\        many.lastIndex = at + unit.length * 31;
+        \\        var a = one.exec(unit + unit), b = many.exec(text);
+        \\        if (source === "$") { if ((b === null) !== (flags === "y") || b && b.index !== text.length) wrong++; continue; }
+        \\        if ((a === null) !== (b === null)) { wrong++; continue; }
+        \\        if (a === null) continue;
+        \\        if (b.index !== a.index + unit.length * 31 || b[0] !== a[0] || b[1] !== a[1] || many.lastIndex !== one.lastIndex + unit.length * 31) wrong++;
+        \\        if (flags === "gd" && b.indices[0][1] !== a.indices[0][1] + unit.length * 31) wrong++;
+        \\        many.lastIndex = at + unit.length * 31;
+        \\        if (!many.test(text) || many.lastIndex !== one.lastIndex + unit.length * 31) wrong++;
+        \\      }
+        \\    }
+        \\  }
+        \\  var past = /a/g;
+        \\  past.lastIndex = text.length + 1;
+        \\  if (past.exec(text) !== null || past.lastIndex !== 0) wrong++;
+        \\}
+        \\wrong === 0
+    )).asBool());
+}
+
 test "String result builders canonicalize physical storage" {
     try std.testing.expect((try evalIn(
         \\const text = "caf\u00e9\u00ff";

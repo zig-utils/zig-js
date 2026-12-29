@@ -431,6 +431,8 @@ pub const Utf16Index = struct {
     allocator: ?std.mem.Allocator = null,
     units: usize,
     checkpoints: []const usize,
+    /// Whether any character takes two code units.
+    has_astral: bool,
 
     fn checkpointCount(units: usize) usize {
         return if (units == 0) 0 else (units - 1) / utf16_index_stride + 1;
@@ -459,8 +461,15 @@ pub const Utf16Index = struct {
             .allocator = allocator,
             .units = units,
             .checkpoints = checkpoints,
+            .has_astral = hasAstralLead(bytes),
         };
         return index;
+    }
+
+    /// In WTF-8 only a character past U+FFFF has a byte this high.
+    fn hasAstralLead(bytes: []const u8) bool {
+        for (bytes) |byte| if (byte >= 0xF0) return true;
+        return false;
     }
 
     fn destroy(self: *Utf16Index, fallback_allocator: std.mem.Allocator) void {
@@ -470,9 +479,23 @@ pub const Utf16Index = struct {
     }
 
     /// The last indexed character boundary at or before `unit`.
-    fn boundaryBefore(self: *const Utf16Index, unit: usize) Utf16Boundary {
+    pub fn boundaryBefore(self: *const Utf16Index, unit: usize) Utf16Boundary {
         if (self.checkpoints.len == 0) return .{};
-        const checkpoint_index = @min(unit / utf16_index_stride, self.checkpoints.len - 1);
+        return self.boundaryAt(@min(unit / utf16_index_stride, self.checkpoints.len - 1));
+    }
+
+    /// The last indexed character boundary at or before `byte`.
+    pub fn boundaryBeforeByte(self: *const Utf16Index, byte: usize) Utf16Boundary {
+        var low: usize = 0;
+        var high = self.checkpoints.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.boundaryAt(middle).byte <= byte) low = middle + 1 else high = middle;
+        }
+        return if (low == 0) .{} else self.boundaryAt(low - 1);
+    }
+
+    fn boundaryAt(self: *const Utf16Index, checkpoint_index: usize) Utf16Boundary {
         const encoded = self.checkpoints[checkpoint_index];
         const at = checkpoint_index * utf16_index_stride;
         // This checkpoint is between the halves of an astral character, which
@@ -842,6 +865,7 @@ pub fn staticCell(comptime s: []const u8) *const StringCell {
             .previous_owner = .init(null),
             .units = utf16LengthOfWtf8(stored),
             .checkpoints = &checkpoints,
+            .has_astral = needs_index and Utf16Index.hasAstralLead(stored),
         };
         const cell = StringCell{
             .bytes = stored,
@@ -2436,6 +2460,13 @@ test "strcell: a boundary is the nearest indexed character start" {
         try std.testing.expect(found.unit <= unit and unit - found.unit <= utf16_index_stride);
         try std.testing.expectEqual(found.unit, utf16LengthOfWtf8(text[0..found.byte]));
         try std.testing.expect(found.byte == text.len or text[found.byte] & 0xC0 != 0x80);
+    }
+    const index = (try cell.ensureUtf16Index(a)).?;
+    try std.testing.expect(index.has_astral);
+    for (0..text.len + 1) |byte| {
+        const found = index.boundaryBeforeByte(byte);
+        try std.testing.expect(found.byte <= byte and byte - found.byte <= 4 * (utf16_index_stride + 1));
+        try std.testing.expectEqual(found.unit, utf16LengthOfWtf8(text[0..found.byte]));
     }
 }
 

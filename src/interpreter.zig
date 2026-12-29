@@ -16849,13 +16849,15 @@ pub const Interpreter = struct {
             // only to return `input` unchanged — skip it so exec-in-a-loop is O(n).
             var rx_scratch = self.stringScratch();
             defer rx_scratch.deinit();
-            const search_input = if (ascii) input else try regexpSearchInputAlloc(rx_scratch.allocator(), input, unicode);
+            const index = try self.regexpSubjectIndex(src);
+            const search_input = if (ascii or (index != null and !index.?.has_astral)) input else try regexpSearchInputAlloc(rx_scratch.allocator(), input, unicode);
+            const positions = RegexpPositions{ .text = search_input, .ascii = ascii, .index = if (search_input.ptr == input.ptr) index else null };
             const start_units = if (global or sticky) li else 0;
-            if (start_units > utf16LenOfStringA(input, ascii)) {
+            if (start_units > if (src.isString()) src.asStringCell().utf16Len() else utf16LenOfStringA(input, ascii)) {
                 if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), 0);
                 return Value.nul();
             }
-            const start = byteOffsetForUtf16IndexA(search_input, start_units, ascii);
+            const start = positions.byteForUnit(start_units);
             var program = try self.compileRegex(exec_roots.slot(0).*.asObj());
             defer program.release();
             const re = program.program();
@@ -16871,7 +16873,7 @@ pub const Interpreter = struct {
                 }
                 const mstart = m.start;
                 const mend = m.end;
-                if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), @floatFromInt(utf16IndexForByteOffsetA(search_input, mend, ascii)));
+                if (global or sticky) try self.setRegExpLastIndex(exec_roots.slot(0).*.asObj(), @floatFromInt(positions.unitForByte(mend)));
                 // Borrowed legacy slices + reuse of the source string cell avoid an
                 // O(n) input/context copy per call, so exec-in-a-loop stays O(n)
                 // (search_input is arena/cell lifetime — same as the fast path).
@@ -16883,7 +16885,7 @@ pub const Interpreter = struct {
                     exec_roots.slot(3).* = try self.captureValSpan(m, i, input, search_input, null);
                     try exec_roots.slot(2).*.asObj().appendElement(self.arena, exec_roots.slot(3).*);
                 }
-                try self.setProp(exec_roots.slot(2).*.asObj(), "index", Value.num(@floatFromInt(utf16IndexForByteOffsetA(search_input, mstart, ascii))));
+                try self.setProp(exec_roots.slot(2).*.asObj(), "index", Value.num(@floatFromInt(positions.unitForByte(mstart))));
                 try self.setProp(exec_roots.slot(2).*.asObj(), "input", exec_roots.slot(1).*);
                 const groups = try self.regexGroupsSpan(re, m, input, search_input, null);
                 exec_roots.slot(3).* = if (groups) |g| Value.obj(g) else Value.undef();
@@ -16931,13 +16933,15 @@ pub const Interpreter = struct {
         // return `input` unchanged — skip it so test-in-a-loop is O(n).
         var rx_scratch = self.stringScratch();
         defer rx_scratch.deinit();
-        const search_input = if (ascii) input else try regexpSearchInputAlloc(rx_scratch.allocator(), input, unicode);
+        const index = try self.regexpSubjectIndex(live_subject);
+        const search_input = if (ascii or (index != null and !index.?.has_astral)) input else try regexpSearchInputAlloc(rx_scratch.allocator(), input, unicode);
+        const positions = RegexpPositions{ .text = search_input, .ascii = ascii, .index = if (search_input.ptr == input.ptr) index else null };
         const start_units = if (global or sticky) li else 0;
-        if (start_units > utf16LenOfStringA(input, ascii)) {
+        if (start_units > live_subject.asStringCell().utf16Len()) {
             if (global or sticky) try self.setRegExpLastIndex(roots.slot(0).*.asObj(), 0);
             return false;
         }
-        const start = byteOffsetForUtf16IndexA(search_input, start_units, ascii);
+        const start = positions.byteForUnit(start_units);
         var program = try self.compileRegex(roots.slot(0).*.asObj());
         defer program.release();
         const found = try self.regexFindFrom(&program, search_input, start);
@@ -16949,7 +16953,7 @@ pub const Interpreter = struct {
                 try self.setRegExpLastIndex(roots.slot(0).*.asObj(), 0);
                 return false;
             }
-            if (global or sticky) try self.setRegExpLastIndex(roots.slot(0).*.asObj(), @floatFromInt(utf16IndexForByteOffsetA(search_input, m.end, ascii)));
+            if (global or sticky) try self.setRegExpLastIndex(roots.slot(0).*.asObj(), @floatFromInt(positions.unitForByte(m.end)));
             // Borrowed legacy slices avoid an O(n) copy per call → test-in-a-loop
             // is O(n) (search_input is arena/cell lifetime, same as the fast path).
             try recordRegexpLegacyBorrowed(self, roots.slot(1).*, search_input, m);
@@ -17461,6 +17465,33 @@ pub const Interpreter = struct {
     fn utf16IndexForByteOffsetA(s: []const u8, byte_offset: usize, ascii: bool) usize {
         if (ascii) return @min(byte_offset, s.len);
         return utf16IndexForByteOffset(s, byte_offset);
+    }
+
+    /// Converts positions in the text a RegExp scans. A long subject keeps an
+    /// index, so a loop of `exec` calls need not walk the text for each match.
+    const RegexpPositions = struct {
+        text: []const u8,
+        ascii: bool,
+        /// Describes `text`; null when the text was rewritten for the scan.
+        index: ?*const strcell.Utf16Index,
+
+        fn byteForUnit(self: RegexpPositions, unit: usize) usize {
+            const near = if (self.index) |index| index.boundaryBefore(unit) else return byteOffsetForUtf16IndexA(self.text, unit, self.ascii);
+            return near.byte + byteOffsetForUtf16Index(self.text[near.byte..], unit - near.unit);
+        }
+
+        fn unitForByte(self: RegexpPositions, byte: usize) usize {
+            const near = if (self.index) |index| index.boundaryBeforeByte(byte) else return utf16IndexForByteOffsetA(self.text, byte, self.ascii);
+            return near.unit + utf16IndexForByteOffset(self.text[near.byte..], byte - near.byte);
+        }
+    };
+
+    /// The UTF-16 index of a long RegExp subject, or null where one byte is one
+    /// code unit or the text is short enough to walk.
+    fn regexpSubjectIndex(self: *Interpreter, subject: Value) EvalError!?*const strcell.Utf16Index {
+        if (!subject.isString()) return null;
+        const cell = subject.asStringCell();
+        return cell.ensureUtf16Index(if (cell.isGcManaged()) gc_mod.cellOwnerAllocator(cell, self.arena) else self.arena);
     }
 
     fn utf16LenOfStringA(s: []const u8, ascii: bool) usize {
