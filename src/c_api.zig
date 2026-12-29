@@ -19355,7 +19355,10 @@ fn createContextGroupForPrimary(primary: *Context, record_allocator: std.mem.All
 
 export fn JSContextGroupCreate() callconv(.c) JSContextGroupRef {
     const options = privateCurrentJSCProcessOptions();
-    const primary = Context.createWith(gpa, .{ .enable_jit = options.use_jit }) catch return null;
+    const primary = Context.createWith(gpa, .{
+        .enable_jit = options.use_jit,
+        .wasm_features = .{ .threads = true },
+    }) catch return null;
     return createContextGroupForPrimary(primary, gpa);
 }
 
@@ -19674,7 +19677,11 @@ export fn ZJSGlobalContextCreateThreaded(gil: bool) callconv(.c) JSContextRef {
 /// zig-js extension: create a standalone precise-GC context. The current
 /// pointer-free baseline JIT may remain enabled across quiescent movement.
 export fn ZJSGlobalContextCreateGarbageCollected(enable_jit: bool) callconv(.c) JSContextRef {
-    const ctx = Context.createWith(gpa, .{ .enable_gc = true, .enable_jit = enable_jit }) catch return null;
+    const ctx = Context.createWith(gpa, .{
+        .enable_gc = true,
+        .enable_jit = enable_jit,
+        .wasm_features = .{ .threads = true },
+    }) catch return null;
     const group_ref = createContextGroupForPrimary(ctx, gpa) orelse return null;
     // Initialize the pre-allocated C-API OOM handle so OOMs never return NULL
     // with `*exception == NULL` (#342).
@@ -40683,4 +40690,24 @@ test "JSObjectCallAsFunction clears kept objects and drains FinalizationRegistry
     try std.testing.expect(exc == null);
     try std.testing.expect(JSValueToBoolean(ctx, swept));
 }
+
+test "C-API contexts enable WebAssembly threads shared memory by default" {
+    if (!engine_options.enable_wasm) return error.SkipZigTest;
+    const ctx = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(ctx);
+    const src = JSStringCreateWithUTF8CString(
+        \\(() => {
+        \\  const bytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x03, 0x01, 0x02]);
+        \\  const mod = new WebAssembly.Module(bytes);
+        \\  const mem = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+        \\  return mod instanceof WebAssembly.Module && mem.buffer instanceof SharedArrayBuffer;
+        \\})()
+    ) orelse return error.OutOfMemory;
+    defer JSStringRelease(src);
+    var exc: JSValueRef = null;
+    const res = JSEvaluateScript(ctx, src, null, null, 1, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+    try std.testing.expect(JSValueToBoolean(ctx, res));
+}
+
 
