@@ -1,83 +1,177 @@
-name: Unit 78 native diagnostic
-
+name: scratch gate
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 env:
   ZIG_VERSION: 0.18.0-dev.146+35accc06e
-
-concurrency:
-  group: unit78-native-diagnostic
-  cancel-in-progress: false
+  RIPGREP_VERSION: 15.1.0
+  RIPGREP_LINUX_X86_64_SHA256: 1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599
 
 jobs:
-  diagnose:
-    name: Observe unchanged Linux Debug TSan unit shard 1
+  gate:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: release-compatibility-check
+            home_tool: true
+            cmd: zig build release-compatibility-check -Dhome-tool="$GITHUB_WORKSPACE/Home/lang/zig-out/bin/home-tool"
+          - name: threads-nogil-witness
+            cmd: zig build threads-test -Dthreads-parallel-js=true -Dthreads-case=sync/condition-wait-notify.js
+          - name: dependency-audit
+            cmd: zig build dependency-audit
     steps:
-      - name: Mark diagnostic job observation deadline
-        run: echo "UNIT78_JOB_STARTED_SECONDS=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          path: diagnostic
-      # Deliberately separate tooling from the exact engine under observation.
+      # Optional sibling sources support explicit per-module developer probes.
+      # Public package consumers resolve their pinned graph without siblings.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           path: zig-js
-          ref: b42c2c8fd93ba61b9ed7d9acd3c9a5663bb2efd6
+          # The exact-parent benchmark harness validates HEAD, HEAD^1, and a
+          # non-parent HEAD~2 witness; retain precisely that ancestry in CI.
           fetch-depth: 3
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: matrix.portable_package != true
         with:
           repository: zig-utils/zig-regex
           path: zig-regex
           ref: fdd9c2e333ea6ac2fd06d080d939ef7f11d61b1b
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: matrix.portable_package != true
         with:
           repository: zig-utils/zig-gc
           path: zig-gc
           ref: 73c802e05768a729614e9c4296abb118aa06faf9
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: matrix.home_tool == true
+        with:
+          repository: home-lang/home
+          path: Home/lang
+          ref: d01469e9dd90e84cf9434b056390dcb4667b18bc
       - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
         with:
           packages: zig@${{ env.ZIG_VERSION }}
-      - name: Install the diagnostic debugger
-        # Pantry has no GDB recipe. Use the runner's signed distribution
-        # package and retain its actual version before starting the engine.
+      - name: Install pinned Home repository-tool dependencies
+        if: matrix.home_tool == true
+        # Home's repository tools require ripgrep. Fetch the exact upstream
+        # static binary instead of depending on Pantry's mutable recipe index or
+        # the runner image's ambient version.
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y gdb
-          gdb --version
-      - name: Build and verify observer with harmless owned children
-        working-directory: diagnostic
-        run: zig build unit78-native-diagnostic-test unit78-native-diagnostic
-      - name: Start unchanged shard and bounded observer
+          ripgrep_archive="$RUNNER_TEMP/ripgrep-$RIPGREP_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          ripgrep_dir="$RUNNER_TEMP/ripgrep-$RIPGREP_VERSION-x86_64-unknown-linux-musl"
+          curl --fail --location --silent --show-error \
+            "https://github.com/BurntSushi/ripgrep/releases/download/$RIPGREP_VERSION/ripgrep-$RIPGREP_VERSION-x86_64-unknown-linux-musl.tar.gz" \
+            --output "$ripgrep_archive"
+          echo "$RIPGREP_LINUX_X86_64_SHA256  $ripgrep_archive" | sha256sum --check
+          tar --extract --gzip --file "$ripgrep_archive" --directory "$RUNNER_TEMP"
+          echo "$ripgrep_dir" >> "$GITHUB_PATH"
+          "$ripgrep_dir/rg" --version
+      - name: Build zig-js public C API for Home
+        if: matrix.home_tool == true
         working-directory: zig-js
-        # Matches the original gate environment, although this leg uses no Home tools.
+        run: zig build home-tool-bootstrap
+      - name: Build pinned Home repository-tool runtime
+        if: matrix.home_tool == true
+        working-directory: Home/lang
+        run: zig build home-tool -Dtool-js-engine=zig-js -Dzig-js-root="$GITHUB_WORKSPACE/zig-js"
+      - name: Install pinned WebAssembly Core 2 corpus tools
+        if: matrix.wasm_core2 == true
+        working-directory: zig-js
+        run: |
+          git init "$RUNNER_TEMP/wasm-core-2"
+          git -C "$RUNNER_TEMP/wasm-core-2" remote add origin https://github.com/WebAssembly/spec.git
+          git -C "$RUNNER_TEMP/wasm-core-2" fetch --depth=1 origin fffc6e12fa454e475455a7b58d3b5dc343980c10
+          git -C "$RUNNER_TEMP/wasm-core-2" checkout --detach FETCH_HEAD
+          curl --fail --location --silent --show-error \
+            https://github.com/WebAssembly/wabt/releases/download/1.0.39/wabt-1.0.39-linux-x64.tar.gz \
+            --output "$RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz"
+          echo "1df1254b6639f5f1f89665907ee8cd0cd30114f40483515e583cccb86240840f  $RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz" --directory "$RUNNER_TEMP"
+      - name: Install pinned WebAssembly SIMD corpus tools
+        if: matrix.wasm_simd == true
+        working-directory: zig-js
+        run: |
+          git init "$RUNNER_TEMP/wasm-simd"
+          git -C "$RUNNER_TEMP/wasm-simd" remote add origin https://github.com/WebAssembly/simd.git
+          git -C "$RUNNER_TEMP/wasm-simd" fetch --depth=1 origin a78b98a6899c9e91a13095e560767af6e99d98fd
+          git -C "$RUNNER_TEMP/wasm-simd" checkout --detach FETCH_HEAD
+          curl --fail --location --silent --show-error \
+            https://github.com/WebAssembly/wabt/releases/download/1.0.39/wabt-1.0.39-linux-x64.tar.gz \
+            --output "$RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz"
+          echo "1df1254b6639f5f1f89665907ee8cd0cd30114f40483515e583cccb86240840f  $RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz" --directory "$RUNNER_TEMP"
+      - name: Install pinned WebAssembly Threads corpus tools
+        if: matrix.wasm_threads == true
+        working-directory: zig-js
+        run: |
+          git init "$RUNNER_TEMP/wasm-threads"
+          git -C "$RUNNER_TEMP/wasm-threads" remote add origin https://github.com/WebAssembly/threads.git
+          git -C "$RUNNER_TEMP/wasm-threads" fetch --depth=1 origin 979d0fcb994439423d63b2f0a8a7332d6285dd84
+          git -C "$RUNNER_TEMP/wasm-threads" checkout --detach FETCH_HEAD
+          curl --fail --location --silent --show-error \
+            https://github.com/WebAssembly/wabt/releases/download/1.0.39/wabt-1.0.39-linux-x64.tar.gz \
+            --output "$RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz"
+          echo "1df1254b6639f5f1f89665907ee8cd0cd30114f40483515e583cccb86240840f  $RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz" --directory "$RUNNER_TEMP"
+      - name: Install pinned post-MVP WABT corpora
+        if: matrix.wasm_post_mvp == true
+        working-directory: zig-js
+        run: |
+          git init "$RUNNER_TEMP/wasm-tail-call"
+          git -C "$RUNNER_TEMP/wasm-tail-call" remote add origin https://github.com/WebAssembly/tail-call.git
+          git -C "$RUNNER_TEMP/wasm-tail-call" fetch --depth=1 origin a6003d06aefef41e20a3e36fe2e500062555c895
+          git -C "$RUNNER_TEMP/wasm-tail-call" checkout --detach FETCH_HEAD
+          git init "$RUNNER_TEMP/wasm-exception-handling"
+          git -C "$RUNNER_TEMP/wasm-exception-handling" remote add origin https://github.com/WebAssembly/exception-handling.git
+          git -C "$RUNNER_TEMP/wasm-exception-handling" fetch --depth=1 origin af287a73d8f3bf7ea216c10592f9e350b947c4f2
+          git -C "$RUNNER_TEMP/wasm-exception-handling" checkout --detach FETCH_HEAD
+          git init "$RUNNER_TEMP/wasm-multi-memory"
+          git -C "$RUNNER_TEMP/wasm-multi-memory" remote add origin https://github.com/WebAssembly/multi-memory.git
+          git -C "$RUNNER_TEMP/wasm-multi-memory" fetch --depth=1 origin cf8b5aa27257311b8eac80ae83f4ba22ee308064
+          git -C "$RUNNER_TEMP/wasm-multi-memory" checkout --detach FETCH_HEAD
+          curl --fail --location --silent --show-error \
+            https://github.com/WebAssembly/wabt/releases/download/1.0.39/wabt-1.0.39-linux-x64.tar.gz \
+            --output "$RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz"
+          echo "1df1254b6639f5f1f89665907ee8cd0cd30114f40483515e583cccb86240840f  $RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/wabt-1.0.39-linux-x64.tar.gz" --directory "$RUNNER_TEMP"
+      - name: Install pinned Core 3, Memory64, and GC corpus tools
+        if: matrix.wasm_memory64_gc == true
+        working-directory: zig-js
+        run: |
+          git submodule update --init --depth 1 wasm-spec-wg3
+          test "$(git -C wasm-spec-wg3 rev-parse HEAD)" = 9d36019973201a19f9c9ebb0f10828b2fe2374aa
+          git init "$RUNNER_TEMP/wasm-core-main-shadow"
+          git -C "$RUNNER_TEMP/wasm-core-main-shadow" remote add origin https://github.com/WebAssembly/spec.git
+          git -C "$RUNNER_TEMP/wasm-core-main-shadow" fetch --depth=1 origin d7b37e4170d8315f2f1283aed4e8076591a9a333
+          git -C "$RUNNER_TEMP/wasm-core-main-shadow" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/wasm-core-main-shadow" fetch --depth=1 origin 9d36019973201a19f9c9ebb0f10828b2fe2374aa
+          test "$(git -C "$RUNNER_TEMP/wasm-core-main-shadow" rev-parse HEAD)" = d7b37e4170d8315f2f1283aed4e8076591a9a333
+          git init "$RUNNER_TEMP/wasm-memory64"
+          git -C "$RUNNER_TEMP/wasm-memory64" remote add origin https://github.com/WebAssembly/memory64.git
+          git -C "$RUNNER_TEMP/wasm-memory64" fetch --depth=1 origin 9003cd5e24e53b84cd9027ea3dd7ae57159a6db1
+          git -C "$RUNNER_TEMP/wasm-memory64" checkout --detach FETCH_HEAD
+          git init "$RUNNER_TEMP/wasm-gc"
+          git -C "$RUNNER_TEMP/wasm-gc" remote add origin https://github.com/WebAssembly/gc.git
+          git -C "$RUNNER_TEMP/wasm-gc" fetch --depth=1 origin 756060f5816c7e2159f4817fbdee76cf52f9c923
+          git -C "$RUNNER_TEMP/wasm-gc" checkout --detach FETCH_HEAD
+          curl --fail --location --silent --show-error \
+            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.253.0/wasm-tools-1.253.0-x86_64-linux.tar.gz \
+            --output "$RUNNER_TEMP/wasm-tools-1.253.0-x86_64-linux.tar.gz"
+          echo "4e2898f7ca3bd0536218ed9b7b36ff7b86954c57ae0e6272fde69728cbe01088  $RUNNER_TEMP/wasm-tools-1.253.0-x86_64-linux.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/wasm-tools-1.253.0-x86_64-linux.tar.gz" --directory "$RUNNER_TEMP"
+      - name: Report non-blocking Core 3 upstream drift
+        if: matrix.wasm_memory64_gc == true
+        continue-on-error: true
+        working-directory: zig-js
+        run: |
+          git -C wasm-spec-wg3 fetch --depth=1 origin main:refs/remotes/origin/main refs/tags/wg-3.0:refs/tags/wg-3.0
+          "$GITHUB_WORKSPACE/Home/lang/zig-out/bin/home-tool" run tools/wasm-core3-drift.ts --upstream-ref origin/main --output "$RUNNER_TEMP/wasm-core-3-upstream-drift.json"
+      - name: ${{ matrix.name }}
+        working-directory: zig-js
         env:
           HOME_TOOL: ${{ github.workspace }}/Home/lang/zig-out/bin/home-tool
-        run: ../diagnostic/zig-out/bin/unit78-native-diagnostic start "$RUNNER_TEMP/unit78-evidence"
-      - name: Collect early diagnostic evidence
-        run: diagnostic/zig-out/bin/unit78-native-diagnostic collect "$RUNNER_TEMP/unit78-evidence"
-      # Upload before awaiting the original test. A job timeout must not erase
-      # the 120-second observation window. This is diagnostic, never a green gate.
-      - name: Retain early observation
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: unit78-early-native-diagnostic
-          path: ${{ runner.temp }}/unit78-evidence
-          if-no-files-found: error
-          retention-days: 14
-      - name: Await original shard exit status
-        run: diagnostic/zig-out/bin/unit78-native-diagnostic wait "$RUNNER_TEMP/unit78-evidence"
-      - name: Retain terminal observation when available
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: unit78-terminal-native-diagnostic
-          path: ${{ runner.temp }}/unit78-evidence
-          if-no-files-found: error
-          retention-days: 14
+        run: ${{ matrix.cmd }}
+
