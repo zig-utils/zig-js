@@ -48,6 +48,7 @@ const cldr_locale = @import("cldr_locale.zig");
 const cldr_collation = @import("cldr_collation.zig");
 const cldr_plurals = @import("cldr_plurals.zig");
 const cldr_timedata = @import("cldr_timedata.zig");
+const cldr_zone_names = @import("cldr_zone_names.zig");
 const cldr_tzalias = @import("cldr_tzalias.zig");
 const wasm_api = @import("wasm/api.zig");
 const fetch_headers = @import("fetch_headers.zig");
@@ -41396,28 +41397,54 @@ fn dtfOffsetZoneName(allocator: std.mem.Allocator, off_ns: i64) EvalError![]cons
     return std.fmt.allocPrint(allocator, "GMT{s}{d}:{d:0>2}", .{ if (neg) "-" else "+", hh, mm });
 }
 
-fn dtfTimeZoneName(allocator: std.mem.Allocator, name: []const u8, off_ns: i64, width: []const u8) EvalError![]const u8 {
-    if (eq(width, "shortOffset") or eq(width, "longOffset")) {
-        if (eq(width, "longOffset")) {
-            if (off_ns == 0) return "GMT";
-            const neg = off_ns < 0;
-            var v: u64 = @intCast(if (neg) -off_ns else off_ns);
-            const hh = v / 3_600_000_000_000;
-            v %= 3_600_000_000_000;
-            const mm = v / 60_000_000_000;
-            return std.fmt.allocPrint(allocator, "GMT{s}{d:0>2}:{d:0>2}", .{ if (neg) "-" else "+", hh, mm });
+/// How zone `name` stands to daylight time at `epoch_s`. The tables hold offsets
+/// and not what they were called, so a summer is a stretch of less than ten
+/// months with a smaller offset on both sides.
+const DtfDaylight = enum { never, standard, daylight };
+
+fn dtfDaylight(name: []const u8, epoch_s: i64) DtfDaylight {
+    if (comptime !has_zone_tables) return .never;
+    const day = 24 * 60 * 60;
+    const zone = canonicalTimeZoneName(name);
+    const offset = iana_offsets.offsetAt(zone, epoch_s) orelse return .never;
+    const from = iana_offsets.transitionAt(zone, epoch_s + 1, false);
+    const until = iana_offsets.transitionAt(zone, epoch_s, true);
+    if (from != null and until != null and until.? - from.? < 300 * day) {
+        const before = iana_offsets.offsetAt(zone, from.? - 1) orelse offset;
+        const after = iana_offsets.offsetAt(zone, until.?) orelse offset;
+        if (before < offset and after < offset) return .daylight;
+    }
+    const near = 184 * day;
+    if ((from != null and epoch_s - from.? <= near) or (until != null and until.? - epoch_s <= near)) return .standard;
+    return .never;
+}
+
+fn dtfTimeZoneName(allocator: std.mem.Allocator, name: []const u8, epoch_s: i64, off_ns: i64, width: []const u8) EvalError![]const u8 {
+    const long = eq(width, "long") or eq(width, "longGeneric") or eq(width, "longOffset");
+    if (!eq(width, "shortOffset") and !eq(width, "longOffset")) {
+        const named: ?*const cldr_zone_names.Names = if (comptime engine_options.enable_intl)
+            cldr_zone_names.at(name, epoch_s)
+        else if (std.mem.eql(u8, name, "UTC"))
+            &cldr_zone_names.Names{ .long_standard = "Coordinated Universal Time", .short_standard = "UTC" }
+        else
+            null;
+        if (named) |names| {
+            const daylight = dtfDaylight(name, epoch_s);
+            const standard = if (long) names.long_standard else names.short_standard;
+            const text = if (eq(width, "longGeneric") or eq(width, "shortGeneric"))
+                (if (daylight != .never) (if (long) names.long_generic else names.short_generic) else if (std.mem.eql(u8, name, "UTC")) "GMT" else standard)
+            else if (daylight == .daylight)
+                (if (long) names.long_daylight else names.short_daylight)
+            else
+                standard;
+            if (text.len > 0) return text;
         }
-        return dtfOffsetZoneName(allocator, off_ns);
     }
-    if (std.mem.eql(u8, name, "UTC")) {
-        return if (eq(width, "long") or eq(width, "longGeneric")) "Coordinated Universal Time" else "UTC";
-    }
-    if (name.len > 0 and (name[0] == '+' or name[0] == '-')) return dtfOffsetZoneName(allocator, off_ns);
-    if (std.mem.eql(u8, name, "Europe/Vienna") or std.mem.eql(u8, name, "Europe/Berlin")) {
-        return if (eq(width, "long") or eq(width, "longGeneric")) "Central European Standard Time" else "GMT+1";
-    }
-    if (off_ns != 0) return dtfOffsetZoneName(allocator, off_ns);
-    return if (eq(width, "long") or eq(width, "longGeneric")) "Coordinated Universal Time" else "UTC";
+    // What has no name in English goes by its offset.
+    if (!long) return dtfOffsetZoneName(allocator, off_ns);
+    if (off_ns == 0) return "GMT";
+    const minutes = @abs(@divTrunc(off_ns, 60_000_000_000));
+    return std.fmt.allocPrint(allocator, "GMT{s}{d:0>2}:{d:0>2}", .{ if (off_ns < 0) "-" else "+", minutes / 60, minutes % 60 });
 }
 
 fn dtfChineseYearName(allocator: std.mem.Allocator, year: i64) EvalError![]const u8 {
@@ -41488,6 +41515,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
     var temporal_calendar: []const u8 = "iso8601";
     var temporal_tz_name: []const u8 = "UTC";
     var temporal_tz_offset_ns: i64 = 0;
+    var temporal_tz_epoch_s: i64 = 0;
     var civ: Civil = .{ .y = 1970, .m = 1, .d = 1 };
     var iso_civ: Civil = .{ .y = 1970, .m = 1, .d = 1 };
     var hour24: u8 = 0;
@@ -41510,6 +41538,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
             if (t.kind == .zoned_date_time) {
                 temporal_tz_name = t.tz_name;
                 temporal_tz_offset_ns = timeZoneOffsetAtEpoch(t.tz_name, t.epoch_ns, t.tz_offset_ns);
+                temporal_tz_epoch_s = @intCast(@divFloor(t.epoch_ns, 1_000_000_000));
                 const local_ns = t.epoch_ns + @as(i128, temporal_tz_offset_ns);
                 const days = @divFloor(local_ns, 86_400_000_000_000);
                 const iso = tCivilFromDays(@intCast(days));
@@ -41554,6 +41583,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
             const tz_off_ms = dtfTimeZoneOffsetMs(live_this, ms);
             temporal_tz_name = live_this.asObj().intlDateTimeFormatData().?.time_zone;
             temporal_tz_offset_ns = tz_off_ms * 1_000_000;
+            temporal_tz_epoch_s = @intFromFloat(@divFloor(ms, 1000));
             const day_ms: i64 = 86_400_000;
             const total_ms: i64 = @intFromFloat(@trunc(ms + @as(f64, @floatFromInt(tz_off_ms))));
             const epoch_days = @divFloor(total_ms, day_ms);
@@ -41722,7 +41752,8 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
         const era_info = calEraOf(o_calendar, civ.y, civ.m, civ.d);
         const use_era_year = era_info.era != null and (o_era.len > 0 or std.mem.eql(u8, o_calendar, "japanese"));
         const display_year = if (use_era_year) era_info.era_year else civ.y;
-        if (output.part_count > 0) try P.lit(self, output, ", ");
+        // A weekday and a day of the month alone read "Wed 15".
+        if (output.part_count > 0) try P.lit(self, output, if (o_year.len == 0 and o_month.len == 0) " " else ", ");
         const month_textual = o_month.len > 0 and !eq(o_month, "numeric") and !eq(o_month, "2-digit");
         const part_calendar = if (std.mem.eql(u8, temporal_calendar, "iso8601")) o_calendar else temporal_calendar;
         if (month_textual) {
@@ -41785,11 +41816,11 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
     const have_clock = o_hour.len > 0 or o_minute.len > 0 or o_second.len > 0;
     const have_time = have_clock or o_day_period.len > 0 or o_tzname.len > 0;
     if (have_time) {
-        // CLDR dateTime connector: a long month uses " at "; a weekday-only date
-        // uses a plain space; otherwise ", ".
-        const dtsep: []const u8 = if (std.mem.eql(u8, o_month, "long"))
+        // CLDR dateTime connector: a month by name uses " at "; a weekday-only
+        // date a plain space, unless a time zone follows; otherwise ", ".
+        const dtsep: []const u8 = if (std.mem.eql(u8, o_month, "long") or std.mem.eql(u8, o_month, "short"))
             " at "
-        else if (o_weekday.len > 0 and o_year.len == 0 and o_month.len == 0 and o_day.len == 0)
+        else if (o_weekday.len > 0 and o_tzname.len == 0 and o_year.len == 0 and o_month.len == 0 and o_day.len == 0)
             " "
         else
             ", ";
@@ -41833,7 +41864,7 @@ fn dtfBuildOutput(self: *Interpreter, this: Value, args: []const Value, output: 
             try output.push(self, .day_period, ap);
         }
         if (o_tzname.len > 0) {
-            const tzn: []const u8 = try dtfTimeZoneName(output.storageAllocator(self), temporal_tz_name, temporal_tz_offset_ns, o_tzname);
+            const tzn: []const u8 = try dtfTimeZoneName(output.storageAllocator(self), temporal_tz_name, temporal_tz_epoch_s, temporal_tz_offset_ns, o_tzname);
             if (have_clock or ap.len > 0) try P.lit(self, output, " ");
             try output.push(self, .time_zone_name, tzn);
         }
@@ -74940,6 +74971,55 @@ test "Intl.DateTimeFormat German numeric date pattern" {
     try dtfStoreOptions(&interp, dtf, "de", try dtfProcessOptions(&interp, Value.undef()), false);
     const out = try intlDateTimeFormatFn(@ptrCast(&interp), Value.obj(dtf), &.{Value.num(24 * 60 * 60 * 1000)});
     try std.testing.expectEqualStrings("2.1.1970", out.asStr());
+}
+
+test "Intl.DateTimeFormat names time zones by season, as CLDR does" {
+    if (comptime !engine_options.enable_intl) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("", (try evalSource(arena.allocator(),
+        \\var wrong = [];
+        \\function same(options, at, expected) {
+        \\  var text = new Intl.DateTimeFormat("en-US", options).format(at);
+        \\  if (text !== expected) wrong.push(JSON.stringify(options) + ": " + text + " is not " + expected);
+        \\}
+        \\var winter = Date.UTC(2026, 0, 15, 12), summer = Date.UTC(2026, 6, 15, 12);
+        \\function name(timeZone, at, width) {
+        \\  return new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: width, hour: "numeric" })
+        \\    .formatToParts(at).find(function (part) { return part.type === "timeZoneName"; }).value;
+        \\}
+        \\[
+        \\  ["America/Los_Angeles", winter, "PST", "Pacific Standard Time"],
+        \\  ["America/Los_Angeles", summer, "PDT", "Pacific Daylight Time"],
+        \\  ["Europe/Vienna", winter, "GMT+1", "Central European Standard Time"],
+        \\  ["Europe/Vienna", summer, "GMT+2", "Central European Summer Time"],
+        \\  ["Europe/London", winter, "GMT", "Greenwich Mean Time"],
+        \\  ["Europe/London", summer, "GMT+1", "British Summer Time"],
+        \\  ["Europe/Dublin", summer, "GMT+1", "Irish Standard Time"],
+        \\  ["Asia/Kolkata", winter, "GMT+5:30", "India Standard Time"],
+        \\  ["Australia/Sydney", winter, "GMT+11", "Australian Eastern Daylight Time"],
+        \\  ["Australia/Sydney", summer, "GMT+10", "Australian Eastern Standard Time"],
+        \\  ["Pacific/Honolulu", summer, "HST", "Hawaii-Aleutian Standard Time"],
+        \\  ["America/Phoenix", summer, "MST", "Mountain Standard Time"],
+        \\  ["Africa/Casablanca", summer, "GMT+1", "GMT+01:00"],
+        \\  ["Etc/GMT+5", winter, "GMT-5", "GMT-05:00"],
+        \\  ["UTC", summer, "UTC", "Coordinated Universal Time"],
+        \\].forEach(function (row) {
+        \\  var found = name(row[0], row[1], "short") + "|" + name(row[0], row[1], "long");
+        \\  if (found !== row[2] + "|" + row[3]) wrong.push(row[0] + " " + found);
+        \\});
+        \\if (name("America/New_York", summer, "shortGeneric") !== "ET") wrong.push("generic");
+        \\if (name("Asia/Tokyo", summer, "longGeneric") !== "Japan Standard Time") wrong.push("generic without a summer");
+        \\if (name("Europe/Istanbul", Date.UTC(2014, 6, 1), "long") !== "Eastern European Summer Time") wrong.push("history");
+        \\var at = Date.UTC(2026, 6, 15, 20, 5), zone = "America/Los_Angeles";
+        \\same({ timeZone: zone, weekday: "short", hour: "numeric", minute: "2-digit", timeZoneName: "short" }, at, "Wed, 1:05 PM PDT");
+        \\same({ timeZone: zone, weekday: "short", hour: "numeric", minute: "2-digit" }, at, "Wed 1:05 PM");
+        \\same({ timeZone: zone, weekday: "short", day: "numeric", hour: "numeric", minute: "2-digit" }, at, "Wed 15, 1:05 PM");
+        \\same({ timeZone: zone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }, at, "Jul 15 at 1:05 PM");
+        \\same({ timeZone: zone, month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }, at, "7/15, 1:05 PM");
+        \\same({ timeZone: zone, dateStyle: "medium", timeStyle: "short" }, at, "Jul 15, 2026 at 1:05 PM");
+        \\wrong.join("; ")
+    )).asStr());
 }
 
 test "Intl.DateTimeFormat text sink preserves structural emission" {
