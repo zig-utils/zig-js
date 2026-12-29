@@ -23598,9 +23598,13 @@ export fn JSObjectMake(ctx: JSContextRef, js_class: JSClassRef, data: ?*anyopaqu
     const value_obj = machine.newObject() catch return null;
     const obj_root = machine.pushTempRoot(value_obj) catch return null;
     defer machine.restoreTempRoots(obj_root);
-    value_obj.asObj().private_data = data;
-    value_obj.asObj().private_data_tag = .host;
     const class = classFrom(js_class);
+    // Without a class or private data this is a plain object, which structured
+    // clone may copy. JSObjectSetPrivate marks it once it holds something.
+    if (class != null or data != null) {
+        value_obj.asObj().private_data = data;
+        value_obj.asObj().private_data_tag = .host;
+    }
     var owner: ?*value.CApiObjectOwner = null;
     if (class) |item| {
         if ((item.definition.attributes & kJSClassAttributeNoAutomaticPrototype) != 0) {
@@ -31984,6 +31988,41 @@ test "C-API: JSValueIsDate reports Date internal slot" {
 
     const plain = JSObjectMake(ctx, null, null);
     try std.testing.expect(!JSValueIsDate(ctx, plain));
+}
+
+test "C-API: structured clone copies a plain object made by the embedder" {
+    const ctx = JSGlobalContextCreate(null) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(ctx);
+    const global = JSContextGetGlobalObject(ctx);
+    const Harness = struct {
+        fn eval(context: JSContextRef, source: [*:0]const u8) bool {
+            const script = JSStringCreateWithUTF8CString(source) orelse return false;
+            defer JSStringRelease(script);
+            var exception: JSValueRef = null;
+            const result = JSEvaluateScript(context, script, null, null, 0, &exception);
+            return exception == null and JSValueToBoolean(context, result);
+        }
+        fn publish(context: JSContextRef, target: JSObjectRef, object: JSObjectRef) !void {
+            const name = JSStringCreateWithUTF8CString("made") orelse return error.StringInitFailed;
+            defer JSStringRelease(name);
+            JSObjectSetProperty(context, target, name, object, 0, null);
+        }
+    };
+    const copies = "made.a = 1; structuredClone({ made }).made.a === 1";
+    const refuses = "try { structuredClone(made); false } catch (error) { error.name === 'DataCloneError' }";
+
+    const plain = JSObjectMake(ctx, null, null);
+    try Harness.publish(ctx, global, plain);
+    try std.testing.expect(Harness.eval(ctx, copies));
+
+    // Once it holds something of the embedder's, a copy would lose it.
+    var data: u8 = 1;
+    try std.testing.expect(JSObjectSetPrivate(plain, &data));
+    try std.testing.expectEqual(@as(?*anyopaque, &data), JSObjectGetPrivate(plain));
+    try std.testing.expect(Harness.eval(ctx, refuses));
+
+    try Harness.publish(ctx, global, JSObjectMake(ctx, null, &data));
+    try std.testing.expect(Harness.eval(ctx, refuses));
 }
 
 test "C-API: an import handler serves import() in code made at runtime" {
