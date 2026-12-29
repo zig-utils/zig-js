@@ -8,6 +8,9 @@ on:
 permissions:
   contents: write
 
+env:
+  ZIG_VERSION: 0.18.0-dev.146+35accc06e
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -20,10 +23,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with:
+          packages: zig@${{ env.ZIG_VERSION }}
+
+      - name: Assemble the package
+        run: zig build package -- zig-out/package
+
       - name: Publish to Pantry
         uses: pantry-pm/pantry/packages/action@fada133db14e94ebc132d2519ea71c2f79f467ed
         with:
           publish: zig
+          package-dir: zig-out/package
           install: 'false'
         env:
           PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
