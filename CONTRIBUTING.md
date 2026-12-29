@@ -177,6 +177,7 @@ renderer fixes there and pin the resulting commit in the dependency inventory.
 ```bash
 bun run docs:dev
 zig build docs-link-check         # CI gate: every internal link + sidebar entry resolves
+zig build package -- <new dir>     # assemble what a release publishes: the manifest's paths, without tests
 bun run docs:build                 # CI gate: checks the deterministic output manifest
 bun run docs:manifest              # accept an intentional complete-tree change
 ```

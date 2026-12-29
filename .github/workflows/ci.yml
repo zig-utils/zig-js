@@ -63,9 +63,7 @@ jobs:
           - name: public package consumer (Debug)
             portable_package: true
             cmd: |
-              tar -czf "$RUNNER_TEMP/zig-js-public.tar.gz" build.zig build.zig.zon src include bench/wasm_threads_comparison.js README.md LICENSE
-              mkdir -p "$RUNNER_TEMP/public-consumer/package"
-              tar -xzf "$RUNNER_TEMP/zig-js-public.tar.gz" -C "$RUNNER_TEMP/public-consumer/package"
+              zig build package -- "$RUNNER_TEMP/public-consumer/package"
               cp tests/package-consumer/build.zig.in "$RUNNER_TEMP/public-consumer/build.zig"
               cp tests/package-consumer/build.zig.zon.in "$RUNNER_TEMP/public-consumer/build.zig.zon"
               cp tests/package-consumer/main.zig "$RUNNER_TEMP/public-consumer/main.zig"
@@ -74,9 +72,7 @@ jobs:
           - name: public package consumer (ReleaseSafe)
             portable_package: true
             cmd: |
-              tar -czf "$RUNNER_TEMP/zig-js-public.tar.gz" build.zig build.zig.zon src include bench/wasm_threads_comparison.js README.md LICENSE
-              mkdir -p "$RUNNER_TEMP/public-consumer/package"
-              tar -xzf "$RUNNER_TEMP/zig-js-public.tar.gz" -C "$RUNNER_TEMP/public-consumer/package"
+              zig build package -- "$RUNNER_TEMP/public-consumer/package"
               cp tests/package-consumer/build.zig.in "$RUNNER_TEMP/public-consumer/build.zig"
               cp tests/package-consumer/build.zig.zon.in "$RUNNER_TEMP/public-consumer/build.zig.zon"
               cp tests/package-consumer/main.zig "$RUNNER_TEMP/public-consumer/main.zig"
