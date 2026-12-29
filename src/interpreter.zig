@@ -26136,6 +26136,15 @@ pub const Interpreter = struct {
         return Value.strAlloc(self.arena, s);
     }
 
+    /// Whether a call can be answered without running any JavaScript: the method
+    /// asks its arguments for nothing but a string or a number, and none is an
+    /// object that could answer with code. The receiver's bytes stay put then.
+    fn stringMethodRunsNoCode(name: []const u8, args: []const Value) bool {
+        if (!stringMethodUsesCodeUnitCell(name) and !stringMethodReadsFlatImage(name)) return false;
+        for (args) |argument| if (argument.isObject()) return false;
+        return true;
+    }
+
     fn stringMethodUsesCodeUnitCell(name: []const u8) bool {
         return eq(name, "charAt") or eq(name, "charCodeAt") or eq(name, "at") or eq(name, "codePointAt");
     }
@@ -26181,7 +26190,7 @@ pub const Interpreter = struct {
         const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
         const owned_wtf8: ?[]u8 = if (!flat and !stringMethodUsesCodeUnitCell(name) and live_str.strIsFlatLatin1())
             try strcell.latin1FlatToWtf8(tmp_alloc, live_str.asStr())
-        else if (self.gc != null and (args.len > 0 or check_protocol))
+        else if (self.gc != null and (args.len > 0 or check_protocol) and !stringMethodRunsNoCode(name, args))
             try tmp_alloc.dupe(u8, live_str.asStr())
         else
             null;
