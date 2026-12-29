@@ -1646,6 +1646,9 @@ fn settleWithReservation(
     v: Value,
     reservation: ?*MicrotaskReservation,
 ) EvalError!void {
+    if (state == .rejected and v.isObject() and v.asObj().behavior.is_error) {
+        self.appendAsyncStackFromPromise(v.asObj(), p);
+    }
     const locked = LockedSettlement.begin(self, p, state);
     if (p.state != .pending) {
         locked.end();
@@ -1725,6 +1728,9 @@ pub const PreparedSettlement = struct {
 
 fn rejectWithReservation(self: *Interpreter, p: *Promise, reason: Value, slot: *MicrotaskReservation) void {
     std.debug.assert(slot.active or slot.queue == null);
+    if (reason.isObject() and reason.asObj().behavior.is_error) {
+        self.appendAsyncStackFromPromise(reason.asObj(), p);
+    }
     const saved = self.microtasks;
     self.microtasks = slot.queue;
     defer self.microtasks = saved;

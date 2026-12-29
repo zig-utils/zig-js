@@ -37,6 +37,14 @@ fn lookupDecomp(cp: Codepoint, compat: bool) ?data.DecompSeq {
     return null;
 }
 
+/// Fast O(1) check for single-code-point strings: returns true when `cp` is
+/// already normalized in `form` (never decomposes, so output equals input).
+pub inline fn isSingleCodepointNormalized(cp: Codepoint, form: Form) bool {
+    if (cp < 0xA0) return true;
+    if ((form == .nfd or form == .nfkd) and cp >= s_base and cp < s_base + s_count) return false;
+    return lookupDecomp(cp, form == .nfkc or form == .nfkd) == null;
+}
+
 fn composePair(a: Codepoint, b: Codepoint) ?Codepoint {
     if ((a >= 0xD800 and a <= 0xDFFF) or (b >= 0xD800 and b <= 0xDFFF)) return null;
     // Hangul L + V → LV syllable.

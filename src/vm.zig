@@ -1602,6 +1602,29 @@ pub inline fn getPropAtSite(
                 if (builtin.is_test) _ = quick_array_length_hits.fetchAdd(1, .monotonic);
                 break :fast;
             }
+            if (!parallel_sync and o.typedArray() != null and o.proxyHandler() == null and !o.proxy_revoked and
+                o.restrictionOwner() == 0 and std.mem.eql(u8, name, "length") and
+                o.getOwn("length") == null and o.getAccessor("length") == null)
+            {
+                var proto = o.proto;
+                var hops: u8 = 0;
+                var is_builtin_len = false;
+                while (proto) |p| : (hops += 1) {
+                    if (hops >= 4 or p.proxyHandler() != null or p.proxy_revoked) break;
+                    if (p.getAccessor("length")) |acc| {
+                        if (acc.get) |g| if (g.isObject() and g.asObj().native == interp.ta_length_getter) {
+                            is_builtin_len = true;
+                        };
+                        break;
+                    }
+                    if (p.getOwn("length") != null) break;
+                    proto = p.proto;
+                }
+                if (is_builtin_len) {
+                    result = Value.num(@floatFromInt(o.typedArray().?.currentLength() orelse 0));
+                    break :fast;
+                }
+            }
             // Ordinary arrays normally have no named own properties;
             // their methods are direct data properties on
             // Array.prototype. Cache that prototype shape/slot while
@@ -1821,6 +1844,20 @@ inline fn quickTypedArrayLoad(vm: *Interpreter, receiver: Value, key: Value) Eva
     if (!receiver.isObject()) return null;
     const object = receiver.asObj();
     const typed_array = object.typedArray() orelse return null;
+    // Ultra-fast path for u8/u8c (Uint8Array / Buffer) with non-negative integer
+    // Number key on non-shared, non-restricted, non-detached buffers.
+    if (key.isNumber() and (typed_array.kind == .u8 or typed_array.kind == .u8c) and object.restrictionOwner() == 0) {
+        const number = key.asNum();
+        if (typed_array.buffer.arrayBuffer()) |ab| if (!ab.is_shared and !ab.isDetached()) {
+            const cur_len = typed_array.currentLength() orelse 0;
+            if (number >= 0 and number < @as(f64, @floatFromInt(cur_len)) and @trunc(number) == number and !(number == 0 and std.math.signbit(number))) {
+                const idx: usize = @intFromFloat(number);
+                const bytes = ab.bytes();
+                const pos = typed_array.byte_offset + idx;
+                if (pos < bytes.len) return Value.num(@floatFromInt(bytes[pos]));
+            }
+        };
+    }
     const number = quickTypedArrayNumericKey(key) orelse return null;
     try vm.checkRestricted(object);
     return try vm.integerIndexedElementGet(typed_array, number, null);
@@ -1831,7 +1868,32 @@ inline fn quickTypedArrayLoad(vm: *Interpreter, receiver: Value, key: Value) Eva
 /// shortcut removes only unobservable primitive property-key dispatch.
 inline fn quickTypedArrayStore(vm: *Interpreter, receiver: Value, key: Value, stored: Value) EvalError!?Value {
     if (!receiver.isObject()) return null;
-    if (receiver.asObj().typedArray() == null) return null;
+    const fast_obj = receiver.asObj();
+    const fast_ta = fast_obj.typedArray() orelse return null;
+    // Ultra-fast path for u8 (Uint8Array / Buffer) numeric store: no temp roots,
+    // no ToNumber coercion, no TAKind switch.
+    if (key.isNumber() and stored.isNumber() and fast_ta.kind == .u8 and fast_obj.restrictionOwner() == 0) {
+        const number = key.asNum();
+        if (fast_ta.buffer.arrayBuffer()) |ab| if (!ab.is_shared and !ab.immutable and !ab.isDetached()) {
+            const cur_len = fast_ta.currentLength() orelse 0;
+            if (number >= 0 and number < @as(f64, @floatFromInt(cur_len)) and @trunc(number) == number and !(number == 0 and std.math.signbit(number))) {
+                const idx: usize = @intFromFloat(number);
+                const bytes = ab.bytes();
+                const pos = fast_ta.byte_offset + idx;
+                if (pos < bytes.len) {
+                    const v = stored.asNum();
+                    const byte: u8 = if (v >= 0 and v < 256 and @trunc(v) == v)
+                        @intFromFloat(v)
+                    else if (!std.math.isFinite(v) or v == 0)
+                        0
+                    else
+                        @truncate(@as(u32, @intFromFloat(@mod(@trunc(v), 4294967296.0))));
+                    bytes[pos] = byte;
+                    return stored;
+                }
+            }
+        };
+    }
     const number = quickTypedArrayNumericKey(key) orelse return null;
     const receiver_root = try vm.pushTempRoot(receiver);
     defer vm.restoreTempRoots(receiver_root);
@@ -12986,12 +13048,21 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, init_kind: ResumeKind, init_val: 
     while (true) {
         if (g.done) return;
         const cur_val = vm.tempRoot(val_root, cur_val_fallback);
+        const saved_suspension_frame = g.async_suspension_frame;
         g.async_suspension_frame = null;
         g.async_parent_promise = null;
         if (g.started) {
             switch (cur_kind) {
                 .send => try g.exec.stack.append(g.stackAllocator(vm.arena), cur_val), // the awaited value
                 .throw_ => {
+                    // When an already-rejected promise resumes an awaiting async
+                    // function, attach this activation's suspension frame if not
+                    // already present from `promise.reject`.
+                    if (saved_suspension_frame) |sframe| {
+                        if (cur_val.isObject() and cur_val.asObj().behavior.is_error) {
+                            vm.appendAsyncSuspensionFrame(cur_val.asObj(), sframe);
+                        }
+                    }
                     // An awaited rejection: route to a handler, else reject the result.
                     if (!try injectThrowAt(vm, g, cur_val)) {
                         g.done = true;
@@ -13008,6 +13079,10 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, init_kind: ResumeKind, init_val: 
         }
         g.started = true;
         g.suspended = false;
+
+        const saved_async_promise = vm.current_async_promise;
+        vm.current_async_promise = resultPromise(g);
+        defer vm.current_async_promise = saved_async_promise;
 
         vm.env = g.env;
         vm.this_cell = g.this_cell;

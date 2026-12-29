@@ -73,11 +73,48 @@ fn lookupDecompIn(base: usize, len: usize, cp: u21) ?DecompSeq {
     return null;
 }
 
+const canon_max_cp: u32 = if (canon_len > 0) readU32(canon_offset + (canon_len - 1) * 8) else 0;
+const compat_max_cp: u32 = if (compat_len > 0) readU32(compat_offset + (compat_len - 1) * 8) else 0;
+
+// 256-codepoint page presence bitmaps built at comptime so lookups for
+// unassigned, CJK Unified Ideograph, PUA, and Plane 3-16 code points reject
+// in a single bit test instead of a binary search.
+const canon_page_count: usize = (canon_max_cp >> 8) + 1;
+const compat_page_count: usize = (compat_max_cp >> 8) + 1;
+
+const canon_page_bitmap: [(canon_page_count + 63) / 64]u64 = blk: {
+    @setEvalBranchQuota(100_000);
+    var bits: [(canon_page_count + 63) / 64]u64 = @splat(0);
+    var i: usize = 0;
+    while (i < canon_len) : (i += 1) {
+        const page: usize = readU32(canon_offset + i * 8) >> 8;
+        bits[page >> 6] |= @as(u64, 1) << @as(u6, @intCast(page & 63));
+    }
+    break :blk bits;
+};
+
+const compat_page_bitmap: [(compat_page_count + 63) / 64]u64 = blk: {
+    @setEvalBranchQuota(100_000);
+    var bits: [(compat_page_count + 63) / 64]u64 = @splat(0);
+    var i: usize = 0;
+    while (i < compat_len) : (i += 1) {
+        const page: usize = readU32(compat_offset + i * 8) >> 8;
+        bits[page >> 6] |= @as(u64, 1) << @as(u6, @intCast(page & 63));
+    }
+    break :blk bits;
+};
+
 pub fn lookupCanonDecomp(cp: u21) ?DecompSeq {
+    if (cp > canon_max_cp) return null;
+    const page: usize = @as(usize, cp) >> 8;
+    if ((canon_page_bitmap[page >> 6] & (@as(u64, 1) << @as(u6, @intCast(page & 63)))) == 0) return null;
     return lookupDecompIn(canon_offset, canon_len, cp);
 }
 
 pub fn lookupCompatDecomp(cp: u21) ?DecompSeq {
+    if (cp > compat_max_cp) return null;
+    const page: usize = @as(usize, cp) >> 8;
+    if ((compat_page_bitmap[page >> 6] & (@as(u64, 1) << @as(u6, @intCast(page & 63)))) == 0) return null;
     return lookupDecompIn(compat_offset, compat_len, cp);
 }
 

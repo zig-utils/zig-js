@@ -53361,5 +53361,64 @@ test "large ArrayBuffers above 2 GiB use lazy mmap backing and reclaim on GC" {
     ctx.collectGarbage();
 }
 
+test "async stack traces include awaited callers and constructors format as new" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    const ok = try ctx.evaluate(
+        \\globalThis.__asyncStackResult = false;
+        \\(async () => {
+        \\  class Foo { constructor() { this.err = new Error("ctor-boom"); } }
+        \\  const ctorStack = new Foo().err.stack;
+        \\  async function syncThrow() { throw new Error("sync-boom"); }
+        \\  let syncStack = "";
+        \\  try { await syncThrow(); } catch (e) { syncStack = e.stack; }
+        \\  async function level3() { await Promise.resolve().then(() => { throw new Error("deep-boom"); }); }
+        \\  async function level2() { await level3(); }
+        \\  async function level1() { await level2(); }
+        \\  let deepStack = "";
+        \\  try { await level1(); } catch (e) { deepStack = e.stack; }
+        \\  globalThis.__asyncStackResult =
+        \\    ctorStack.includes("at new Foo") &&
+        \\    syncStack.includes("at syncThrow") &&
+        \\    !syncStack.includes("at async syncThrow") &&
+        \\    deepStack.includes("at async level3") &&
+        \\    deepStack.includes("at async level2") &&
+        \\    deepStack.includes("at async level1");
+        \\})();
+        \\true
+    );
+    _ = ok;
+    const res = try ctx.evaluate("globalThis.__asyncStackResult === true");
+    try std.testing.expect(res.isBoolean() and res.asBool());
+}
+
+test "String.prototype.normalize single-codepoint fast path matches UAX #15" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = false, .enable_jit = false });
+    defer ctx.destroy();
+    const ok = try ctx.evaluate(
+        \\(() => {
+        \\  const checks = [
+        \\    "a".normalize("NFKD") === "a",
+        \\    "\u00A0".normalize("NFKD") === " ",
+        \\    "\u00E9".normalize("NFD") === "e\u0301",
+        \\    "\u00E9".normalize("NFC") === "\u00E9",
+        \\    "\u2100".normalize("NFKD").includes("/"),
+        \\    "\uFF20".normalize("NFKD") === "@",
+        \\    "\uAC00".normalize("NFD") === "\u1100\u1161",
+        \\    "\uAC00".normalize("NFC") === "\uAC00",
+        \\    "\uD800".normalize("NFKD") === "\uD800",
+        \\    String.fromCodePoint(0x1F600).normalize("NFKD") === String.fromCodePoint(0x1F600),
+        \\    String.fromCodePoint(0x2F800).normalize("NFKD") === String.fromCodePoint(0x4E3D),
+        \\    String.fromCodePoint(0xE0000).normalize("NFKD") === String.fromCodePoint(0xE0000),
+        \\  ];
+        \\  const u = new Uint8Array(4);
+        \\  u[0] = -1; u[1] = 257; u[2] = NaN; u[3] = 42;
+        \\  return checks.every(Boolean) && u[0] === 255 && u[1] === 1 && u[2] === 0 && u[3] === 42 && u.length === 4;
+        \\})()
+    );
+    try std.testing.expect(ok.isBoolean() and ok.asBool());
+}
+
+
 
 

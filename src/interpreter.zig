@@ -4416,6 +4416,10 @@ pub const Interpreter = struct {
     debug_current_location_node: ?*const Node = null,
     debug_call_frame: ?*DebugCallFrame = null,
     stack_trace_call_frame: ?*StackTraceCallFrame = null,
+    /// Active async function's result promise while `vm.asyncDrive` executes a
+    /// resumed async body, allowing `captureErrorStack` to append outer
+    /// awaiting async frames (`at async ...`).
+    current_async_promise: ?*promise.Promise = null,
     debug_top_level_location: ?DebugStatementLocation = null,
     debug_top_level_environment: ?*Environment = null,
     debug_top_level_strict: bool = false,
@@ -6752,6 +6756,89 @@ pub const Interpreter = struct {
         return @intFromFloat(@floor(bounded));
     }
 
+    fn appendAsyncChainFrames(
+        self: *Interpreter,
+        allocator: std.mem.Allocator,
+        frames: *std.ArrayListUnmanaged(value.ErrorStackFrame),
+        start_promise: *promise.Promise,
+    ) EvalError!void {
+        _ = self;
+        var current = start_promise;
+        frame_walk: while (frames.items.len < std.math.maxInt(u8)) {
+            var activation: ?*vm.Generator = null;
+            var forward_hops: usize = 0;
+            while (forward_hops < 32) : (forward_hops += 1) {
+                const link = promise.asyncStackLink(current);
+                if (link.state != .pending) break :frame_walk;
+                if (link.activation) |raw_activation| {
+                    activation = @ptrCast(@alignCast(raw_activation));
+                    break;
+                }
+                current = link.forward_to orelse break :frame_walk;
+            }
+            const suspended = activation orelse break;
+            if (suspended.done) break;
+            var frame = suspended.async_suspension_frame orelse break;
+            frame.is_async = true;
+            if (!errorStackHasAsyncFrame(frames.items, frame)) {
+                frame.jsc_stack_frame_index = std.math.cast(i32, frames.items.len) orelse std.math.maxInt(i32);
+                try frames.append(allocator, frame);
+            }
+            const parent = suspended.async_parent_promise orelse break;
+            if (parent == current) break;
+            current = parent;
+        }
+    }
+
+    fn errorStackHasAsyncFrame(existing: []const value.ErrorStackFrame, candidate: value.ErrorStackFrame) bool {
+        for (existing) |f| {
+            if (f.is_async and
+                f.line_zero_based == candidate.line_zero_based and
+                f.column_zero_based == candidate.column_zero_based and
+                std.mem.eql(u8, f.function_name, candidate.function_name) and
+                std.mem.eql(u8, f.source_url, candidate.source_url))
+                return true;
+        }
+        return false;
+    }
+
+    /// Append pending awaiting async frames from `start_promise` onto an
+    /// unmaterialized Error object before `start_promise` transitions out of
+    /// `.pending` on rejection.
+    pub fn appendAsyncStackFromPromise(self: *Interpreter, error_obj: *value.Object, start_promise: *promise.Promise) void {
+        if (!error_obj.behavior.is_error or error_obj.hasMaterializedErrorInfo() or error_obj.getOwn("stack") != null) return;
+        const link = promise.asyncStackLink(start_promise);
+        if (link.state != .pending or (link.activation == null and link.forward_to == null)) return;
+        const existing = error_obj.errorStackFrames();
+        if (existing.len >= std.math.maxInt(u8)) return;
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var frames: std.ArrayListUnmanaged(value.ErrorStackFrame) = .empty;
+        defer frames.deinit(scratch);
+        frames.appendSlice(scratch, existing) catch return;
+        const before_len = frames.items.len;
+        self.appendAsyncChainFrames(scratch, &frames, start_promise) catch return;
+        if (frames.items.len == before_len) return;
+        error_obj.setErrorStackFrames(self.arena, frames.items) catch return;
+    }
+
+    /// Append a single suspended async frame onto an unmaterialized Error
+    /// when a rejection resumes an already-awaiting async activation.
+    pub fn appendAsyncSuspensionFrame(self: *Interpreter, error_obj: *value.Object, frame_in: value.ErrorStackFrame) void {
+        if (!error_obj.behavior.is_error or error_obj.hasMaterializedErrorInfo() or error_obj.getOwn("stack") != null) return;
+        const existing = error_obj.errorStackFrames();
+        if (existing.len >= std.math.maxInt(u8)) return;
+        var frame = frame_in;
+        frame.is_async = true;
+        if (errorStackHasAsyncFrame(existing, frame)) return;
+        const scratch = gc_mod.temporaryAllocator(self.arena);
+        var frames: std.ArrayListUnmanaged(value.ErrorStackFrame) = .empty;
+        defer frames.deinit(scratch);
+        frames.appendSlice(scratch, existing) catch return;
+        frame.jsc_stack_frame_index = std.math.cast(i32, frames.items.len) orelse std.math.maxInt(i32);
+        frames.append(scratch, frame) catch return;
+        error_obj.setErrorStackFrames(self.arena, frames.items) catch return;
+    }
+
     fn captureErrorStack(self: *Interpreter, obj: *value.Object) EvalError!void {
         self.resolveStackTraceLocations();
         // The walk only needs scratch: the object copies the frames it keeps.
@@ -6760,8 +6847,16 @@ pub const Interpreter = struct {
         defer frames.deinit(scratch);
         var current = self.stack_trace_call_frame;
         while (current) |frame| : (current = frame.caller) {
-            try appendErrorStackFrame(scratch, &frames, frame);
+            var captured = errorStackFrameFromCallFrame(frame, frames.items.len);
+            // Synchronous frames currently executing on the JS stack do not
+            // receive the `async ` prefix (matching V8/Node.js); only suspended
+            // awaiting continuation frames walked below carry `is_async = true`.
+            captured.is_async = false;
+            try frames.append(scratch, captured);
             if (frames.items.len == std.math.maxInt(u8)) break;
+        }
+        if (self.current_async_promise) |async_p| {
+            try self.appendAsyncChainFrames(scratch, &frames, async_p);
         }
         if (frames.items.len == 0) {
             var global_frame = StackTraceCallFrame{
@@ -26245,6 +26340,37 @@ pub const Interpreter = struct {
         std.debug.assert(string.isString());
         if (eq(name, "repeat")) return try self.stringRepeatValue(string, args);
         if (eq(name, "concat")) return try self.stringConcatValue(string, args);
+        if (eq(name, "normalize") and (args.len == 0 or args[0].isUndefined() or args[0].isString())) {
+            const nf: unicode_normalize.Form = if (args.len == 0 or args[0].isUndefined())
+                .nfc
+            else blk: {
+                const f = args[0].asStr();
+                if (eq(f, "NFC")) break :blk .nfc;
+                if (eq(f, "NFD")) break :blk .nfd;
+                if (eq(f, "NFKC")) break :blk .nfkc;
+                if (eq(f, "NFKD")) break :blk .nfkd;
+                return self.throwError("RangeError", "argument does not match any normalization form");
+            };
+            const cell = string.asStringCell();
+            if ((cell.hashState() & strcell.ascii_flag) != 0) return string;
+            const raw = cell.bytes;
+            if (strcell.isFlatLatin1(cell.hashState())) {
+                if (raw.len == 1 and unicode_normalize.isSingleCodepointNormalized(@as(u21, raw[0]), nf))
+                    return string;
+            } else if (raw.len <= 4 and raw.len > 0) {
+                const b0 = raw[0];
+                if (b0 == 0xED and raw.len == 3 and (raw[1] & 0xE0) == 0xA0 and (raw[2] & 0xC0) == 0x80) {
+                    return string; // lone surrogate is always normalized
+                }
+                if (std.unicode.utf8ByteSequenceLength(b0)) |seq| {
+                    if (seq == raw.len) {
+                        if (std.unicode.utf8Decode(raw)) |cp| {
+                            if (unicode_normalize.isSingleCodepointNormalized(cp, nf)) return string;
+                        } else |_| {}
+                    }
+                } else |_| {}
+            }
+        }
         // Root receiver string and protocol receiver across argument coercions
         // and callbacks; when GC is active and arguments/protocol hooks can run
         // arbitrary JS, copy the receiver bytes out of GC-managed StringCell
@@ -31268,6 +31394,11 @@ fn errorStackGet(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
         try stack.appendSlice(out_alloc, first_line);
         for (frames[0..@min(frames.len, frame_limit)]) |frame| {
             try stack.appendSlice(out_alloc, "\n    at ");
+            if (frame.is_async) {
+                try stack.appendSlice(out_alloc, "async ");
+            } else if (frame.code_type == .constructor and frame.function_name.len > 0) {
+                try stack.appendSlice(out_alloc, "new ");
+            }
             const function_name = if (frame.function_name.len > 0)
                 frame.function_name
             else switch (frame.code_type) {
@@ -37437,6 +37568,8 @@ fn typedArrayFromFn(ctx: *anyopaque, this: Value, args: []const Value) value.Hos
 /// A `%TypedArray%.prototype` accessor getter (`length`/`byteLength`/`byteOffset`/
 /// `buffer`/`@@toStringTag`). All but `@@toStringTag` brand-check the receiver;
 /// `@@toStringTag` returns undefined for a non-TypedArray (no throw).
+pub const ta_length_getter = taProtoGetter(.length);
+
 fn taProtoGetter(comptime which: enum { length, byte_length, byte_offset, buffer, tag }) value.NativeFn {
     return struct {
         fn call(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
