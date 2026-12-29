@@ -24838,6 +24838,36 @@ test "String exotic reflection uses UTF-16 code units across representations" {
     )).asBool());
 }
 
+test "String positions agree with code units in long text" {
+    try std.testing.expect((try evalIn(
+        \\var astral = String.fromCodePoint(0x1F4A9);
+        \\var high = String.fromCharCode(0xD83D);
+        \\var low = String.fromCharCode(0xDCA9);
+        \\var text = "x" + (astral + "ab\u2019" + high + "c").repeat(60) + "needle" + "\u00E9\u2019".repeat(90) + "needle" + astral;
+        \\var units = Array.from({ length: text.length }, function (_, i) { return text.charCodeAt(i); });
+        \\function join(from, to) { return units.slice(from, to).map(function (u) { return String.fromCharCode(u); }).join(""); }
+        \\function find(part, from) {
+        \\  outer: for (var i = from; i + part.length <= units.length; i++) {
+        \\    for (var k = 0; k < part.length; k++) if (units[i + k] !== part.charCodeAt(k)) continue outer;
+        \\    return i;
+        \\  }
+        \\  return -1;
+        \\}
+        \\var wrong = 0;
+        \\for (var from = 0; from <= text.length; from += 3) {
+        \\  for (var size of [0, 1, 2, 70]) {
+        \\    var part = join(from, from + size);
+        \\    if (text.slice(from, from + size) !== part || text.substr(from, size) !== part || text.substring(from + size, from) !== part) wrong++;
+        \\    if (!text.startsWith(part, from) || !text.endsWith(part, from + size) && from + size <= text.length) wrong++;
+        \\  }
+        \\  for (var part of ["needle", "ab", "c", "zz", low, high, astral, "\u2019", "\u00E9\u2019"]) {
+        \\    if (text.indexOf(part, from) !== find(part, from) || text.includes(part, from) !== (find(part, from) >= 0)) wrong++;
+        \\  }
+        \\}
+        \\wrong === 0
+    )).asBool());
+}
+
 test "String result builders canonicalize physical storage" {
     try std.testing.expect((try evalIn(
         \\const text = "caf\u00e9\u00ff";

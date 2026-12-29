@@ -17278,7 +17278,15 @@ pub const Interpreter = struct {
     /// as in `concatStringSequence`), so a precise realm adopts the buffer
     /// instead of copying it out of the execution arena, where the scratch
     /// copy would stay allocated for the Context's whole lifetime.
-    fn stringSliceValue(self: *Interpreter, s: []const u8, start: usize, end: usize, fixed_width: bool) EvalError!Value {
+    /// Where to begin work at code unit `unit` of `s`, whose cell is `cell`.
+    fn stringBoundaryBefore(self: *Interpreter, s: []const u8, unit: usize, fixed_width: bool, cell: ?*const StringCell) EvalError!strcell.Utf16Boundary {
+        const string_cell = cell orelse return .{};
+        if (fixed_width or string_cell.bytes.len != s.len) return .{};
+        const index_alloc = if (string_cell.isGcManaged()) gc_mod.cellOwnerAllocator(string_cell, self.arena) else self.arena;
+        return string_cell.boundaryBefore(index_alloc, unit);
+    }
+
+    fn stringSliceValue(self: *Interpreter, s: []const u8, start: usize, end: usize, fixed_width: bool, cell: ?*const StringCell) EvalError!Value {
         const output_allocator = gc_mod.temporaryAllocator(self.arena);
         if (fixed_width) {
             const lo = @min(start, s.len);
@@ -17286,7 +17294,8 @@ pub const Interpreter = struct {
             if (lo >= hi) return Value.str("");
             return Value.strOwned(output_allocator, try strcell.latin1FlatToWtf8(output_allocator, s[lo..hi]));
         }
-        return Value.strOwned(output_allocator, try stringSliceUtf16In(output_allocator, s, start, end));
+        const from = try self.stringBoundaryBefore(s, start, fixed_width, cell);
+        return Value.strOwned(output_allocator, try stringSliceUtf16In(output_allocator, s[from.byte..], start - from.unit, end - from.unit));
     }
 
     fn stringSliceUtf16(self: *Interpreter, s: []const u8, start: usize, end: usize) EvalError![]const u8 {
@@ -17526,7 +17535,7 @@ pub const Interpreter = struct {
         return try strcell.wtf8ToLatin1Flat(self.arena, needle);
     }
 
-    fn stringIndexOfUtf16(self: *Interpreter, haystack: []const u8, needle: []const u8, start: usize, haystack_len: usize, haystack_ascii: bool, haystack_flat: bool) EvalError!?usize {
+    fn stringIndexOfUtf16(self: *Interpreter, haystack: []const u8, needle: []const u8, start: usize, haystack_len: usize, haystack_ascii: bool, haystack_flat: bool, from: strcell.Utf16Boundary) EvalError!?usize {
         if (start > haystack_len) return null;
         if (needle.len == 0) return start;
         // A flat latin1 haystack is one byte per code unit, so — once the needle
@@ -17543,6 +17552,20 @@ pub const Interpreter = struct {
             return std.mem.indexOfPos(u8, haystack, @min(start, haystack.len), needle);
         }
 
+        // An ASCII byte is never part of another character here, so the bytes
+        // can be searched as they are.
+        if (needle_ascii) {
+            var byte = from.byte;
+            var unit = from.unit;
+            while (unit < start and byte < haystack.len) {
+                unit += utf16LenOfSeq(haystack, byte);
+                byte += jsStringSeqLen(haystack, byte);
+            }
+            if (byte >= haystack.len) return null;
+            const found = std.mem.indexOfPos(u8, haystack, byte, needle) orelse return null;
+            return unit + utf16LenOfString(haystack[byte..found]);
+        }
+
         const needle_len = utf16LenOfString(needle);
         if (needle_len == 0) return start;
         if (needle_len > haystack_len - start) return null;
@@ -17550,8 +17573,8 @@ pub const Interpreter = struct {
         var pattern = try Utf16KmpPattern.init(scratch, needle, needle_len);
         defer pattern.deinit();
 
-        var haystack_it = StringCodeUnitIterator.initWtf8(haystack);
-        var index: usize = 0;
+        var haystack_it = StringCodeUnitIterator.initWtf8(haystack[from.byte..]);
+        var index: usize = from.unit;
         while (index < start) : (index += 1) _ = haystack_it.next() orelse return null;
         var matched: usize = 0;
         while (haystack_it.next()) |code_unit| {
@@ -17672,7 +17695,7 @@ pub const Interpreter = struct {
     pub fn stringIncludesUtf16(self: *Interpreter, haystack: []const u8, needle: []const u8) EvalError!bool {
         const haystack_ascii = stringBytesAreAscii(haystack);
         const haystack_len = utf16LenOfStringA(haystack, haystack_ascii);
-        return (try self.stringIndexOfUtf16(haystack, needle, 0, haystack_len, haystack_ascii, false)) != null;
+        return (try self.stringIndexOfUtf16(haystack, needle, 0, haystack_len, haystack_ascii, false, .{})) != null;
     }
 
     /// Compare `needle` with the UTF-16 substring beginning at `start` without
@@ -26498,7 +26521,7 @@ pub const Interpreter = struct {
             // StringIndexOf are defined over UTF-16 code units.
             const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const start = try self.clampPos(arg(args, 1), len);
-            return Value.num(if (try self.stringIndexOfUtf16(s, sub, start, len, s_ascii, s_flat)) |index| @floatFromInt(index) else -1);
+            return Value.num(if (try self.stringIndexOfUtf16(s, sub, start, len, s_ascii, s_flat, try self.stringBoundaryBefore(s, start, s_ascii, liveStringCell(s_val_slot)))) |index| @floatFromInt(index) else -1);
         }
         if (eq(name, "includes")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.includes must not be a regular expression");
@@ -26513,7 +26536,7 @@ pub const Interpreter = struct {
             // StringIndexOf operate on UTF-16 code units, not backing bytes.
             const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const pos = try self.clampPos(arg(args, 1), len);
-            return Value.boolVal((try self.stringIndexOfUtf16(s, sub, pos, len, s_ascii, s_flat)) != null);
+            return Value.boolVal((try self.stringIndexOfUtf16(s, sub, pos, len, s_ascii, s_flat, try self.stringBoundaryBefore(s, pos, s_ascii, liveStringCell(s_val_slot)))) != null);
         }
         if (eq(name, "startsWith")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.startsWith must not be a regular expression");
@@ -26533,7 +26556,8 @@ pub const Interpreter = struct {
             // On a flat receiver put the needle in the same representation and
             // compare bytes; a needle holding a unit above 0xFF cannot match.
             const sub_flat = if (s_flat) (try self.flatLatin1Needle(sub)) orelse return Value.boolVal(false) else sub;
-            return Value.boolVal(stringCodeUnitsEqualAt(s, sub_flat, pos, s_ascii, s_flat));
+            const from = try self.stringBoundaryBefore(s, pos, s_ascii, liveStringCell(s_val_slot));
+            return Value.boolVal(stringCodeUnitsEqualAt(s[from.byte..], sub_flat, pos - from.unit, s_ascii, s_flat));
         }
         if (eq(name, "endsWith")) {
             if (try self.isRegExp(arg0(args))) return self.throwError("TypeError", "First argument to String.prototype.endsWith must not be a regular expression");
@@ -26551,13 +26575,14 @@ pub const Interpreter = struct {
             const sub_len = utf16LenOfStringA(sub, stringBytesAreAscii(sub));
             if (sub_len > end_pos) return Value.boolVal(false);
             const sub_flat = if (s_flat) (try self.flatLatin1Needle(sub)) orelse return Value.boolVal(false) else sub;
-            return Value.boolVal(stringCodeUnitsEqualAt(s, sub_flat, end_pos - sub_len, s_ascii, s_flat));
+            const from = try self.stringBoundaryBefore(s, end_pos - sub_len, s_ascii, liveStringCell(s_val_slot));
+            return Value.boolVal(stringCodeUnitsEqualAt(s[from.byte..], sub_flat, end_pos - sub_len - from.unit, s_ascii, s_flat));
         }
         if (eq(name, "slice")) {
             const len = stringLengthForAccess(s, s_ascii, liveStringCell(s_val_slot));
             const start = try relIndex(self, arg0(args), len, 0);
             const end = try relIndex(self, arg(args, 1), len, @floatFromInt(len));
-            if (start < end) return try self.stringSliceValue(s, start, end, s_ascii);
+            if (start < end) return try self.stringSliceValue(s, start, end, s_ascii, liveStringCell(s_val_slot));
             return Value.str("");
         }
         if (eq(name, "substring")) {
@@ -26569,7 +26594,7 @@ pub const Interpreter = struct {
                 a0 = b0;
                 b0 = t;
             }
-            return try self.stringSliceValue(s, a0, b0, s_ascii);
+            return try self.stringSliceValue(s, a0, b0, s_ascii, liveStringCell(s_val_slot));
         }
         if (eq(name, "toUpperCase") or eq(name, "toLocaleUpperCase")) {
             if (eq(name, "toLocaleUpperCase")) {
@@ -26829,7 +26854,7 @@ pub const Interpreter = struct {
                 positions = try self.stringMatchPositionsUtf16(s, pat, s_len, s_ascii, null);
                 break :blk positions.items;
             } else blk: {
-                if (try self.stringIndexOfUtf16(s, pat, 0, s_len, s_ascii, s_flat)) |position| {
+                if (try self.stringIndexOfUtf16(s, pat, 0, s_len, s_ascii, s_flat, .{})) |position| {
                     if (position > std.math.maxInt(u32)) return error.OutOfMemory;
                     first_position[0] = @intCast(position);
                     break :blk first_position[0..];
@@ -26916,7 +26941,7 @@ pub const Interpreter = struct {
                 const lu: usize = @intFromFloat(@trunc(l));
                 break :blk @min(lu, remaining);
             } else remaining;
-            return try self.stringSliceValue(s, start, start + len, s_ascii);
+            return try self.stringSliceValue(s, start, start + len, s_ascii, liveStringCell(s_val_slot));
         }
         if (eq(name, "trimLeft")) return if (s_ascii) try self.trimmedFixedWidthValue(s, liveStringCell(s_val_slot), s_flat, true, false) else try Value.strAlloc(self.arena, jsTrim(s, true, false));
         if (eq(name, "trimRight")) return if (s_ascii) try self.trimmedFixedWidthValue(s, liveStringCell(s_val_slot), s_flat, false, true) else try Value.strAlloc(self.arena, jsTrim(s, false, true));

@@ -422,6 +422,9 @@ pub const Utf16CodeUnitIterator = struct {
     }
 };
 
+/// A place where a character starts, in bytes and in UTF-16 code units.
+pub const Utf16Boundary = struct { byte: usize = 0, unit: usize = 0 };
+
 pub const Utf16Index = struct {
     aux_header: StringAuxHeader,
     previous_owner: std.atomic.Value(?*anyopaque),
@@ -464,6 +467,18 @@ pub const Utf16Index = struct {
         const alloc = self.allocator orelse fallback_allocator;
         alloc.free(@constCast(self.checkpoints));
         alloc.destroy(self);
+    }
+
+    /// The last indexed character boundary at or before `unit`.
+    fn boundaryBefore(self: *const Utf16Index, unit: usize) Utf16Boundary {
+        if (self.checkpoints.len == 0) return .{};
+        const checkpoint_index = @min(unit / utf16_index_stride, self.checkpoints.len - 1);
+        const encoded = self.checkpoints[checkpoint_index];
+        const at = checkpoint_index * utf16_index_stride;
+        // This checkpoint is between the halves of an astral character, which
+        // starts four bytes and one unit earlier.
+        if (encoded & 1 != 0) return .{ .byte = (encoded >> 1) - 4, .unit = at - 1 };
+        return .{ .byte = encoded >> 1, .unit = at };
     }
 
     fn codeUnitAt(self: *const Utf16Index, bytes: []const u8, index: usize) ?Utf16CodeUnit {
@@ -760,6 +775,19 @@ pub const StringCell = struct {
         while (iterator.next()) |unit| : (current += 1)
             if (current == index) return unit;
         return null;
+    }
+
+    /// A character boundary at or before `unit`, close to it in a long WTF-8
+    /// cell, so work that starts at a position need not walk there from the
+    /// beginning. The start of the string for every other cell.
+    pub fn boundaryBefore(
+        self: *const StringCell,
+        allocator: std.mem.Allocator,
+        unit: usize,
+    ) std.mem.Allocator.Error!Utf16Boundary {
+        if (unit < utf16_index_stride) return .{};
+        const index = try self.ensureUtf16Index(allocator) orelse return .{};
+        return index.boundaryBefore(unit);
     }
 
     /// Exact random UTF-16 read: O(1) for one-byte cells, at most one O(n)
@@ -2385,6 +2413,30 @@ test "strcell: UTF-16 stride index is exact across representation boundaries" {
     const sparse = StringCell.indexFromAux(raw_index).?;
     try std.testing.expectEqual(Utf16Index.checkpointCount(unit_index), sparse.checkpoints.len);
     try std.testing.expect((try cell.codeUnitAt(a, unit_index)) == null);
+}
+
+test "strcell: a boundary is the nearest indexed character start" {
+    const a = std.testing.allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(a);
+    // One unit before the pairs puts some checkpoints between two halves.
+    try source.append(a, 'x');
+    for (0..200) |_| try source.appendSlice(a, "\u{1F600}");
+    for (0..100) |_| try source.appendSlice(a, "\u{E9}");
+    const text = source.items;
+    const cell = try createCell(a, text);
+    defer {
+        cell.deinitUtf16Index(a);
+        a.free(cell.bytes);
+        a.destroy(cell);
+    }
+    const units = cell.utf16Len();
+    for (0..units + 1) |unit| {
+        const found = try cell.boundaryBefore(a, unit);
+        try std.testing.expect(found.unit <= unit and unit - found.unit <= utf16_index_stride);
+        try std.testing.expectEqual(found.unit, utf16LengthOfWtf8(text[0..found.byte]));
+        try std.testing.expect(found.byte == text.len or text[found.byte] & 0xC0 != 0x80);
+    }
 }
 
 test "strcell: UTF-16 index allocation failures leave the cell unchanged" {
