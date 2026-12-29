@@ -271,7 +271,7 @@
       { "name": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", "count": 41, "edge": "ci-bootstrap-actions" },
       { "name": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", "count": 5, "edge": "ci-bootstrap-actions" },
       { "name": "stacksjs/action-releaser@e925e292fd97978624d41cb513d7b1a5e120d693", "count": 1, "edge": "ci-bootstrap-actions" },
-      { "name": "pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9", "count": 12, "edge": "pantry-docs-bootstrap" },
+      { "name": "pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9", "count": 13, "edge": "pantry-docs-bootstrap" },
       { "name": "pantry-pm/pantry/packages/action@fada133db14e94ebc132d2519ea71c2f79f467ed", "count": 1, "edge": "pantry-release-bootstrap" },
       { "name": "pantry-pm/pantry/packages/action@edda9c23439a37a35e0f828315e2380889cc75e9", "count": 1, "edge": "pantry-release-bootstrap" },
       { "name": "zig-utils/zig-js-ecosystem/.github/workflows/ecosystem.yml@76b5b9a4e67ab69a672dce9cc6eb9f0cbf86a72c", "count": 1, "edge": "zig-js-ecosystem-workflow" }
