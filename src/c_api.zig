@@ -19415,6 +19415,21 @@ export fn ZJSContextSetImportHandler(ctx: JSContextRef, handler: JSObjectRef) ca
     return true;
 }
 
+/// zig-js extension: how many evaluation steps one host call may take before
+/// it throws a RangeError; 0 lifts the ceiling. See `Interpreter.step_budget`.
+export fn ZJSContextSetStepBudget(ctx: JSContextRef, steps: u64) callconv(.c) bool {
+    const c = ctxFrom(ctx) orelse return false;
+    c.step_budget = if (steps == 0) std.math.maxInt(u64) else steps;
+    // A host function may ask while the script that called it is running.
+    if (gc_mod.currentInterpreter()) |running| {
+        if (running.gc_realm_context == @as(*anyopaque, @ptrCast(c))) {
+            running.step_budget = c.step_budget;
+            running.step_limit = 0;
+        }
+    }
+    return true;
+}
+
 /// zig-js extension: semantic reachability from every strong realm root in the
 /// value's context group. WeakRef and weak-collection edges do not retain it.
 /// Relocation-stable non-zero identity token for a JS object handle, or 0 for
@@ -32024,6 +32039,39 @@ test "C-API: an import handler serves import() in code made at runtime" {
         try std.testing.expect(try Harness.holds(ctx, "log.length === 9 && log.every((line) => line.includes('!'))"));
     }
     try std.testing.expect(!ZJSContextSetImportHandler(null, null));
+}
+
+test "C-API: a host sets how long one call may run" {
+    const Host = struct {
+        fn lift(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, _: ExceptionRef) callconv(.c) JSValueRef {
+            std.debug.assert(ZJSContextSetStepBudget(ctx, 0));
+            return JSValueMakeUndefined(ctx);
+        }
+    };
+    const ctx = JSGlobalContextCreate(null) orelse return error.JSCInitFailed;
+    defer JSGlobalContextRelease(ctx);
+    const long = JSStringCreateWithUTF8CString("for (var i = 0; i < 100000; i++) {} i");
+    defer JSStringRelease(long);
+    var exception: JSValueRef = null;
+
+    // The default leaves room for this one.
+    try std.testing.expect(JSEvaluateScript(ctx, long, null, null, 1, &exception) != null);
+    try std.testing.expect(ZJSContextSetStepBudget(ctx, 2000));
+    try std.testing.expect(JSEvaluateScript(ctx, long, null, null, 1, &exception) == null);
+    try std.testing.expect(exception != null);
+
+    // A script under way is freed from its ceiling too.
+    const name = JSStringCreateWithUTF8CString("lift");
+    defer JSStringRelease(name);
+    exception = null;
+    JSObjectSetProperty(ctx, JSContextGetGlobalObject(ctx), name, JSObjectMakeFunctionWithCallback(ctx, name, Host.lift), kJSPropertyAttributeNone, &exception);
+    const lifted = JSStringCreateWithUTF8CString("lift(); for (var i = 0; i < 100000; i++) {} i");
+    defer JSStringRelease(lifted);
+    try std.testing.expect(JSEvaluateScript(ctx, lifted, null, null, 1, &exception) != null);
+    try std.testing.expect(exception == null);
+
+    try std.testing.expect(JSEvaluateScript(ctx, long, null, null, 1, &exception) != null);
+    try std.testing.expect(!ZJSContextSetStepBudget(null, 0));
 }
 
 test "C-API: ZJSGlobalContextCreateThreaded(parallel) evaluates JS + exposes Thread" {

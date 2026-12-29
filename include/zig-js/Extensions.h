@@ -59,6 +59,12 @@ JS_EXPORT bool ZJSContextSetScriptCacheDirectory(JSContextRef ctx, const char* p
  * outside a module host rejects with a TypeError. */
 JS_EXPORT bool ZJSContextSetImportHandler(JSContextRef ctx, JSObjectRef handler);
 
+/* How many evaluation steps one call into the context may take before it throws
+ * a RangeError. New contexts have a ceiling, for hosts that expect every call to
+ * return soon. Pass 0 to lift it in a host that runs whole programs, such as a
+ * server whose event loop is one long call. */
+JS_EXPORT bool ZJSContextSetStepBudget(JSContextRef ctx, uint64_t steps);
+
 /* JSEvaluateScript for a script held as `length` bytes of UTF-8, without a
  * JSString (which keeps UTF-8 and UTF-16 copies of a large bundle). */
 JS_EXPORT JSValueRef ZJSEvaluateScriptUTF8(JSContextRef ctx, const char* utf8, size_t length,

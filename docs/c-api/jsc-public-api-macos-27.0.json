@@ -170,7 +170,7 @@
     "ZJSWeakRefCreate", "ZJSWeakRefDeref",
     "ZJSContextTakeUnhandledRejection",
     "ZJSContextGetAsyncContext", "ZJSContextSwapAsyncContext",
-    "ZJSContextSetImportHandler",
+    "ZJSContextSetImportHandler", "ZJSContextSetStepBudget",
     "ZJSContextSetScriptCacheDirectory", "ZJSContextStartCPUProfile",
     "ZJSContextStopCPUProfile", "ZJSEvaluateScriptUTF8",
     "ZJSWasmStreamingCompilerCreate", "ZJSWasmStreamingCompilerFinalize",
