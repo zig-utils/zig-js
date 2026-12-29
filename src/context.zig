@@ -7523,15 +7523,20 @@ pub const Context = struct {
         self: *Context,
         report_memory: bool,
     ) !?MemoryTeardownSnapshot {
+        try self.stopSharedPreciseRealm();
+        self.collectForRetiringRealms();
+        return self.finishSharedPreciseRealm(report_memory);
+    }
+
+    /// Take a sibling out of service without collecting: nothing of it runs or
+    /// is rooted afterwards. Safe to repeat.
+    pub fn stopSharedPreciseRealm(self: *Context) !void {
         self.assertOwnerThread();
         std.debug.assert(self.gc != null and self.gc_state != null and self.gil == null);
         std.debug.assert(self.shared_jit_owner != null);
         const state = self.gc_state.?;
         const owner = state.realms.owner;
-        self.lockActiveInterpreters();
-        const has_active_interpreters = self.active_interpreters.items.len != 0;
-        self.unlockActiveInterpreters();
-        if (has_active_interpreters) return error.RealmNotQuiescent;
+        if (self.hasActiveInterpreters()) return error.RealmNotQuiescent;
         for (self.js_threads.items) |record| if (!record.exited) return error.RealmNotQuiescent;
         // Validate realm registration before mutating/clearing realm queues (#92).
         if (state.realms.realmForId(self.gc_realm_id) != self) return error.RealmNotRegistered;
@@ -7570,8 +7575,20 @@ pub const Context = struct {
             },
             else => return err,
         };
+    }
+
+    /// One collection serves every sibling stopped before it.
+    pub fn collectForRetiringRealms(self: *Context) void {
+        const owner = self.gc_state.?.realms.owner;
         const saved = gc_mod.setActiveContext(owner);
+        defer gc_mod.restoreActiveContext(saved);
         owner.collectGarbage();
+    }
+
+    /// Release a stopped sibling, if the last collection left nothing of it.
+    pub fn finishSharedPreciseRealm(self: *Context, report_memory: bool) !?MemoryTeardownSnapshot {
+        const state = self.gc_state.?;
+        const saved = gc_mod.setActiveContext(state.realms.owner);
         self.runDeferredPostSweepCallbacks();
         gc_mod.restoreActiveContext(saved);
         try state.realms.releaseRetired(self);

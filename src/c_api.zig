@@ -1392,6 +1392,8 @@ fn CPrivateStringMapUnmanaged(comptime ValueType: type) type {
     };
 }
 
+const retiring_batch = 32;
+
 /// One public JavaScriptCore VM lifetime. The hidden primary Context owns the
 /// shared arena/JIT runtime; every exposed global context is a distinct realm on
 /// that runtime and retains this record until its own final release.
@@ -1416,6 +1418,8 @@ const CContextGroup = struct {
     /// private EncodedJSValue). They are no longer callable or root-producing;
     /// later collection boundaries retry their physical teardown.
     retiring_precise_contexts: std.ArrayListUnmanaged(*Context) = .empty,
+    /// How many realms closed by a running script may wait before it collects.
+    retiring_drain_at: usize = retiring_batch,
     /// Private EncodedJSValue boundaries expose the engine cell address, so
     /// publishing the same object twice must return the same encoded handle.
     /// Keep one canonical Boxed cell per VM-owned object across sibling realms.
@@ -1543,6 +1547,7 @@ const CContextGroup = struct {
     fn isRunningScript(self: *CContextGroup) bool {
         if (self.primary.hasActiveInterpreters()) return true;
         for (self.contexts.items) |context| if (context.hasActiveInterpreters()) return true;
+        for (self.retiring_precise_contexts.items) |context| if (context.hasActiveInterpreters()) return true;
         return false;
     }
 
@@ -1705,6 +1710,15 @@ const CContextGroup = struct {
     /// callable Context reference. Returns true if the final realm reference
     /// destroyed the group; callers must not touch `self` afterwards.
     fn drainRetiringPreciseContexts(self: *CContextGroup) bool {
+        var stopped = false;
+        for (self.retiring_precise_contexts.items) |context| {
+            if (self.exceptionRetainsRealm(context)) continue;
+            context.stopSharedPreciseRealm() catch continue;
+            stopped = true;
+        }
+        if (!stopped) return false;
+        self.primary.collectForRetiringRealms();
+        self.reconcilePrivateObjectBoxes();
         var index: usize = 0;
         while (index < self.retiring_precise_contexts.items.len) {
             const context = self.retiring_precise_contexts.items[index];
@@ -1712,25 +1726,17 @@ const CContextGroup = struct {
                 index += 1;
                 continue;
             }
-            context.destroySharedPreciseRealm() catch |err| switch (err) {
-                error.RealmCellsRemain, error.RealmNotQuiescent => {
-                    self.reconcilePrivateObjectBoxes();
-                    index += 1;
-                    continue;
-                },
-                else => {
-                    self.reconcilePrivateObjectBoxes();
-                    index += 1;
-                    continue;
-                },
+            _ = context.finishSharedPreciseRealm(false) catch {
+                index += 1;
+                continue;
             };
-            self.reconcilePrivateObjectBoxes();
             _ = self.retiring_precise_contexts.swapRemove(index);
             if (self.release()) {
                 self.destroy();
                 return true;
             }
         }
+        self.retiring_drain_at = self.retiring_precise_contexts.items.len + retiring_batch;
         return false;
     }
 
@@ -1742,29 +1748,15 @@ const CContextGroup = struct {
         std.debug.assert(self.usesPreciseHeap());
         if (!self.removeContext(context)) return;
         std.debug.assert(self.retiring_precise_contexts.items.len < self.retiring_precise_contexts.capacity);
-        if (self.exceptionRetainsRealm(context)) {
-            self.retiring_precise_contexts.appendAssumeCapacity(context);
+        self.retiring_precise_contexts.appendAssumeCapacity(context);
+        if (self.exceptionRetainsRealm(context)) return;
+        // A script that opens and closes many realms pays for one collection a
+        // batch, not one a realm. This one is out of service either way.
+        if (self.isRunningScript() and self.retiring_precise_contexts.items.len < self.retiring_drain_at) {
+            context.stopSharedPreciseRealm() catch {};
             return;
         }
-        context.destroySharedPreciseRealm() catch |err| switch (err) {
-            error.RealmCellsRemain, error.RealmNotQuiescent => {
-                self.reconcilePrivateObjectBoxes();
-                self.retiring_precise_contexts.appendAssumeCapacity(context);
-                _ = self.drainIfOwnedOnlyByRetiringRealms();
-                return;
-            },
-            else => {
-                self.reconcilePrivateObjectBoxes();
-                self.retiring_precise_contexts.appendAssumeCapacity(context);
-                _ = self.drainIfOwnedOnlyByRetiringRealms();
-                return;
-            },
-        };
-        self.reconcilePrivateObjectBoxes();
-        if (self.release()) {
-            self.destroy();
-            return;
-        }
+        if (self.drainRetiringPreciseContexts()) return;
         _ = self.drainIfOwnedOnlyByRetiringRealms();
     }
 
@@ -40504,7 +40496,7 @@ test "C-API callback roots arguments across GC and JSValueMakeString preserves l
 
 test "a script may close a context it opened and go on" {
     const Host = struct {
-        var closing: [8]JSContextRef = @splat(null);
+        var closing: [108]JSContextRef = @splat(null);
         var opened: usize = 0;
 
         fn set(ctx: JSContextRef, target: JSObjectRef, name: [*:0]const u8, stored: JSValueRef) void {
@@ -40552,10 +40544,13 @@ test "a script may close a context it opened and go on" {
         \\    close(other.id);
         \\    seen += typeof other.global + ' ';
         \\  }
+        \\  for (let i = 0; i < 100; i++) close(open().id);
         \\  return seen;
         \\})()
     ) orelse return error.OutOfMemory;
     defer JSStringRelease(source);
+    const heap = ctxFrom(main).?.gc.?;
+    const collections = heap.collections;
     var exception: JSValueRef = null;
     const result = JSEvaluateScript(main, source, null, null, 1, &exception) orelse return error.UnexpectedException;
     const text = JSValueToStringCopy(main, result, null) orelse return error.OutOfMemory;
@@ -40564,6 +40559,9 @@ test "a script may close a context it opened and go on" {
     // The closed contexts go with the next collection, now that nothing holds their globals.
     const group: *CContextGroup = @ptrCast(@alignCast(ctxFrom(main).?.c_api_group.?));
     try std.testing.expect(group.retiring_precise_contexts.items.len > 0);
+    // Neither one collection for each closed context, nor all of them left to the end.
+    try std.testing.expect(heap.collections - collections < 50);
+    try std.testing.expect(group.retiring_precise_contexts.items.len < 50);
     JSGarbageCollect(main);
     try std.testing.expectEqual(@as(usize, 0), group.retiring_precise_contexts.items.len);
 }
