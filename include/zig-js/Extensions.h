@@ -51,6 +51,14 @@ JS_EXPORT JSStringRef ZJSContextStopCPUProfile(JSContextRef ctx);
  * damaged entries are misses and get rewritten. Keep `path` private to the app. */
 JS_EXPORT bool ZJSContextSetScriptCacheDirectory(JSContextRef ctx, const char* path);
 
+/* The function runtime import() calls when the host loads modules itself, also
+ * for code made with eval or Function. It gets (specifier, referrer, type):
+ * referrer is "" for code without a path, type is the `with { type }` attribute
+ * or undefined. import() settles with what it returns or throws. NULL removes
+ * it; returns false for anything but a function. Without a handler, import()
+ * outside a module host rejects with a TypeError. */
+JS_EXPORT bool ZJSContextSetImportHandler(JSContextRef ctx, JSObjectRef handler);
+
 /* JSEvaluateScript for a script held as `length` bytes of UTF-8, without a
  * JSString (which keeps UTF-8 and UTF-16 copies of a large bundle). */
 JS_EXPORT JSValueRef ZJSEvaluateScriptUTF8(JSContextRef ctx, const char* utf8, size_t length,

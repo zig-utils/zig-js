@@ -8111,7 +8111,7 @@ fn privateGlobalZigStringViewByteSize(view: PrivateZigStringView) usize {
 fn privateGlobalZigStringViewEvictOldestLocked() void {
     while (private_global_zig_string_views_head < private_global_zig_string_views_order.items.len and
         (private_global_zig_string_views.count() >= private_global_zig_string_views_max_entries or
-        private_global_zig_string_views_bytes >= private_global_zig_string_views_max_bytes))
+            private_global_zig_string_views_bytes >= private_global_zig_string_views_max_bytes))
     {
         const key = private_global_zig_string_views_order.items[private_global_zig_string_views_head];
         private_global_zig_string_views_head += 1;
@@ -19399,6 +19399,19 @@ export fn ZJSContextGetCollectionEpoch(ctx: JSContextRef) callconv(.c) u64 {
 export fn ZJSContextSetScriptCacheDirectory(ctx: JSContextRef, path: [*c]const u8) callconv(.c) bool {
     const c = ctxFrom(ctx) orelse return false;
     c.setScriptCacheDirectory(if (path) |p| std.mem.span(p) else null) catch return false;
+    return true;
+}
+
+/// zig-js extension: the function runtime `import()` calls when the embedder
+/// loads modules itself; see `Context.setImportHandler`. NULL removes it.
+export fn ZJSContextSetImportHandler(ctx: JSContextRef, handler: JSObjectRef) callconv(.c) bool {
+    const c = ctxFrom(ctx) orelse return false;
+    const function: ?Value = if (handler != null) callable: {
+        const object = objectArgFrom(c, handler, null) orelse return false;
+        if (!object.isCallableObject()) return false;
+        break :callable Value.obj(object);
+    } else null;
+    c.setImportHandler(function) catch return false;
     return true;
 }
 
@@ -31943,6 +31956,74 @@ test "C-API: JSValueIsDate reports Date internal slot" {
 
     const plain = JSObjectMake(ctx, null, null);
     try std.testing.expect(!JSValueIsDate(ctx, plain));
+}
+
+test "C-API: an import handler serves import() in code made at runtime" {
+    const Harness = struct {
+        fn eval(ctx: JSContextRef, source: [*:0]const u8) !JSValueRef {
+            const script = JSStringCreateWithUTF8CString(source) orelse return error.StringInitFailed;
+            defer JSStringRelease(script);
+            var exception: JSValueRef = null;
+            const result = JSEvaluateScript(ctx, script, null, null, 1, &exception);
+            if (exception != null) return error.EvalFailed;
+            return result;
+        }
+        fn holds(ctx: JSContextRef, source: [*:0]const u8) !bool {
+            return JSValueToBoolean(ctx, try eval(ctx, source));
+        }
+    };
+    const cases =
+        \\log = [];
+        \\{
+        \\const AsyncFunction = (async () => {}).constructor;
+        \\const note = (name) => [(ns) => log.push(name + ":" + ns.name), (e) => log.push(name + "!" + e.message)];
+        \\import("plain").then(...note("plain"));
+        \\new Function("return import('function')")().then(...note("function"));
+        \\new AsyncFunction("s", "return await import(s)")("async").then(...note("async"));
+        \\(0, eval)("import('indirect')").then(...note("indirect"));
+        \\eval("import('direct')").then(...note("direct"));
+        \\import("data", { with: { type: "json" } }).then(...note("typed"));
+        \\import("throws").then(...note("throws"));
+        \\import("rejects").then(...note("rejects"));
+        \\import.defer("phase").then(...note("phase"));
+        \\}
+    ;
+    inline for (.{ false, true }) |collected| {
+        const ctx = (if (collected) ZJSGlobalContextCreateGarbageCollected(false) else JSGlobalContextCreate(null)) orelse return error.JSCInitFailed;
+        defer JSGlobalContextRelease(ctx);
+        _ = try Harness.eval(ctx, "var log;");
+
+        // Without a handler the engine refuses, as before.
+        _ = try Harness.eval(ctx, cases);
+        try std.testing.expect(try Harness.holds(ctx, "log.length === 9 && log.every((line) => line.endsWith('dynamic import is not available in this context'))"));
+
+        const handler = try Harness.eval(ctx,
+            \\(function (specifier, referrer, type) {
+            \\  if (specifier === "throws") throw new Error("thrown");
+            \\  if (specifier === "rejects") return Promise.reject(new Error("rejected"));
+            \\  return Promise.resolve({ name: [specifier, referrer, String(type), arguments.length].join("|") });
+            \\})
+        );
+        try std.testing.expect(ZJSContextSetImportHandler(ctx, @ptrCast(@constCast(handler))));
+        // Nothing but the context holds the function from here on.
+        JSGarbageCollect(ctx);
+        _ = try Harness.eval(ctx, cases);
+        try std.testing.expect(try Harness.holds(ctx,
+            \\log.sort().join() === ["async:async||undefined|3", "direct:direct||undefined|3", "function:function||undefined|3",
+            \\  "indirect:indirect||undefined|3", "phase!import phases are not available in this context", "plain:plain||undefined|3", "rejects!rejected", "throws!thrown",
+            \\  "typed:data||json|3"].join()
+        ));
+
+        // Only a function is accepted, and a refused value changes nothing.
+        try std.testing.expect(!ZJSContextSetImportHandler(ctx, @ptrCast(@constCast(try Harness.eval(ctx, "({})")))));
+        _ = try Harness.eval(ctx, "log = []; import('still').then((ns) => log.push(ns.name));");
+        try std.testing.expect(try Harness.holds(ctx, "log[0] === 'still||undefined|3'"));
+
+        try std.testing.expect(ZJSContextSetImportHandler(ctx, null));
+        _ = try Harness.eval(ctx, cases);
+        try std.testing.expect(try Harness.holds(ctx, "log.length === 9 && log.every((line) => line.includes('!'))"));
+    }
+    try std.testing.expect(!ZJSContextSetImportHandler(null, null));
 }
 
 test "C-API: ZJSGlobalContextCreateThreaded(parallel) evaluates JS + exposes Thread" {

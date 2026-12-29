@@ -5235,6 +5235,9 @@ pub const Context = struct {
     /// the dynamic-import hook using this as the importing script's path, so
     /// `import('./x.js')` resolves relative to the script's directory.
     script_referrer: []const u8 = "",
+    /// The embedder's function for runtime `import()` when no module host is
+    /// installed (see `setImportHandler`). Owned through `protected_values`.
+    import_handler: ?*ProtectedValue = null,
     /// Directory of the script parse cache; null leaves it off (the default).
     script_cache_dir: ?[]const u8 = null,
     /// Evaluations whose tree came from the script cache.
@@ -6615,8 +6618,8 @@ pub const Context = struct {
             .parallel_worker_count = if (self.parallel_js) &self.parallel_worker_count else null,
             .private_name_serial = &self.private_name_serial,
             .wasm_store_ctx = self,
-            .dyn_import = if (self.mod_host != null) dynImportHook else null,
-            .dyn_import_ctx = if (self.mod_host != null) self else null,
+            .dyn_import = if (self.mod_host != null) dynImportHook else if (self.import_handler != null) importHandlerHook else null,
+            .dyn_import_ctx = if (self.mod_host != null or self.import_handler != null) self else null,
             .defer_trigger = if (self.mod_host != null) deferTriggerHook else null,
             .defer_trigger_ctx = if (self.mod_host != null) self else null,
         };
@@ -7555,6 +7558,7 @@ pub const Context = struct {
         self.private_strong_roots.clearRetainingCapacity();
         for (self.protected_values.items) |handle| self.gpa.destroy(handle);
         self.protected_values.clearRetainingCapacity();
+        self.import_handler = null;
         self.c_api_handles.clearRetainingCapacity();
         self.c_api_handle_index.clearRetainingCapacity();
         state.realms.retireQuiescent(self) catch |err| switch (err) {
@@ -11444,6 +11448,19 @@ pub const Context = struct {
         self.script_cache_dir = if (dir) |path| try self.arena().dupe(u8, path) else null;
     }
 
+    /// Give runtime `import()` to an embedder that loads modules itself. Every
+    /// `import()` the engine meets without a module host, including those in
+    /// `eval` and `Function` code the embedder never saw as source, then calls
+    /// `handler(specifier, referrer, type)` from the job queue and settles with
+    /// what it returns. `referrer` is "" when the importing code has no path;
+    /// `type` is the `with { type }` attribute or undefined. Null removes it.
+    pub fn setImportHandler(self: *Context, handler: ?value.Value) std.mem.Allocator.Error!void {
+        const next = if (handler) |function| try self.protectValue(function) else null;
+        const previous = self.import_handler;
+        self.import_handler = next;
+        if (previous) |old| _ = self.unprotectValue(old);
+    }
+
     pub fn evaluate(self: *Context, source: []const u8) RunError!value.Value {
         return self.evaluateWithThis(source, Value.obj(self.global_object));
     }
@@ -13428,6 +13445,36 @@ pub const Context = struct {
         self.fillNamespace(machine, dep, ns) catch |err| return self.surfaceFail(machine, err);
         out.* = Value.obj(ns);
         return .success;
+    }
+
+    /// `dyn_import` for a context whose embedder loads modules itself.
+    fn importHandlerHook(ctx: *anyopaque, machine: *interp.Interpreter, referrer: []const u8, specifier: []const u8, phase: []const u8, module_type: []const u8, out: *value.Value, capability: ?*promise.Promise) interp.DynamicImportResult {
+        const self: *Context = @ptrCast(@alignCast(ctx));
+        // The handler may have been removed after this import was queued. A
+        // caller without a capability (ShadowRealm importValue) needs the
+        // namespace at once, and a handler may answer with a promise.
+        const handler = self.import_handler orelse
+            return self.dynImportFail(machine, "dynamic import is not available in this context");
+        // Its function belongs to the thread that owns the context.
+        if (capability == null or !self.isOwnerThread())
+            return self.dynImportFail(machine, "dynamic import is not available in this context");
+        if (std.mem.eql(u8, phase, "source") or std.mem.eql(u8, phase, "defer"))
+            return self.dynImportFailKind(machine, "SyntaxError", "import phases are not available in this context");
+        var frame = interp.OperandFrame(4).init(.{ handler.get(), Value.undef(), Value.undef(), Value.undef() });
+        frame.enter(machine);
+        defer frame.leave(machine);
+        out.* = callImportHandler(machine, &frame.values, specifier, referrer, module_type) catch |err| {
+            // A throw already left its reason in `machine.exception`.
+            return if (err == error.Throw) .failure else self.surfaceFail(machine, err);
+        };
+        return .success;
+    }
+
+    fn callImportHandler(machine: *interp.Interpreter, roots: *[4]Value, specifier: []const u8, referrer: []const u8, module_type: []const u8) interp.EvalError!Value {
+        roots[1] = try Value.strAlloc(machine.arena, specifier);
+        roots[2] = try Value.strAlloc(machine.arena, referrer);
+        if (module_type.len > 0) roots[3] = try Value.strAlloc(machine.arena, module_type);
+        return machine.callValue(roots[0], roots[1..]);
     }
 
     fn dynImportFail(self: *Context, machine: *interp.Interpreter, msg: []const u8) interp.DynamicImportResult {
