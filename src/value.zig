@@ -510,6 +510,22 @@ pub const NativeArrayBufferHandle = struct {
 
 /// An `ArrayBuffer`'s backing bytes. `detached` is set by `$262.detachArrayBuffer`
 /// / transfer; a detached buffer's views read undefined / throw on length checks.
+pub const large_array_buffer_mmap_threshold: usize = 64 * 1024 * 1024;
+
+pub fn freeArrayBufferSlab(gpa: std.mem.Allocator, bytes: []u8, mmap_backed: bool) void {
+    if (bytes.len == 0) return;
+    if (mmap_backed) {
+        if (comptime @import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) {
+            const page_size = std.heap.pageSize();
+            const aligned_len = std.mem.alignForward(usize, bytes.len, page_size);
+            const aligned_ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(bytes.ptr);
+            std.posix.munmap(aligned_ptr[0..aligned_len]);
+            return;
+        }
+    }
+    gpa.rawFree(bytes, .@"8", @returnAddress());
+}
+
 pub const ArrayBufferData = struct {
     lock: std.atomic.Mutex = .unlocked,
     /// Seqlock counter for `local_data` swaps in `resize` (see `bytes`). Even =
@@ -558,7 +574,16 @@ pub const ArrayBufferData = struct {
     /// seqlock readers may briefly observe the previous `local_data` slice across
     /// `ArrayBuffer.prototype.resize`. Retain replaced slabs here until GC
     /// finalization instead of freeing them immediately (#147).
-    retired_local_data: std.ArrayListUnmanaged([]u8) = .empty,
+    retired_local_data: std.ArrayListUnmanaged(RetiredLocalData) = .empty,
+    /// True when `local_data` is backed by a lazy anonymous `mmap` mapping
+    /// (for large ArrayBuffers >= `large_array_buffer_mmap_threshold`) and
+    /// must be released via `munmap` rather than `gpa.rawFree`.
+    mmap_backed: bool = false,
+
+    pub const RetiredLocalData = struct {
+        bytes: []u8,
+        mmap_backed: bool = false,
+    };
 
     /// The buffer's live bytes: the shared storage's published slice for a
     /// SharedArrayBuffer (always current, even after another realm grows it),
@@ -9143,7 +9168,7 @@ fn objectToStringWithVisited(o: *Object, arena: std.mem.Allocator, visited: *std
 
         // Cap serialized length up front so a sparse `new Array(2**32 - 1)`
         // fails immediately instead of attempting a 4 GiB comma storm (#100).
-        const max_object_string_bytes: usize = 1 << 26;
+        const max_object_string_bytes: usize = 0x1fffffe8;
         var snapshot: []Value = &.{};
         defer if (snapshot.len > 0) arena.free(snapshot);
         var holes_mask: []bool = &.{};

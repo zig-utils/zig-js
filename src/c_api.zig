@@ -32,6 +32,7 @@ const builtin = @import("builtin");
 const regex_mod = @import("regex");
 const ast = @import("ast.zig");
 const gc_mod = @import("gc.zig");
+const stack_scan = @import("stack_scan.zig");
 const value = @import("value.zig");
 const ContextMod = @import("context.zig");
 const agent = @import("agent.zig");
@@ -17105,12 +17106,23 @@ fn privateDrainMicrotasks(context: *Context) void {
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(context.arena());
     defer _ = strcell.setActiveArena(sa_saved);
+    const ss_saved = stack_scan.enter(@frameAddress());
+    defer stack_scan.leave(ss_saved);
+    defer context.clearKeptObjects();
     var machine = context.interpreter();
     context.pushActiveInterpreter(&machine) catch |err| {
         privateSetPendingAbrupt(context, &machine, err);
         return;
     };
     defer context.popActiveInterpreter(&machine);
+    machine.drainMicrotasks() catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return;
+    };
+    machine.drainFinalizationCleanupJobs() catch |err| {
+        privateSetPendingAbrupt(context, &machine, err);
+        return;
+    };
     machine.drainMicrotasks() catch |err| privateSetPendingAbrupt(context, &machine, err);
 }
 
@@ -22566,14 +22578,17 @@ fn evaluateScriptBytes(
     };
     const saved_script_id = c.debug_script_id;
     const saved_start_line = c.debug_script_start_line;
+    const saved_eval_source_url = c.debug_eval_source_url;
     defer {
         c.debug_script_id = saved_script_id;
         c.debug_script_start_line = saved_start_line;
+        c.debug_eval_source_url = saved_eval_source_url;
     }
-    // Only retain full script source bytes in `c.arena()` when an inspector is
-    // enabled/attached or a named `source_url` was supplied (needed for
-    // `Debugger.getScriptSource` and `ZigException__collectSourceLines`).
-    if (c.c_api_inspectable or c.debug_script_notify_hook != null or source_url != null) {
+    // Only retain full script source bytes permanently in `c.arena()` when an
+    // inspector is enabled/attached, or in arena mode with a named `source_url`.
+    // In GC mode without an inspector, `Context.evaluateWithThis` stores source,
+    // AST, bytecode, and debug locations in a GC-reclaimable `OwnedCodeArena`.
+    if (c.c_api_inspectable or c.debug_script_notify_hook != null or (c.gc == null and source_url != null)) {
         const registered_script = c.registerDebugScript(
             script_bytes,
             evaluationSourceName(source_url),
@@ -22584,14 +22599,23 @@ fn evaluateScriptBytes(
         };
         c.debug_script_id = registered_script.id;
         c.debug_script_start_line = registered_script.start_line;
+        c.debug_eval_source_url = "";
     } else {
         c.debug_script_id = 0;
         c.debug_script_start_line = if (starting_line_number > 0) @intCast(starting_line_number) else 1;
+        c.debug_eval_source_url = evaluationSourceName(source_url);
     }
     const result = c.evaluateWithThis(script_bytes, this_value) catch |err| {
         // A JS `throw` surfaces the actual thrown value; host failures (parse
         // errors, OOM) surface their error name as a string.
         if (err == error.Throw) {
+            if (c.debug_script_id == 0 and source_url != null) {
+                _ = c.registerDebugScript(
+                    script_bytes,
+                    evaluationSourceName(source_url),
+                    if (starting_line_number > 0) @intCast(starting_line_number) else 1,
+                ) catch {};
+            }
             const thrown = c.exception orelse Value.str("uncaught exception");
             const live_thrown = attachEvaluationRuntimeSourceMetadata(c, thrown, source_url, starting_line_number) catch thrown;
             completion.value = live_thrown;
@@ -24915,8 +24939,11 @@ fn privateEnsureNativeArrayBufferHandle(
             // External storage was transferred rather than allocated by gpa.
             const handle_bytes = handle.snapshotBytes();
             if (old.ptr != handle_bytes.ptr) {
-                context.gpa.rawFree(old, .@"8", @returnAddress());
-                _ = @atomicRmw(usize, &context.gc_array_buffer_bytes_live, .Sub, old.len, .monotonic);
+                value.freeArrayBufferSlab(context.gpa, old, backing.mmap_backed);
+                if (!backing.mmap_backed) {
+                    _ = @atomicRmw(usize, &context.gc_array_buffer_bytes_live, .Sub, old.len, .monotonic);
+                }
+                backing.mmap_backed = false;
             }
         }
     }
@@ -25755,6 +25782,8 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());
     defer _ = strcell.setActiveArena(sa_saved);
+    const ss_saved = stack_scan.enter(@frameAddress());
+    defer stack_scan.leave(ss_saved);
     var interpreter = c.interpreter();
     interpreter.gc_root_allocator = c.gpa;
     if (nested) {
@@ -25843,22 +25872,34 @@ export fn JSObjectCallAsFunction(ctx: JSContextRef, function: JSObjectRef, this_
     if (thrown_ref) |ref| thrown_value = valueArgFrom(c, ref, exception) orelse return null;
     interpreter.setTempRoot(roots + 2, result_value);
     interpreter.setTempRoot(roots + 3, thrown_value);
-    // ECMA-262 9.5: a nested call must finish the current execution context
-    // before initiating jobs. Only the outer C call owns this checkpoint.
-    if (!nested) interpreter.drainHostMicrotasks() catch |err| {
-        if (result_ref != null) {
-            result_ref = null;
-            if (err == error.Throw) {
-                thrown_value = interpreter.exception;
-                completion.value = thrown_value;
-                thrown_ref = @ptrCast(completion);
-            } else {
-                setException(c, &thrown_ref, @errorName(err));
-                thrown_value = valueFromContext(c, thrown_ref) orelse Value.undef();
+    // ECMA-262 9.5 / 9.9.1 / 9.12: a nested call must finish the current
+    // execution context before initiating jobs. Only the outer C call owns the
+    // microtask + FinalizationRegistry cleanup + ClearKeptObjects checkpoint.
+    if (!nested) {
+        defer c.clearKeptObjects();
+        const checkpoint_err: ?interp.EvalError = blk: {
+            interpreter.drainHostMicrotasks() catch |err| break :blk err;
+            c.clearKeptObjects();
+            if (c.gc_requested.load(.monotonic)) c.collectRequestedGarbage();
+            interpreter.drainFinalizationCleanupJobs() catch |err| break :blk err;
+            interpreter.drainHostMicrotasks() catch |err| break :blk err;
+            break :blk null;
+        };
+        if (checkpoint_err) |err| {
+            if (result_ref != null) {
+                result_ref = null;
+                if (err == error.Throw) {
+                    thrown_value = interpreter.exception;
+                    completion.value = thrown_value;
+                    thrown_ref = @ptrCast(completion);
+                } else {
+                    setException(c, &thrown_ref, @errorName(err));
+                    thrown_value = valueFromContext(c, thrown_ref) orelse Value.undef();
+                }
+                interpreter.setTempRoot(roots + 3, thrown_value);
             }
-            interpreter.setTempRoot(roots + 3, thrown_value);
         }
-    };
+    }
     if (result_ref) |ref| boxedFrom(ref).?.value = interpreter.tempRoot(roots + 2, result_value);
     if (thrown_ref) |ref| {
         boxedFrom(ref).?.value = interpreter.tempRoot(roots + 3, thrown_value);
@@ -26066,6 +26107,8 @@ export fn JSObjectCallAsConstructor(ctx: JSContextRef, constructor: JSObjectRef,
     defer gc_mod.restoreActiveContext(gc_saved);
     const sa_saved = strcell.setActiveArena(c.arena());
     defer _ = strcell.setActiveArena(sa_saved);
+    const ss_saved = stack_scan.enter(@frameAddress());
+    defer stack_scan.leave(ss_saved);
     var interpreter = c.interpreter();
     interpreter.gc_root_allocator = c.gpa;
     if (nested) {
@@ -26112,20 +26155,31 @@ export fn JSObjectCallAsConstructor(ctx: JSContextRef, constructor: JSObjectRef,
     if (thrown_ref) |ref| thrown_value = valueArgFrom(c, ref, exception) orelse return null;
     interpreter.setTempRoot(roots + 1, result_value);
     interpreter.setTempRoot(roots + 2, thrown_value);
-    if (!nested) interpreter.drainHostMicrotasks() catch |err| {
-        if (result_ref != null) {
-            result_ref = null;
-            if (err == error.Throw) {
-                thrown_value = interpreter.exception;
-                completion.value = thrown_value;
-                thrown_ref = @ptrCast(completion);
-            } else {
-                setException(c, &thrown_ref, @errorName(err));
-                thrown_value = valueFromContext(c, thrown_ref) orelse Value.undef();
+    if (!nested) {
+        defer c.clearKeptObjects();
+        const checkpoint_err: ?interp.EvalError = blk: {
+            interpreter.drainHostMicrotasks() catch |err| break :blk err;
+            c.clearKeptObjects();
+            if (c.gc_requested.load(.monotonic)) c.collectRequestedGarbage();
+            interpreter.drainFinalizationCleanupJobs() catch |err| break :blk err;
+            interpreter.drainHostMicrotasks() catch |err| break :blk err;
+            break :blk null;
+        };
+        if (checkpoint_err) |err| {
+            if (result_ref != null) {
+                result_ref = null;
+                if (err == error.Throw) {
+                    thrown_value = interpreter.exception;
+                    completion.value = thrown_value;
+                    thrown_ref = @ptrCast(completion);
+                } else {
+                    setException(c, &thrown_ref, @errorName(err));
+                    thrown_value = valueFromContext(c, thrown_ref) orelse Value.undef();
+                }
+                interpreter.setTempRoot(roots + 2, thrown_value);
             }
-            interpreter.setTempRoot(roots + 2, thrown_value);
         }
-    };
+    }
     if (result_ref) |ref| boxedFrom(ref).?.value = interpreter.tempRoot(roots + 1, result_value);
     if (thrown_ref) |ref| {
         boxedFrom(ref).?.value = interpreter.tempRoot(roots + 2, thrown_value);
@@ -40565,3 +40619,68 @@ test "a script may close a context it opened and go on" {
     JSGarbageCollect(main);
     try std.testing.expectEqual(@as(usize, 0), group.retiring_precise_contexts.items.len);
 }
+
+test "JSObjectCallAsFunction clears kept objects and drains FinalizationRegistry" {
+    const Host = struct {
+        fn gcFn(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, _: [*c]JSValueRef) callconv(.c) JSValueRef {
+            JSGarbageCollect(ctx);
+            return JSValueMakeUndefined(ctx);
+        }
+    };
+    const ctx = ZJSGlobalContextCreateGarbageCollected(true) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(ctx);
+    const global = JSContextGetGlobalObject(ctx);
+    const gc_name = JSStringCreateWithUTF8CString("gc") orelse return error.OutOfMemory;
+    defer JSStringRelease(gc_name);
+    JSObjectSetProperty(ctx, global, gc_name, @ptrCast(JSObjectMakeFunctionWithCallback(ctx, gc_name, Host.gcFn)), 0, null);
+
+    const setup_src = JSStringCreateWithUTF8CString(
+        \\var wr, finalized = null;
+        \\const reg = new FinalizationRegistry((held) => { finalized = held; });
+        \\function createRef() {
+        \\  let target = { tag: 42 };
+        \\  wr = new WeakRef(target);
+        \\  reg.register(target, "swept");
+        \\  target = null;
+        \\  gc();
+        \\  return wr.deref() !== undefined;
+        \\}
+        \\function triggerGc() {
+        \\  gc();
+        \\}
+        \\function checkResult() {
+        \\  return wr.deref() === undefined && finalized === "swept";
+        \\}
+    ) orelse return error.OutOfMemory;
+    defer JSStringRelease(setup_src);
+    var exc: JSValueRef = null;
+    _ = JSEvaluateScript(ctx, setup_src, null, null, 1, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+
+    const create_name = JSStringCreateWithUTF8CString("createRef") orelse return error.OutOfMemory;
+    defer JSStringRelease(create_name);
+    const trigger_name = JSStringCreateWithUTF8CString("triggerGc") orelse return error.OutOfMemory;
+    defer JSStringRelease(trigger_name);
+    const check_name = JSStringCreateWithUTF8CString("checkResult") orelse return error.OutOfMemory;
+    defer JSStringRelease(check_name);
+
+    const create_fn = JSValueToObject(ctx, JSObjectGetProperty(ctx, global, create_name, &exc), &exc) orelse return error.TestUnexpectedResult;
+    const trigger_fn = JSValueToObject(ctx, JSObjectGetProperty(ctx, global, trigger_name, &exc), &exc) orelse return error.TestUnexpectedResult;
+    const check_fn = JSValueToObject(ctx, JSObjectGetProperty(ctx, global, check_name, &exc), &exc) orelse return error.TestUnexpectedResult;
+
+    // Same turn: KeepDuringJob preserves the WeakRef target across gc(), then
+    // JSObjectCallAsFunction's outer checkpoint clears kept objects on exit.
+    const alive_in_same_turn = JSObjectCallAsFunction(ctx, create_fn, null, 0, null, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+    try std.testing.expect(JSValueToBoolean(ctx, alive_in_same_turn));
+
+    // Next turn: gc() inside JSObjectCallAsFunction collects the target and
+    // the outer checkpoint drains the FinalizationRegistry cleanup callback.
+    _ = JSObjectCallAsFunction(ctx, trigger_fn, null, 0, null, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+
+    const swept = JSObjectCallAsFunction(ctx, check_fn, null, 0, null, &exc) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exc == null);
+    try std.testing.expect(JSValueToBoolean(ctx, swept));
+}
+

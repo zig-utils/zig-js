@@ -5601,15 +5601,20 @@ pub const Binding = struct {
                         ctx.queueExternalOwnerRelease(owner);
                         ab.external_owner = null;
                     } else if (ab.gc_owned and ab.local_data.len > 0) {
-                        ctx.gpa.rawFree(ab.local_data, .@"8", @returnAddress());
-                        _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, ab.local_data.len, .monotonic);
+                        value.freeArrayBufferSlab(ctx.gpa, ab.local_data, ab.mmap_backed);
+                        if (!ab.mmap_backed) {
+                            _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, ab.local_data.len, .monotonic);
+                        }
                         ab.local_data = &.{};
+                        ab.mmap_backed = false;
                     }
                     if (ab.retired_local_data.items.len > 0 or ab.retired_local_data.capacity > 0) {
                         for (ab.retired_local_data.items) |retired| {
-                            if (retired.len > 0) {
-                                ctx.gpa.rawFree(retired, .@"8", @returnAddress());
-                                _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, retired.len, .monotonic);
+                            if (retired.bytes.len > 0) {
+                                value.freeArrayBufferSlab(ctx.gpa, retired.bytes, retired.mmap_backed);
+                                if (!retired.mmap_backed) {
+                                    _ = @atomicRmw(usize, &ctx.gc_array_buffer_bytes_live, .Sub, retired.bytes.len, .monotonic);
+                                }
                             }
                         }
                         ab.retired_local_data.deinit(ctx.gpa);

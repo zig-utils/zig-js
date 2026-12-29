@@ -108,8 +108,9 @@ const stack_check_floor: u32 = 32;
 /// frames inflate ~10×, so the redzone does too; a normal build keeps it small
 /// so the reserve doesn't needlessly cap recursion depth.
 const stack_redzone: usize = if (builtin.sanitize_thread) 1 << 20 else 1 << 18; // 1 MiB TSan / 256 KiB normal
-const max_string_bytes: usize = 1 << 26;
-const max_typed_array_bytes: usize = 1 << 30;
+const max_string_bytes: usize = 0x1fffffe8; // V8/Node.js MAX_STRING_LENGTH (~512 MiB)
+const max_array_buffer_bytes: usize = if (@sizeOf(usize) >= 8) (@as(usize, 8) << 30) else 0x7fffffff;
+const max_typed_array_bytes: usize = max_array_buffer_bytes;
 const max_temporal_instant_ns: i128 = 8_640_000_000_000_000_000_000;
 
 /// Coerce a JS number to a length/index, clamping NaN/negative to 0 and huge
@@ -4589,6 +4590,9 @@ pub const Interpreter = struct {
     gc_promise_reactions_live: ?*usize = null,
     /// Internal byte accounting for GC-owned Environment binding-name strings.
     gc_environment_name_bytes_live: ?*usize = null,
+    /// Heap-owner live count of GC-owned `OwnedCodeArena`s so transient dynamic
+    /// script/Function arenas trigger collection before native slabs accumulate.
+    gc_owned_code_arenas_live: ?*usize = null,
     /// Context-owned monotonic weak-state bit. Weak constructors set it before
     /// publishing state that requires ephemeron, weak-slot, or after-weak work.
     gc_weak_work: ?*std.atomic.Value(bool) = null,
@@ -4606,6 +4610,7 @@ pub const Interpreter = struct {
     /// no untraced module graph, and no-op when GC is disabled.
     gc_checkpoint_ctx: ?*anyopaque = null,
     gc_checkpoint_fn: ?*const fn (ctx: *anyopaque) void = null,
+    gc_explicit_fn: ?*const fn (ctx: *anyopaque) void = null,
     gc_recover_allocation_fn: ?*const fn (ctx: *anyopaque) bool = null,
     /// Releases the precharged OOM catch-unwind reserve (if still held inside
     /// `heap_limit_bytes`) when an allocation failure converts into a catchable
@@ -10199,6 +10204,10 @@ pub const Interpreter = struct {
         /// False for per-evaluation class desugaring arenas whose method bodies
         /// still refer to outer script AST nodes (#1140).
         owns_source_nodes: bool = false,
+        /// Optional heap-owner live counter incremented on allocation and
+        /// decremented on finalization so transient dynamic-code arenas apply
+        /// GC pressure proportional to native slab retention.
+        live_counter: ?*usize = null,
         /// Serializes concurrent lazy compilation and literal-cache updates
         /// from multiple threads sharing closures over this arena under
         /// `parallel_js`.
@@ -10308,7 +10317,7 @@ pub const Interpreter = struct {
             return entry.value_ptr.*;
         }
 
-        fn registerDebugLocations(
+        pub fn registerDebugLocations(
             self: *OwnedCodeArena,
             source_url: []const u8,
             start_line: usize,
@@ -10426,9 +10435,11 @@ pub const Interpreter = struct {
             .arena_state = std.heap.ArenaAllocator.init(backing),
             .parent = null,
             .owns_source_nodes = owns_source_nodes,
+            .live_counter = self.gc_owned_code_arenas_live,
         };
         errdefer state.arena_state.deinit();
         const owner = try gc_mod.allocObj(self.arena);
+        if (state.live_counter) |counter| _ = @atomicRmw(usize, counter, .Add, 1, .monotonic);
         const rooted_parent: ?*value.Object = if (parent_root) |root|
             self.tempRoot(root, Value.obj(parent.?)).asObj()
         else
@@ -23108,11 +23119,11 @@ pub const Interpreter = struct {
         roots.enter(self);
         defer roots.leave(self);
         roots.slot(0).* = try self.newObject();
-        const data = try self.allocArrayBufferBytesWithInitialization(len, zero_fill);
-        errdefer self.freeArrayBufferBytes(data, self.gc_side_storage != null);
+        const slab = try self.allocArrayBufferBytesWithInitialization(len, zero_fill);
+        errdefer self.freeArrayBufferBytes(slab.bytes, self.gc_side_storage != null, slab.mmap_backed);
         const ab = try self.allocArrayBufferData();
         errdefer self.destroyArrayBufferData(ab);
-        ab.* = .{ .local_data = data, .gc_owned = self.gc_side_storage != null };
+        ab.* = .{ .local_data = slab.bytes, .gc_owned = self.gc_side_storage != null, .mmap_backed = slab.mmap_backed };
         try roots.slot(0).*.asObj().setArrayBuffer(self.arena, ab);
         errdefer roots.slot(0).*.asObj().clearArrayBuffer();
         if (self.realmIntrinsicProto("ArrayBuffer")) |proto| {
@@ -23166,12 +23177,39 @@ pub const Interpreter = struct {
         return newTypedArrayWithInitialization(self, kind, len, false);
     }
 
-    fn allocArrayBufferBytes(self: *Interpreter, len: usize) EvalError![]u8 {
+    const ArrayBufferSlabAlloc = struct {
+        bytes: []u8,
+        mmap_backed: bool = false,
+    };
+
+    fn allocArrayBufferBytes(self: *Interpreter, len: usize) EvalError!ArrayBufferSlabAlloc {
         return self.allocArrayBufferBytesWithInitialization(len, true);
     }
 
-    fn allocArrayBufferBytesWithInitialization(self: *Interpreter, len: usize, zero_fill: bool) EvalError![]u8 {
-        if (len == 0) return &.{};
+    fn allocArrayBufferBytesWithInitialization(self: *Interpreter, len: usize, zero_fill: bool) EvalError!ArrayBufferSlabAlloc {
+        if (len == 0) return .{ .bytes = &.{}, .mmap_backed = false };
+        if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            if (self.gc_side_storage != null and
+                self.gc_deferred_allocation_recovery == null and
+                len >= value.large_array_buffer_mmap_threshold)
+            {
+                const page_size = std.heap.pageSize();
+                const aligned_len = std.mem.alignForward(usize, len, page_size);
+                if (aligned_len < len) return self.throwError("RangeError", "Array buffer allocation failed");
+                var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
+                if (comptime @hasField(std.posix.MAP, "NORESERVE")) flags.NORESERVE = true;
+                const mapping = std.posix.mmap(
+                    null,
+                    aligned_len,
+                    .{ .READ = true, .WRITE = true },
+                    flags,
+                    -1,
+                    0,
+                ) catch return self.throwError("RangeError", "Array buffer allocation failed");
+                // Anonymous mmap pages are guaranteed zero-filled on demand by the OS.
+                return .{ .bytes = mapping[0..len], .mmap_backed = true };
+            }
+        }
         const data = if (self.gc_side_storage) |a| blk: {
             const p = a.rawAlloc(len, .@"8", @returnAddress()) orelse retry: {
                 if (self.gc_checkpoint_ctx) |ctx| {
@@ -23187,15 +23225,17 @@ pub const Interpreter = struct {
             break :blk p[0..len];
         } else try self.arena.alignedAlloc(u8, .@"8", len);
         if (zero_fill) @memset(data, 0);
-        return data;
+        return .{ .bytes = data, .mmap_backed = false };
     }
 
-    fn freeArrayBufferBytes(self: *Interpreter, bytes: []u8, gc_owned: bool) void {
+    fn freeArrayBufferBytes(self: *Interpreter, bytes: []u8, gc_owned: bool, mmap_backed: bool) void {
         if (!gc_owned or bytes.len == 0) return;
         const a = self.gc_side_storage orelse return;
-        a.rawFree(bytes, .@"8", @returnAddress());
-        if (self.gc_array_buffer_bytes_live) |live| {
-            _ = @atomicRmw(usize, live, .Sub, bytes.len, .monotonic);
+        value.freeArrayBufferSlab(a, bytes, mmap_backed);
+        if (!mmap_backed) {
+            if (self.gc_array_buffer_bytes_live) |live| {
+                _ = @atomicRmw(usize, live, .Sub, bytes.len, .monotonic);
+            }
         }
     }
 
@@ -29836,6 +29876,7 @@ pub fn finalizeNativePrivateData(o: *value.Object, gpa: std.mem.Allocator) void 
                 jit_owner.reclaimDetachedChunkTiers(&chunk.tier, &chunk.optimizer_tier);
             }
         }
+        if (owned.live_counter) |counter| _ = @atomicRmw(usize, counter, .Sub, 1, .monotonic);
         owned.arena_state.deinit();
         gpa.destroy(owned);
         return;
@@ -30660,10 +30701,35 @@ fn numberOfDFGCompilesFn(ctx: *anyopaque, this: Value, args: []const Value) valu
 /// while live JS values still sit in Zig locals/registers.
 fn gcFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Value {
     _ = this;
-    _ = args;
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    var is_async = false;
+    if (args.len > 0 and builtins.isRealObject(args[0])) {
+        var opt_roots = OperandFrame(1).init(.{args[0]});
+        opt_roots.enter(self);
+        defer opt_roots.leave(self);
+        const exec_val = try self.getProperty(opt_roots.slot(0).*, "execution");
+        if (exec_val.isString() and std.mem.eql(u8, exec_val.asStr(), "async")) {
+            is_async = true;
+        }
+    }
     if (self.gc != null) {
-        if (self.gc_requested) |requested| requested.store(true, .monotonic);
+        if (self.gc_explicit_fn) |explicit_fn| {
+            if (self.gc_checkpoint_ctx) |gc_ctx| {
+                explicit_fn(gc_ctx);
+            } else if (self.gc_requested) |requested| {
+                requested.store(true, .monotonic);
+            }
+        } else if (self.gc_requested) |requested| {
+            requested.store(true, .monotonic);
+        }
+    }
+    if (is_async) {
+        const pobj = try promise.newPromise(self);
+        const pobj_root = try self.pushTempRoot(Value.obj(pobj));
+        defer self.restoreTempRoots(pobj_root);
+        const p = promise.promiseOf(self.tempRoot(pobj_root, Value.obj(pobj))).?;
+        try promise.resolve(self, p, Value.undef());
+        return self.tempRoot(pobj_root, Value.obj(pobj));
     }
     return Value.undef();
 }
@@ -37891,10 +37957,10 @@ fn arrayBufferConstructorFn(ctx: *anyopaque, this: Value, args: []const Value) v
     roots.slot(1).* = if (proto) |pr| Value.obj(pr) else Value.undef();
     var max: ?usize = null;
     if (max_raw) |m| {
-        if (m > 0x7fffffff or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
+        if (m > max_array_buffer_bytes or m < len) return self.throwError("RangeError", "ArrayBuffer length exceeds maxByteLength option");
         max = @intCast(m);
     }
-    if (len > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+    if (len > max_array_buffer_bytes) return self.throwError("RangeError", "Invalid ArrayBuffer length");
     const o = try self.makeArrayBuffer(@intCast(len));
     o.arrayBuffer().?.max_byte_length = max;
     if (proto != null) o.setProtoAtomic(roots.slot(1).*.asObj());
@@ -37941,7 +38007,7 @@ fn arrayBufferTransferToImmutableFn(ctx: *anyopaque, this: Value, args: []const 
     if (ab0.isDetached()) return self.throwError("TypeError", "Receiver is detached");
     if (ab0.is_wasm_memory) return self.throwError("TypeError", "WebAssembly.Memory buffers cannot be transferred");
     if (ab0.immutable) return self.throwError("TypeError", "ArrayBuffer is already immutable");
-    if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+    if (new_len_u64 > max_array_buffer_bytes) return self.throwError("RangeError", "Invalid ArrayBuffer length");
     const new_len: usize = @intCast(new_len_u64);
     roots.slot(1).* = Value.obj(try self.makeArrayBuffer(new_len)); // alloc before the lock (may GC)
     const ab = roots.slot(0).*.asObj().arrayBuffer().?;
@@ -38041,7 +38107,7 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         };
     }
     const fresh = try self.allocArrayBufferBytes(nl);
-    errdefer self.freeArrayBufferBytes(fresh, ab.gc_owned);
+    errdefer self.freeArrayBufferBytes(fresh.bytes, ab.gc_owned, fresh.mmap_backed);
     const live_ab = roots.slot(0).*.asObj().arrayBuffer().?;
     // Retire replaced slabs only in `parallel_js` realms (`realm_lock != null`)
     // where concurrent seqlock `bytes()` readers can observe the old slice;
@@ -38053,6 +38119,7 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         return self.throwError("TypeError", "Receiver is detached");
     }
     const old_data = live_ab.local_data;
+    const old_mmap_backed = live_ab.mmap_backed;
     if (retire_old and old_data.len > 0) {
         // Reserve capacity under the SAME `lockBuffer()` critical section as
         // `appendAssumeCapacity` so concurrent resizers cannot consume the spare
@@ -38068,16 +38135,17 @@ fn arrayBufferResizeFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         };
     }
     const copy_len = @min(nl, old_data.len);
-    @memcpy(fresh[0..copy_len], old_data[0..copy_len]);
-    live_ab.swapLocalData(fresh); // seqlock: bytes() readers retry across the swap
+    @memcpy(fresh.bytes[0..copy_len], old_data[0..copy_len]);
+    live_ab.swapLocalData(fresh.bytes); // seqlock: bytes() readers retry across the swap
+    live_ab.mmap_backed = fresh.mmap_backed;
     if (retire_old and old_data.len > 0) {
         // Retire replaced slab until GC finalization so lock-free `bytes()`
         // readers cannot UAF while reading across a concurrent resize (#147).
-        live_ab.retired_local_data.appendAssumeCapacity(old_data);
+        live_ab.retired_local_data.appendAssumeCapacity(.{ .bytes = old_data, .mmap_backed = old_mmap_backed });
         live_ab.unlockBuffer();
     } else {
         live_ab.unlockBuffer();
-        self.freeArrayBufferBytes(old_data, live_ab.gc_owned);
+        self.freeArrayBufferBytes(old_data, live_ab.gc_owned, old_mmap_backed);
     }
     return Value.undef();
 }
@@ -38108,7 +38176,7 @@ fn arrayBufferTransferFn(comptime fixed: bool) value.NativeFn {
                         return self.throwError("RangeError", "ArrayBuffer transfer newLength exceeds maxByteLength");
                 }
             }
-            if (new_len_u64 > 0x7fffffff) return self.throwError("RangeError", "Invalid ArrayBuffer length");
+            if (new_len_u64 > max_array_buffer_bytes) return self.throwError("RangeError", "Invalid ArrayBuffer length");
             const new_len: usize = @intCast(new_len_u64);
             roots.slot(1).* = Value.obj(try self.makeArrayBuffer(new_len)); // alloc before the lock (may GC)
             const ab = roots.slot(0).*.asObj().arrayBuffer().?;
@@ -46993,7 +47061,7 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
         const ab_ptrs = try operation_allocator.alloc(*value.ArrayBufferData, transfer.items.len);
         const detached_natives = try operation_allocator.alloc(?*value.NativeArrayBufferHandle, ab_ptrs.len);
         const detached_externals = try operation_allocator.alloc(?*value.ExternalBufferOwner, ab_ptrs.len);
-        const freed_locals = try operation_allocator.alloc([]u8, ab_ptrs.len);
+        const freed_locals = try operation_allocator.alloc(value.ArrayBufferData.RetiredLocalData, ab_ptrs.len);
         for (transfer.items, 0..) |entry, idx| {
             ab_ptrs[idx] = self.tempRoot(entry.slot, entry.fallback).asObj().arrayBuffer().?;
         }
@@ -47039,19 +47107,22 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
             ab.setDetached(true);
             detached_natives[i] = ab.native_handle.swap(null, .acq_rel);
             detached_externals[i] = null;
-            freed_locals[i] = &.{};
+            freed_locals[i] = .{ .bytes = &.{}, .mmap_backed = false };
             if (detached_natives[i] == null) {
                 if (ab.external_owner) |ext| {
                     ab.external_owner = null;
                     detached_externals[i] = ext;
                 } else if (ab.gc_owned and ab.local_data.len > 0) {
                     const old = ab.local_data;
+                    const old_mmap_backed = ab.mmap_backed;
                     if (self.realm_lock != null) {
                         ab.swapLocalData(&.{});
-                        if (self.gc_side_storage) |_| ab.retired_local_data.appendAssumeCapacity(old);
+                        ab.mmap_backed = false;
+                        if (self.gc_side_storage) |_| ab.retired_local_data.appendAssumeCapacity(.{ .bytes = old, .mmap_backed = old_mmap_backed });
                     } else {
                         ab.local_data = &.{};
-                        freed_locals[i] = old;
+                        ab.mmap_backed = false;
+                        freed_locals[i] = .{ .bytes = old, .mmap_backed = old_mmap_backed };
                     }
                 }
             }
@@ -47064,7 +47135,7 @@ fn structuredCloneFn(ctx: *anyopaque, this: Value, args: []const Value) value.Ho
         for (0..ab_ptrs.len) |i| {
             if (detached_natives[i]) |handle| handle.releaseWrapper();
             if (detached_externals[i]) |ext| _ = ext.release();
-            if (freed_locals[i].len > 0) self.freeArrayBufferBytes(freed_locals[i], true);
+            if (freed_locals[i].bytes.len > 0) self.freeArrayBufferBytes(freed_locals[i].bytes, true, freed_locals[i].mmap_backed);
         }
     }
     return self.tempRoot(cloned_slot, cloned);

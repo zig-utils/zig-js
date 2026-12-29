@@ -4732,6 +4732,7 @@ pub const Context = struct {
     next_debug_script_id: u64 = 1,
     debug_script_id: u64 = 0,
     debug_script_start_line: usize = 1,
+    debug_eval_source_url: []const u8 = "",
     /// Embedder metadata set through JSGlobalContextSetName. Store exact UTF-16
     /// code units in the arena; the C boundary returns a fresh JSStringRef copy.
     c_api_name_utf16: ?[]const u16 = null,
@@ -4959,6 +4960,8 @@ pub const Context = struct {
     /// byte slabs. This is not an embedder API; it lets tests prove collection
     /// frees backing storage before context teardown.
     gc_array_buffer_bytes_live: usize = 0,
+    gc_owned_code_arenas_live: usize = 0,
+    gc_owned_code_arenas_threshold: usize = 64,
     /// Bytes owned by heap-managed runtime StringCells. Static literals,
     /// arena-only strings, and intern-table storage are intentionally excluded.
     gc_string_bytes_live: usize = 0,
@@ -6596,11 +6599,16 @@ pub const Context = struct {
             .gc_array_buffer_bytes_live = if (self.gc != null) &self.gc_array_buffer_bytes_live else null,
             .gc_promise_reactions_live = if (self.gc != null) &self.gc_promise_reactions_live else null,
             .gc_environment_name_bytes_live = if (self.gc != null) &self.gc_environment_name_bytes_live else null,
+            .gc_owned_code_arenas_live = if (self.gc != null)
+                (if (self.gc_state) |state| &state.realms.owner.gc_owned_code_arenas_live else &self.gc_owned_code_arenas_live)
+            else
+                null,
             .gc_weak_work = if (self.gc != null) &self.gc_weak_work else null,
             .gc_requested = &self.gc_requested,
             .gc_moving_requested = if (self.gc != null) self.movingCheckpointRequest() else null,
             .gc_checkpoint_ctx = self,
             .gc_checkpoint_fn = serviceRequestedGcCheckpoint,
+            .gc_explicit_fn = explicitGcFromJs,
             .gc_recover_allocation_fn = recoverAllocationFailure,
             .gc_release_oom_unwind_reserve_fn = if (self.budget_allocator != null) releaseOomUnwindReserve else null,
             .gc_deferred_allocation_recovery = if (self.budget_allocator) |ba| &ba.deferred_recovery_pending else null,
@@ -8999,6 +9007,19 @@ pub const Context = struct {
         self.collectRequestedGarbage();
     }
 
+    fn explicitGcFromJs(ctx: *anyopaque) void {
+        const self: *Context = @ptrCast(@alignCast(ctx));
+        if (!stack_scan.active()) {
+            self.gc_requested.store(true, .release);
+            return;
+        }
+        _ = self.collectForAllocationFailure(gc_mod.currentInterpreter());
+        // Always keep `gc_requested` set after a mid-script conservative GC so
+        // the next turn/microtask boundary runs a precise collection once any
+        // objects pinned on the active stack or in `kept_objects` unwind.
+        self.gc_requested.store(true, .release);
+    }
+
     fn recoverAllocationFailure(ctx: *anyopaque) bool {
         const self: *Context = @ptrCast(@alignCast(ctx));
         return self.collectForAllocationFailure(gc_mod.currentInterpreter());
@@ -9902,13 +9923,36 @@ pub const Context = struct {
         return bounded.remaining_bytes < protected_headroom;
     }
 
+    fn hasOwnedCodePressure(self: *const Context) bool {
+        const owner = if (self.gc_state) |state| state.realms.owner else self;
+        const live = @atomicLoad(usize, &owner.gc_owned_code_arenas_live, .monotonic);
+        const threshold = @atomicLoad(usize, &owner.gc_owned_code_arenas_threshold, .monotonic);
+        return live >= threshold;
+    }
+
+    fn updateOwnedCodeThresholdAfterFullGc(self: *Context) void {
+        const owner = if (self.gc_state) |state| state.realms.owner else self;
+        const live = @atomicLoad(usize, &owner.gc_owned_code_arenas_live, .monotonic);
+        @atomicStore(usize, &owner.gc_owned_code_arenas_threshold, @max(@as(usize, 64), live *| 2), .monotonic);
+    }
+
     fn trimCollectedCellBacking(self: *Context, cause: CellTailTrimCause) void {
+        self.updateOwnedCodeThresholdAfterFullGc();
         const backing = self.gc_cell_backing orelse return;
         if (shouldReleaseEmptyCellTails(self.heapBudgetStats(), cause)) {
             _ = backing.trimEmptyTailChunksUnderPressure();
-            return;
+        } else {
+            _ = backing.trimEmptyTailChunks();
         }
-        _ = backing.trimEmptyTailChunks();
+        // On Linux glibc, freed native slabs (e.g. reclaimed OwnedCodeArenas
+        // and StringCell backing) remain in malloc arenas unless trimmed back
+        // to the OS after full collections.
+        if (comptime builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu()) {
+            const C = struct {
+                extern "c" fn malloc_trim(pad: usize) c_int;
+            };
+            _ = C.malloc_trim(0);
+        }
     }
 
     fn shouldAutoCompactAfterCollection(self: *Context) bool {
@@ -10012,7 +10056,7 @@ pub const Context = struct {
         }
         var full_collection = false;
         const under_budget_pressure = shouldReleaseEmptyCellTails(self.heapBudgetStats(), .ordinary_collection);
-        if (h.shouldCollectOld() or self.hasQuiescentPromotionDebt(h) or under_budget_pressure) {
+        if (h.shouldCollectOld() or self.hasQuiescentPromotionDebt(h) or under_budget_pressure or self.hasOwnedCodePressure()) {
             vm.trimActivationPoolFrames(self.vm_activation_pool);
             h.collect();
             if (self.markWorkCollectionAborted(h)) return;
@@ -10051,7 +10095,7 @@ pub const Context = struct {
         if (scheduled_auto_compaction) _ = self.runAutomaticCompactionWithConductor();
     }
 
-    fn collectRequestedGarbage(self: *Context) void {
+    pub fn collectRequestedGarbage(self: *Context) void {
         if (!self.gc_requested.load(.monotonic)) return;
         self.collectGarbage();
     }
@@ -10718,7 +10762,7 @@ pub const Context = struct {
         if (self.gc_concurrent) {
             if (h.concurrent.load(.acquire)) {
                 _ = self.finishConcurrentGCIfActive();
-            } else if (h.shouldCollectOld()) {
+            } else if (h.shouldCollectOld() or self.hasOwnedCodePressure()) {
                 self.beginConcurrentEnvironmentTrace();
                 self.gc_scan_native_stack = true;
                 h.beginConcurrentMark();
@@ -10738,8 +10782,9 @@ pub const Context = struct {
             if (h.markStep(mark_budget)) {
                 h.finishMarking();
                 _ = self.markWorkCollectionAborted(h);
+                self.updateOwnedCodeThresholdAfterFullGc();
             }
-        } else if (h.shouldCollectOld()) {
+        } else if (h.shouldCollectOld() or self.hasOwnedCodePressure()) {
             // Begin an incremental cycle: snapshot roots, then let the mutator
             // run between safepoints with the barrier shading its stores.
             h.startMarking();
@@ -11571,55 +11616,6 @@ pub const Context = struct {
         // roots are complete).
         self.collectQuiescentGarbage();
         self.collectRequestedGarbage();
-        const a = self.arena();
-        const owned_source = try a.dupe(u8, source);
-        self.clearEvaluationDiagnostic();
-        // A script cache entry stands for the whole parse, including the
-        // early-error scan below: only scripts that passed it are stored.
-        const cache_dir: ?[]const u8 = if (owned_source.len >= script_cache.min_source_len) self.script_cache_dir else null;
-        const source_digest: script_cache.Digest = if (cache_dir != null) script_cache.digestSource(owned_source) else undefined;
-        const cached: ?script_cache.Parsed = if (cache_dir) |dir|
-            try script_cache.load(a, self.gpa, agent.engineIo(), dir, owned_source, &source_digest)
-        else
-            null;
-        const parsed: script_cache.Parsed = cached orelse parse: {
-            var lex_diagnostic: ?parser_mod.SourceLocation = null;
-            var parser = Parser.initForScript(a, self.gpa, owned_source, &lex_diagnostic) catch |err| {
-                try self.recordEvaluationDiagnostic(null, lex_diagnostic orelse parser_mod.sourceLocationAt(owned_source, 0), err);
-                return err;
-            };
-            // The tokens are dead once the tree is checked; drop them before
-            // the script runs rather than holding them for its execution.
-            defer parser.deinit();
-            parser.useRealmHashKeys(self.root_shape);
-            const program = parser.parseProgram() catch |err| {
-                try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
-                return err;
-            };
-            try self.registerEvaluationDebugLocations(owned_source, parser.statement_locations.items);
-            // Global (Script) code has no `super` binding, so a top-level SuperCall or
-            // SuperProperty — including inside a top-level arrow — is an early
-            // SyntaxError. (Direct/indirect `eval` runs its own context-aware scan
-            // via the interpreter, so this entry is genuine global code only.) The
-            // scan descends into arrows but stops at nested functions/classes/methods.
-            if (program.* == .program) parser.scanEvalContext(program.program, true, true) catch |err| {
-                try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
-                return err;
-            };
-            const fresh: script_cache.Parsed = .{
-                .program = program,
-                .statement_locations = parser.statement_locations.items,
-                .strict = parser.strict,
-            };
-            // Stored before execution, which may bake values into the tree.
-            if (cache_dir) |dir| script_cache.store(self.gpa, agent.engineIo(), dir, owned_source, &source_digest, fresh);
-            break :parse fresh;
-        };
-        if (cached != null) {
-            self.script_cache_hits += 1;
-            try self.registerEvaluationDebugLocations(owned_source, parsed.statement_locations);
-        }
-        const prog = parsed.program;
         var machine = self.interpreter();
         // A synchronous host callback can re-enter this realm through
         // JSEvaluateScript. That is still part of the caller's bounded work,
@@ -11647,6 +11643,103 @@ pub const Context = struct {
         };
         const async_scope = machine.enterAsyncContextScope();
         defer async_scope.leave();
+        // In GC mode, allocate each evaluated script's source, AST, bytecode,
+        // and non-inspector debug locations in a GC-owned `OwnedCodeArena` so
+        // transient `JSEvaluateScript` / `vm.Script` evaluations reclaim cleanly
+        // once any closures they created become unreachable.
+        const eval_code_owner: ?*value.Object = if (self.gc != null)
+            machine.allocDynamicSourceCodeArena(null) catch return error.OutOfMemory
+        else
+            null;
+        const eval_code_owner_root: ?usize = if (eval_code_owner) |owner|
+            machine.pushTempRoot(Value.obj(owner)) catch return error.OutOfMemory
+        else
+            null;
+        defer if (eval_code_owner_root) |root| machine.restoreTempRoots(root);
+        const a: std.mem.Allocator = if (eval_code_owner) |owner|
+            interp.Interpreter.ownedCodeArenaOf(owner).allocator()
+        else
+            self.arena();
+        const owned_source = try a.dupe(u8, source);
+        self.clearEvaluationDiagnostic();
+        const retain_permanent_debug = self.debug_script_id != 0 or
+            self.c_api_inspectable or
+            self.debug_script_notify_hook != null or
+            self.debug_statement_hook != null or
+            self.profile_statement_hook != null or
+            eval_code_owner == null;
+        // A script cache entry stands for the whole parse, including the
+        // early-error scan below: only scripts that passed it are stored.
+        const cache_dir: ?[]const u8 = if (owned_source.len >= script_cache.min_source_len) self.script_cache_dir else null;
+        const source_digest: script_cache.Digest = if (cache_dir != null) script_cache.digestSource(owned_source) else undefined;
+        const cached: ?script_cache.Parsed = if (cache_dir) |dir|
+            try script_cache.load(a, self.gpa, agent.engineIo(), dir, owned_source, &source_digest)
+        else
+            null;
+        const parsed: script_cache.Parsed = cached orelse parse: {
+            var lex_diagnostic: ?parser_mod.SourceLocation = null;
+            var parser = Parser.initForScript(a, self.gpa, owned_source, &lex_diagnostic) catch |err| {
+                try self.recordEvaluationDiagnostic(null, lex_diagnostic orelse parser_mod.sourceLocationAt(owned_source, 0), err);
+                return err;
+            };
+            // The tokens are dead once the tree is checked; drop them before
+            // the script runs rather than holding them for its execution.
+            defer parser.deinit();
+            parser.useRealmHashKeys(self.root_shape);
+            const program = parser.parseProgram() catch |err| {
+                try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
+                return err;
+            };
+            if (retain_permanent_debug) {
+                try self.registerEvaluationDebugLocations(owned_source, parser.statement_locations.items);
+            } else if (eval_code_owner_root) |root| {
+                const live_owner = machine.tempRoot(root, Value.obj(eval_code_owner.?)).asObj();
+                const owned_url = if (self.debug_eval_source_url.len > 0) try a.dupe(u8, self.debug_eval_source_url) else "";
+                try interp.Interpreter.ownedCodeArenaOf(live_owner).registerDebugLocations(
+                    owned_url,
+                    @max(self.debug_script_start_line, 1),
+                    parser.statement_locations.items,
+                    self.root_shape,
+                );
+            }
+            // Global (Script) code has no `super` binding, so a top-level SuperCall or
+            // SuperProperty — including inside a top-level arrow — is an early
+            // SyntaxError. (Direct/indirect `eval` runs its own context-aware scan
+            // via the interpreter, so this entry is genuine global code only.) The
+            // scan descends into arrows but stops at nested functions/classes/methods.
+            if (program.* == .program) parser.scanEvalContext(program.program, true, true) catch |err| {
+                try self.recordEvaluationDiagnostic(&parser, parser.errorLocation(), err);
+                return err;
+            };
+            const fresh: script_cache.Parsed = .{
+                .program = program,
+                .statement_locations = parser.statement_locations.items,
+                .strict = parser.strict,
+            };
+            // Stored before execution, which may bake values into the tree.
+            if (cache_dir) |dir| script_cache.store(self.gpa, agent.engineIo(), dir, owned_source, &source_digest, fresh);
+            break :parse fresh;
+        };
+        if (cached != null) {
+            self.script_cache_hits += 1;
+            if (retain_permanent_debug) {
+                try self.registerEvaluationDebugLocations(owned_source, parsed.statement_locations);
+            } else if (eval_code_owner_root) |root| {
+                const live_owner = machine.tempRoot(root, Value.obj(eval_code_owner.?)).asObj();
+                const owned_url = if (self.debug_eval_source_url.len > 0) try a.dupe(u8, self.debug_eval_source_url) else "";
+                try interp.Interpreter.ownedCodeArenaOf(live_owner).registerDebugLocations(
+                    owned_url,
+                    @max(self.debug_script_start_line, 1),
+                    parsed.statement_locations,
+                    self.root_shape,
+                );
+            }
+        }
+        const prog = parsed.program;
+        if (eval_code_owner_root) |root| {
+            machine.call_state.current_code_owner = machine.tempRoot(root, Value.obj(eval_code_owner.?)).asObj();
+        }
+        defer machine.call_state.current_code_owner = null;
         // Reserve the successful completion root before any host checkpoint or
         // attacker-controlled script can exhaust the bounded realm. Nested
         // helpers stack above this placeholder; replacing it after evaluation
@@ -11721,6 +11814,7 @@ pub const Context = struct {
             };
             switch (program_admission) {
                 .compiled => |chunk| {
+                    if (eval_code_owner != null) compiler.LazyFunction.markChunkReclaimable(chunk);
                     // Program bytecode has no frame: a loop whose block-scoped
                     // bindings a closure (or eval, or `with`) can observe gets a
                     // fresh Environment Record per iteration, resolved by name,
@@ -11778,6 +11872,15 @@ pub const Context = struct {
         if (is_host_entry and checkpoint_error == null) machine.drainHostCheckpoint(!top_level_failed) catch |err| {
             checkpoint_error = err;
         };
+        if (is_host_entry) {
+            self.clearKeptObjects();
+            if (self.gc_requested.load(.monotonic)) {
+                self.collectRequestedGarbage();
+                if (checkpoint_error == null) machine.drainHostCheckpoint(!top_level_failed) catch |err| {
+                    checkpoint_error = err;
+                };
+            }
+        }
         // Shell keepalive (threads mode): a pending Thread completion is a
         // pending settlement — the realm stays alive until every spawned
         // thread finishes (each drains its own queue and settles its
@@ -53155,3 +53258,108 @@ test "checkScriptSyntax, $262.evalScript, and dynamic SharedFunctionCode stay bo
         ctx.collectGarbage();
     }
 }
+
+test "named function expression self-binding shadows outer locals and respects inner shadowing" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = false, .enable_jit = false });
+    defer ctx.destroy();
+    const res = try ctx.evaluate(
+        \\(() => {
+        \\  "use strict";
+        \\  const W = { outer: true };
+        \\  const nfe = function W() { return [W === nfe, (() => W === nfe)(), W.name]; };
+        \\  const paramShadow = (function W(W) { return W; })(42);
+        \\  const localShadow = (function W() { const W = 99; return W; })();
+        \\  const blockShadow = (function W() { let outerW = W; { const W = 7; if (W !== 7) return false; } return outerW === blockFn; });
+        \\  const blockFn = blockShadow;
+        \\  let threwOnAssign = false;
+        \\  try { (function W() { W = 1; })(); } catch (e) { threwOnAssign = e instanceof TypeError; }
+        \\  const r = nfe();
+        \\  return r[0] && r[1] && r[2] === "W" && paramShadow === 42 && localShadow === 99 && blockFn() && threwOnAssign && W.outer === true;
+        \\})()
+    );
+    try std.testing.expect(res.isBoolean() and res.asBool());
+}
+
+test "strings above 64 MiB succeed up to V8/Node max string length" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = false, .enable_jit = false });
+    defer ctx.destroy();
+    const res = try ctx.evaluate(
+        \\(() => {
+        \\  const chunk = "a".repeat(1024 * 1024);
+        \\  const parts = [];
+        \\  for (let i = 0; i < 65; i++) parts.push(chunk);
+        \\  const joined = parts.join("");
+        \\  return joined.length === 65 * 1024 * 1024;
+        \\})()
+    );
+    try std.testing.expect(res.isBoolean() and res.asBool());
+}
+
+test "globalThis.gc() collects synchronously and supports async execution option" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    const before = ctx.gc.?.collections;
+    _ = try ctx.evaluate(
+        \\globalThis.wrs = [];
+        \\(function make() {
+        \\  for (let i = 0; i < 64; i++) globalThis.wrs.push(new WeakRef({ secret: i }));
+        \\})();
+    );
+    const swept = try ctx.evaluate(
+        \\gc();
+        \\globalThis.wrs.filter(w => w.deref() === undefined).length
+    );
+    try std.testing.expect(ctx.gc.?.collections > before);
+    try std.testing.expect(swept.isNumber() and swept.asNum() > 0);
+    _ = try ctx.evaluate(
+        \\globalThis.asyncDone = false;
+        \\gc({ type: "major", execution: "async" }).then(() => { globalThis.asyncDone = true; });
+    );
+    const done = try ctx.evaluate("globalThis.asyncDone === true");
+    try std.testing.expect(done.isBoolean() and done.asBool());
+}
+
+test "transient Context.evaluate scripts reclaim OwnedCodeArena in GC mode" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    // Warm up context arena and verify escaping closures stay alive across churn.
+    _ = try ctx.evaluate("globalThis.keptClosure = () => 'alive';");
+    const used_after_warmup = ctx.arena_state.queryUsed();
+    const debug_scripts_after_warmup = ctx.debug_scripts.items.len;
+    var buf: [256]u8 = undefined;
+    for (0..80) |i| {
+        const src = std.fmt.bufPrint(&buf, "/* pad_{d}_aaaaaaaaaaaaaaaaaaaaaaaaaaaa */ ({d} + 1);", .{ i, i }) catch unreachable;
+        const v = try ctx.evaluate(src);
+        try std.testing.expectEqual(@as(f64, @floatFromInt(i + 1)), v.asNum());
+    }
+    ctx.collectGarbage();
+    try std.testing.expectEqual(used_after_warmup, ctx.arena_state.queryUsed());
+    try std.testing.expectEqual(debug_scripts_after_warmup, ctx.debug_scripts.items.len);
+    const still_alive = try ctx.evaluate("globalThis.keptClosure() === 'alive'");
+    try std.testing.expect(still_alive.isBoolean() and still_alive.asBool());
+}
+
+test "large ArrayBuffers above 2 GiB use lazy mmap backing and reclaim on GC" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    const ok = try ctx.evaluate(
+        \\(() => {
+        \\  const offset = 4294967296;
+        \\  const len = 1000;
+        \\  const ab = new ArrayBuffer(offset + len);
+        \\  const view = new Uint8Array(ab, offset, len);
+        \\  if (view[0] !== 0 || view[len - 1] !== 0) return false;
+        \\  view[0] = 0x5a;
+        \\  view[len - 1] = 0xa5;
+        \\  const u2g = new Uint8Array(2 ** 31 + 16);
+        \\  u2g[2 ** 31 + 15] = 7;
+        \\  return ab.byteLength === offset + len && view[0] === 0x5a && view[len - 1] === 0xa5 && u2g.byteLength === 2 ** 31 + 16 && u2g[2 ** 31 + 15] === 7;
+        \\})()
+    );
+    try std.testing.expect(ok.isBoolean() and ok.asBool());
+    ctx.collectGarbage();
+}
+
+
+
