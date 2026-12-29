@@ -1532,8 +1532,18 @@ const CContextGroup = struct {
             self.destroy();
             return;
         }
-        if (self.retiring_precise_contexts.items.len != 0 and self.drainRetiringPreciseContexts()) return;
+        // Retiring a realm collects. In the middle of a script that would free
+        // what a host callback is about to return, or only holds on its own
+        // stack, so it waits for the next collection boundary.
+        if (self.retiring_precise_contexts.items.len != 0 and !self.isRunningScript() and
+            self.drainRetiringPreciseContexts()) return;
         _ = self.drainIfOwnedOnlyByRetiringRealms();
+    }
+
+    fn isRunningScript(self: *CContextGroup) bool {
+        if (self.primary.hasActiveInterpreters()) return true;
+        for (self.contexts.items) |context| if (context.hasActiveInterpreters()) return true;
+        return false;
     }
 
     fn setPendingException(self: *CContextGroup, exception: ?*Boxed) void {
@@ -40490,4 +40500,70 @@ test "C-API callback roots arguments across GC and JSValueMakeString preserves l
     const ok = JSEvaluateScript(ctx, check_script, null, null, 1, &exc) orelse return error.TestUnexpectedResult;
     try std.testing.expect(exc == null);
     try std.testing.expect(JSValueToBoolean(ctx, ok));
+}
+
+test "a script may close a context it opened and go on" {
+    const Host = struct {
+        var closing: [8]JSContextRef = @splat(null);
+        var opened: usize = 0;
+
+        fn set(ctx: JSContextRef, target: JSObjectRef, name: [*:0]const u8, stored: JSValueRef) void {
+            const key = JSStringCreateWithUTF8CString(name) orelse return;
+            defer JSStringRelease(key);
+            JSObjectSetProperty(ctx, target, key, stored, 0, null);
+        }
+
+        fn open(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, _: [*c]const JSValueRef, _: [*c]JSValueRef) callconv(.c) JSValueRef {
+            const sub = JSGlobalContextCreateInGroup(JSContextGetGroup(ctx), null) orelse return null;
+            const global = JSContextGetGlobalObject(sub);
+            closing[opened] = sub;
+            opened += 1;
+            const made = JSObjectMake(ctx, null, null);
+            set(ctx, made, "id", JSValueMakeNumber(ctx, @floatFromInt(opened - 1)));
+            set(ctx, made, "global", @ptrCast(global));
+            return @ptrCast(made);
+        }
+
+        fn close(ctx: JSContextRef, _: JSObjectRef, _: JSObjectRef, _: usize, args: [*c]const JSValueRef, _: [*c]JSValueRef) callconv(.c) JSValueRef {
+            const id: usize = @intFromFloat(JSValueToNumber(ctx, args[0], null));
+            JSGlobalContextRelease(closing[id]);
+            closing[id] = null;
+            return JSValueMakeBoolean(ctx, true);
+        }
+
+        fn install(ctx: JSContextRef, name: [*:0]const u8, callback: JSObjectCallAsFunctionCallback) void {
+            const key = JSStringCreateWithUTF8CString(name) orelse return;
+            defer JSStringRelease(key);
+            set(ctx, JSContextGetGlobalObject(ctx), name, @ptrCast(JSObjectMakeFunctionWithCallback(ctx, key, callback)));
+        }
+    };
+    Host.opened = 0;
+    const main = ZJSGlobalContextCreateGarbageCollected(false) orelse return error.ContextCreateFailed;
+    defer JSGlobalContextRelease(main);
+    Host.install(main, "open", Host.open);
+    Host.install(main, "close", Host.close);
+    const source = JSStringCreateWithUTF8CString(
+        \\(() => {
+        \\  let seen = '';
+        \\  for (let i = 0; i < 4; i++) {
+        \\    const one = open(); close(one.id);
+        \\    const other = open();
+        \\    seen += typeof other.global + ' ';
+        \\    close(other.id);
+        \\    seen += typeof other.global + ' ';
+        \\  }
+        \\  return seen;
+        \\})()
+    ) orelse return error.OutOfMemory;
+    defer JSStringRelease(source);
+    var exception: JSValueRef = null;
+    const result = JSEvaluateScript(main, source, null, null, 1, &exception) orelse return error.UnexpectedException;
+    const text = JSValueToStringCopy(main, result, null) orelse return error.OutOfMemory;
+    defer JSStringRelease(text);
+    try std.testing.expect(JSStringIsEqualToUTF8CString(text, "object object object object object object object object "));
+    // The closed contexts go with the next collection, now that nothing holds their globals.
+    const group: *CContextGroup = @ptrCast(@alignCast(ctxFrom(main).?.c_api_group.?));
+    try std.testing.expect(group.retiring_precise_contexts.items.len > 0);
+    JSGarbageCollect(main);
+    try std.testing.expectEqual(@as(usize, 0), group.retiring_precise_contexts.items.len);
 }

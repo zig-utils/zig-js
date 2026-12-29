@@ -7111,11 +7111,14 @@ pub const Context = struct {
         return @constCast(&self.teardown_stop).load(.acquire);
     }
 
-    fn preciseRealmIsQuiescent(self: *Context) bool {
+    pub fn hasActiveInterpreters(self: *Context) bool {
         self.lockActiveInterpreters();
-        const has_active_interpreters = self.active_interpreters.items.len != 0;
-        self.unlockActiveInterpreters();
-        if (has_active_interpreters) return false;
+        defer self.unlockActiveInterpreters();
+        return self.active_interpreters.items.len != 0;
+    }
+
+    fn preciseRealmIsQuiescent(self: *Context) bool {
+        if (self.hasActiveInterpreters()) return false;
         if (self.gil) |g| {
             g.lockApi();
             const has_live_thread_or_task = g.tasks_queued.load(.acquire) != 0 or
