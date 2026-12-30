@@ -226,6 +226,7 @@ pub const StringAuxKind = enum(u8) {
     external_owner,
     intern_owner,
     bound_name,
+    joined,
     utf16_index,
     static_utf16_index,
 };
@@ -302,6 +303,52 @@ fn boundNameOwnerFromRaw(raw: ?*anyopaque) ?*BoundNameOwner {
     const unaligned: *align(1) const BoundNameOwner = @fieldParentPtr("aux_header", header);
     return @alignCast(@constCast(unaligned));
 }
+
+/// Shared append storage for a string that grows by `+=`. Copying the whole
+/// left operand each time makes building a page one piece at a time quadratic.
+/// Each StringCell still exposes one ordinary immutable flat slice, which
+/// starts at the first byte of the allocation. An append claims the free bytes
+/// right after its left operand and writes only the right one there. A string
+/// that is no longer the longest in its allocation cannot claim them, so a
+/// second append to it copies, and no cell ever sees its bytes change.
+pub const JoinedBacking = struct {
+    aux_header: StringAuxHeader = .{ .kind = .joined },
+    /// One for every StringCell whose bytes are in `allocation`.
+    refs: std.atomic.Value(usize) = .init(1),
+    allocator: std.mem.Allocator,
+    /// The owning realm's `gc_string_bytes_live`, which counts `allocation`.
+    bytes_live: *usize,
+    allocation: []u8,
+    /// End of the longest string stored here.
+    used: std.atomic.Value(usize),
+
+    fn create(allocator: std.mem.Allocator, bytes_live: *usize, first: []const u8, required: usize) std.mem.Allocator.Error!*JoinedBacking {
+        const allocation = try allocator.alloc(u8, required +| required / 2);
+        errdefer allocator.free(allocation);
+        const self = try allocator.create(JoinedBacking);
+        @memcpy(allocation[0..first.len], first);
+        self.* = .{
+            .allocator = allocator,
+            .bytes_live = bytes_live,
+            .allocation = allocation,
+            .used = .init(required),
+        };
+        _ = @atomicRmw(usize, bytes_live, .Add, allocation.len, .monotonic);
+        if (@import("builtin").is_test) joined_backings_for_testing += 1;
+        return self;
+    }
+
+    fn release(self: *JoinedBacking) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        _ = @atomicRmw(usize, self.bytes_live, .Sub, self.allocation.len, .monotonic);
+        const allocator = self.allocator;
+        allocator.free(self.allocation);
+        allocator.destroy(self);
+    }
+};
+
+/// Allocations this thread made for growing strings.
+pub threadlocal var joined_backings_for_testing: usize = 0;
 
 /// Context-owned exact-once obligation for an embedder string allocation.
 /// The StringCell keeps this pointer until collection; the Context owns the
@@ -633,11 +680,11 @@ pub const StringCell = struct {
     fn ensureContentHash(self: *const StringCell, pending: u64) u64 {
         std.debug.assert(pending & hash_ready_flag == 0);
         // Ordinary flat-latin1 cells are eager because their physical bytes are
-        // not the canonical StringData hash input. Bound-name cells deliberately
+        // not the canonical StringData hash input. Bound-name and joined cells
         // defer this O(length) work so constructing a chain stays linear; hash
         // their flat bytes as canonical WTF-8 without allocating.
         const content_hash = if (isFlatLatin1(pending)) blk: {
-            std.debug.assert(self.boundNameOwner() != null);
+            std.debug.assert(self.boundNameOwner() != null or self.joinedBacking() != null);
             var hasher = std.hash.XxHash3.init(0);
             var buf: [256]u8 = undefined;
             var pos: usize = 0;
@@ -774,6 +821,25 @@ pub const StringCell = struct {
 
     fn boundNameOwner(self: *const StringCell) ?*BoundNameOwner {
         return boundNameOwnerFromRaw(priorOwner(self.aux.load(.acquire)));
+    }
+
+    fn joinedBacking(self: *const StringCell) ?*JoinedBacking {
+        const owner = priorOwner(self.aux.load(.acquire)) orelse return null;
+        if (stringAuxKind(owner) != .joined) return null;
+        const header: *const StringAuxHeader = @ptrCast(owner);
+        const unaligned: *align(1) const JoinedBacking = @fieldParentPtr("aux_header", header);
+        return @alignCast(@constCast(unaligned));
+    }
+
+    /// Release a joined cell's share of its storage, which updates the owning
+    /// realm's byte count. Remove a dynamic UTF-16 index first. False for every
+    /// other cell.
+    pub fn deinitJoined(self: *StringCell) bool {
+        const backing = self.joinedBacking() orelse return false;
+        std.debug.assert(indexFromAux(self.aux.load(.acquire)) == null);
+        self.aux.store(null, .release);
+        backing.release();
+        return true;
     }
 
     pub fn isBoundName(self: *const StringCell) bool {
@@ -1361,6 +1427,111 @@ pub fn prepareBoundNameWithCounter(
     };
 }
 
+/// Shorter results are cheaper to copy than to share.
+const joined_min_bytes: usize = 1024;
+
+pub const PreparedJoined = struct {
+    bytes: []const u8,
+    hash: u64,
+    backing: *JoinedBacking,
+    left_len: usize,
+
+    /// Give the bytes back when no cell could be made for them.
+    pub fn deinit(self: PreparedJoined) void {
+        _ = self.backing.used.cmpxchgStrong(self.bytes.len, self.left_len, .acq_rel, .monotonic);
+        self.backing.release();
+    }
+};
+
+/// Prepare `left + right` in storage that can grow, or null when the ordinary
+/// exact copy is the better or only choice: a short result, a right operand
+/// longer than the left, an operand whose representation the result cannot
+/// keep, or halves of a surrogate pair that meet. The content hash stays lazy,
+/// as hashing every longer prefix would be quadratic again.
+///
+/// Allocation may collect and move cells, so nothing reads `left` or `right`
+/// after the first one. Their bytes do not move, and the caller roots both.
+pub fn prepareJoined(
+    allocator: std.mem.Allocator,
+    left: *const StringCell,
+    right: *const StringCell,
+    bytes_live: *usize,
+) std.mem.Allocator.Error!?PreparedJoined {
+    const left_bytes = left.bytes;
+    const right_bytes = right.bytes;
+    if (right_bytes.len == 0 or right_bytes.len > left_bytes.len) return null;
+    if (left_bytes.len + right_bytes.len < joined_min_bytes) return null;
+
+    const left_state = left.hashState();
+    const right_state = right.hashState();
+    const classification = left_state & right_state & classification_mask;
+    // One byte per unit only while both operands are Latin-1.
+    var right_len = right_bytes.len;
+    var encode_right = false;
+    if (classification & latin1_flag == 0) {
+        if (isFlatLatin1(left_state)) return null;
+        if (isFlatLatin1(right_state)) {
+            encode_right = true;
+            for (right_bytes) |byte| right_len += @intFromBool(byte >= 0x80);
+        } else if (endsWithHighSurrogate(left_bytes) and startsWithLowSurrogate(right_bytes)) return null;
+    }
+    const units = left.utf16Len() + right.utf16Len();
+    const length = left_bytes.len + right_len;
+
+    const backing = claimed: {
+        if (left.joinedBacking()) |backing| {
+            // Another realm's storage counts against that realm.
+            if (backing.bytes_live == bytes_live and length <= backing.allocation.len and
+                backing.used.cmpxchgStrong(left_bytes.len, length, .acq_rel, .monotonic) == null)
+            {
+                _ = backing.refs.fetchAdd(1, .monotonic);
+                break :claimed backing;
+            }
+        }
+        break :claimed try JoinedBacking.create(allocator, bytes_live, left_bytes, length);
+    };
+    const target = backing.allocation[left_bytes.len..length];
+    if (encode_right) {
+        var written: usize = 0;
+        for (right_bytes) |byte| {
+            if (byte < 0x80) {
+                target[written] = byte;
+                written += 1;
+            } else {
+                target[written] = 0xC0 | (byte >> 6);
+                target[written + 1] = 0x80 | (byte & 0x3F);
+                written += 2;
+            }
+        }
+        std.debug.assert(written == target.len);
+    } else @memcpy(target, right_bytes);
+    return .{
+        .bytes = backing.allocation[0..length],
+        .hash = classification | @min(units, utf16_length_unknown),
+        .backing = backing,
+        .left_len = left_bytes.len,
+    };
+}
+
+/// Both take canonical WTF-8, where a surrogate is the lead 0xED followed by
+/// 0xA0-0xAF for a high half and 0xB0-0xBF for a low one.
+fn endsWithHighSurrogate(bytes: []const u8) bool {
+    if (bytes.len < 3) return false;
+    const tail = bytes[bytes.len - 3 ..];
+    return tail[0] == 0xED and tail[1] >= 0xA0 and tail[1] <= 0xAF;
+}
+
+fn startsWithLowSurrogate(bytes: []const u8) bool {
+    return bytes.len >= 3 and bytes[0] == 0xED and bytes[1] >= 0xB0;
+}
+
+/// `left + right` in shared growing storage, or null when the caller should
+/// build an exact copy. Only a collected heap can release shared storage.
+pub fn createJoinedCell(left: *const StringCell, right: *const StringCell) std.mem.Allocator.Error!?*StringCell {
+    const factory = active_managed_factory orelse return null;
+    return factory.create_joined(factory.context, left, right);
+}
+
 pub fn createBoundNameCell(
     allocator: std.mem.Allocator,
     source: *const StringCell,
@@ -1430,6 +1601,7 @@ pub const ManagedFactory = struct {
     create_owned: *const fn (*anyopaque, std.mem.Allocator, []u8) std.mem.Allocator.Error!*StringCell,
     create_ascii_affixes: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, bool, []const u8) std.mem.Allocator.Error!*StringCell,
     create_bound_name: *const fn (*anyopaque, std.mem.Allocator, *const StringCell) std.mem.Allocator.Error!*StringCell,
+    create_joined: *const fn (*anyopaque, *const StringCell, *const StringCell) std.mem.Allocator.Error!?*StringCell,
 };
 
 threadlocal var active_managed_factory: ?ManagedFactory = null;

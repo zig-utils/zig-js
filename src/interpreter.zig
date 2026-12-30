@@ -26515,6 +26515,13 @@ pub const Interpreter = struct {
 
     fn concatStringSequence(self: *Interpreter, strings: []const Value) EvalError!Value {
         std.debug.assert(strings.len != 0);
+        // `text += piece` writes only the piece. The canonical form is at most
+        // twice as long as what is stored, so this stays under the length cap.
+        if (strings.len == 2 and
+            strings[0].asStringCell().bytes.len +| strings[1].asStringCell().bytes.len <= max_string_bytes / 2)
+        {
+            if (try Value.strJoined(strings[0], strings[1])) |joined| return joined;
+        }
         // Coercion is already complete. Size the canonical WTF-8 result before
         // allocating it, while accounting for surrogate pairs formed across
         // empty pieces, then stream every physical representation exactly once.

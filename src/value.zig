@@ -8807,6 +8807,12 @@ pub const Value = extern struct {
     pub inline fn strOwned(allocator: std.mem.Allocator, s: []u8) std.mem.Allocator.Error!Value {
         return boxed(tag_string, @intFromPtr(try strcell.createCellOwned(allocator, s)));
     }
+    /// `left + right` in storage the next append can extend, or null when the
+    /// caller should build an exact copy.
+    pub fn strJoined(left: Value, right: Value) std.mem.Allocator.Error!?Value {
+        const cell = try strcell.createJoinedCell(left.asStringCell(), right.asStringCell()) orelse return null;
+        return boxed(tag_string, @intFromPtr(cell));
+    }
     pub inline fn boundName(allocator: std.mem.Allocator, source: Value) std.mem.Allocator.Error!Value {
         std.debug.assert(source.isString());
         return boxed(tag_string, @intFromPtr(try strcell.createBoundNameCell(allocator, source.asStringCell())));

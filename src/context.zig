@@ -49911,6 +49911,66 @@ test "enable_gc: bound-name prepend backing is accounted and reclaimed" {
     try std.testing.expectEqual(baseline, ctx.gc_string_bytes_live);
 }
 
+test "enable_gc: a string grown by appending shares its storage and frees it" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    ctx.collectGarbage();
+    const baseline = ctx.gc_string_bytes_live;
+    const backings = strcell.joined_backings_for_testing;
+
+    try std.testing.expectEqual(@as(f64, 200_000), (try ctx.evaluate(
+        \\globalThis.__text = "";
+        \\for (let i = 0; i < 200000; i++) __text += "abcdefghij"[i % 10];
+        \\__text.length
+    )).asNum());
+    // Each new allocation is half as large again, so few are needed.
+    try std.testing.expect(strcell.joined_backings_for_testing - backings < 20);
+    ctx.collectGarbage();
+    try std.testing.expect(ctx.gc_string_bytes_live - baseline < 200_000 * 2);
+
+    _ = try ctx.evaluate("globalThis.__text = undefined");
+    ctx.collectGarbage();
+    try std.testing.expectEqual(baseline, ctx.gc_string_bytes_live);
+}
+
+test "enable_gc: appended strings keep their own content in every representation" {
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        try std.testing.expectEqualStrings("ok", (try ctx.evaluate(
+            \\const pieces = ["plain", "caf\u00e9\u00ff", "\u4f60\u597d", "\u{1F600}", "\uD83D", "\uDE00", "", "x"];
+            \\const units = text => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)).join();
+            \\function check() {
+            \\  for (const first of pieces) for (const second of pieces) for (const third of pieces) {
+            \\    let text = first.repeat(300) + "-".repeat(1100), expected = units(text);
+            \\    if (!text.length) continue;
+            \\    const kept = [];
+            \\    for (const piece of [second, third, second, "-", third]) {
+            \\      const before = text, was = expected;
+            \\      text += piece;
+            \\      expected = piece ? was + "," + units(piece) : was;
+            \\      // Appending to an older string must not touch the newer one.
+            \\      const other = before + "branch";
+            \\      kept.push([before, was], [text, expected], [other, was + "," + units("branch")]);
+            \\    }
+            \\    $vm.gc();
+            \\    for (const [value, want] of kept) {
+            \\      if (units(value) !== want) return "content " + [first, second, third].map(units).join("|");
+            \\      const copy = String.fromCharCode(...want.split(",").map(Number));
+            \\      if (value !== copy || !new Set([value]).has(copy)) return "equality " + [first, second, third].map(units).join("|");
+            \\    }
+            \\  }
+            \\  return "ok";
+            \\}
+            \\check()
+        )).asStr());
+    }
+}
+
 test "enable_gc: moving StringCell preserves and finalizes UTF-16 index" {
     const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
     defer ctx.destroy();

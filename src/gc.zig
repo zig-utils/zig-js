@@ -5648,16 +5648,18 @@ pub const Binding = struct {
                     string.setExternalOwner(null);
                 }
                 string.deinitUtf16Index(ctx.gpa);
-                const is_bound_name = string.isBoundName();
-                const released_bytes = string.deinitBoundName(ctx.gpa);
-                if (!is_bound_name and string.bytes.len > 0) ctx.gpa.free(@constCast(string.bytes));
-                _ = @atomicRmw(
-                    usize,
-                    &ctx.gc_string_bytes_live,
-                    .Sub,
-                    if (is_bound_name) released_bytes else string.bytes.len,
-                    .monotonic,
-                );
+                if (!string.deinitJoined()) {
+                    const is_bound_name = string.isBoundName();
+                    const released_bytes = string.deinitBoundName(ctx.gpa);
+                    if (!is_bound_name and string.bytes.len > 0) ctx.gpa.free(@constCast(string.bytes));
+                    _ = @atomicRmw(
+                        usize,
+                        &ctx.gc_string_bytes_live,
+                        .Sub,
+                        if (is_bound_name) released_bytes else string.bytes.len,
+                        .monotonic,
+                    );
+                }
                 string.bytes = &.{};
                 string.setGcManaged(false);
             },
@@ -6291,6 +6293,7 @@ pub fn setActiveHeap(h: ?*anyopaque) ?*anyopaque {
             .create_owned = allocManagedStringOwned,
             .create_ascii_affixes = allocManagedStringAsciiAffixes,
             .create_bound_name = allocManagedBoundName,
+            .create_joined = allocManagedJoined,
         });
         _ = gc_runtime.setBarrier(raw, barrierThunk, weakBarrierThunk, managedBarrierThunk);
         _ = gc_runtime.setStableIdentity(raw, stableIdentityThunk, stableIdentityEpochThunk);
@@ -6508,6 +6511,25 @@ fn allocManagedBoundName(
         prepared.owner.backing.bytes_live = &realm.gc_string_bytes_live;
         _ = @atomicRmw(usize, &realm.gc_string_bytes_live, .Add, prepared.new_backing_bytes, .monotonic);
     }
+    return cell;
+}
+
+fn allocManagedJoined(
+    raw: *anyopaque,
+    left: *const StringCell,
+    right: *const StringCell,
+) std.mem.Allocator.Error!?*StringCell {
+    const heap: *Heap = @ptrCast(@alignCast(raw));
+    const realm = active_realm_context orelse heap.ctx.context;
+    const prepared = try strcell.prepareJoined(realm.gpa, left, right, &realm.gc_string_bytes_live) orelse return null;
+    errdefer prepared.deinit();
+    const cell = try takeManagedStringCell(heap, realm);
+    cell.* = .{
+        .bytes = prepared.bytes,
+        .hash = prepared.hash,
+        .aux = .init(@ptrCast(&prepared.backing.aux_header)),
+    };
+    cell.setGcManaged(true);
     return cell;
 }
 
