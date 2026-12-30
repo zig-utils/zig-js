@@ -77729,6 +77729,8 @@ test "RegExp budget exhaustion throws without resetting lastIndex" {
     const program = compiled.program();
     try std.testing.expect(program.backtrack_engine != null);
     program.backtrack_engine.?.max_steps = 25;
+    // Without the share every start position gets on top of the budget.
+    program.backtrack_engine.?.steps_per_start = 0;
     compiled.release();
 
     for (0..3) |entry| {
