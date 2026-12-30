@@ -5649,13 +5649,20 @@ pub const Binding = struct {
                 }
                 string.deinitUtf16Index(ctx.gpa);
                 const is_bound_name = string.isBoundName();
-                const released_bytes = string.deinitBoundName(ctx.gpa);
-                if (!is_bound_name and string.bytes.len > 0) ctx.gpa.free(@constCast(string.bytes));
+                const is_append_buf = !is_bound_name and string.isAppendBuf();
+                const shared_backing = is_bound_name or is_append_buf;
+                const released_bytes = if (is_bound_name)
+                    string.deinitBoundName(ctx.gpa)
+                else if (is_append_buf)
+                    string.deinitAppendBuf(ctx.gpa)
+                else
+                    0;
+                if (!shared_backing and string.bytes.len > 0) ctx.gpa.free(@constCast(string.bytes));
                 _ = @atomicRmw(
                     usize,
                     &ctx.gc_string_bytes_live,
                     .Sub,
-                    if (is_bound_name) released_bytes else string.bytes.len,
+                    if (shared_backing) released_bytes else string.bytes.len,
                     .monotonic,
                 );
                 string.bytes = &.{};
@@ -6291,6 +6298,7 @@ pub fn setActiveHeap(h: ?*anyopaque) ?*anyopaque {
             .create_owned = allocManagedStringOwned,
             .create_ascii_affixes = allocManagedStringAsciiAffixes,
             .create_bound_name = allocManagedBoundName,
+            .create_append = allocManagedAppend,
         });
         _ = gc_runtime.setBarrier(raw, barrierThunk, weakBarrierThunk, managedBarrierThunk);
         _ = gc_runtime.setStableIdentity(raw, stableIdentityThunk, stableIdentityEpochThunk);
@@ -6506,6 +6514,37 @@ fn allocManagedBoundName(
     cell.setGcManaged(true);
     if (prepared.new_backing_bytes > 0) {
         prepared.owner.backing.bytes_live = &realm.gc_string_bytes_live;
+        _ = @atomicRmw(usize, &realm.gc_string_bytes_live, .Add, prepared.new_backing_bytes, .monotonic);
+    }
+    return cell;
+}
+
+fn allocManagedAppend(
+    raw: *anyopaque,
+    _: std.mem.Allocator,
+    lhs: *const StringCell,
+    rhs: *const StringCell,
+    max_bytes: usize,
+) std.mem.Allocator.Error!?*StringCell {
+    const heap: *Heap = @ptrCast(@alignCast(raw));
+    const realm = active_realm_context orelse heap.ctx.context;
+    const prepared = try strcell.prepareAppendWithCounter(
+        realm.gpa,
+        lhs,
+        rhs,
+        max_bytes,
+        &realm.gc_string_bytes_live,
+    ) orelse return null;
+    errdefer prepared.deinit(realm.gpa);
+    const cell = try takeManagedStringCell(heap, realm);
+    cell.* = .{
+        .bytes = prepared.bytes,
+        .hash = prepared.hash,
+        .aux = .init(@ptrCast(&prepared.backing.aux_header)),
+    };
+    cell.setGcManaged(true);
+    if (prepared.new_backing_bytes > 0) {
+        prepared.backing.bytes_live = &realm.gc_string_bytes_live;
         _ = @atomicRmw(usize, &realm.gc_string_bytes_live, .Add, prepared.new_backing_bytes, .monotonic);
     }
     return cell;

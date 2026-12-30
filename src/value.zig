@@ -8811,6 +8811,16 @@ pub const Value = extern struct {
         std.debug.assert(source.isString());
         return boxed(tag_string, @intFromPtr(try strcell.createBoundNameCell(allocator, source.asStringCell())));
     }
+    pub inline fn tryAppendString(
+        allocator: std.mem.Allocator,
+        lhs: Value,
+        rhs: Value,
+        max_bytes: usize,
+    ) std.mem.Allocator.Error!?Value {
+        std.debug.assert(lhs.isString() and rhs.isString());
+        const cell = try strcell.tryCreateAppendCell(allocator, lhs.asStringCell(), rhs.asStringCell(), max_bytes) orelse return null;
+        return boxed(tag_string, @intFromPtr(cell));
+    }
     pub inline fn strCell(cell: *const StringCell) Value {
         return boxed(tag_string, @intFromPtr(cell));
     }

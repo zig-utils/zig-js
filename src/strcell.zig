@@ -16,6 +16,7 @@
 //! multi-threaded convergence) and is also used by the engine's live `Value`
 //! representation.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const agent = @import("agent.zig");
 const gc_runtime = @import("gc_runtime.zig");
@@ -226,6 +227,7 @@ pub const StringAuxKind = enum(u8) {
     external_owner,
     intern_owner,
     bound_name,
+    append_buf,
     utf16_index,
     static_utf16_index,
 };
@@ -300,6 +302,48 @@ fn boundNameOwnerFromRaw(raw: ?*anyopaque) ?*BoundNameOwner {
     if (stringAuxKind(owner) != .bound_name) return null;
     const header: *const StringAuxHeader = @ptrCast(owner);
     const unaligned: *align(1) const BoundNameOwner = @fieldParentPtr("aux_header", header);
+    return @alignCast(@constCast(unaligned));
+}
+
+/// Shared append-only backing for amortized O(1) string concatenation (`s += ch`).
+/// Each StringCell still exposes one ordinary immutable flat slice (`allocation[0..len]`).
+/// Appending at the live tail atomically claims `[old_len..new_len]` via `committed_len`
+/// compare-and-swap so earlier snapshots stay byte-for-byte immutable and concurrent
+/// branches cleanly allocate a fresh backing. Putting `aux_header` inline avoids any
+/// per-cell wrapper allocation.
+pub const AppendBacking = struct {
+    aux_header: StringAuxHeader = .{ .kind = .append_buf },
+    refs: std.atomic.Value(usize) = .init(1),
+    allocator: std.mem.Allocator,
+    bytes_live: ?*usize = null,
+    allocation: []u8,
+    committed_len: std.atomic.Value(usize),
+
+    pub fn retain(self: *AppendBacking) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *AppendBacking, fallback_allocator: std.mem.Allocator) usize {
+        _ = fallback_allocator;
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return 0;
+        const bytes = self.allocation.len;
+        const owner_alloc = self.allocator;
+        const counter = self.bytes_live;
+        owner_alloc.free(self.allocation);
+        owner_alloc.destroy(self);
+        if (counter) |ptr| {
+            _ = @atomicRmw(usize, ptr, .Sub, bytes, .monotonic);
+            return 0;
+        }
+        return bytes;
+    }
+};
+
+fn appendBackingFromRaw(raw: ?*anyopaque) ?*AppendBacking {
+    const owner = raw orelse return null;
+    if (stringAuxKind(owner) != .append_buf) return null;
+    const header: *const StringAuxHeader = @ptrCast(owner);
+    const unaligned: *align(1) const AppendBacking = @fieldParentPtr("aux_header", header);
     return @alignCast(@constCast(unaligned));
 }
 
@@ -637,7 +681,7 @@ pub const StringCell = struct {
         // defer this O(length) work so constructing a chain stays linear; hash
         // their flat bytes as canonical WTF-8 without allocating.
         const content_hash = if (isFlatLatin1(pending)) blk: {
-            std.debug.assert(self.boundNameOwner() != null);
+            std.debug.assert(self.boundNameOwner() != null or self.appendBacking() != null);
             var hasher = std.hash.XxHash3.init(0);
             var buf: [256]u8 = undefined;
             var pos: usize = 0;
@@ -790,6 +834,24 @@ pub const StringCell = struct {
         const released = owner.backing.release(allocator);
         allocator.destroy(owner);
         return released;
+    }
+
+    pub fn appendBacking(self: *const StringCell) ?*AppendBacking {
+        return appendBackingFromRaw(priorOwner(self.aux.load(.acquire)));
+    }
+
+    pub fn isAppendBuf(self: *const StringCell) bool {
+        return self.appendBacking() != null;
+    }
+
+    /// Release the shared append backing. Callers must first remove a dynamic
+    /// UTF-16 index so `priorOwner` is again direct. Returns the backing bytes
+    /// actually freed when not already accounted through `bytes_live`.
+    pub fn deinitAppendBuf(self: *StringCell, allocator: std.mem.Allocator) usize {
+        const backing = self.appendBacking() orelse return 0;
+        std.debug.assert(indexFromAux(self.aux.load(.acquire)) == null);
+        self.aux.store(null, .release);
+        return backing.release(allocator);
     }
 
     fn linearCodeUnitAt(self: *const StringCell, index: usize) ?Utf16CodeUnit {
@@ -1082,7 +1144,7 @@ pub fn storedImage(allocator: std.mem.Allocator, canon: []u8, h: u64) std.mem.Al
 /// which is precisely the silent "slice-then-build" corruption that a mixed
 /// flat/WTF-8 world otherwise hides. Compiled out entirely in release builds.
 pub fn debugAssertWtf8(bytes: []const u8) void {
-    if (!std.debug.runtime_safety) return;
+    if (builtin.mode != .debug) return;
     var i: usize = 0;
     while (i < bytes.len) {
         const b = bytes[i];
@@ -1378,6 +1440,184 @@ pub fn createBoundNameCell(
     return cell;
 }
 
+pub const append_buf_min_lhs: usize = 64;
+const append_buf_min_backing: usize = 128;
+
+fn appendBackingCapacity(required: usize, max_bytes: usize) std.mem.Allocator.Error!usize {
+    var capacity = append_buf_min_backing;
+    while (capacity < required) {
+        const doubled = std.math.mul(usize, capacity, 2) catch {
+            return if (required <= max_bytes) max_bytes else error.OutOfMemory;
+        };
+        if (doubled >= max_bytes) return @max(required, max_bytes);
+        capacity = doubled;
+    }
+    return capacity;
+}
+
+fn endsWithHighSurrogateWtf8(bytes: []const u8) bool {
+    if (bytes.len < 3) return false;
+    const unit = Utf16CodeUnitIterator.wtf8SurrogateAt(bytes, bytes.len - 3) orelse return false;
+    return unit >= 0xD800 and unit <= 0xDBFF;
+}
+
+fn startsWithLowSurrogateWtf8(bytes: []const u8) bool {
+    const unit = Utf16CodeUnitIterator.wtf8SurrogateAt(bytes, 0) orelse return false;
+    return unit >= 0xDC00 and unit <= 0xDFFF;
+}
+
+pub const PreparedAppend = struct {
+    bytes: []const u8,
+    hash: u64,
+    backing: *AppendBacking,
+    new_backing_bytes: usize,
+
+    pub fn deinit(self: PreparedAppend, allocator: std.mem.Allocator) void {
+        _ = self.backing.release(allocator);
+    }
+};
+
+/// Prepare `lhs + rhs` in an amortized-growth append-only backing when `lhs`
+/// and `rhs` can concatenate without re-encoding `lhs` or merging a surrogate
+/// pair across the boundary. Returns `null` when a one-time representation
+/// upgrade (`flat-latin1 + non-latin1`), surrogate-pair merge, or ceiling
+/// proximity requires the general canonical concatenation path.
+pub fn prepareAppendWithCounter(
+    allocator: std.mem.Allocator,
+    lhs: *const StringCell,
+    rhs: *const StringCell,
+    max_bytes: usize,
+    expected_bytes_live: ?*usize,
+) std.mem.Allocator.Error!?PreparedAppend {
+    if (lhs.bytes.len == 0 or rhs.bytes.len == 0) return null;
+    if (lhs.bytes.len < append_buf_min_lhs and lhs.appendBacking() == null) return null;
+
+    const lhs_state = lhs.hashState();
+    const rhs_state = rhs.hashState();
+    const lhs_ascii = (lhs_state & ascii_flag) != 0;
+    const rhs_ascii = (rhs_state & ascii_flag) != 0;
+    const lhs_flat = isFlatLatin1(lhs_state);
+    const rhs_flat = isFlatLatin1(rhs_state);
+    const lhs_latin1 = (lhs_state & latin1_flag) != 0;
+    const rhs_latin1 = (rhs_state & latin1_flag) != 0;
+
+    // Flat-latin1 lhs followed by >0xFF WTF-8 rhs requires upgrading lhs to WTF-8
+    // once; let the general path handle that transition cleanly.
+    if (lhs_flat and !rhs_latin1) return null;
+
+    const encode_rhs_flat_to_wtf8 = !lhs_latin1 and rhs_flat;
+    var rhs_write_len = rhs.bytes.len;
+    if (encode_rhs_flat_to_wtf8) {
+        for (rhs.bytes) |byte| {
+            if (byte >= 0x80)
+                rhs_write_len = std.math.add(usize, rhs_write_len, 1) catch return error.OutOfMemory;
+        }
+    }
+
+    // Surrogate-pair join across boundary only applies when both sides are WTF-8.
+    if (!lhs_latin1 and !rhs_latin1) {
+        if (endsWithHighSurrogateWtf8(lhs.bytes) and startsWithLowSurrogateWtf8(rhs.bytes)) return null;
+    }
+
+    const new_len = std.math.add(usize, lhs.bytes.len, rhs_write_len) catch return null;
+    // Flat-latin1 strings can expand up to 2x in canonical WTF-8; defer near
+    // the ceiling so the exact canonical-length RangeError check always runs.
+    const result_is_flat = (lhs_ascii and rhs_flat) or (lhs_flat and rhs_latin1);
+    const ceiling = if (result_is_flat) max_bytes / 2 else max_bytes;
+    if (new_len > ceiling) return null;
+
+    const result_class: u64 = if (lhs_ascii and rhs_ascii)
+        (ascii_flag | latin1_flag)
+    else if (result_is_flat)
+        latin1_flag
+    else
+        0;
+
+    const units = std.math.add(usize, lhs.utf16Len(), rhs.utf16Len()) catch return null;
+    const hash = result_class |
+        (if (units < utf16_length_unknown) @as(u64, @intCast(units)) else utf16_length_unknown);
+
+    var backing: *AppendBacking = undefined;
+    var new_backing_bytes: usize = 0;
+    var reused = false;
+
+    if (lhs.appendBacking()) |existing| {
+        const same_allocator = existing.allocator.ptr == allocator.ptr and
+            existing.allocator.vtable == allocator.vtable and
+            existing.bytes_live == expected_bytes_live;
+        if (same_allocator and
+            lhs.bytes.ptr == existing.allocation.ptr and
+            new_len <= existing.allocation.len and
+            existing.committed_len.cmpxchgStrong(lhs.bytes.len, new_len, .acq_rel, .monotonic) == null)
+        {
+            existing.retain();
+            backing = existing;
+            reused = true;
+        }
+    }
+
+    if (!reused) {
+        const capacity = try appendBackingCapacity(new_len, ceiling);
+        const allocation = try allocator.alloc(u8, capacity);
+        errdefer allocator.free(allocation);
+        backing = try allocator.create(AppendBacking);
+        errdefer allocator.destroy(backing);
+        backing.* = .{
+            .allocator = allocator,
+            .allocation = allocation,
+            .committed_len = .init(new_len),
+        };
+        @memcpy(allocation[0..lhs.bytes.len], lhs.bytes);
+        new_backing_bytes = capacity;
+    }
+
+    const dest = backing.allocation[lhs.bytes.len..new_len];
+    if (encode_rhs_flat_to_wtf8) {
+        var out: usize = 0;
+        for (rhs.bytes) |byte| {
+            if (byte < 0x80) {
+                dest[out] = byte;
+                out += 1;
+            } else {
+                dest[out] = @intCast(0xC0 | (byte >> 6));
+                dest[out + 1] = @intCast(0x80 | (byte & 0x3F));
+                out += 2;
+            }
+        }
+        std.debug.assert(out == dest.len);
+    } else {
+        @memcpy(dest, rhs.bytes);
+    }
+
+    const result_bytes = backing.allocation[0..new_len];
+    if (!result_is_flat) debugAssertWtf8(result_bytes);
+    return .{
+        .bytes = result_bytes,
+        .hash = hash,
+        .backing = backing,
+        .new_backing_bytes = new_backing_bytes,
+    };
+}
+
+pub fn tryCreateAppendCell(
+    allocator: std.mem.Allocator,
+    lhs: *const StringCell,
+    rhs: *const StringCell,
+    max_bytes: usize,
+) std.mem.Allocator.Error!?*StringCell {
+    if (active_managed_factory) |factory|
+        return factory.create_append(factory.context, allocator, lhs, rhs, max_bytes);
+    const prepared = try prepareAppendWithCounter(allocator, lhs, rhs, max_bytes, null) orelse return null;
+    errdefer prepared.deinit(allocator);
+    const cell = try allocator.create(StringCell);
+    cell.* = .{
+        .bytes = prepared.bytes,
+        .hash = prepared.hash,
+        .aux = .init(@ptrCast(&prepared.backing.aux_header)),
+    };
+    return cell;
+}
+
 /// Allocate a fresh (un-interned) cell that owns a (surrogate-canonicalized) copy
 /// of `bytes`. This is the minimal constructor the NaN-box `Value` representation
 /// needs; interning is optional (below). `allocator` owns both the cell and the
@@ -1430,6 +1670,7 @@ pub const ManagedFactory = struct {
     create_owned: *const fn (*anyopaque, std.mem.Allocator, []u8) std.mem.Allocator.Error!*StringCell,
     create_ascii_affixes: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, bool, []const u8) std.mem.Allocator.Error!*StringCell,
     create_bound_name: *const fn (*anyopaque, std.mem.Allocator, *const StringCell) std.mem.Allocator.Error!*StringCell,
+    create_append: *const fn (*anyopaque, std.mem.Allocator, *const StringCell, *const StringCell, usize) std.mem.Allocator.Error!?*StringCell,
 };
 
 threadlocal var active_managed_factory: ?ManagedFactory = null;
@@ -2645,4 +2886,117 @@ test "prepareAsciiAffixedString decodes canonical WTF-8 Latin-1 middle into flat
     } else {
         try std.testing.expectEqualSlices(u8, "[caf\xc3\xa9]", prepared.stored);
     }
+}
+
+test "strcell: AppendBacking amortizes linear append while keeping snapshots and branches immutable" {
+    const alloc = std.testing.allocator;
+    var cells = std.ArrayListUnmanaged(*StringCell).empty;
+    defer {
+        for (cells.items) |cell| {
+            cell.deinitUtf16Index(alloc);
+            if (cell.isAppendBuf()) {
+                _ = cell.deinitAppendBuf(alloc);
+            } else if (cell.bytes.len > 0) {
+                alloc.free(@constCast(cell.bytes));
+            }
+            alloc.destroy(cell);
+        }
+        cells.deinit(alloc);
+    }
+
+    const base_bytes = comptime repeatedTestBytes("a", 64);
+    const base = try createCell(alloc, &base_bytes);
+    try cells.append(alloc, base);
+    const ch_b = try createCell(alloc, "b");
+    try cells.append(alloc, ch_b);
+    const ch_c = try createCell(alloc, "c");
+    try cells.append(alloc, ch_c);
+
+    var cur = base;
+    var snapshot: *StringCell = base;
+    for (0..256) |idx| {
+        const next = (try tryCreateAppendCell(alloc, cur, ch_b, 1 << 20)).?;
+        try cells.append(alloc, next);
+        cur = next;
+        if (idx == 99) snapshot = cur;
+    }
+
+    try std.testing.expectEqual(@as(usize, 64 + 256), cur.utf16Len());
+    try std.testing.expectEqual(@as(usize, 64 + 100), snapshot.utf16Len());
+    try std.testing.expect(cur.isAscii());
+
+    // Forking from an older snapshot must allocate a fresh backing without mutating `cur`.
+    const branch = (try tryCreateAppendCell(alloc, snapshot, ch_c, 1 << 20)).?;
+    try cells.append(alloc, branch);
+    try std.testing.expect(branch.appendBacking().? != cur.appendBacking().?);
+    try std.testing.expectEqual(@as(u8, 'c'), branch.bytes[branch.bytes.len - 1]);
+    try std.testing.expectEqual(@as(u8, 'b'), cur.bytes[64 + 100]);
+}
+
+test "strcell: AppendBacking handles Latin-1, WTF-8, Utf16Index teardown, and surrogate fallback" {
+    const alloc = std.testing.allocator;
+    var cells = std.ArrayListUnmanaged(*StringCell).empty;
+    defer {
+        for (cells.items) |cell| {
+            cell.deinitUtf16Index(alloc);
+            if (cell.isAppendBuf()) {
+                _ = cell.deinitAppendBuf(alloc);
+            } else if (cell.bytes.len > 0) {
+                alloc.free(@constCast(cell.bytes));
+            }
+            alloc.destroy(cell);
+        }
+        cells.deinit(alloc);
+    }
+
+    const ascii_lhs_bytes = comptime repeatedTestBytes("x", 64);
+    const ascii_lhs = try createCell(alloc, &ascii_lhs_bytes);
+    try cells.append(alloc, ascii_lhs);
+    const latin1_rhs = try createCell(alloc, "caf\xc3\xa9");
+    try cells.append(alloc, latin1_rhs);
+    const utf8_rhs = try createCell(alloc, "\xe2\x80\x94end");
+    try cells.append(alloc, utf8_rhs);
+
+    // ASCII + flat-latin1 stays flat-latin1 and matches canonical equality via lazy hash.
+    const flat_joined = (try tryCreateAppendCell(alloc, ascii_lhs, latin1_rhs, 1 << 20)).?;
+    try cells.append(alloc, flat_joined);
+    try std.testing.expect(flat_joined.isLatin1() and !flat_joined.isAscii());
+    const expected_flat_bytes = ascii_lhs_bytes ++ "caf\xc3\xa9".*;
+    const expected_flat = try createCell(alloc, &expected_flat_bytes);
+    try cells.append(alloc, expected_flat);
+    try std.testing.expect(flat_joined.eql(expected_flat));
+
+    // Flat-latin1 + >0xFF WTF-8 cleanly returns null for one-time general upgrade.
+    try std.testing.expect((try tryCreateAppendCell(alloc, flat_joined, utf8_rhs, 1 << 20)) == null);
+
+    // ASCII + >0xFF WTF-8 upgrades in-place to WTF-8, then appends flat-latin1 by encoding to WTF-8.
+    const wtf8_joined = (try tryCreateAppendCell(alloc, ascii_lhs, utf8_rhs, 1 << 20)).?;
+    try cells.append(alloc, wtf8_joined);
+    const wtf8_more = (try tryCreateAppendCell(alloc, wtf8_joined, latin1_rhs, 1 << 20)).?;
+    try cells.append(alloc, wtf8_more);
+    const expected_wtf8_bytes = ascii_lhs_bytes ++ "\xe2\x80\x94endcaf\xc3\xa9".*;
+    const expected_wtf8 = try createCell(alloc, &expected_wtf8_bytes);
+    try cells.append(alloc, expected_wtf8);
+    try std.testing.expect(wtf8_more.eql(expected_wtf8));
+
+    // Utf16Index attaches and tears down cleanly over AppendBacking.
+    const long_prefix = comptime repeatedTestBytes("y", 140);
+    const long_wtf8_bytes = long_prefix ++ "\xe2\x80\x94".*;
+    const long_wtf8 = try createCell(alloc, &long_wtf8_bytes);
+    try cells.append(alloc, long_wtf8);
+    const indexed = (try tryCreateAppendCell(alloc, long_wtf8, utf8_rhs, 1 << 20)).?;
+    try cells.append(alloc, indexed);
+    const cu = (try indexed.codeUnitAt(alloc, 140)).?;
+    try std.testing.expectEqual(@as(u16, 0x2014), cu.unit);
+    try std.testing.expect(indexed.hasUtf16Index());
+    try std.testing.expect(indexed.isAppendBuf());
+
+    // Lone high surrogate + lone low surrogate returns null so canonical concat merges the pair.
+    const surr_prefix = comptime repeatedTestBytes("z", 64);
+    const high_surr_bytes = surr_prefix ++ "\xed\xa0\x80".*;
+    const high_surr = try createCell(alloc, &high_surr_bytes);
+    try cells.append(alloc, high_surr);
+    const low_surr = try createCell(alloc, "\xed\xb0\x80");
+    try cells.append(alloc, low_surr);
+    try std.testing.expect((try tryCreateAppendCell(alloc, high_surr, low_surr, 1 << 20)) == null);
 }
