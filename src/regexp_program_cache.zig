@@ -163,7 +163,9 @@ pub const Cache = struct {
         const Cached = struct { cache: *Cache, index: usize };
         const Transient = struct {
             owned: *OwnedProgram,
-            matcher: ?Regex.Matcher = null,
+            /// In the program's matcher arena. A matcher is large, and a lease
+            /// is copied for every call, so it must not hold one itself.
+            matcher: ?*Regex.Matcher = null,
         };
 
         owner: union(enum) {
@@ -212,8 +214,13 @@ pub const Cache = struct {
                     break :blk entry.matcher.?;
                 },
                 .transient => |*transient| blk: {
-                    if (transient.matcher == null) transient.matcher = transient.owned.regex.?.matcherWithScratchAllocator(transient.owned.matcher_arena.allocator());
-                    break :blk &transient.matcher.?;
+                    if (transient.matcher == null) {
+                        const allocator = transient.owned.matcher_arena.allocator();
+                        const scratch = try allocator.create(Regex.Matcher);
+                        scratch.* = transient.owned.regex.?.matcherWithScratchAllocator(allocator);
+                        transient.matcher = scratch;
+                    }
+                    break :blk transient.matcher.?;
                 },
                 .released => unreachable,
             };
@@ -253,7 +260,7 @@ pub const Cache = struct {
                     entry.pins -= 1;
                 },
                 .transient => |*transient| {
-                    if (transient.matcher) |*scratch| scratch.deinit();
+                    if (transient.matcher) |scratch| scratch.deinit();
                     transient.owned.released_transient = true;
                     if (transient.owned.live_results == 0) transient.owned.deinit();
                 },
@@ -807,4 +814,8 @@ test "RegExp program cache per-cache seed defeats Wyhash(0) flooding, O(1) unlin
     big.reset();
     try std.testing.expect(big.compile_arena.queryCapacity() <= 64 * 1024);
     try std.testing.expect(big.matcher_arena.queryCapacity() <= 64 * 1024);
+}
+
+test "a RegExp program lease stays small enough to copy for every call" {
+    try std.testing.expect(@sizeOf(Cache.Lease) <= 64);
 }
