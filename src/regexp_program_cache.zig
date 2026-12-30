@@ -682,9 +682,9 @@ test "RegExp program cache releases oversized result scratch after a live captur
     const allocator = std.testing.allocator;
     var cache = Cache.init(allocator);
     defer cache.deinit();
-    // A greedy capture with a backreference keeps real alternatives live.
-    // Lazy scans now recycle dead states instead of forcing an oversized arena.
-    const pattern = "a(.+)!(?:\\1)?";
+    // A choice on every round and a backreference keep real alternatives
+    // live. A loop over a single character skips ahead without any.
+    const pattern = "a((?:x|y)+)!(?:\\1)?";
     const owned = try compileOwned(allocator, pattern);
     var lease = cache.adopt(pattern, "", owned);
     defer lease.release();
@@ -698,17 +698,18 @@ test "RegExp program cache releases oversized result scratch after a live captur
     try std.testing.expect(owned.result_arena.queryCapacity() > 64 * 1024);
     found.deinit();
     try std.testing.expect(owned.result_arena.queryCapacity() <= 64 * 1024);
-    var again = (try lease.find("aok!")).?;
+    var again = (try lease.find("axy!")).?;
     defer again.deinit();
-    try std.testing.expectEqualStrings("ok", again.value.captures[0]);
+    try std.testing.expectEqualStrings("xy", again.value.captures[0]);
 }
 
 test "RegExp program cache releases oversized result scratch after misses and errors" {
     const allocator = std.testing.allocator;
     var cache = Cache.init(allocator);
     defer cache.deinit();
-    const owned = try compileOwned(allocator, "a(.+?)!");
-    var lease = cache.adopt("a(.+?)!", "", owned);
+    const pattern = "a((?:x|y)+?)!(?:\\1)?";
+    const owned = try compileOwned(allocator, pattern);
+    var lease = cache.adopt(pattern, "", owned);
     defer lease.release();
     const input = try allocator.alloc(u8, 8192);
     defer allocator.free(input);
@@ -720,9 +721,9 @@ test "RegExp program cache releases oversized result scratch after misses and er
     try std.testing.expectError(error.Timeout, lease.find(input));
     try std.testing.expect(owned.result_arena.queryCapacity() <= 64 * 1024);
     lease.program().backtrack_engine.?.max_steps = 10000000;
-    var recovered = (try lease.find("aok!")).?;
+    var recovered = (try lease.find("axy!")).?;
     defer recovered.deinit();
-    try std.testing.expectEqualStrings("ok", recovered.value.captures[0]);
+    try std.testing.expectEqualStrings("xy", recovered.value.captures[0]);
 }
 
 test "RegExp program cache per-cache seed defeats Wyhash(0) flooding, O(1) unlinks, and caps recycled arenas (#1238)" {
