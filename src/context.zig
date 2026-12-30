@@ -189,7 +189,8 @@ const gc_auto_compaction_min_reclaimable_bytes: usize = 512 * 1024;
 /// application whose start-up builds a few megabytes of objects that all stay
 /// alive would trace them once per doubling. A Context that promotes less than
 /// this never needs the collection. Contexts with a heap limit keep the small
-/// threshold.
+/// threshold, as do those that collect while JavaScript runs, which pays off
+/// from the start.
 const runtime_gc_first_full_bytes: usize = 16 * 1024 * 1024;
 
 /// Serializes calls into an embedder allocator that may not itself be safe for
@@ -6291,7 +6292,7 @@ pub const Context = struct {
             h.setNurseryMinimumBytes(runtime_gc_nursery_minimum_bytes);
             h.setNurseryEnabled(true);
             h.setMovingNurseryEnabled(true);
-            if (options.heap_limit_bytes == null) {
+            if (options.heap_limit_bytes == null and !options.concurrent_gc and !options.parallel_gc) {
                 h.threshold_bytes = runtime_gc_first_full_bytes;
                 gc_state.quiescent_full_live_bytes = runtime_gc_first_full_bytes;
             }
