@@ -1289,6 +1289,9 @@ var quick_array_prototype_data_hits: std.atomic.Value(u64) = .init(0);
 var quick_named_inherited_hits: std.atomic.Value(u64) = .init(0);
 var quick_named_resolve_hits: std.atomic.Value(u64) = .init(0);
 var quick_array_push_hits: std.atomic.Value(u64) = .init(0);
+var quick_string_unit_hits: std.atomic.Value(u64) = .init(0);
+var quick_string_index_hits: std.atomic.Value(u64) = .init(0);
+var quick_string_length_hits: std.atomic.Value(u64) = .init(0);
 var quick_global_binding_hits: std.atomic.Value(u64) = .init(0);
 var quick_literal_transition_hits: std.atomic.Value(u64) = .init(0);
 var quick_native_direct_call_hits: std.atomic.Value(u64) = .init(0);
@@ -1680,6 +1683,11 @@ pub inline fn getPropAtSite(
                 }
             }
             // An own miss needs the full [[Get]] prototype walk.
+        } else if (obj.isString() and std.mem.eql(u8, name, "length")) {
+            // A String's `length` is its own immutable property.
+            result = Value.num(@floatFromInt(Interpreter.utf16LenOfValue(obj)));
+            if (builtin.is_test) _ = quick_string_length_hits.fetchAdd(1, .monotonic);
+            break :fast;
         } else if (!parallel_sync and obj.isString()) {
             if (chunk.icAt(instruction)) |ic| if (quickStringNamedGet(vm, ic, name)) |inherited| {
                 result = inherited;
@@ -10497,6 +10505,16 @@ fn runChunk(
                             }
                         }
                     }
+                    if (stack.items[base].isString()) {
+                        // A String's in-range indices are its own immutable
+                        // properties; past the end the prototype may answer.
+                        if (quickPropertyArrayIndex(stack.items[base + 1])) |index| {
+                            if (try vm.stringIndexValueOf(stack.items[base], index)) |unit| {
+                                if (builtin.is_test) _ = quick_string_index_hits.fetchAdd(1, .monotonic);
+                                break :fast unit;
+                            }
+                        }
+                    }
                     break :fast try nativeGetIndex(vm, stack.items[base], stack.items[base + 1]);
                 };
                 stack.shrinkRetainingCapacity(base);
@@ -11489,6 +11507,14 @@ fn runChunk(
                 if (try vm.tryFastArrayPush(callee, this_val, args)) |res| {
                     if (builtin.is_test)
                         _ = quick_array_push_hits.fetchAdd(1, .monotonic);
+                    stack.shrinkRetainingCapacity(base - 2);
+                    try stack.append(stack_alloc, res);
+                    inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
+                    continue :sw inst.op;
+                }
+                if (try vm.tryFastStringUnit(callee, this_val, args)) |res| {
+                    if (builtin.is_test)
+                        _ = quick_string_unit_hits.fetchAdd(1, .monotonic);
                     stack.shrinkRetainingCapacity(base - 2);
                     try stack.append(stack_alloc, res);
                     inst = (try nextInstruction(vm, &ip, code, debug_nodes, location_execution, debug_execution, chunk, frame, exec, execution_inventory, &vm_dispatches)) orelse break :sw;
@@ -25576,6 +25602,59 @@ test "vm: recursive execution preserves observable calls and rebinding" {
         .this_value = Value.obj(named_global),
     });
     try std.testing.expectEqual(@as(f64, 88), (try run(&named_machine, named_chunk, null)).asNum());
+}
+
+test "vm: reads string characters without a native call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const units_before = quick_string_unit_hits.load(.monotonic);
+    const indices_before = quick_string_index_hits.load(.monotonic);
+    const lengths_before = quick_string_length_hits.load(.monotonic);
+    // ASCII, latin1 past ASCII, two-byte units, a surrogate pair and a lone half.
+    try std.testing.expect((try vmRun(allocator,
+        \\let ok = true;
+        \\for (const text of ["plain", "caf\u00e9", "\u2026dots", "a\ud83d\ude00b", "x\ud800y", ""]) {
+        \\  const at = text.charCodeAt, char = text.charAt, point = text.codePointAt;
+        \\  for (let i = 0; i <= text.length; i = i + 1) {
+        \\    const boxed = new String(text);
+        \\    ok = ok && Object.is(text.charCodeAt(i), at.call(boxed, i));
+        \\    ok = ok && text.charAt(i) === char.call(boxed, i);
+        \\    ok = ok && text.codePointAt(i) === point.call(boxed, i);
+        \\    ok = ok && text[i] === boxed[i] && text["" + i] === boxed[i];
+        \\    ok = ok && text.length === boxed.length;
+        \\  }
+        \\}
+        \\ok
+    )).asBool());
+    try std.testing.expect(quick_string_unit_hits.load(.monotonic) > units_before);
+    try std.testing.expect(quick_string_index_hits.load(.monotonic) > indices_before);
+    try std.testing.expect(quick_string_length_hits.load(.monotonic) > lengths_before);
+
+    // Positions that truncate, fall outside, or run user code keep the
+    // results of the full call.
+    try std.testing.expect((try vmRun(allocator,
+        \\const text = "abc"; let ran = 0;
+        \\const position = { valueOf() { ran = ran + 1; return 2; } };
+        \\text.charCodeAt(1.9) === 98 && text.charCodeAt(-0.5) === 97 && text.charCodeAt(NaN) === 97 &&
+        \\Number.isNaN(text.charCodeAt(-1)) && Number.isNaN(text.charCodeAt(3)) &&
+        \\Number.isNaN(text.charCodeAt(Infinity)) && Number.isNaN(text.charCodeAt(1e300)) &&
+        \\text.charAt(-1) === "" && text.charAt(3) === "" && text.charAt() === "a" &&
+        \\text.codePointAt(3) === undefined && text.charCodeAt("1") === 98 &&
+        \\text.charCodeAt(position) === 99 && ran === 1 &&
+        \\text[1.5] === undefined && text[-1] === undefined && text["01"] === undefined
+    )).asBool());
+
+    // A replaced method and a prototype index are still consulted.
+    try std.testing.expect((try vmRun(allocator,
+        \\const kept = String.prototype.charCodeAt;
+        \\const read = text => text.charCodeAt(0) + ":" + text[5];
+        \\const first = read("a");
+        \\String.prototype.charCodeAt = () => "mine"; String.prototype[5] = "far";
+        \\const second = read("a");
+        \\String.prototype.charCodeAt = kept; delete String.prototype[5];
+        \\first === "97:undefined" && second === "mine:far" && read("a") === first
+    )).asBool());
 }
 
 test "vm: quickens packed dense numeric array reads" {

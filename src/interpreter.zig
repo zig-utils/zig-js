@@ -14468,6 +14468,40 @@ pub const Interpreter = struct {
         return Value.num(@floatFromInt(new_len));
     }
 
+    /// `string.charCodeAt(i)`, `string.charAt(i)` and `string.codePointAt(i)`
+    /// on a primitive String with a Number position: nothing here can run user
+    /// code, so the call needs neither a native frame nor rooted copies of its
+    /// receiver and arguments. Anything else returns null for the full call.
+    pub fn tryFastStringUnit(self: *Interpreter, callee: Value, this: Value, args: []const Value) EvalError!?Value {
+        if (!this.isString() or args.len == 0 or !args[0].isNumber() or !callee.isObject()) return null;
+        const native = callee.asObj().native orelse return null;
+        const Method = enum { char_code_at, char_at, code_point_at };
+        const method: Method = if (native == comptime stringProtoMethod("charCodeAt"))
+            .char_code_at
+        else if (native == comptime stringProtoMethod("charAt"))
+            .char_at
+        else if (native == comptime stringProtoMethod("codePointAt"))
+            .code_point_at
+        else
+            return null;
+        const position = args[0].asNum();
+        // NaN and the (-1, 1) range truncate to zero; past 2^53 the general
+        // call reports the position as out of range.
+        if (!(position >= 0 and position < 9007199254740992)) return null;
+        const index: usize = @intFromFloat(position);
+        if (method == .char_at)
+            return try self.stringIndexValueOf(this, index) orelse Value.str("");
+        const cell = this.asStringCell();
+        const index_alloc = if (cell.isGcManaged()) gc_mod.cellOwnerAllocator(cell, self.arena) else self.arena;
+        const unit = try cell.codeUnitAt(index_alloc, index) orelse
+            return if (method == .code_point_at) Value.undef() else Value.num(std.math.nan(f64));
+        if (method == .code_point_at) {
+            if (unit.astral) |code_point| return Value.num(@floatFromInt(code_point));
+            if (isHighSurrogate(unit.unit)) return null;
+        }
+        return Value.num(@floatFromInt(unit.unit));
+    }
+
     fn arrayProtoMayAffectIndexedHas(self: *Interpreter, o: *value.Object) bool {
         var cur = self.effectiveProto(o);
         while (cur) |c| {
@@ -17337,10 +17371,7 @@ pub const Interpreter = struct {
 
     fn stringValueFromCodeUnit(self: *Interpreter, unit: u16) EvalError!Value {
         var buf: [3]u8 = undefined;
-        if (unit < 0x80) {
-            buf[0] = @intCast(unit);
-            return Value.strAlloc(self.arena, buf[0..1]);
-        }
+        if (unit < 0x80) return Value.strCell(strcell.ascii_unit_cells[unit]);
         if (unit >= 0xD800 and unit <= 0xDFFF) {
             buf[0] = 0xE0 | @as(u8, @intCast(unit >> 12));
             buf[1] = 0x80 | @as(u8, @intCast((unit >> 6) & 0x3F));

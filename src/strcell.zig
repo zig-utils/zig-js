@@ -941,6 +941,15 @@ pub fn staticCell(comptime s: []const u8) *const StringCell {
     }.cell;
 }
 
+/// The one-character ASCII strings. Reading a text character by character asks
+/// for one per position, and there are only 128 of them.
+pub const ascii_unit_cells: [128]*const StringCell = cells: {
+    @setEvalBranchQuota(100_000);
+    var cells: [128]*const StringCell = undefined;
+    for (&cells, 0..) |*cell, unit| cell.* = staticCell(&[_]u8{@intCast(unit)});
+    break :cells cells;
+};
+
 /// Compile-time counterpart of `storedImage`: folds a latin1-but-not-ASCII WTF-8
 /// literal to its flat latin1 image in a comptime array; ASCII and non-latin1
 /// literals (and everything, while `flat_storage_active` is off) are unchanged.
