@@ -451,6 +451,16 @@ pub const Utf16CodeUnitIterator = struct {
         return .{ .unit = @intCast(codepoint & 0xFFFF) };
     }
 
+    /// Pass a whole stride of ASCII at once. False, without moving, when the
+    /// next stride holds anything else.
+    fn skipAsciiStride(self: *Utf16CodeUnitIterator) bool {
+        if (self.pending_low != null or self.bytes.len - self.byte_index < utf16_index_stride) return false;
+        const stride: @Vector(utf16_index_stride, u8) = self.bytes[self.byte_index..][0..utf16_index_stride].*;
+        if (@reduce(.Or, stride) >= 0x80) return false;
+        self.byte_index += utf16_index_stride;
+        return true;
+    }
+
     fn encodedState(self: *const Utf16CodeUnitIterator) usize {
         return (self.byte_index << 1) | @intFromBool(self.pending_low != null);
     }
@@ -497,7 +507,9 @@ pub const Utf16Index = struct {
         var unit_index: usize = 0;
         for (checkpoints, 0..) |*checkpoint, checkpoint_index| {
             const target = checkpoint_index * utf16_index_stride;
-            while (unit_index < target) : (unit_index += 1)
+            if (target - unit_index == utf16_index_stride and iterator.skipAsciiStride()) {
+                unit_index = target;
+            } else while (unit_index < target) : (unit_index += 1)
                 _ = iterator.next() orelse unreachable;
             checkpoint.* = iterator.encodedState();
         }
@@ -551,10 +563,30 @@ pub const Utf16Index = struct {
         return .{ .byte = encoded >> 1, .unit = at };
     }
 
+    /// Whether every character between this checkpoint and the next one (or
+    /// the end) is ASCII. Any other character takes at least two bytes for
+    /// each of its code units, so then the two counts differ.
+    fn isAsciiStride(self: *const Utf16Index, bytes: []const u8, checkpoint_index: usize) bool {
+        const encoded = self.checkpoints[checkpoint_index];
+        if (encoded & 1 != 0) return false;
+        const last = checkpoint_index + 1 == self.checkpoints.len;
+        const end_byte = if (last) bytes.len else self.checkpoints[checkpoint_index + 1] >> 1;
+        const end_unit = if (last) self.units else (checkpoint_index + 1) * utf16_index_stride;
+        return end_byte - (encoded >> 1) == end_unit - checkpoint_index * utf16_index_stride;
+    }
+
+    /// Where the character at `unit` starts, when that takes no walk.
+    pub fn directByte(self: *const Utf16Index, bytes: []const u8, unit: usize) ?usize {
+        const checkpoint_index = unit / utf16_index_stride;
+        if (unit >= self.units or !self.isAsciiStride(bytes, checkpoint_index)) return null;
+        return (self.checkpoints[checkpoint_index] >> 1) + unit % utf16_index_stride;
+    }
+
     fn codeUnitAt(self: *const Utf16Index, bytes: []const u8, index: usize) ?Utf16CodeUnit {
         if (index >= self.units) return null;
         const checkpoint_index = index / utf16_index_stride;
         if (checkpoint_index >= self.checkpoints.len) return null;
+        if (self.directByte(bytes, index)) |byte| return .{ .unit = bytes[byte] };
         var iterator = Utf16CodeUnitIterator.restore(bytes, self.checkpoints[checkpoint_index]);
         var remaining = index - checkpoint_index * utf16_index_stride;
         while (remaining > 0) : (remaining -= 1) _ = iterator.next() orelse return null;
@@ -2618,6 +2650,50 @@ test "strcell: UTF-16 stride index is exact across representation boundaries" {
     const sparse = StringCell.indexFromAux(raw_index).?;
     try std.testing.expectEqual(Utf16Index.checkpointCount(unit_index), sparse.checkpoints.len);
     try std.testing.expect((try cell.codeUnitAt(a, unit_index)) == null);
+}
+
+test "strcell: a stride of ASCII is read directly, any other one is walked" {
+    const a = std.testing.allocator;
+    var random = std.Random.DefaultPrng.init(0x7374726c);
+    const r = random.random();
+    // Mostly ASCII, with one of each kind of character that is not.
+    const others = [_][]const u8{ "\u{E9}", "\u{2026}", "\u{1F600}", "\xed\xa0\x80", "\xed\xb0\x80" };
+    var direct: usize = 0;
+    var walked: usize = 0;
+    for (0..60) |round| {
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(a);
+        // Past Latin-1, so the text is not stored with one byte a character.
+        try source.appendSlice(a, "\u{2026}");
+        while (source.items.len < 700 + round) {
+            for (0..r.uintLessThan(usize, 150)) |_| try source.append(a, 'a' + r.uintLessThan(u8, 26));
+            try source.appendSlice(a, others[r.uintLessThan(usize, others.len)]);
+        }
+        const cell = try createCell(a, source.items);
+        defer {
+            cell.deinitUtf16Index(a);
+            a.free(cell.bytes);
+            a.destroy(cell);
+        }
+        const index = (try cell.ensureUtf16Index(a)).?;
+        var expected = Utf16CodeUnitIterator.init(cell.bytes, false);
+        var unit: usize = 0;
+        while (true) : (unit += 1) {
+            const start = expected.byte_index;
+            const want = expected.next() orelse break;
+            const found = (try cell.codeUnitAt(a, unit)).?;
+            try std.testing.expectEqual(want.unit, found.unit);
+            try std.testing.expectEqual(want.astral, found.astral);
+            if (index.directByte(cell.bytes, unit)) |byte| {
+                try std.testing.expectEqual(start, byte);
+                direct += 1;
+            } else walked += 1;
+        }
+        try std.testing.expectEqual(unit, index.units);
+        try std.testing.expect((try cell.codeUnitAt(a, unit)) == null);
+        try std.testing.expect(index.directByte(cell.bytes, unit) == null);
+    }
+    try std.testing.expect(direct > 5_000 and walked > 5_000);
 }
 
 test "strcell: a boundary is the nearest indexed character start" {

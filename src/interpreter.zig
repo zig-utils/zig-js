@@ -17261,10 +17261,25 @@ pub const Interpreter = struct {
         return wtf8SeqAt(s, i).units;
     }
 
+    const ascii_step = 32;
+
+    /// Whether the next `ascii_step` bytes are all ASCII, which are as many
+    /// characters of one code unit each.
+    inline fn asciiStepAt(s: []const u8, i: usize) bool {
+        if (s.len - i < ascii_step) return false;
+        const step: @Vector(ascii_step, u8) = s[i..][0..ascii_step].*;
+        return @reduce(.Or, step) < 0x80;
+    }
+
     pub fn utf16LenOfString(s: []const u8) usize {
         var units: usize = 0;
         var i: usize = 0;
         while (i < s.len) {
+            if (asciiStepAt(s, i)) {
+                units += ascii_step;
+                i += ascii_step;
+                continue;
+            }
             units += utf16LenOfSeq(s, i);
             i += jsStringSeqLen(s, i);
         }
@@ -17626,6 +17641,11 @@ pub const Interpreter = struct {
         var i: usize = 0;
         while (i < s.len) {
             if (index <= units) return i;
+            if (index - units >= ascii_step and asciiStepAt(s, i)) {
+                units += ascii_step;
+                i += ascii_step;
+                continue;
+            }
             const seq_len = jsStringSeqLen(s, i);
             const seq_units = utf16LenOfSeq(s, i);
             // ECMA-262 22.2.7.2 (RegExpBuiltinExec / GetStringIndex): in `u`/`v`
@@ -17643,6 +17663,11 @@ pub const Interpreter = struct {
         var i: usize = 0;
         const target = @min(byte_offset, s.len);
         while (i < s.len and i < target) {
+            if (target - i >= ascii_step and asciiStepAt(s, i)) {
+                units += ascii_step;
+                i += ascii_step;
+                continue;
+            }
             units += utf16LenOfSeq(s, i);
             i += jsStringSeqLen(s, i);
         }
@@ -17676,7 +17701,9 @@ pub const Interpreter = struct {
         index: ?*const strcell.Utf16Index,
 
         fn byteForUnit(self: RegexpPositions, unit: usize) usize {
-            const near = if (self.index) |index| index.boundaryBefore(unit) else return byteOffsetForUtf16IndexA(self.text, unit, self.ascii);
+            const index = self.index orelse return byteOffsetForUtf16IndexA(self.text, unit, self.ascii);
+            if (index.directByte(self.text, unit)) |byte| return byte;
+            const near = index.boundaryBefore(unit);
             return near.byte + byteOffsetForUtf16Index(self.text[near.byte..], unit - near.unit);
         }
 
@@ -17789,6 +17816,11 @@ pub const Interpreter = struct {
             var byte = from.byte;
             var unit = from.unit;
             while (unit < start and byte < haystack.len) {
+                if (start - unit >= ascii_step and asciiStepAt(haystack, byte)) {
+                    unit += ascii_step;
+                    byte += ascii_step;
+                    continue;
+                }
                 unit += utf16LenOfSeq(haystack, byte);
                 byte += jsStringSeqLen(haystack, byte);
             }
@@ -77711,6 +77743,36 @@ test "Function arguments snapshot allocation failures restore roots and realms" 
             try std.testing.expectEqual(@as(usize, 0), machine.gc_temp_roots.items.len);
         }
         try std.testing.expect(failures > 0);
+    }
+}
+
+test "UTF-16 lengths and offsets are the same with and without long ASCII runs" {
+    const a = std.testing.allocator;
+    var random = std.Random.DefaultPrng.init(0x61736369);
+    const r = random.random();
+    const others = [_][]const u8{ "\u{E9}", "\u{2026}", "\u{1F600}", "\xed\xa0\x80", "\xed\xb0\x80" };
+    for (0..200) |_| {
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(a);
+        for (0..1 + r.uintLessThan(usize, 5)) |_| {
+            for (0..r.uintLessThan(usize, 100)) |_| try source.append(a, 'a' + r.uintLessThan(u8, 26));
+            try source.appendSlice(a, others[r.uintLessThan(usize, others.len)]);
+        }
+        const s = source.items;
+        // One character at a time, which is what the skipping must agree with.
+        var units: usize = 0;
+        var i: usize = 0;
+        while (i < s.len) {
+            const len = Interpreter.jsStringSeqLen(s, i);
+            const seq_units = Interpreter.utf16LenOfSeq(s, i);
+            for (0..seq_units) |half| try std.testing.expectEqual(i, Interpreter.byteOffsetForUtf16Index(s, units + half));
+            try std.testing.expectEqual(units, Interpreter.utf16IndexForByteOffset(s, i));
+            try std.testing.expectEqual(units, Interpreter.utf16LenOfString(s[0..i]));
+            units += seq_units;
+            i += len;
+        }
+        try std.testing.expectEqual(units, Interpreter.utf16LenOfString(s));
+        try std.testing.expectEqual(s.len, Interpreter.byteOffsetForUtf16Index(s, units));
     }
 }
 
