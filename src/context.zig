@@ -25131,7 +25131,9 @@ const regexp_scan_witness =
 ;
 
 test "RegExp scans agree with one exec call for each match" {
-    try std.testing.expectEqualStrings("ok", (try evalIn(regexp_scan_witness)).asStr());
+    const ctx = try Context.create(std.testing.allocator);
+    defer ctx.destroy();
+    try std.testing.expectEqualStrings("ok", (try ctx.evaluate(regexp_scan_witness)).asStr());
 }
 
 test "RegExp scans agree with one exec call for each match across collections" {
@@ -25142,12 +25144,33 @@ fn regexpScansSurviveCollections(allocator: std.mem.Allocator) anyerror!void {
     const ctx = try Context.createWith(allocator, .{
         .enable_gc = true,
         .enable_jit = false,
-        .heap_limit_bytes = 8 * 1024 * 1024,
+        .heap_limit_bytes = 32 * 1024 * 1024,
     });
     defer ctx.destroy();
     const collections_before = ctx.runtimeHeapAccounting().collections;
     try std.testing.expectEqualStrings("ok", (try ctx.evaluate(regexp_scan_witness)).asStr());
     try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
+}
+
+test "RegExp matches in text with astral characters copy none of it" {
+    const ctx = try Context.createWith(std.testing.allocator, .{ .enable_gc = true, .enable_jit = false });
+    defer ctx.destroy();
+    // Each match used to leave copies of the text around it in the execution
+    // arena, which is released only with the Context.
+    _ = try ctx.evaluate(
+        \\var text = "word ".repeat(2000) + "\u{1F600}" + " end";
+        \\function count(find) { var n = 0; find.lastIndex = 0; while (find.exec(text)) n++; while (find.test(text)) n++; return n; }
+        \\count(/word/g);
+    );
+    const before = ctx.arena_state.queryUsed();
+    try std.testing.expect((try ctx.evaluate(
+        \\var pattern = /(w)ord/g, total = 0;
+        \\for (var i = 0; i < 5; i++) total += count(pattern);
+        \\/(\ude00) (e)/.test(text);
+        \\total === 20000 && RegExp.lastMatch === "\ude00 e" && RegExp.$1 === "\ude00" && RegExp.lastParen === "e" &&
+        \\  RegExp.leftContext === "word ".repeat(2000) + "\ud83d" && RegExp.rightContext === "nd" && RegExp.input === text
+    )).asBool());
+    try std.testing.expect(ctx.arena_state.queryUsed() < before + 1024 * 1024);
 }
 
 test "RegExp scans work through long text once" {

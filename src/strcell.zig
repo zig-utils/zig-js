@@ -511,6 +511,44 @@ pub const Utf16CodeUnitIterator = struct {
 /// A place where a character starts, in bytes and in UTF-16 code units.
 pub const Utf16Boundary = struct { byte: usize = 0, unit: usize = 0 };
 
+/// Where the next character past U+FFFF starts at or after `from`. In WTF-8
+/// only the first byte of such a character is this high.
+pub fn astralLeadFrom(bytes: []const u8, from: usize) ?usize {
+    var at = from;
+    if (!@inComptime()) while (bytes.len - at >= 32) : (at += 32) {
+        const step: @Vector(32, u8) = bytes[at..][0..32].*;
+        if (@reduce(.Max, step) >= 0xF0) break;
+    };
+    while (at < bytes.len) : (at += 1) if (bytes[at] >= 0xF0) return at;
+    return null;
+}
+
+/// A copy of `bytes` with each character past U+FFFF as its two surrogates.
+pub fn splitAstral(allocator: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error![]u8 {
+    var count: usize = 0;
+    var from: usize = 0;
+    while (astralLeadFrom(bytes, from)) |at| : (from = at + 4) count += 1;
+    // Four bytes become twice three.
+    const out = try allocator.alloc(u8, bytes.len + 2 * count);
+    from = 0;
+    var written: usize = 0;
+    while (astralLeadFrom(bytes, from)) |at| : (from = at + 4) {
+        @memcpy(out[written..][0 .. at - from], bytes[from..at]);
+        written += at - from;
+        const scalar = (std.unicode.utf8Decode4(bytes[at..][0..4].*) catch unreachable) - 0x10000;
+        for ([_]u21{ 0xD800 + (scalar >> 10), 0xDC00 + (scalar & 0x3FF) }) |unit| {
+            out[written..][0..3].* = .{
+                @intCast(0xE0 | (unit >> 12)),
+                @intCast(0x80 | ((unit >> 6) & 0x3F)),
+                @intCast(0x80 | (unit & 0x3F)),
+            };
+            written += 3;
+        }
+    }
+    @memcpy(out[written..], bytes[from..]);
+    return out;
+}
+
 pub const Utf16Index = struct {
     aux_header: StringAuxHeader,
     previous_owner: std.atomic.Value(?*anyopaque),
@@ -519,6 +557,38 @@ pub const Utf16Index = struct {
     checkpoints: []const usize,
     /// Whether any character takes two code units.
     has_astral: bool,
+    /// The text by code units, once something has asked for it.
+    code_unit_text: std.atomic.Value(?*CodeUnitText) = .init(null),
+
+    /// WTF-8 in which each half of an astral character is a character of its
+    /// own, for a scan that matches single code units.
+    pub const CodeUnitText = struct {
+        bytes: []const u8,
+        index: *Utf16Index,
+
+        fn destroy(self: *CodeUnitText, allocator: std.mem.Allocator) void {
+            self.index.destroy(allocator);
+            allocator.free(self.bytes);
+            allocator.destroy(self);
+        }
+    };
+
+    /// `bytes`, which this index describes, by code units. It lives as long as
+    /// the index does. Null for a static index, which owns nothing.
+    pub fn codeUnitText(self: *const Utf16Index, bytes: []const u8) std.mem.Allocator.Error!?*const CodeUnitText {
+        const allocator = self.allocator orelse return null;
+        if (self.code_unit_text.load(.acquire)) |text| return text;
+        const candidate = try allocator.create(CodeUnitText);
+        errdefer allocator.destroy(candidate);
+        const split = try splitAstral(allocator, bytes);
+        errdefer allocator.free(split);
+        candidate.* = .{ .bytes = split, .index = try Utf16Index.create(allocator, split, self.units, null) };
+        if (@constCast(self).code_unit_text.cmpxchgStrong(null, candidate, .release, .acquire)) |winner| {
+            candidate.destroy(allocator);
+            return winner;
+        }
+        return candidate;
+    }
 
     fn checkpointCount(units: usize) usize {
         return if (units == 0) 0 else (units - 1) / utf16_index_stride + 1;
@@ -556,12 +626,12 @@ pub const Utf16Index = struct {
 
     /// In WTF-8 only a character past U+FFFF has a byte this high.
     fn hasAstralLead(bytes: []const u8) bool {
-        for (bytes) |byte| if (byte >= 0xF0) return true;
-        return false;
+        return astralLeadFrom(bytes, 0) != null;
     }
 
     fn destroy(self: *Utf16Index, fallback_allocator: std.mem.Allocator) void {
         const alloc = self.allocator orelse fallback_allocator;
+        if (self.code_unit_text.load(.acquire)) |text| text.destroy(alloc);
         alloc.free(@constCast(self.checkpoints));
         alloc.destroy(self);
     }
@@ -2820,6 +2890,45 @@ test "strcell: a boundary is the nearest indexed character start" {
         try std.testing.expect(found.byte <= byte and byte - found.byte <= 4 * (utf16_index_stride + 1));
         try std.testing.expectEqual(found.unit, utf16LengthOfWtf8(text[0..found.byte]));
     }
+}
+
+test "strcell: text by code units keeps every unit and is made once" {
+    const a = std.testing.allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(a);
+    for (0..60) |i| {
+        try source.appendNTimes(a, 'x', i % 40);
+        try source.appendSlice(a, if (i % 3 == 0) "\u{1F600}" else "\xed\xa0\x80\u{2019}");
+    }
+    const cell = try createCell(a, source.items);
+    defer {
+        cell.deinitUtf16Index(a);
+        a.free(cell.bytes);
+        a.destroy(cell);
+    }
+    const index = (try cell.ensureUtf16Index(a)).?;
+    const text = (try index.codeUnitText(cell.bytes)).?;
+    try std.testing.expectEqual(text, (try index.codeUnitText(cell.bytes)).?);
+    try std.testing.expect(astralLeadFrom(text.bytes, 0) == null);
+    try std.testing.expectEqual(index.units, utf16LengthOfWtf8(text.bytes));
+    for (0..index.units) |unit|
+        try std.testing.expectEqual(index.codeUnitAt(cell.bytes, unit).?.unit, text.index.codeUnitAt(text.bytes, unit).?.unit);
+
+    const other = try createCell(a, source.items);
+    defer {
+        other.deinitUtf16Index(a);
+        a.free(other.bytes);
+        a.destroy(other);
+    }
+    const described = (try other.ensureUtf16Index(a)).?;
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator, bytes: []const u8, units: usize) !void {
+            const made = try Utf16Index.create(allocator, bytes, units, null);
+            defer made.destroy(allocator);
+            _ = try made.codeUnitText(bytes);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Case.run, .{ other.bytes, described.units });
 }
 
 test "strcell: UTF-16 index allocation failures leave the cell unchanged" {
