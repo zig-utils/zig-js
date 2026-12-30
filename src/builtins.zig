@@ -219,6 +219,8 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
         null;
     try self.registerParsedDynamicDebugScript(live_code_owner, source, "Function", 1, &parser);
     self.call_state.current_code_owner = live_code_owner;
+    const caller_locations = self.saveStatementLocations();
+    defer self.restoreStatementLocations(caller_locations);
     // Create the function in the Function constructor's own realm (so its
     // closure — and thus [[Realm]] — is that realm).
     var fn_v = try self.eval(prog);

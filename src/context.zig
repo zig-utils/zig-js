@@ -11799,6 +11799,7 @@ pub const Context = struct {
         var stack_trace_frame = interp.StackTraceCallFrame{
             .function_identity = @intFromPtr(self.global_object),
             .code_type = .global,
+            .code_owner = machine.call_state.current_code_owner,
         };
         machine.stack_trace_call_frame = &stack_trace_frame;
         self.setException(null);
@@ -52672,6 +52673,33 @@ fn webApiExecutionArenaFlat(allocator: std.mem.Allocator) anyerror!void {
         );
         try std.testing.expect(ok.isBoolean() and ok.asBool());
         try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
+    }
+}
+
+test "errors after collected dynamic code do not read its source URL" {
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .required }) |mode| {
+        const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+            .enable_gc = true,
+            .enable_jit = false,
+            .bytecode_execution_mode = mode,
+        });
+        defer ctx.destroy();
+        // At the top level: the error belongs to the statement that made it.
+        try std.testing.expectEqualStrings("TypeError, no source", (try ctx.evaluate(
+            \\(0, eval)("globalThis.fromEval = 1;\n//# sourceURL=" + "collected-".repeat(400) + ".js");
+            \\$vm.gc(); $vm.gc();
+            \\const fixed = 1; let caught = null;
+            \\try { fixed = 2; } catch (error) { caught = error; }
+            \\caught.name + (caught.stack.includes("collected-") ? ", source: " + caught.stack.slice(0, 200) : ", no source")
+        )).asStr());
+        // Inside a function: the rest of the caller's statement runs after the
+        // eval, so its frame must be back at that statement.
+        try std.testing.expectEqualStrings("TypeError, no source", (try ctx.evaluate(
+            \\function thrower(_, __, target) { return target.missing; }
+            \\function run() { return thrower(eval("2;\n//# sourceURL=" + "frame-".repeat(400) + ".js"), $vm.gc(), null); }
+            \\let kind = null; try { run(); } catch (error) { kind = error.name + (error.stack.includes("frame-") ? ", source: " + error.stack.slice(0, 200) : ", no source"); }
+            \\kind
+        )).asStr());
     }
 }
 

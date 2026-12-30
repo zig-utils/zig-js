@@ -1011,6 +1011,10 @@ pub const DebugStatementLocation = struct {
     location: parser_mod.SourceLocation,
     source_url: []const u8 = "",
     debugger_statement: bool = false,
+    /// `OwnedCodeArena.serial` of the arena that owns `source_url`, or zero
+    /// when the Context owns it. Such a location is valid only while its code
+    /// runs: see `Interpreter.locationIsActive` and `saveStatementLocations`.
+    code_serial: u64 = 0,
 };
 
 pub const DebugStatementLocationHashContext = struct {
@@ -7869,7 +7873,60 @@ pub const Interpreter = struct {
             self.debug_current_location_node = null;
             if (self.debugStatementLocation(node)) |location| self.debug_current_location = location;
         }
+        if (self.debug_current_location) |location| {
+            // The previous location may belong to dynamic code that finished
+            // and was collected, taking its source URL with it.
+            if (!locationIsActive(location, self.call_state.current_code_owner)) self.debug_current_location = null;
+        }
         return self.debug_current_location;
+    }
+
+    const SavedStatementLocations = struct {
+        current: ?DebugStatementLocation,
+        current_node: ?*const Node,
+        frame: ?DebugStatementLocation,
+        frame_node: ?*const Node,
+        debug_frame: ?DebugStatementLocation,
+        debug_top_level: ?DebugStatementLocation,
+    };
+
+    /// Dynamic code runs in its caller's frames, so its statements replace the
+    /// caller's locations. Take these before running it and put them back
+    /// afterwards: the caller is at its own statement again, and nothing keeps
+    /// pointing into code the collector may now free.
+    pub fn saveStatementLocations(self: *const Interpreter) SavedStatementLocations {
+        return .{
+            .current = self.debug_current_location,
+            .current_node = self.debug_current_location_node,
+            .frame = if (self.stack_trace_call_frame) |frame| frame.location else null,
+            .frame_node = if (self.stack_trace_call_frame) |frame| frame.location_node else null,
+            .debug_frame = if (self.debug_call_frame) |frame| frame.location else null,
+            .debug_top_level = self.debug_top_level_location,
+        };
+    }
+
+    pub fn restoreStatementLocations(self: *Interpreter, saved: SavedStatementLocations) void {
+        self.debug_current_location = saved.current;
+        self.debug_current_location_node = saved.current_node;
+        if (self.stack_trace_call_frame) |frame| {
+            frame.location = saved.frame;
+            frame.location_node = saved.frame_node;
+        }
+        if (self.debug_call_frame) |frame| frame.location = saved.debug_frame;
+        self.debug_top_level_location = saved.debug_top_level;
+    }
+
+    /// Whether the dynamic code owning `location` is `code_owner` or encloses
+    /// it. Compares serials, so it never reads an arena that may be gone.
+    pub fn locationIsActive(location: DebugStatementLocation, code_owner: ?*value.Object) bool {
+        if (location.code_serial == 0) return true;
+        var current = code_owner;
+        while (current) |owner| {
+            const state = ownedCodeArenaOf(owner);
+            if (state.serial == location.code_serial) return true;
+            current = state.parent;
+        }
+        return false;
     }
 
     pub fn resolveStackTraceFrameLocation(self: *Interpreter, frame: *StackTraceCallFrame) void {
@@ -10289,6 +10346,8 @@ pub const Interpreter = struct {
     /// releases the arena back to the realm's backing allocator.
     pub const OwnedCodeArena = struct {
         arena_state: std.heap.ArenaAllocator,
+        /// Unique for the life of the process, unlike the arena's address.
+        serial: u64,
         /// Optional enclosing code owner kept alive as a strong GC edge (e.g. a
         /// nested class evaluated inside an outer class's private environment,
         /// or a direct `eval` inside a class method).
@@ -10437,6 +10496,7 @@ pub const Interpreter = struct {
                     },
                     .source_url = owned_url,
                     .debugger_statement = entry.debugger_statement,
+                    .code_serial = self.serial,
                 });
             }
         }
@@ -10524,10 +10584,12 @@ pub const Interpreter = struct {
         const parent_root = if (parent) |p| try self.pushTempRoot(Value.obj(p)) else null;
         defer if (parent_root) |root| self.restoreTempRoots(root);
         const backing = gc_mod.temporaryAllocator(self.arena);
+        const serial = try mintUniqueAtomicSerial(u64, &owned_code_arena_serial);
         const state = try backing.create(OwnedCodeArena);
         errdefer backing.destroy(state);
         state.* = .{
             .arena_state = std.heap.ArenaAllocator.init(backing),
+            .serial = serial,
             .parent = null,
             .owns_source_nodes = owns_source_nodes,
             .live_counter = self.gc_owned_code_arenas_live,
@@ -28952,6 +29014,8 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         self.env = try hook(hook_ctx, self);
     };
 
+    const caller_locations = self.saveStatementLocations();
+    defer self.restoreStatementLocations(caller_locations);
     const saved_env = self.env;
     const saved_env_root = try self.pushTempEnvRoot(saved_env);
     defer self.restoreTempEnvRoots(saved_env_root);
@@ -32007,6 +32071,8 @@ fn host262EvalScriptFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         null;
     try self.registerParsedDynamicDebugScript(live_eval_code_owner, src, "evalScript", 1, &parser);
     const gobj = functionRealmGlobal(self.tempEnvRoot(target_env_root, genv), null);
+    const caller_locations = self.saveStatementLocations();
+    defer self.restoreStatementLocations(caller_locations);
     const s_env = self.env;
     const saved_env_root = try self.pushTempEnvRoot(s_env);
     defer self.restoreTempEnvRoots(saved_env_root);
@@ -32379,6 +32445,8 @@ fn shadowRealmEvaluateFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxErrorInRealm(caller_env, &parser, err);
     const prog_strict = parser.strict;
     const gobj = functionRealmGlobal(self.tempEnvRoot(genv_root, genv), null);
+    const caller_locations = self.saveStatementLocations();
+    defer self.restoreStatementLocations(caller_locations);
     const s_env = self.env;
     const saved_env_root = try self.pushTempEnvRoot(s_env);
     defer self.restoreTempEnvRoots(saved_env_root);
@@ -35426,6 +35494,8 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
                 null;
             try self.registerParsedDynamicDebugScript(live_code_owner, source, fallback_url, 1, &parser);
             self.call_state.current_code_owner = live_code_owner;
+            const caller_locations = self.saveStatementLocations();
+            defer self.restoreStatementLocations(caller_locations);
             var fnval = try self.eval(prog);
             const function_root = try self.pushTempRoot(fnval);
             // GetPrototypeFromConstructor: a real new.target subclass overrides
@@ -68963,6 +69033,10 @@ fn aliasIteratorToMethod(a: std.mem.Allocator, rs: *Shape, env: *Environment, pr
     try proto.setOwn(a, rs, itv.asObj().symbolKey(), fn_v);
     try proto.setAttr(a, itv.asObj().symbolKey(), .{ .writable = true, .enumerable = false, .configurable = true });
 }
+
+/// Serials handed out so far; the first is one, as zero marks a location no
+/// arena owns.
+var owned_code_arena_serial: std.atomic.Value(u64) = .init(0);
 
 fn mintUniqueAtomicSerial(comptime T: type, counter: *std.atomic.Value(T)) error{OutOfMemory}!T {
     var current = counter.load(.monotonic);
