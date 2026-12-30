@@ -27871,6 +27871,8 @@ test "vm: equality and branches decide primitives as the general operators do" {
 }
 
 test "vm: small functions run on the operand stack of their caller" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const before = light_call_hits.load(.monotonic);
@@ -27903,6 +27905,8 @@ test "vm: small functions run on the operand stack of their caller" {
 }
 
 test "vm: a light call that needs an activation goes on in one" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const result = try vmRun(arena.allocator(),
@@ -27941,6 +27945,8 @@ test "vm: a light call that needs an activation goes on in one" {
 }
 
 test "vm: small functions on numbers run lightly although they could be compiled" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{ .enable_jit = true });
     defer ctx.destroy();
     ctx.jit_profitability_gate = true;
@@ -27957,10 +27963,14 @@ test "vm: small functions on numbers run lightly although they could be compiled
     );
     try std.testing.expectEqualStrings("473250:859:a12.5", result.asStr());
     const light = light_call_hits.load(.monotonic) - before;
-    try std.testing.expect(light > 5900 and light < 6100);
+    try std.testing.expect(light > 5900);
+    // Where no native tier takes the function with a loop, it runs lightly too.
+    if (jit.supported and builtin.cpu.arch == .aarch64) try std.testing.expect(light < 6100);
 }
 
 test "vm: light calls suspended inside each other keep every effect and frame" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const before = light_call_suspensions.load(.monotonic);
@@ -28017,6 +28027,8 @@ test "vm: light calls suspended inside each other keep every effect and frame" {
 }
 
 test "vm: errors in suspended light calls leave the caller usable at every allocation" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     const source =
         \\const inner = o => { const r = o.value; return r; };
         \\const outer = o => { const r = inner(o) + 1; return r; };
@@ -28150,6 +28162,13 @@ const LightCallHost = struct {
         return Value.obj(object);
     }
 
+    /// Earlier tests may have run JavaScript on several threads, after which the
+    /// whole process keeps to the loop that allows for it and makes no light
+    /// calls. Returns what to restore.
+    fn runAlone() bool {
+        return bc.ic_seqlock_enabled.swap(false, .monotonic);
+    }
+
     /// How a program ended: its value or the message it threw, and its steps.
     const End = struct { text: []const u8, steps: u64, light: u64 };
 
@@ -28197,6 +28216,8 @@ const LightCallHost = struct {
 };
 
 test "vm: host code sees the same calls whether or not they started light" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const end = try LightCallHost.compare(arena.allocator(),
@@ -28222,6 +28243,8 @@ test "vm: host code sees the same calls whether or not they started light" {
 }
 
 test "vm: error stacks are the same whether or not a call started light" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var texts: [2][]const u8 = undefined;
     for (&texts, [_]bool{ false, true }) |*text, off| {
         light_calls_off.store(off, .monotonic);
@@ -28268,6 +28291,8 @@ test "vm: error stacks are the same whether or not a call started light" {
 }
 
 test "vm: a hook attached to running code sees every statement of small functions" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var counts: [2]usize = undefined;
     inline for (.{ "profile", "debug", "host" }) |kind| {
         for (&counts, [_]bool{ false, true }) |*count, off| {
@@ -28300,6 +28325,8 @@ test "vm: a hook attached to running code sees every statement of small function
 }
 
 test "vm: the step budget, termination and depth limit stop light calls at the same step" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const nested =
@@ -28340,6 +28367,8 @@ test "vm: the step budget, termination and depth limit stop light calls at the s
 }
 
 test "vm: functions that depend on their activation are not called lightly" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var context_text: [256]u8 = undefined;
     const Case = struct { source: []const u8, expected: []const u8 };
     for ([_]Case{
@@ -28407,6 +28436,8 @@ test "vm: functions that depend on their activation are not called lightly" {
 }
 
 test "vm: import() after a light call resolves against the module it is written in" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     const Context = @import("context.zig").Context;
     const Host = struct {
         dynamic: std.ArrayListUnmanaged(u8) = .empty,
@@ -28516,6 +28547,8 @@ test "vm: a debugger paused in a small function reads its scopes" {
 }
 
 test "vm: a light call suspended at any instruction survives a moving collection" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
         .enable_gc = true,
         .enable_jit = false,
@@ -28590,6 +28623,8 @@ test "vm: a light call suspended at any instruction survives a moving collection
 }
 
 test "vm: a recovery collection inside a nested light call keeps the operands" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
         .enable_gc = true,
         .enable_jit = false,
@@ -28610,6 +28645,8 @@ test "vm: a recovery collection inside a nested light call keeps the operands" {
 }
 
 test "vm: small functions on the caller's stack survive collections and the step budget" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     const ctx = try @import("context.zig").Context.createWithTestingOptions(std.testing.allocator, .{
         .enable_gc = true,
         .enable_jit = false,
