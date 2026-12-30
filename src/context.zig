@@ -25070,6 +25070,96 @@ test "RegExp positions agree with a short text's in long text" {
     )).asBool());
 }
 
+/// Every String method that takes a RegExp, run with a plain RegExp and with a
+/// subclass whose own `exec` keeps it on the ordinary path.
+const regexp_scan_witness =
+    \\class Slow extends RegExp { exec(text) { return super.exec(text); } }
+    \\var astral = String.fromCodePoint(0x1F600);
+    \\var texts = ["", "abcab", "a1b22 c333", "caf\u00e9 ab\u00ff ab", "\u2019ab\u2019 ab", astral + "ab" + astral + "b", "\uD83Dab\uDE00", "x" + "ab, ".repeat(40) + astral + "ab"];
+    \\var sources = ["ab", "a(b)", "(a)|(b)", "(\\d+)", "", "(?:)", "$", "^", "b*", "[^a]", "(?=b)", "(?<=a)(.)", "(?<first>a)(?<second>b)?", "nothing", "\\s+", "\uD83D", "."];
+    \\var flagSets = ["", "g", "i", "m", "u", "gu", "gi", "y", "gy", "s", "d", "gd"];
+    \\var templates = ["", "-", "[$&]", "$1|$2", "$01$10$3", "$$", "$`<>$'", "$", "$0", "a$", "$<first>", "\uDE00"];
+    \\function show(value) { return JSON.stringify(value, function (key, item) { return item === undefined ? "undefined" : item; }); }
+    \\function statics() { return show([RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext, RegExp.input]); }
+    \\function run(Kind, source, flags, text, step) {
+    \\  /(q)(r)/.test("pqrs");
+    \\  var regexp = new Kind(source, flags), seen = [], out;
+    \\  regexp.lastIndex = step % 3;
+    \\  if (step < templates.length) out = text.replace(regexp, templates[step]);
+    \\  else if (step === templates.length) out = text.replace(regexp, function () { seen.push(show([].slice.call(arguments))); return "<" + arguments[0] + ">"; });
+    \\  else if (step === templates.length + 1) out = text.match(regexp);
+    \\  else if (step === templates.length + 2) out = text.search(regexp);
+    \\  else if (step === templates.length + 3) out = text.split(regexp);
+    \\  else if (step === templates.length + 4) out = text.split(regexp, 3);
+    \\  else out = flags.includes("g") ? text.replaceAll(regexp, "$&$&") : null;
+    \\  return show([out, out && out.index, seen, regexp.lastIndex]) + statics();
+    \\}
+    \\var wrong = [];
+    \\for (var text of texts) for (var source of sources) for (var flags of flagSets) for (var step = 0; step < templates.length + 6; step++) {
+    \\  var fast = run(RegExp, source, flags, text, step), slow = run(Slow, source, flags, text, step);
+    \\  if (fast !== slow) wrong.push(show([text, source, flags, step]) + "\n  " + fast + "\n  " + slow);
+    \\}
+    \\// A replacer that uses and changes the RegExp sees every match of the first scan.
+    \\var own = /a(.)/g, calls = [];
+    \\var changed = "a1a2a3".replace(own, function (all, one, at) { calls.push(all + at); own.compile("z"); /q(.)/.test("qw"); return own.source + one + RegExp.$1; });
+    \\if (changed !== "z1wz2wz3w" || calls.join() !== "a10,a22,a34") wrong.push("replacer " + changed + " " + calls);
+    \\var inner = /b/g, nested = "abab".replace(inner, function () { return "bb".replace(inner, "c"); });
+    \\if (nested !== "accacc") wrong.push("nested " + nested);
+    \\// What a program can put in the way still takes part.
+    \\var log = [], watched = /a/g;
+    \\Object.defineProperty(watched, "flags", { get: function () { log.push("flags"); return "g"; } });
+    \\"aa".replace(watched, "b");
+    \\if (log.length !== 1) wrong.push("flags " + log.length);
+    \\var frozen = Object.freeze(/a/g), threw = 0;
+    \\for (var use of [function () { "a".replace(frozen, ""); }, function () { "b".match(frozen); }]) try { use(); } catch (error) { if (error instanceof TypeError) threw++; }
+    \\if (threw !== 2) wrong.push("frozen " + threw);
+    \\var counted = 0, coerced = /a/;
+    \\coerced.lastIndex = { valueOf: function () { counted++; return 0; } };
+    \\"a".replace(coerced, "b");
+    \\if (counted !== 1) wrong.push("lastIndex " + counted);
+    \\class Species extends RegExp { static get [Symbol.species]() { return function (pattern, flags) { counted += 10; return new RegExp(pattern, flags); }; } }
+    \\if ("a-b".split(new Species("-")).join() !== "a,b" || counted !== 11) wrong.push("species " + counted);
+    \\var savedExec = RegExp.prototype.exec;
+    \\RegExp.prototype.exec = function (text) { counted += 100; return savedExec.call(this, text); };
+    \\"a".replace(/a/, "b"); "a".match(/a/g); "a".search(/a/); "a-b".split(/-/);
+    \\RegExp.prototype.exec = savedExec;
+    \\if (counted < 511) wrong.push("exec " + counted);
+    \\var limit = "x".repeat(300);
+    \\if (limit.split(/(?:)/).length !== 300 || limit.split(/x/).length !== 301 || limit.split(/(x)/, 7).length !== 7 || limit.split(/x/, 0).length !== 0) wrong.push("limit");
+    \\wrong.length === 0 ? "ok" : wrong.length + " differ: " + wrong.slice(0, 6).join("\n");
+;
+
+test "RegExp scans agree with one exec call for each match" {
+    try std.testing.expectEqualStrings("ok", (try evalIn(regexp_scan_witness)).asStr());
+}
+
+test "RegExp scans agree with one exec call for each match across collections" {
+    try runAllocationHeavyWitness(regexpScansSurviveCollections);
+}
+
+fn regexpScansSurviveCollections(allocator: std.mem.Allocator) anyerror!void {
+    const ctx = try Context.createWith(allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .heap_limit_bytes = 8 * 1024 * 1024,
+    });
+    defer ctx.destroy();
+    const collections_before = ctx.runtimeHeapAccounting().collections;
+    try std.testing.expectEqualStrings("ok", (try ctx.evaluate(regexp_scan_witness)).asStr());
+    try std.testing.expect(ctx.runtimeHeapAccounting().collections > collections_before);
+}
+
+test "RegExp scans work through long text once" {
+    // Trying a split at every character, each looking ahead to the next match,
+    // takes the square of this length.
+    try std.testing.expect((try evalIn(
+        \\var text = "a line of text \u2019 with words\n".repeat(6000);
+        \\text.split(/nothing here/).length === 1 && text.split(/\n/).length === 6001 &&
+        \\text.replace(/nothing here/g, "") === text && text.match(/words/g).length === 6000 &&
+        \\text.replace(/words/g, function (all) { return all; }) === text && text.search(/$/) === text.length
+    )).asBool());
+}
+
 test "String result builders canonicalize physical storage" {
     try std.testing.expect((try evalIn(
         \\const text = "caf\u00e9\u00ff";

@@ -18117,6 +18117,11 @@ pub const Interpreter = struct {
             var i = self.byte;
             var u = self.units;
             while (i < s.len and i < target) {
+                if (target - i >= ascii_step and asciiStepAt(s, i)) {
+                    u += ascii_step;
+                    i += ascii_step;
+                    continue;
+                }
                 u += utf16LenOfSeq(s, i);
                 i += jsStringSeqLen(s, i);
             }
@@ -18437,15 +18442,116 @@ pub const Interpreter = struct {
         return roots.slot(1).*;
     }
 
-    fn regexpMatch(self: *Interpreter, rx: Value, s: []const u8) EvalError!Value {
+    /// The matches of a built-in RegExp in one text, for the operations that use
+    /// a match without handing out its result array. Positions are byte offsets
+    /// in `text`, whose UTF-16 code units are those of the subject.
+    const RegexpScan = struct {
+        interpreter: *Interpreter,
+        program: RegExpProgramCache.Lease,
+        text: []const u8,
+        ascii: bool,
+        named_groups: bool,
+        allocator: std.mem.Allocator,
+        /// The newest match, copied into the storage below. The program frees
+        /// what a match took once none is held, so a long scan stays small.
+        last: ?regex.Match = null,
+        captures: [][]const u8 = &.{},
+        present: []bool = &.{},
+        spans: [][2]usize = &.{},
+
+        /// The first match at or after `from` that starts before `limit`.
+        fn next(self: *RegexpScan, from: usize, limit: usize) EvalError!?regex.Match {
+            if (from > self.text.len) return null;
+            var found = try self.interpreter.regexFindFrom(&self.program, self.text, from) orelse return null;
+            defer found.deinit();
+            const m = found.value;
+            if (m.start >= limit) return null;
+            const count = m.captures.len;
+            if (self.captures.len < count) {
+                self.captures = try self.allocator.alloc([]const u8, count);
+                self.present = try self.allocator.alloc(bool, count);
+                self.spans = try self.allocator.alloc([2]usize, count);
+            }
+            for (0..count) |i| {
+                self.present[i] = i >= m.captures_present.len or m.captures_present[i];
+                self.spans[i] = if (self.present[i]) m.capture_spans[i] else .{ 0, 0 };
+                self.captures[i] = self.text[self.spans[i][0]..self.spans[i][1]];
+            }
+            self.last = .{
+                .slice = self.text[m.start..m.end],
+                .start = m.start,
+                .end = m.end,
+                .captures = self.captures[0..count],
+                .captures_present = self.present[0..count],
+                .capture_spans = self.spans[0..count],
+            };
+            return self.last;
+        }
+
+        /// One code unit, or in Unicode mode one code point, past `byte`. A text
+        /// that is matched by code units holds no astral character.
+        fn step(self: *const RegexpScan, byte: usize) usize {
+            return byte + if (byte < self.text.len) jsStringSeqLen(self.text, byte) else 1;
+        }
+
+        /// Where a global operation looks for the match after `m`.
+        fn after(self: *const RegexpScan, m: regex.Match) usize {
+            return if (m.end > m.start) m.end else self.step(m.end);
+        }
+
+        fn capture(_: *const RegexpScan, m: regex.Match, i: usize) ?[]const u8 {
+            return if (m.captures_present[i]) m.captures[i] else null;
+        }
+
+        /// Publish the newest match in the legacy static properties, which every
+        /// match before it would only have overwritten.
+        fn record(self: *RegexpScan, subject: Value) EvalError!void {
+            if (self.last) |m| try recordRegexpLegacyBorrowed(self.interpreter, subject, self.text, m);
+        }
+
+        fn deinit(self: *RegexpScan) void {
+            self.program.release();
+        }
+    };
+
+    /// A scan of `subject`, whose WTF-8 bytes are `s`, when running `rx` over it
+    /// can be observed in its results only: `exec` and `flags` are the built-in
+    /// ones and `lastIndex` is a writable Number. The caller stores what that
+    /// property ends up as. Null leaves `rx` to the ordinary path, as does a
+    /// sticky one unless the caller accounts for it.
+    fn regexpScan(self: *Interpreter, rx: Value, s: []const u8, subject: Value, allocator: std.mem.Allocator, sticky: bool) EvalError!?RegexpScan {
+        if (!rx.isObject() or !subject.isString()) return null;
+        const object = rx.asObj();
+        if (pristineRegExpFlagsMask(object) == null or !self.regexpHasBuiltinExec(rx)) return null;
+        const last_index = object.getOwn("lastIndex") orelse return null;
+        if (!last_index.isNumber() or !object.getAttr("lastIndex").writable) return null;
+        const flags = object.regexFlags();
+        if (!sticky and std.mem.indexOfScalar(u8, flags, 'y') != null) return null;
+        const unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
+        const ascii = subject.strIsAscii();
+        const text = if (ascii) s else try regexpSearchInputAlloc(allocator, s, unicode);
+        var program = try self.compileRegex(object);
+        return .{
+            .interpreter = self,
+            .program = program,
+            .text = text,
+            .ascii = ascii,
+            .named_groups = program.program().named_capture_list.len != 0,
+            .allocator = allocator,
+        };
+    }
+
+    fn regexpMatch(self: *Interpreter, rx: Value, s: []const u8, subject: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@match requires that |this| be an Object");
+        const exec_input_root = try self.pushTempRoot(subject);
+        defer self.restoreTempRoots(exec_input_root);
         var roots: OperandFrame(5) = .{};
         roots.enter(self);
         defer roots.leave(self);
         roots.slot(0).* = rx;
         const flags = try regexpFlagsOf(self, roots.slot(0).*, roots.slot(1));
         const global = std.mem.indexOfScalar(u8, flags, 'g') != null;
-        if (!global) return try self.regexpExecGeneric(roots.slot(0).*, s);
+        if (!global) return try self.regexpExecGenericValue(roots.slot(0).*, self.tempRoot(exec_input_root, subject));
         const full_unicode = std.mem.indexOfScalar(u8, flags, 'u') != null or std.mem.indexOfScalar(u8, flags, 'v') != null;
 
         // Fast path for a plain built-in RegExp: precompute the search input and
@@ -18453,16 +18559,27 @@ pub const Interpreter = struct {
         // instead of O(n^2) (each RegExpExec otherwise re-scans/re-allocates).
         // Pass internal `[[OriginalFlags]]` (`regexFlags()`) rather than observable
         // `.flags` into `regexBuiltinExecWith` (#132).
+        var rx_scratch = self.stringScratch();
+        defer rx_scratch.deinit();
+        if (try self.regexpScan(roots.slot(0).*, s, self.tempRoot(exec_input_root, subject), rx_scratch.allocator(), false)) |found| {
+            var scan = found;
+            defer scan.deinit();
+            // Also the value that the failed match after the last one stores.
+            try self.setRegExpLikeLastIndex(roots.slot(0).*, 0);
+            var from: usize = 0;
+            while (try scan.next(from, std.math.maxInt(usize))) |m| : (from = scan.after(m)) {
+                if (roots.slot(2).*.isUndefined()) roots.slot(2).* = try self.newArray();
+                roots.slot(4).* = try Value.strAlloc(self.arena, scan.text[m.start..m.end]);
+                try roots.slot(2).*.asObj().appendElement(self.arena, roots.slot(4).*);
+            }
+            try scan.record(self.tempRoot(exec_input_root, subject));
+            return if (roots.slot(2).*.isUndefined()) Value.nul() else roots.slot(2).*;
+        }
         const fast = self.regexpHasBuiltinExec(roots.slot(0).*);
         const orig_flags = if (fast) roots.slot(0).*.asObj().regexFlags() else "";
         const orig_unicode = fast and (std.mem.indexOfScalar(u8, orig_flags, 'u') != null or std.mem.indexOfScalar(u8, orig_flags, 'v') != null);
-        var rx_scratch = self.stringScratch();
-        defer rx_scratch.deinit();
         const search_input = if (fast) try regexpSearchInputAlloc(rx_scratch.allocator(), s, orig_unicode) else "";
-        const exec_input = try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
-        const str_ascii = self.tempRoot(exec_input_root, exec_input).strIsAscii();
+        const str_ascii = self.tempRoot(exec_input_root, subject).strIsAscii();
         const input_ascii = fast and str_ascii;
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
@@ -18472,7 +18589,7 @@ pub const Interpreter = struct {
         try self.setRegExpLikeLastIndex(roots.slot(0).*, 0);
         roots.slot(2).* = try self.newArray();
         while (true) {
-            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const cur_input = self.tempRoot(exec_input_root, subject);
             const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const result = if (fast)
                 try self.regexBuiltinExecWith(roots.slot(0).*.asObj(), s, cur_input, legacy_input, search_input, orig_flags, input_u16, &cursor, &input_cursor)
@@ -18496,15 +18613,28 @@ pub const Interpreter = struct {
         }
     }
 
-    fn regexpSearch(self: *Interpreter, rx: Value, s: []const u8) EvalError!Value {
+    fn regexpSearch(self: *Interpreter, rx: Value, s: []const u8, subject: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@search requires that |this| be an Object");
-        var roots: OperandFrame(3) = .{};
+        var roots: OperandFrame(4) = .{};
         roots.enter(self);
         defer roots.leave(self);
         roots.slot(0).* = rx;
+        roots.slot(3).* = subject;
+        var rx_scratch = self.stringScratch();
+        defer rx_scratch.deinit();
+        // The scan starts at the beginning and leaves `lastIndex` as it is,
+        // which is what the steps below come to.
+        if (try self.regexpScan(roots.slot(0).*, s, roots.slot(3).*, rx_scratch.allocator(), false)) |found| {
+            var scan = found;
+            defer scan.deinit();
+            const m = try scan.next(0, std.math.maxInt(usize)) orelse return Value.num(-1);
+            try scan.record(roots.slot(3).*);
+            var cursor: RxCursor = .{ .ascii = scan.ascii };
+            return Value.num(@floatFromInt(cursor.utf16ForByte(scan.text, m.start)));
+        }
         roots.slot(1).* = try self.getProperty(roots.slot(0).*, "lastIndex");
         if (!regexpSameValue(roots.slot(1).*, Value.num(0))) try self.setRegExpLikeLastIndex(roots.slot(0).*, 0);
-        roots.slot(2).* = try self.regexpExecGeneric(roots.slot(0).*, s);
+        roots.slot(2).* = try self.regexpExecGenericValue(roots.slot(0).*, roots.slot(3).*);
         const current_last_index = try self.getProperty(roots.slot(0).*, "lastIndex");
         if (!regexpSameValue(current_last_index, roots.slot(1).*)) try self.setRegExpLikeLastIndexValue(roots.slot(0).*, roots.slot(1).*);
         if (roots.slot(2).*.isNull()) return Value.num(-1);
@@ -18512,8 +18642,10 @@ pub const Interpreter = struct {
         return try self.getProperty(roots.slot(2).*, "index");
     }
 
-    fn regexpReplace(self: *Interpreter, rx: Value, s: []const u8, replace_value: Value) EvalError!Value {
+    fn regexpReplace(self: *Interpreter, rx: Value, s: []const u8, subject: Value, replace_value: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@replace requires that |this| be an Object");
+        const exec_input_root = try self.pushTempRoot(subject);
+        defer self.restoreTempRoots(exec_input_root);
         // Owners of: [0] replacement template, [1] match, [2] replacer result,
         // [3] match `groups`, [4] rx, [5] replace_value.
         var replace_roots_buf = [_]Value{ Value.undef(), Value.undef(), Value.undef(), Value.undef(), rx, replace_value };
@@ -18531,6 +18663,18 @@ pub const Interpreter = struct {
 
         if (global) try self.setRegExpLikeLastIndex(replace_roots_buf[4], 0);
 
+        var rx_scratch = self.stringScratch();
+        defer rx_scratch.deinit();
+        if (try self.regexpScan(replace_roots_buf[4], s, self.tempRoot(exec_input_root, subject), rx_scratch.allocator(), false)) |found| {
+            var scan = found;
+            defer scan.deinit();
+            const replaced = if (functional_replace)
+                try self.regexpReplaceScanWithFunction(&scan, global, &replace_roots_buf[5], exec_input_root, subject)
+            else
+                try self.regexpReplaceScanWithTemplate(&scan, global, replace_string, self.tempRoot(exec_input_root, subject));
+            if (replaced) |result| return result;
+        }
+
         // Fast path for a plain built-in RegExp: hoist the per-exec O(n) setup out
         // of the match-collection loop (see regexBuiltinExecWith), so it is O(n).
         // Pass internal `[[OriginalFlags]]` (`regexFlags()`) rather than observable
@@ -18538,15 +18682,10 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(replace_roots_buf[4]);
         const orig_flags = if (fast) replace_roots_buf[4].asObj().regexFlags() else "";
         const orig_unicode = fast and (std.mem.indexOfScalar(u8, orig_flags, 'u') != null or std.mem.indexOfScalar(u8, orig_flags, 'v') != null);
-        var rx_scratch = self.stringScratch();
-        defer rx_scratch.deinit();
         const search_input = if (fast) try regexpSearchInputAlloc(rx_scratch.allocator(), s, orig_unicode) else "";
-        // One string value serves every generic exec and every replacer call's
+        // The subject serves every generic exec and every replacer call's
         // `string` argument (#971).
-        const exec_input = try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
-        const str_ascii = self.tempRoot(exec_input_root, exec_input).strIsAscii();
+        const str_ascii = self.tempRoot(exec_input_root, subject).strIsAscii();
         const input_ascii = fast and str_ascii;
         const input_u16 = if (fast) utf16LenOfStringA(s, input_ascii) else 0;
         var cursor: RxCursor = .{ .ascii = input_ascii };
@@ -18564,7 +18703,7 @@ pub const Interpreter = struct {
         defer results.retire();
         while (true) {
             try results.reserve(1);
-            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const cur_input = self.tempRoot(exec_input_root, subject);
             const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const result = if (fast)
                 try self.regexBuiltinExecWith(replace_roots_buf[4].asObj(), s, cur_input, legacy_input, search_input, orig_flags, input_u16, &cursor, &input_cursor)
@@ -18619,7 +18758,7 @@ pub const Interpreter = struct {
             if (functional_replace) {
                 try call_args.reserve(3);
                 call_args.push(Value.num(@floatFromInt(position)));
-                call_args.push(self.tempRoot(exec_input_root, exec_input));
+                call_args.push(self.tempRoot(exec_input_root, subject));
                 if (!replace_roots_buf[3].isUndefined()) call_args.push(replace_roots_buf[3]);
                 replacement = try self.toStringWtf8Rooted(try self.callValue(replace_roots_buf[5], call_args.items()), &replace_roots_buf[2]);
             } else {
@@ -18641,6 +18780,122 @@ pub const Interpreter = struct {
         }
         try appendUtf16SliceFrom(&out, scratch, s, &out_cursor, accumulated, string_len);
         return try Value.strOwned(scratch, try out.toOwnedSlice(scratch));
+    }
+
+    /// GetSubstitution for a match in a scan, without named groups.
+    fn appendScanSubstitution(self: *Interpreter, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, template: []const u8, scan: *const RegexpScan, m: regex.Match) EvalError!void {
+        var i: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, template, i, '$')) |at| {
+            try self.appendStringSlice(out, allocator, template[i..at]);
+            i = at + 2;
+            switch (if (at + 1 < template.len) template[at + 1] else 0) {
+                '$' => try self.appendStringSlice(out, allocator, "$"),
+                '&' => try self.appendStringSlice(out, allocator, scan.text[m.start..m.end]),
+                '`' => try self.appendStringSlice(out, allocator, scan.text[0..m.start]),
+                '\'' => try self.appendStringSlice(out, allocator, scan.text[m.end..]),
+                '0'...'9' => |digit| {
+                    var number: usize = digit - '0';
+                    if (at + 2 < template.len and std.ascii.isDigit(template[at + 2])) {
+                        const two = number * 10 + (template[at + 2] - '0');
+                        if (two >= 1 and two <= m.captures.len) {
+                            number = two;
+                            i = at + 3;
+                        }
+                    }
+                    if (number >= 1 and number <= m.captures.len) {
+                        if (scan.capture(m, number - 1)) |bytes| try self.appendStringSlice(out, allocator, bytes);
+                    } else {
+                        try self.appendStringSlice(out, allocator, "$");
+                        i = at + 1;
+                    }
+                },
+                else => {
+                    try self.appendStringSlice(out, allocator, "$");
+                    i = at + 1;
+                },
+            }
+        }
+        try self.appendStringSlice(out, allocator, template[i..]);
+    }
+
+    /// Replace the matches of a scan by an expanded template. Runs no JavaScript,
+    /// so each match is used as it is found. Null when the template names groups.
+    fn regexpReplaceScanWithTemplate(self: *Interpreter, scan: *RegexpScan, global: bool, template: []const u8, subject: Value) EvalError!?Value {
+        if (scan.named_groups and std.mem.indexOf(u8, template, "$<") != null) return null;
+        var match = try scan.next(0, std.math.maxInt(usize)) orelse return subject;
+        const allocator = gc_mod.temporaryAllocator(self.arena);
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, scan.text.len);
+        var copied: usize = 0;
+        while (true) {
+            try self.appendStringSlice(&out, allocator, scan.text[copied..match.start]);
+            try self.appendScanSubstitution(&out, allocator, template, scan, match);
+            copied = match.end;
+            if (!global) break;
+            match = try scan.next(scan.after(match), std.math.maxInt(usize)) orelse break;
+        }
+        try self.appendStringSlice(&out, allocator, scan.text[copied..]);
+        try scan.record(subject);
+        return try Value.strOwned(allocator, try out.toOwnedSlice(allocator));
+    }
+
+    /// Replace the matches of a scan by what a function returns for them. All
+    /// matches are found before the first call, as the function may change the
+    /// RegExp. Null when the function would receive a `groups` object.
+    fn regexpReplaceScanWithFunction(self: *Interpreter, scan: *RegexpScan, global: bool, function: *const Value, subject_root: usize, subject: Value) EvalError!?Value {
+        if (scan.named_groups) return null;
+        const allocator = gc_mod.temporaryAllocator(self.arena);
+        // For each match its span and those of its captures, inverted when absent.
+        const Span = struct { start: usize, end: usize };
+        var spans: std.ArrayListUnmanaged(Span) = .empty;
+        defer spans.deinit(allocator);
+        var width: usize = 0;
+        var from: usize = 0;
+        while (try scan.next(from, std.math.maxInt(usize))) |m| {
+            if (width == 0) width = m.captures.len + 1;
+            std.debug.assert(m.captures.len + 1 == width);
+            try spans.ensureUnusedCapacity(allocator, width);
+            spans.appendAssumeCapacity(.{ .start = m.start, .end = m.end });
+            for (m.capture_spans, 0..) |span, i|
+                spans.appendAssumeCapacity(if (scan.capture(m, i) == null) .{ .start = 1, .end = 0 } else .{ .start = span[0], .end = span[1] });
+            if (!global) break;
+            from = scan.after(m);
+        }
+        if (width == 0) return self.tempRoot(subject_root, subject);
+        try scan.record(self.tempRoot(subject_root, subject));
+        const text = scan.text;
+        var cursor: RxCursor = .{ .ascii = scan.ascii };
+        // The calls below may run the same RegExp.
+        scan.deinit();
+
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, text.len);
+        // Arguments: matched, the captures, position, string.
+        var arguments = RootedValueList{ .interpreter = self, .allocator = allocator };
+        arguments.publish();
+        defer arguments.retire();
+        var result: OperandFrame(1) = .{};
+        result.enter(self);
+        defer result.leave(self);
+        var copied: usize = 0;
+        var index: usize = 0;
+        while (index < spans.items.len) : (index += width) {
+            arguments.clear();
+            try arguments.reserve(width + 2);
+            for (spans.items[index..][0..width]) |span|
+                arguments.push(if (span.start > span.end) Value.undef() else try Value.strAlloc(self.arena, text[span.start..span.end]));
+            const match = spans.items[index];
+            arguments.push(Value.num(@floatFromInt(cursor.utf16ForByte(text, match.start))));
+            arguments.push(self.tempRoot(subject_root, subject));
+            const replacement = try self.toStringWtf8Rooted(try self.callValue(function.*, arguments.items()), result.slot(0));
+            try self.appendStringSlice(&out, allocator, text[copied..match.start]);
+            try self.appendStringSlice(&out, allocator, replacement);
+            copied = match.end;
+        }
+        try self.appendStringSlice(&out, allocator, text[copied..]);
+        return try Value.strOwned(allocator, try out.toOwnedSlice(allocator));
     }
 
     /// Values a native helper accumulates, in storage of its own, across steps
@@ -18755,8 +19010,10 @@ pub const Interpreter = struct {
         try out.append(try Value.strOwned(out_alloc, try buf.toOwnedSlice(out_alloc)));
     }
 
-    fn regexpSplit(self: *Interpreter, rx: Value, s: []const u8, limit_value: Value) EvalError!Value {
+    fn regexpSplit(self: *Interpreter, rx: Value, s: []const u8, subject: Value, limit_value: Value) EvalError!Value {
         if (!isRegExpObjectValue(rx)) return self.throwError("TypeError", "RegExp.prototype.@@split requires that |this| be an Object");
+        const exec_input_root = try self.pushTempRoot(subject);
+        defer self.restoreTempRoots(exec_input_root);
         var roots: OperandFrame(5) = .{};
         roots.enter(self);
         defer roots.leave(self);
@@ -18800,10 +19057,44 @@ pub const Interpreter = struct {
 
         const size = utf16LenOfString(s);
         if (size == 0) {
-            const z = try self.regexpExecGeneric(roots.slot(3).*, s);
-            if (z.isNull()) try out.append(try Value.strAlloc(self.arena, s));
+            const z = try self.regexpExecGenericValue(roots.slot(3).*, self.tempRoot(exec_input_root, subject));
+            if (z.isNull()) try out.append(self.tempRoot(exec_input_root, subject));
             return out.value();
         }
+
+        var rx_scratch = self.stringScratch();
+        defer rx_scratch.deinit();
+        // A splitter that the built-in constructor just made is seen by nobody.
+        // Trying it at one position after the other finds the first match from
+        // there on, so look for that instead.
+        const own_splitter = default_ctor.isObject() and roots.slot(2).*.isObject() and roots.slot(2).*.asObj() == default_ctor.asObj();
+        if (own_splitter) if (try self.regexpScan(roots.slot(3).*, s, self.tempRoot(exec_input_root, subject), rx_scratch.allocator(), true)) |found| {
+            var scan = found;
+            defer scan.deinit();
+            const text = scan.text;
+            var copied: usize = 0;
+            var from: usize = 0;
+            while (try scan.next(from, text.len)) |m| {
+                if (m.end == copied) {
+                    from = scan.step(m.start);
+                    continue;
+                }
+                try out.append(try Value.strAlloc(self.arena, text[copied..m.start]));
+                for (0..m.captures.len) |i| {
+                    if (out.len() >= lim) break;
+                    try out.append(if (scan.capture(m, i)) |bytes| try Value.strAlloc(self.arena, bytes) else Value.undef());
+                }
+                if (out.len() >= lim) {
+                    try scan.record(self.tempRoot(exec_input_root, subject));
+                    return out.value();
+                }
+                copied = m.end;
+                from = m.end;
+            }
+            try out.append(try Value.strAlloc(self.arena, text[copied..]));
+            try scan.record(self.tempRoot(exec_input_root, subject));
+            return out.value();
+        };
 
         // Fast path for a plain built-in splitter: precompute once, share cursors
         // (one for exec conversions, one for the output segment slices) → O(n).
@@ -18812,13 +19103,8 @@ pub const Interpreter = struct {
         const fast = self.regexpHasBuiltinExec(roots.slot(3).*);
         const splitter_orig_flags = if (fast) roots.slot(3).*.asObj().regexFlags() else "";
         const splitter_orig_unicode = fast and (std.mem.indexOfScalar(u8, splitter_orig_flags, 'u') != null or std.mem.indexOfScalar(u8, splitter_orig_flags, 'v') != null);
-        var rx_scratch = self.stringScratch();
-        defer rx_scratch.deinit();
         const search_input = if (fast) try regexpSearchInputAlloc(rx_scratch.allocator(), s, splitter_orig_unicode) else "";
-        const exec_input = try Value.strAlloc(self.arena, s);
-        const exec_input_root = try self.pushTempRoot(exec_input);
-        defer self.restoreTempRoots(exec_input_root);
-        const str_ascii = self.tempRoot(exec_input_root, exec_input).strIsAscii();
+        const str_ascii = self.tempRoot(exec_input_root, subject).strIsAscii();
         const input_ascii = fast and str_ascii;
         const input_u16 = if (fast) size else 0;
         var exec_cursor: RxCursor = .{ .ascii = input_ascii };
@@ -18830,7 +19116,7 @@ pub const Interpreter = struct {
         var q: usize = 0;
         while (q < size) {
             try self.setRegExpLikeLastIndex(roots.slot(3).*, @floatFromInt(q));
-            const cur_input = self.tempRoot(exec_input_root, exec_input);
+            const cur_input = self.tempRoot(exec_input_root, subject);
             const legacy_input = if (fast) (if (cur_input.strIsFlatLatin1()) s else cur_input.asStr()) else "";
             const z = if (fast)
                 try self.regexBuiltinExecWith(roots.slot(3).*.asObj(), s, cur_input, legacy_input, search_input, splitter_orig_flags, input_u16, &exec_cursor, &input_cursor)
@@ -26578,14 +26864,26 @@ pub const Interpreter = struct {
         // and callbacks; when GC is active and arguments/protocol hooks can run
         // arbitrary JS, copy the receiver bytes out of GC-managed StringCell
         // memory so `bytes` never dangles across compaction.
-        var str_roots: OperandFrame(2) = .{};
+        var str_roots: OperandFrame(1) = .{};
         str_roots.enter(self);
         defer str_roots.leave(self);
         str_roots.slot(0).* = string;
-        str_roots.slot(1).* = protocol_receiver orelse Value.undef();
         var args_buf: RootedArgBuffer = .{};
         defer args_buf.deinit(self);
         const rooted_args = if (args.len > 0) try args_buf.copyFrom(self, args) else args;
+        // Well-known Symbol method protocol: `split`/`match`/`search`/`replace`/
+        // `replaceAll` first check their first argument for the matching
+        // `Symbol.*` method and, if it is callable, delegate to it (with `this` =
+        // that argument and the string as the first parameter). A RegExp gets the
+        // String itself, so this comes before any copy of its bytes.
+        if (check_protocol) {
+            const receiver = protocol_receiver orelse string;
+            if (eq(name, "replaceAll")) {
+                if (try self.replaceAllProtocolDispatch(receiver, rooted_args)) |r| return r;
+            } else if (self.stringProtocolSymbol(name) != null) {
+                if (try self.stringProtocolDispatch(name, receiver, rooted_args)) |r| return r;
+            }
+        }
         const live_str = str_roots.slot(0).*;
         const flat = live_str.strIsFlatLatin1() and stringMethodReadsFlatImage(name);
         const tmp_alloc = gc_mod.temporaryAllocator(self.arena);
@@ -26601,9 +26899,7 @@ pub const Interpreter = struct {
             bytes,
             name,
             rooted_args,
-            check_protocol,
             str_roots.slot(0),
-            if (protocol_receiver != null) str_roots.slot(1).* else null,
             flat,
         );
     }
@@ -26889,9 +27185,7 @@ pub const Interpreter = struct {
         s: []const u8,
         name: []const u8,
         args: []const Value,
-        check_protocol: bool,
         s_val_slot: ?*const Value,
-        protocol_receiver: ?Value,
         /// `s` is the receiver's flat latin1 image rather than its WTF-8 view —
         /// set only for `stringMethodReadsFlatImage` names. It describes the
         /// BYTES, not the cell: a flat cell reached through `asWtf8` is false.
@@ -26900,18 +27194,6 @@ pub const Interpreter = struct {
         // Both representations are one byte per UTF-16 code unit, so a byte
         // offset into `s` is a code-unit index.
         const s_ascii = s_flat or if (liveStringCell(s_val_slot)) |cell| cell.isAscii() else false;
-        if (check_protocol and eq(name, "replaceAll"))
-            if (try self.replaceAllProtocolDispatch(protocol_receiver orelse try self.stringReceiverValue(s, liveStringCell(s_val_slot)), args)) |r| return r;
-        // Well-known Symbol method protocol: `split`/`match`/`matchAll`/`search`/
-        // `replace`/`replaceAll` first check their first argument for the matching
-        // `Symbol.*` method and, if it is callable, delegate to it (with `this` =
-        // that argument and the string as the first parameter). RegExp instances
-        // use the protocol for methods whose spec algorithms are implemented.
-        // Plain methods have no protocol lookup, so they must not materialize a
-        // receiver Value at all. Protocol methods retain an existing immutable
-        // StringData cell instead of copying its canonical bytes into a new one.
-        if (check_protocol and self.stringProtocolSymbol(name) != null)
-            if (try self.stringProtocolDispatch(name, protocol_receiver orelse try self.stringReceiverValue(s, liveStringCell(s_val_slot)), args)) |r| return r;
         if (eq(name, "charAt")) {
             const pos = try self.stringPosition(s, arg0(args), s_ascii, liveStringCell(s_val_slot)) orelse return Value.str("");
             const cu = try self.stringCodeUnitAtAccess(s, pos, s_ascii, liveStringCell(s_val_slot)) orelse return Value.str("");
@@ -27454,7 +27736,7 @@ pub const Interpreter = struct {
                 roots.slot(2).* = try Value.strAlloc(self.arena, s);
                 return try self.callValueWithThis(roots.slot(1).*, &.{roots.slot(2).*}, roots.slot(0).*);
             }
-            return try self.regexpSearch(roots.slot(0).*, s);
+            return try self.regexpSearch(roots.slot(0).*, s, try Value.strAlloc(self.arena, s));
         }
         if (eq(name, "match")) {
             var roots: OperandFrame(4) = .{};
@@ -27466,7 +27748,7 @@ pub const Interpreter = struct {
                 roots.slot(2).* = try Value.strAlloc(self.arena, s);
                 return try self.callValueWithThis(roots.slot(1).*, &.{roots.slot(2).*}, roots.slot(0).*);
             }
-            return try self.regexpMatch(roots.slot(0).*, s);
+            return try self.regexpMatch(roots.slot(0).*, s, try Value.strAlloc(self.arena, s));
         }
         if (eq(name, "matchAll")) {
             // String.prototype.matchAll(regexp): dispatch to regexp[@@matchAll]
@@ -49407,7 +49689,14 @@ fn regexpSearchInputAlloc(allocator: std.mem.Allocator, input: []const u8, unico
     if (unicode) return input;
 
     var first_astral: ?usize = null;
+    // Only an astral scalar has a lead byte from 0xF0 on.
     var i: usize = 0;
+    while (input.len - i >= 32) : (i += 32) {
+        const step: @Vector(32, u8) = input[i..][0..32].*;
+        if (@reduce(.Max, step) >= 0xF0) break;
+    }
+    // The step may have ended inside a character.
+    while (i > 0 and i < input.len and input[i] & 0xC0 == 0x80) i -= 1;
     while (i < input.len) {
         const seq_len = utf8SeqLen(input, i);
         if (seq_len == 4) {
@@ -50635,21 +50924,21 @@ fn regexpSymbolMethod(comptime op: []const u8) value.NativeFn {
             defer if (owned_str) |buf| if (self.gc != null) tmp_alloc.free(buf);
             const str = owned_str orelse string.asStr();
             if (comptime std.mem.eql(u8, op, "match")) {
-                return try self.regexpMatch(sym_roots.slot(0).*, str);
+                return try self.regexpMatch(sym_roots.slot(0).*, str, string);
             }
             if (comptime std.mem.eql(u8, op, "search")) {
-                return try self.regexpSearch(sym_roots.slot(0).*, str);
+                return try self.regexpSearch(sym_roots.slot(0).*, str, string);
             }
             if (comptime std.mem.eql(u8, op, "replace")) {
-                return try self.regexpReplace(sym_roots.slot(0).*, str, sym_roots.slot(2).*);
+                return try self.regexpReplace(sym_roots.slot(0).*, str, string, sym_roots.slot(2).*);
             }
             if (comptime std.mem.eql(u8, op, "split")) {
-                return try self.regexpSplit(sym_roots.slot(0).*, str, sym_roots.slot(2).*);
+                return try self.regexpSplit(sym_roots.slot(0).*, str, string, sym_roots.slot(2).*);
             }
             if (comptime std.mem.eql(u8, op, "matchAll")) {
                 return try self.regexpMatchAll(sym_roots.slot(0).*, str);
             }
-            return (try self.stringMethod(str, op, &.{sym_roots.slot(0).*}, false, sym_roots.slot(1), null, false)) orelse Value.undef();
+            return (try self.stringMethod(str, op, &.{sym_roots.slot(0).*}, sym_roots.slot(1), false)) orelse Value.undef();
         }
     }.call;
 }
@@ -72539,7 +72828,7 @@ test "String indexed access publishes one bounded immutable cell index" {
     const string = try Value.strAlloc(a, source.items);
     try std.testing.expect(!string.asStringCell().hasUtf16Index());
     const bytes = try string.asWtf8(a);
-    const char_code = (try machine.stringMethod(bytes, "charCodeAt", &.{Value.num(100)}, false, &string, null, false)).?;
+    const char_code = (try machine.stringMethod(bytes, "charCodeAt", &.{Value.num(100)}, &string, false)).?;
     try std.testing.expect(char_code.isNumber());
     try std.testing.expect(string.asStringCell().hasUtf16Index());
     const primitive = try machine.getPrimitiveMember(string, "100", null);
@@ -72555,7 +72844,7 @@ test "String indexed access publishes one bounded immutable cell index" {
     machine.arena = unavailable.allocator();
     try std.testing.expectError(
         error.OutOfMemory,
-        machine.stringMethod(failing_bytes, "charCodeAt", &.{Value.num(100)}, false, &failing_string, null, false),
+        machine.stringMethod(failing_bytes, "charCodeAt", &.{Value.num(100)}, &failing_string, false),
     );
     try std.testing.expect(!failing_string.asStringCell().hasUtf16Index());
     machine.arena = a;
