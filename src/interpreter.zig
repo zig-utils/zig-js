@@ -26453,6 +26453,20 @@ pub const Interpreter = struct {
 
     fn concatStringSequence(self: *Interpreter, strings: []const Value) EvalError!Value {
         std.debug.assert(strings.len != 0);
+        if (strings.len == 2) {
+            const lhs = strings[0];
+            const rhs = strings[1];
+            std.debug.assert(lhs.isString() and rhs.isString());
+            const lhs_cell = lhs.asStringCell();
+            const rhs_cell = rhs.asStringCell();
+            if (lhs_cell.bytes.len == 0) return rhs;
+            if (rhs_cell.bytes.len == 0) return lhs;
+            if (lhs_cell.bytes.len >= strcell.append_buf_min_lhs or lhs_cell.isAppendBuf()) {
+                if (try Value.tryAppendString(self.arena, lhs, rhs, max_string_bytes)) |appended| {
+                    return appended;
+                }
+            }
+        }
         // Coercion is already complete. Size the canonical WTF-8 result before
         // allocating it, while accounting for surrogate pairs formed across
         // empty pieces, then stream every physical representation exactly once.
