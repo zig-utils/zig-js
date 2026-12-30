@@ -181,6 +181,8 @@ const runtime_gc_tenuring_age: u8 = 3;
 /// about 4 MiB more resident memory; larger floors stopped paying.
 const runtime_gc_nursery_minimum_bytes: usize = 8 * 1024 * 1024;
 const precise_gc_nursery_threshold_bytes: usize = 2 * 1024 * 1024;
+/// Buffers and strings below this total never ask for a full collection.
+const external_gc_minimum_bytes: usize = 32 * 1024 * 1024;
 const gc_auto_compaction_min_reclaimable_bytes: usize = 512 * 1024;
 
 /// Serializes calls into an embedder allocator that may not itself be safe for
@@ -4965,6 +4967,10 @@ pub const Context = struct {
     /// Bytes owned by heap-managed runtime StringCells. Static literals,
     /// arena-only strings, and intern-table storage are intentionally excluded.
     gc_string_bytes_live: usize = 0,
+    /// Full collections start once this realm's buffers and strings hold this
+    /// much. A cell is small whatever it owns, so the heap's own thresholds
+    /// cannot see megabytes of dropped bytes behind a few of them.
+    gc_external_bytes_threshold: usize = external_gc_minimum_bytes,
     /// Internal verification/accounting for GC-owned Promise reaction entries.
     /// Not an embedder API; tests use it to prove settlement/finalization frees
     /// reaction-list backing before teardown.
@@ -9936,6 +9942,30 @@ pub const Context = struct {
         @atomicStore(usize, &owner.gc_owned_code_arenas_threshold, @max(@as(usize, 64), live *| 2), .monotonic);
     }
 
+    fn externalBytesLive(self: *const Context) usize {
+        return @atomicLoad(usize, &self.gc_array_buffer_bytes_live, .monotonic) +|
+            @atomicLoad(usize, &self.gc_string_bytes_live, .monotonic);
+    }
+
+    fn hasExternalBytesPressure(self: *const Context) bool {
+        return self.externalBytesLive() >= @atomicLoad(usize, &self.gc_external_bytes_threshold, .monotonic);
+    }
+
+    /// A full collection frees the bytes of every realm on the heap, so each
+    /// gets its next threshold: twice what it still holds.
+    fn updateExternalBytesThresholdsAfterFullGc(self: *Context) void {
+        const update = struct {
+            fn update(realm: *Context) void {
+                @atomicStore(usize, &realm.gc_external_bytes_threshold, @max(external_gc_minimum_bytes, realm.externalBytesLive() *| 2), .monotonic);
+            }
+        }.update;
+        const state = self.gc_state orelse return update(self);
+        state.realms.acquire();
+        defer state.realms.release();
+        update(state.realms.owner);
+        for (state.realms.siblings.items) |realm| update(realm);
+    }
+
     fn trimCollectedCellBacking(self: *Context, cause: CellTailTrimCause) void {
         self.updateOwnedCodeThresholdAfterFullGc();
         const backing = self.gc_cell_backing orelse return;
@@ -9996,6 +10026,7 @@ pub const Context = struct {
     }
 
     fn noteQuiescentFullCollection(self: *Context, h: *GcHeap) void {
+        self.updateExternalBytesThresholdsAfterFullGc();
         const state = self.gc_state orelse return;
         state.quiescent_full_promoted_bytes = h.total_minor_promoted_bytes;
         state.quiescent_full_live_bytes = h.bytes_live;
@@ -10056,7 +10087,9 @@ pub const Context = struct {
         }
         var full_collection = false;
         const under_budget_pressure = shouldReleaseEmptyCellTails(self.heapBudgetStats(), .ordinary_collection);
-        if (h.shouldCollectOld() or self.hasQuiescentPromotionDebt(h) or under_budget_pressure or self.hasOwnedCodePressure()) {
+        if (h.shouldCollectOld() or self.hasQuiescentPromotionDebt(h) or under_budget_pressure or
+            self.hasOwnedCodePressure() or self.hasExternalBytesPressure())
+        {
             vm.trimActivationPoolFrames(self.vm_activation_pool);
             h.collect();
             if (self.markWorkCollectionAborted(h)) return;
@@ -10762,7 +10795,7 @@ pub const Context = struct {
         if (self.gc_concurrent) {
             if (h.concurrent.load(.acquire)) {
                 _ = self.finishConcurrentGCIfActive();
-            } else if (h.shouldCollectOld() or self.hasOwnedCodePressure()) {
+            } else if (h.shouldCollectOld() or self.hasOwnedCodePressure() or self.hasExternalBytesPressure()) {
                 self.beginConcurrentEnvironmentTrace();
                 self.gc_scan_native_stack = true;
                 h.beginConcurrentMark();
@@ -10783,8 +10816,9 @@ pub const Context = struct {
                 h.finishMarking();
                 _ = self.markWorkCollectionAborted(h);
                 self.updateOwnedCodeThresholdAfterFullGc();
+                self.updateExternalBytesThresholdsAfterFullGc();
             }
-        } else if (h.shouldCollectOld() or self.hasOwnedCodePressure()) {
+        } else if (h.shouldCollectOld() or self.hasOwnedCodePressure() or self.hasExternalBytesPressure()) {
             // Begin an incremental cycle: snapshot roots, then let the mutator
             // run between safepoints with the barrier shading its stores.
             h.startMarking();
@@ -53419,6 +53453,82 @@ test "String.prototype.normalize single-codepoint fast path matches UAX #15" {
     try std.testing.expect(ok.isBoolean() and ok.asBool());
 }
 
+/// The most bytes that were ever allocated at once.
+const PeakAllocator = struct {
+    child: std.mem.Allocator,
+    live: std.atomic.Value(usize) = .init(0),
+    peak: std.atomic.Value(usize) = .init(0),
 
+    fn allocator(self: *PeakAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
 
+    fn changed(self: *PeakAllocator, old: usize, new: usize) void {
+        if (new >= old) {
+            _ = self.peak.fetchMax(self.live.fetchAdd(new - old, .monotonic) + (new - old), .monotonic);
+        } else _ = self.live.fetchSub(old - new, .monotonic);
+    }
 
+    fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(raw));
+        const bytes = self.child.rawAlloc(len, alignment, address) orelse return null;
+        self.changed(0, len);
+        return bytes;
+    }
+
+    fn resize(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) bool {
+        const self: *PeakAllocator = @ptrCast(@alignCast(raw));
+        if (!self.child.rawResize(memory, alignment, len, address)) return false;
+        self.changed(memory.len, len);
+        return true;
+    }
+
+    fn remap(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, address: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(raw));
+        const bytes = self.child.rawRemap(memory, alignment, len, address) orelse return null;
+        self.changed(memory.len, len);
+        return bytes;
+    }
+
+    fn free(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, address: usize) void {
+        const self: *PeakAllocator = @ptrCast(@alignCast(raw));
+        self.child.rawFree(memory, alignment, address);
+        self.changed(memory.len, 0);
+    }
+};
+
+test "buffers and strings a running script drops are collected before it ends" {
+    for ([_][]const u8{
+        // 400 MiB of buffers, of which one is in use at a time.
+        \\let sum = 0;
+        \\for (let i = 0; i < 400; i++) { const bytes = new Uint8Array(1 << 20); bytes[i] = 1; for (let j = 0; j < 200; j++) sum += bytes[j]; }
+        \\sum >= 0;
+        ,
+        // 400 MiB of strings.
+        \\let sum = 0;
+        \\for (let i = 0; i < 400; i++) { const text = String(i).padEnd(1 << 20, 'ab'); for (let j = 0; j < 200; j++) sum += text.charCodeAt(j); }
+        \\sum > 0;
+        ,
+    }) |source| {
+        var counted: PeakAllocator = .{ .child = std.testing.allocator };
+        const ctx = try Context.createWithTestingOptions(counted.allocator(), .{ .enable_gc = true });
+        defer ctx.destroy();
+        const before = counted.live.load(.monotonic);
+        try std.testing.expect((try ctx.evaluate(source)).asBool());
+        try std.testing.expect(counted.peak.load(.monotonic) - before < 160 * 1024 * 1024);
+    }
+}
+
+test "buffers a script still uses only raise what starts the next collection" {
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    const kept = try ctx.evaluate(
+        \\globalThis.kept = [];
+        \\for (let i = 0; i < 48; i++) { const bytes = new Uint8Array(1 << 20).fill(i); kept.push(bytes); }
+        \\kept.every((bytes, i) => bytes[0] === i && bytes[bytes.length - 1] === i);
+    );
+    try std.testing.expect(kept.asBool());
+    ctx.collectGarbage();
+    try std.testing.expect(ctx.gc_external_bytes_threshold >= 96 * 1024 * 1024);
+    try std.testing.expect(!ctx.hasExternalBytesPressure());
+}
