@@ -16835,7 +16835,13 @@ const light_calls = struct {
             if (object.accessorsMap() != null and object.hasOwnAccessorNamedUnlocked(name, siteNameBloom(ic, name))) return null;
             return object.slotsItems()[slot];
         }
-        return quickInheritedNamedGet(vm, ic, object, name) orelse quickResolveNamedGet(vm, ic, object, name);
+        if (quickInheritedNamedGet(vm, ic, object, name)) |inherited| {
+            if (builtin.is_test) _ = quick_named_inherited_hits.fetchAdd(1, .monotonic);
+            return inherited;
+        }
+        const resolved = quickResolveNamedGet(vm, ic, object, name) orelse return null;
+        if (builtin.is_test) _ = quick_named_resolve_hits.fetchAdd(1, .monotonic);
+        return resolved;
     }
 
     /// A store to an own writable data property that exists already.
@@ -28513,6 +28519,8 @@ test "vm: a debugger paused in a small function reads its scopes" {
         }
     };
     defer Pause.seen.deinit(std.testing.allocator);
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
     var ordinary: []const u8 = "";
     defer std.testing.allocator.free(ordinary);
     for ([_]bool{ true, false }) |off| {
