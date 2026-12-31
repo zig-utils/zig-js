@@ -45,8 +45,8 @@
     },
     {
       "path": "advanced/vm-quickening/index.html",
-      "bytes": 226795,
-      "sha256": "cd3e99f18139feb0a7ef664244f257d33c9596a981fbc2cb7a2be2017af3e2ca"
+      "bytes": 226984,
+      "sha256": "a17a87c5fb1512de874f67524dda4cef2f29d5faca4e460867c976e69f3373a0"
     },
     {
       "path": "api/index.html",
@@ -181,7 +181,7 @@
     {
       "path": "search-index.json",
       "bytes": 276913,
-      "sha256": "4e79fd511cb158428c86d55b0b905664c2da62a3f98390538dd5a2dc6c466ad8"
+      "sha256": "e234aaee6c9d68cd54687a6638f4571d240b5375416e52f4ccb3ff8dfb1dea4b"
     },
     {
       "path": "sitemap.xml",
