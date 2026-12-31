@@ -1035,6 +1035,51 @@ pub const DebugStatementLocationHashContext = struct {
 /// readers use the published context under that same lock. Empty realms retain
 /// no seed or allocation, and a failed first capacity acquisition publishes
 /// neither a context nor a partial entry.
+/// Where the statements of one parse are. Most code never throws, so the list
+/// the parser made is kept as it is, and put in order when somebody asks.
+const DebugLocationBatch = struct {
+    next: ?*DebugLocationBatch,
+    locations: []const parser_mod.StatementLocation,
+    source_url: []const u8,
+    start_line: usize,
+    /// Indices into `locations` by node address, then by position. Empty until
+    /// the first lookup.
+    order: []const u32 = &.{},
+
+    fn find(self: *DebugLocationBatch, allocator: std.mem.Allocator, node: *const Node) ?parser_mod.StatementLocation {
+        if (self.order.len == 0) {
+            // Without the memory for an order the list can still be read.
+            const order = allocator.alloc(u32, self.locations.len) catch {
+                var index = self.locations.len;
+                while (index > 0) {
+                    index -= 1;
+                    if (self.locations[index].node == node) return self.locations[index];
+                }
+                return null;
+            };
+            for (order, 0..) |*entry, index| entry.* = @intCast(index);
+            std.sort.pdq(u32, order, self.locations, before);
+            self.order = order;
+        }
+        // The last entry of a node that was published more than once.
+        var lo: usize = 0;
+        var hi: usize = self.order.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (@intFromPtr(self.locations[self.order[mid]].node) <= @intFromPtr(node)) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return null;
+        const entry = self.locations[self.order[lo - 1]];
+        return if (entry.node == node) entry else null;
+    }
+
+    fn before(locations: []const parser_mod.StatementLocation, a: u32, b: u32) bool {
+        const left = @intFromPtr(locations[a].node);
+        const right = @intFromPtr(locations[b].node);
+        return if (left == right) a < b else left < right;
+    }
+};
+
 pub const DebugStatementLocationIndex = struct {
     const Index = std.HashMapUnmanaged(
         *const Node,
@@ -8055,7 +8100,6 @@ pub const Interpreter = struct {
                 url,
                 effective_start_line,
                 parser.statement_locations.items,
-                self.root_shape,
             );
             return;
         }
@@ -8080,8 +8124,9 @@ pub const Interpreter = struct {
         // ownership boundary instead of borrowing the debugger transport buffer.
         const owned_source = try self.arena.dupe(u8, source);
         var lex_diagnostic: ?parser_mod.SourceLocation = null;
-        var parser = Parser.initWithScratchDiagnostic(self.arena, self.scratch_allocator orelse self.arena, owned_source, &lex_diagnostic) catch |err|
+        var parser = Parser.initForScript(self.arena, self.scratch_allocator orelse self.arena, owned_source, &lex_diagnostic) catch |err|
             return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(owned_source, 0), err);
+        defer parser.deinit();
         parser.useRealmHashKeys(self.root_shape);
         parser.strict = strict;
         const program = parser.parseProgram() catch |err| return self.throwParserSyntaxError(&parser, err);
@@ -10380,7 +10425,7 @@ pub const Interpreter = struct {
         literal_hash_context: ?SecureIdentityHashContext = null,
         strings: RealmLiteralCaches.Index = .empty,
         templates: RealmLiteralCaches.Index = .empty,
-        debug_locations: DebugStatementLocationIndex = .{},
+        debug_locations: ?*DebugLocationBatch = null,
         /// JIT owner and chunks compiled from this reclaimable arena so
         /// `finalizeNativePrivateData` unregisters and reclaims their native
         /// code before freeing the arena (#1143).
@@ -10530,10 +10575,9 @@ pub const Interpreter = struct {
             source_url: []const u8,
             start_line: usize,
             locations: []const parser_mod.StatementLocation,
-            root_shape: *Shape,
         ) EvalError!void {
             if (locations.len == 0) return;
-            return self.withRecovery(registerDebugLocationsLocked, .{ self, source_url, start_line, locations, root_shape });
+            return self.withRecovery(registerDebugLocationsLocked, .{ self, source_url, start_line, locations });
         }
 
         fn registerDebugLocationsLocked(
@@ -10541,33 +10585,43 @@ pub const Interpreter = struct {
             source_url: []const u8,
             start_line: usize,
             locations: []const parser_mod.StatementLocation,
-            root_shape: *Shape,
         ) EvalError!void {
             const alloc = self.arena_state.allocator();
-            const owned_url = try alloc.dupe(u8, source_url);
-            const effective_start_line = @max(start_line, 1);
-            const additional = std.math.cast(u32, locations.len) orelse return error.OutOfMemory;
-            try self.debug_locations.ensureUnusedCapacity(alloc, additional, root_shape);
-            for (locations) |entry| {
-                self.debug_locations.putAssumeCapacity(entry.node, .{
+            if (locations.len > std.math.maxInt(u32)) return error.OutOfMemory;
+            const batch = try alloc.create(DebugLocationBatch);
+            batch.* = .{
+                .next = self.debug_locations,
+                .locations = locations,
+                .source_url = try alloc.dupe(u8, source_url),
+                .start_line = @max(start_line, 1),
+            };
+            self.debug_locations = batch;
+        }
+
+        fn findDebugLocation(self: *OwnedCodeArena, node: *const Node) ?DebugStatementLocation {
+            var next = self.debug_locations;
+            while (next) |batch| : (next = batch.next) {
+                const entry = batch.find(self.arena_state.allocator(), node) orelse continue;
+                return .{
                     .script_id = 0,
                     .location = .{
                         .byte_offset = entry.location.byte_offset,
-                        .line = entry.location.line + effective_start_line - 1,
+                        .line = entry.location.line + batch.start_line - 1,
                         .column = entry.location.column,
                     },
-                    .source_url = owned_url,
+                    .source_url = batch.source_url,
                     .debugger_statement = entry.debugger_statement,
                     .code_serial = self.serial,
-                });
+                };
             }
+            return null;
         }
 
         fn lookupDebugLocation(self: *OwnedCodeArena, node: *const Node) ?DebugStatementLocation {
             var cur: ?*OwnedCodeArena = self;
             while (cur) |arena_state| {
                 arena_state.acquire();
-                const found = arena_state.debug_locations.get(node);
+                const found = arena_state.findDebugLocation(node);
                 const parent_obj = arena_state.parent;
                 arena_state.release();
                 if (found) |loc| return loc;
@@ -29406,8 +29460,10 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     defer self.call_state.direct_eval_new_target_allowed = saved_eval_new_target;
     if (!is_direct) self.call_state.direct_eval_new_target_allowed = false;
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
+    // Released before the code runs, below. This covers the ways out until then.
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     // Direct eval inherits the caller's strictness for early errors; indirect
     // eval is global code in the eval function's realm and only becomes strict
@@ -29472,6 +29528,9 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
                 return self.throwError("SyntaxError", "eval: cannot declare 'arguments' in a parameter expression");
         }
     }
+    // The program can run for as long as the process does, and its tokens are
+    // several times the size of its tree.
+    parser.deinit();
 
     if (is_direct) if (self.direct_eval_environment_hook) |hook| {
         const hook_ctx = self.direct_eval_environment_hook_ctx orelse
@@ -32529,7 +32588,7 @@ fn host262EvalScriptFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const code_alloc: std.mem.Allocator = if (eval_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
     const src = try self.tempRoot(src_arg_root, args[0]).asWtf8Owned(code_alloc);
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
     defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
@@ -32909,8 +32968,9 @@ fn shadowRealmEvaluateFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const code_alloc: std.mem.Allocator = if (sr_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
     const source = try self.tempRoot(src_root, src).asWtf8Owned(code_alloc);
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, source, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse code_alloc, source, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAtInRealm(caller_env, lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxErrorInRealm(caller_env, &parser, err);
     const prog_strict = parser.strict;
@@ -35941,8 +36001,9 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             const code_alloc: std.mem.Allocator = if (fn_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
             const source = try std.fmt.allocPrint(code_alloc, "({s}({s}\n) {{\n{s}\n}})", .{ prefix, params.items, body });
             var lex_diagnostic: ?parser_mod.SourceLocation = null;
-            var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
+            var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
                 return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
+            defer parser.deinit();
             parser.useRealmHashKeys(self.root_shape);
             const synthetic_suffix_start = source.len - 3;
             const prog = parser.parseProgram() catch |err| {
@@ -77403,6 +77464,26 @@ test "debug statement registry seeds atomically and disperses legacy pointer col
     }
     try std.testing.expect(occupied_count >= 24);
     try std.testing.expectEqual(@as(usize, collision_count), keyed.count());
+}
+
+test "a batch of debug locations finds the last position of each statement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var nodes: [9]Node = @splat(.undefined_lit);
+    var list: [10]parser_mod.StatementLocation = undefined;
+    // Published out of address order, with one statement published twice.
+    for (0..9) |index| list[index] = .{ .node = &nodes[(index * 4) % 9], .location = .{ .byte_offset = index, .line = index + 1, .column = 1 } };
+    list[9] = .{ .node = &nodes[4], .location = .{ .byte_offset = 99, .line = 99, .column = 1 } };
+    for ([_]std.mem.Allocator{ arena.allocator(), std.testing.failing_allocator }) |allocator| {
+        var batch: DebugLocationBatch = .{ .next = null, .locations = &list, .source_url = "", .start_line = 1 };
+        for (0..9) |index| {
+            const node = &nodes[(index * 4) % 9];
+            const expected: usize = if (node == &nodes[4]) 99 else index + 1;
+            try std.testing.expectEqual(expected, batch.find(allocator, node).?.location.line);
+        }
+        const other: Node = .undefined_lit;
+        try std.testing.expectEqual(@as(?parser_mod.StatementLocation, null), batch.find(allocator, &other));
+    }
 }
 
 test "interpreter caches immutable debug locations after one registry lookup" {

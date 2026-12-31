@@ -11755,7 +11755,6 @@ pub const Context = struct {
                     owned_url,
                     @max(self.debug_script_start_line, 1),
                     parser.statement_locations.items,
-                    self.root_shape,
                 );
             }
             // Global (Script) code has no `super` binding, so a top-level SuperCall or
@@ -11787,7 +11786,6 @@ pub const Context = struct {
                     owned_url,
                     @max(self.debug_script_start_line, 1),
                     parsed.statement_locations,
-                    self.root_shape,
                 );
             }
         }
@@ -15867,6 +15865,18 @@ test "primitive property retrieval walks wrapper prototypes" {
         \\"".test262 === "string prototype" &&
         \\true.test262 === "boolean prototype" &&
         \\Symbol().test262 === "symbol prototype"
+    )).asBool());
+}
+
+test "evaluated code reports its positions after its parser is gone" {
+    try std.testing.expect((try evalIn(
+        \\const line = (error) => /probe\.js:(\d+)/.exec(error.stack)[1];
+        \\const thrown = (run) => { try { run(); } catch (error) { return line(error); } };
+        \\const code = "\n\nglobalThis.fail = function () {\n  let x = 1;\n  throw new Error('late');\n}\n//# sourceURL=probe.js";
+        \\(0, eval)(code);
+        \\const first = thrown(fail);
+        \\eval(code);
+        \\first === "5" && thrown(fail) === "5" && thrown(fail) === "5"
     )).asBool());
 }
 

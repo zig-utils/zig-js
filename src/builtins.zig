@@ -201,8 +201,9 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
     const code_alloc: std.mem.Allocator = if (fn_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
     const source = try std.fmt.allocPrint(code_alloc, "(function({s}\n) {{\n{s}\n}})", .{ params.items, body });
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     const synthetic_suffix_start = source.len - 3;
     const prog = parser.parseProgram() catch |err| {

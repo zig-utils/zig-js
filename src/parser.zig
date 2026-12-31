@@ -1095,8 +1095,10 @@ pub const Parser = struct {
             .stack_floor = stack_scan.nestingStackFloor(),
         };
         // Minified code averages one token per ~2.6 source bytes. A short
-        // estimate costs one regrow; the buffer is freed with the parser.
-        parser.tokens.ensureTotalCapacity(scratch_allocator, source.len / 3 + 16) catch return error.OutOfMemory;
+        // estimate costs one regrow; the buffer is freed with the parser. A
+        // realm near its heap limit may not have the room, and a source that is
+        // mostly blank does not need it: the list then grows as it fills.
+        parser.tokens.ensureTotalCapacity(scratch_allocator, source.len / 3 + 16) catch {};
         parser.fillTokenRun(.div);
         if (parser.tokens.items.len != 0) parser.current_token = &parser.tokens.items[0];
         return parser;
