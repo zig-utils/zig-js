@@ -1,0 +1,29 @@
+name: Try
+on:
+  push:
+    branches: [try/regexp]
+permissions:
+  contents: read
+jobs:
+  unit:
+    name: ${{ matrix.args }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        args:
+          - '"-Dtest-filter=light"'
+          - '"-Dtest-filter=tail call"'
+          - '"-Dtest-filter=RegExp"'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { path: zig-js }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-regex, path: zig-regex, ref: 429fb58cd4bcfb4bbba9546410cdce9f236a5041 }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-gc, path: zig-gc, ref: 73c802e05768a729614e9c4296abb118aa06faf9 }
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with: { packages: "zig@0.18.0-dev.146+35accc06e" }
+      - run: zig build test ${{ matrix.args }}
+        working-directory: zig-js
