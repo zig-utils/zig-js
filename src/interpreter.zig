@@ -9701,7 +9701,7 @@ pub const Interpreter = struct {
         var admission_reason: BytecodeAdmissionReason = undefined;
         var admission_deferred = false;
         const owned_code = if (func.code_owner) |owner| ownedCodeArenaOf(owner) else null;
-        const source_owner = activeSourceCodeOwnerFrom(func.code_owner);
+        const source_owner = codeOwnerOf(func.code_owner, fnode);
         const can_share_code = owned_code == null or source_owner != null;
         if (can_share_code) compiler_mod.SharedFunctionCode.noteInstantiation(fnode);
         const shared_code = if (can_share_code) compiler_mod.SharedFunctionCode.of(fnode) else null;
@@ -9858,7 +9858,7 @@ pub const Interpreter = struct {
     /// compilation otherwise.
     fn admitPlainFunctionInto(self: *Interpreter, func: *Function, fnode: *const ast.FunctionNode) EvalError!Compiler.PlainFunctionAdmission {
         if (func.code_owner) |owner| {
-            const source_owner = activeSourceCodeOwnerFrom(owner);
+            const source_owner = codeOwnerOf(owner, fnode);
             if (source_owner != null) {
                 if (compiler_mod.SharedFunctionCode.of(fnode)) |shared| {
                     const admission = shared.plain;
@@ -10386,9 +10386,9 @@ pub const Interpreter = struct {
         /// code before freeing the arena (#1143).
         jit_owner: ?*jit.Owner = null,
         jit_chunks: std.ArrayListUnmanaged(*bc.Chunk) = .empty,
-        /// Shared function code records published for AST nodes owned by this
-        /// arena (`owns_source_nodes == true`), traced and relocated while this
-        /// arena stays alive (#1149).
+        /// Shared function code records published for AST nodes this arena
+        /// holds (see `codeOwnerOf`), traced and relocated while this arena
+        /// stays alive (#1149).
         shared_codes: std.ArrayListUnmanaged(*const compiler_mod.SharedFunctionCode) = .empty,
 
         pub fn publishSharedFunctionCode(
@@ -10397,7 +10397,7 @@ pub const Interpreter = struct {
             fnode: *const ast.FunctionNode,
             code: compiler_mod.SharedFunctionCode,
         ) void {
-            if (!self.owns_source_nodes or !compiler_mod.SharedFunctionCode.wanted(fnode)) return;
+            if (!compiler_mod.SharedFunctionCode.wanted(fnode)) return;
             self.acquire();
             defer self.release();
             const alloc = self.arena_state.allocator();
@@ -10432,13 +10432,47 @@ pub const Interpreter = struct {
                 if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
             // `traceNativePrivateData` acquires this lock during GC, so
-            // allocations while holding it must not trigger recovery GC (#145).
+            // allocations while holding it must not trigger recovery GC (#145),
+            // not even in a Context without threads, whose other locks are
+            // no-ops. `withRecovery` collects between attempts instead.
             gc_runtime.enterTraceSensitiveLock();
+            gc_runtime.enterAllocationRecoveryBlocked();
         }
 
         fn release(self: *OwnedCodeArena) void {
+            gc_runtime.leaveAllocationRecoveryBlocked();
             gc_runtime.leaveTraceSensitiveLock();
             self.lock.unlock();
+        }
+
+        /// Run `step` with the lock held. When it misses the heap limit, collect
+        /// with the lock free and try again, then once more with the reserve a
+        /// budget keeps for that.
+        fn withRecovery(self: *OwnedCodeArena, comptime step: anytype, args: anytype) @typeInfo(@TypeOf(step)).@"fn".return_type.? {
+            for ([_]gc_mod.BlockedRecovery{ .collect, .spend_reserve }) |recovery| {
+                self.acquire();
+                const result = @call(.auto, step, args);
+                self.release();
+                if (result) |_| return result else |_| if (!gc_mod.recoverBlockedAllocation(recovery)) return result;
+            }
+            self.acquire();
+            defer self.release();
+            return @call(.auto, step, args);
+        }
+
+        /// Whether `address` lies in memory of this arena. Blocks grow with the
+        /// arena, so there are few of them to look through.
+        fn holds(self: *OwnedCodeArena, address: *const anyopaque) bool {
+            self.acquire();
+            defer self.release();
+            const wanted = @intFromPtr(address);
+            var block = self.arena_state.state.used_list;
+            while (block) |node| : (block = node.next) {
+                // The low bit of a block's size says it is being resized.
+                const size = @as(usize, @bitCast(node.size)) & ~@as(usize, 1);
+                if (wanted -% @intFromPtr(node) < size) return true;
+            }
+            return false;
         }
 
         fn literalIndex(self: *OwnedCodeArena, kind: RealmLiteralCaches.Kind) *RealmLiteralCaches.Index {
@@ -10469,8 +10503,17 @@ pub const Interpreter = struct {
                 break :blk if (self.literal_hash_context == null) null else 0;
             };
             const derived_seed: ?u64 = if (seed == null) try interpreter.newSecureHashSeed() else null;
-            self.acquire();
-            defer self.release();
+            return self.withRecovery(publishLiteralLocked, .{ self, owner, kind, derived_seed, identity, candidate });
+        }
+
+        fn publishLiteralLocked(
+            self: *OwnedCodeArena,
+            owner: *value.Object,
+            kind: RealmLiteralCaches.Kind,
+            derived_seed: ?u64,
+            identity: usize,
+            candidate: Value,
+        ) EvalError!Value {
             const context = self.literal_hash_context orelse
                 SecureIdentityHashContext{ .seed = derived_seed.? };
             const entry = try self.literalIndex(kind).getOrPutContext(self.arena_state.allocator(), identity, context);
@@ -10490,8 +10533,16 @@ pub const Interpreter = struct {
             root_shape: *Shape,
         ) EvalError!void {
             if (locations.len == 0) return;
-            self.acquire();
-            defer self.release();
+            return self.withRecovery(registerDebugLocationsLocked, .{ self, source_url, start_line, locations, root_shape });
+        }
+
+        fn registerDebugLocationsLocked(
+            self: *OwnedCodeArena,
+            source_url: []const u8,
+            start_line: usize,
+            locations: []const parser_mod.StatementLocation,
+            root_shape: *Shape,
+        ) EvalError!void {
             const alloc = self.arena_state.allocator();
             const owned_url = try alloc.dupe(u8, source_url);
             const effective_start_line = @max(start_line, 1);
@@ -10541,9 +10592,11 @@ pub const Interpreter = struct {
 
         fn allocLocked(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
             const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
-            self.acquire();
-            defer self.release();
-            return self.arena_state.allocator().rawAlloc(len, alignment, ret_addr);
+            return self.withRecovery(allocArena, .{ self, len, alignment, ret_addr }) catch null;
+        }
+
+        fn allocArena(self: *OwnedCodeArena, len: usize, alignment: std.mem.Alignment, ret_addr: usize) error{OutOfMemory}![*]u8 {
+            return self.arena_state.allocator().rawAlloc(len, alignment, ret_addr) orelse error.OutOfMemory;
         }
 
         fn resizeLocked(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
@@ -10578,6 +10631,21 @@ pub const Interpreter = struct {
         while (cur) |o| {
             const state = ownedCodeArenaOf(o);
             if (state.owns_source_nodes) return o;
+            cur = state.parent;
+        }
+        return null;
+    }
+
+    /// The arena that holds the syntax node or chunk at `address`, reached by
+    /// code of `owner`: a copy or a constructor one class evaluation made is in
+    /// that evaluation's arena, and everything else in the source's. What is
+    /// made from a node must be kept in this arena, which ends with the node.
+    /// Null when the Context's permanent arena holds it.
+    pub fn codeOwnerOf(owner: ?*value.Object, address: *const anyopaque) ?*value.Object {
+        var cur = owner;
+        while (cur) |o| {
+            const state = ownedCodeArenaOf(o);
+            if (state.owns_source_nodes or state.holds(address)) return o;
             cur = state.parent;
         }
         return null;
@@ -11185,8 +11253,9 @@ pub const Interpreter = struct {
 
     /// The synthesized constructor of a class node whose desugaring does not
     /// depend on the evaluation (see `stable_desugaring` in `buildClass`).
-    /// The record and the tree it names live in the execution arena and hold
-    /// no managed values, so the node's slot is the only bookkeeping.
+    /// The record and the tree it names live in the arena that holds the node
+    /// and refer to no managed values, so the node's slot is the only
+    /// bookkeeping.
     const ClassDesugaring = struct {
         /// The constructor's `name` is the class binding or, for an anonymous
         /// class, the name NamedEvaluation supplied. One anonymous class
@@ -11216,12 +11285,12 @@ pub const Interpreter = struct {
         };
     }
 
-    fn publishClassDesugaring(self: *Interpreter, slot: ?*const ast.RuntimeSlot, display_name: []const u8, constructor: *const ast.FunctionNode) void {
+    fn publishClassDesugaring(alloc: std.mem.Allocator, slot: ?*const ast.RuntimeSlot, display_name: []const u8, constructor: *const ast.FunctionNode) void {
         const target = slot orelse return;
-        if (target.load() != 0 or !self.mayAnnotateSyntax()) return;
+        if (target.load() != 0) return;
         // An economy, like `publishFunctionCode`: without the record the next
         // evaluation builds its own constructor, as every evaluation used to.
-        const record = self.arena.create(ClassDesugaring) catch return;
+        const record = alloc.create(ClassDesugaring) catch return;
         record.* = .{ .display_name = display_name, .constructor = constructor };
         _ = target.replace(0, @intFromPtr(record));
     }
@@ -11269,9 +11338,12 @@ pub const Interpreter = struct {
             ClassDesugaring.find(desugaring, display_name)
         else
             null;
+        // A recorded constructor goes where the class node is: the arena of the
+        // source it was parsed from, or the Context's own.
+        const desugaring_owner = if (desugaring) |slot| codeOwnerOf(self.call_state.current_code_owner, slot) else null;
         const publish_stable_desugaring = stable_desugaring and reused_constructor == null and
-            desugaring != null and desugaring.?.load() == 0 and self.mayAnnotateSyntax() and
-            self.call_state.current_code_owner == null;
+            desugaring != null and desugaring.?.load() == 0 and
+            (desugaring_owner != null or (self.call_state.current_code_owner == null and self.mayAnnotateSyntax()));
         const needs_owned_code = (!stable_desugaring or (reused_constructor == null and !publish_stable_desugaring)) and
             gc_mod.allocationsAreManaged();
 
@@ -11298,7 +11370,12 @@ pub const Interpreter = struct {
         const owned_code_state: ?*OwnedCodeArena = if (initial_owner) |owner| ownedCodeArenaOf(owner) else null;
         const code_owner_root = if (initial_owner) |owner| try self.pushTempRoot(Value.obj(owner)) else null;
         defer if (code_owner_root) |root| self.restoreTempRoots(root);
-        const code_alloc: std.mem.Allocator = if (owned_code_state) |state| state.allocator() else self.arena;
+        const code_alloc: std.mem.Allocator = if (publish_stable_desugaring and desugaring_owner != null)
+            ownedCodeArenaOf(desugaring_owner.?).allocator()
+        else if (owned_code_state) |state|
+            state.allocator()
+        else
+            self.arena;
         if (code_owner_root) |root| {
             self.call_state.current_code_owner = self.tempRoot(root, Value.obj(initial_owner.?)).asObj();
         }
@@ -11456,7 +11533,7 @@ pub const Interpreter = struct {
                 // rather than the legacy sloppy `null`).
                 .is_strict = true,
             };
-            if (publish_stable_desugaring) self.publishClassDesugaring(desugaring, retained_display_name, constructor);
+            if (publish_stable_desugaring) publishClassDesugaring(code_alloc, desugaring, retained_display_name, constructor);
             break :synthesized constructor;
         };
         var class_val = try self.makeFunction(fnode, self.env);
@@ -12576,7 +12653,7 @@ pub const Interpreter = struct {
 
     fn cachedLiteral(self: *Interpreter, kind: RealmLiteralCaches.Kind, node: *const Node) ?Value {
         const identity = @intFromPtr(node);
-        if (activeSourceCodeOwnerFrom(self.call_state.current_code_owner)) |owner| {
+        if (codeOwnerOf(self.call_state.current_code_owner, node)) |owner| {
             return ownedCodeArenaOf(owner).getLiteral(kind, identity);
         }
         if (self.realm_literal_caches) |caches| {
@@ -12592,7 +12669,7 @@ pub const Interpreter = struct {
 
     fn publishLiteral(self: *Interpreter, kind: RealmLiteralCaches.Kind, node: *const Node, candidate: Value) EvalError!Value {
         const identity = @intFromPtr(node);
-        if (activeSourceCodeOwnerFrom(self.call_state.current_code_owner)) |owner| {
+        if (codeOwnerOf(self.call_state.current_code_owner, node)) |owner| {
             return ownedCodeArenaOf(owner).publishLiteral(owner, kind, self, identity, candidate);
         }
         if (self.realm_literal_caches) |caches| {

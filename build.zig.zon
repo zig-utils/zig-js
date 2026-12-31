@@ -6,8 +6,8 @@
     .dependencies = .{
         // Homegrown regex engine, reused to back JS RegExp (pantry: zig-regex).
         .zig_regex = .{
-            .url = "https://codeload.github.com/zig-utils/zig-regex/tar.gz/7deeca6c24f7f152a2dc3883f8795a13f8de053a",
-            .hash = "zig_regex-0.5.5-omky0SH3LADa642f5HpF0CYH3GuDdEPXFVudy60dWM3r",
+            .url = "https://codeload.github.com/zig-utils/zig-regex/tar.gz/429fb58cd4bcfb4bbba9546410cdce9f236a5041",
+            .hash = "zig_regex-0.5.5-omky0bD9LACEKWXCaL_J3JvINQgoxhb2s4x0ddMwmI76",
         },
         // Precise tracing GC to unblock Phase 7 (issue #1); see
         // docs/threads/P7-gc-design.md. Opt-in contexts route heap cells
