@@ -10432,13 +10432,32 @@ pub const Interpreter = struct {
                 if ((spins & 0x3f) == 0x3f) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             }
             // `traceNativePrivateData` acquires this lock during GC, so
-            // allocations while holding it must not trigger recovery GC (#145).
+            // allocations while holding it must not trigger recovery GC (#145),
+            // not even in a Context without threads, whose other locks are
+            // no-ops. `withRecovery` collects between attempts instead.
             gc_runtime.enterTraceSensitiveLock();
+            gc_runtime.enterAllocationRecoveryBlocked();
         }
 
         fn release(self: *OwnedCodeArena) void {
+            gc_runtime.leaveAllocationRecoveryBlocked();
             gc_runtime.leaveTraceSensitiveLock();
             self.lock.unlock();
+        }
+
+        /// Run `step` with the lock held. When it misses the heap limit, collect
+        /// with the lock free and try again, then once more with the reserve a
+        /// budget keeps for that.
+        fn withRecovery(self: *OwnedCodeArena, comptime step: anytype, args: anytype) @typeInfo(@TypeOf(step)).@"fn".return_type.? {
+            for ([_]gc_mod.BlockedRecovery{ .collect, .spend_reserve }) |recovery| {
+                self.acquire();
+                const result = @call(.auto, step, args);
+                self.release();
+                if (result) |_| return result else |_| if (!gc_mod.recoverBlockedAllocation(recovery)) return result;
+            }
+            self.acquire();
+            defer self.release();
+            return @call(.auto, step, args);
         }
 
         fn literalIndex(self: *OwnedCodeArena, kind: RealmLiteralCaches.Kind) *RealmLiteralCaches.Index {
@@ -10469,8 +10488,17 @@ pub const Interpreter = struct {
                 break :blk if (self.literal_hash_context == null) null else 0;
             };
             const derived_seed: ?u64 = if (seed == null) try interpreter.newSecureHashSeed() else null;
-            self.acquire();
-            defer self.release();
+            return self.withRecovery(publishLiteralLocked, .{ self, owner, kind, derived_seed, identity, candidate });
+        }
+
+        fn publishLiteralLocked(
+            self: *OwnedCodeArena,
+            owner: *value.Object,
+            kind: RealmLiteralCaches.Kind,
+            derived_seed: ?u64,
+            identity: usize,
+            candidate: Value,
+        ) EvalError!Value {
             const context = self.literal_hash_context orelse
                 SecureIdentityHashContext{ .seed = derived_seed.? };
             const entry = try self.literalIndex(kind).getOrPutContext(self.arena_state.allocator(), identity, context);
@@ -10490,8 +10518,16 @@ pub const Interpreter = struct {
             root_shape: *Shape,
         ) EvalError!void {
             if (locations.len == 0) return;
-            self.acquire();
-            defer self.release();
+            return self.withRecovery(registerDebugLocationsLocked, .{ self, source_url, start_line, locations, root_shape });
+        }
+
+        fn registerDebugLocationsLocked(
+            self: *OwnedCodeArena,
+            source_url: []const u8,
+            start_line: usize,
+            locations: []const parser_mod.StatementLocation,
+            root_shape: *Shape,
+        ) EvalError!void {
             const alloc = self.arena_state.allocator();
             const owned_url = try alloc.dupe(u8, source_url);
             const effective_start_line = @max(start_line, 1);
@@ -10541,9 +10577,11 @@ pub const Interpreter = struct {
 
         fn allocLocked(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
             const self: *OwnedCodeArena = @ptrCast(@alignCast(ctx));
-            self.acquire();
-            defer self.release();
-            return self.arena_state.allocator().rawAlloc(len, alignment, ret_addr);
+            return self.withRecovery(allocArena, .{ self, len, alignment, ret_addr }) catch null;
+        }
+
+        fn allocArena(self: *OwnedCodeArena, len: usize, alignment: std.mem.Alignment, ret_addr: usize) error{OutOfMemory}![*]u8 {
+            return self.arena_state.allocator().rawAlloc(len, alignment, ret_addr) orelse error.OutOfMemory;
         }
 
         fn resizeLocked(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {

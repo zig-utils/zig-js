@@ -606,6 +606,16 @@ pub const BudgetAllocator = struct {
         return recovered;
     }
 
+    /// See `gc.recoverBlockedAllocation`. Does nothing unless a request missed
+    /// the limit where it could not collect.
+    pub fn recoverBlocked(self: *BudgetAllocator, recovery: gc_mod.BlockedRecovery) bool {
+        if (!self.deferred_recovery_pending.load(.acquire)) return false;
+        return switch (recovery) {
+            .collect => self.tryRecover(),
+            .spend_reserve => self.releaseRecoveryReserve(),
+        };
+    }
+
     fn reserveWithRecovery(self: *BudgetAllocator, amount: usize) ?usize {
         if (self.reserve(amount)) |next| return next;
         if (!self.tryRecover()) return null;
@@ -29675,6 +29685,33 @@ test "a class node desugars to one constructor unless the evaluation contributes
         \\function named(key) { return { [key]: class {} }[key]; }
         \\[named("a"), named("b"), named("a")].map(c => c.name).join()
     )).asStr());
+}
+
+test "code that misses the heap limit collects without waiting for itself" {
+    // The tracer takes the lock of the arena that asks for memory, so the
+    // collection has to run between two attempts. This never returned.
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .heap_limit_bytes = 24 * 1024 * 1024,
+    });
+    defer ctx.destroy();
+    const before = ctx.gc.?.collections;
+    // Each source is copied into the arena of its own evaluation, and the
+    // buffers are garbage that only a collection gives back.
+    const total = try ctx.evaluate(
+        \\(() => {
+        \\  const padding = ' '.repeat(1 << 20);
+        \\  let total = 0;
+        \\  for (let i = 0; i < 40; i++) {
+        \\    new ArrayBuffer(3 << 20);
+        \\    total += (0, eval)(padding + '(() => ' + i + ')()');
+        \\  }
+        \\  return total;
+        \\})()
+    );
+    try std.testing.expectEqual(@as(f64, 780), total.asNum());
+    try std.testing.expect(ctx.gc.?.collections > before);
 }
 
 test "a tagged template call keeps nothing in the execution arena" {

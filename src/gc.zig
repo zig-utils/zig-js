@@ -6550,6 +6550,18 @@ pub fn temporaryAllocator(fallback: std.mem.Allocator) std.mem.Allocator {
     return realm.gpa;
 }
 
+pub const BlockedRecovery = enum { collect, spend_reserve };
+
+/// Make room for an allocation that missed the heap limit while its caller held
+/// a lock the tracer takes. Call with that lock released, then try again.
+pub fn recoverBlockedAllocation(recovery: BlockedRecovery) bool {
+    const realm = active_realm_context orelse return false;
+    // Realms that share a heap share the limit of the one that owns it.
+    const owner = if (realm.gc_state) |state| state.realms.owner else realm;
+    const budget = owner.budget_allocator orelse return false;
+    return budget.recoverBlocked(recovery);
+}
+
 /// Return the accounted `gpa` of the realm that owns `cell` (matching
 /// `finalize`), preventing cross-realm UAFs when a sibling realm allocates
 /// auxiliary backing (e.g. `Utf16Index`) onto a shared `StringCell` (#97).
