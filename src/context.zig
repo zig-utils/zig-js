@@ -29567,6 +29567,11 @@ test "numeric literal property names denote the same key in literals, classes an
     }
 }
 
+/// The arena that owns the code of the script function `function_value`.
+fn ownedCodeOf(function_value: Value) *interp.Interpreter.OwnedCodeArena {
+    return interp.Interpreter.ownedCodeArenaOf(interp.Interpreter.funcOf(function_value).?.code_owner.?);
+}
+
 test "closures over one function node share its compiled code" {
     // A function body compiles from its node alone, so every closure over
     // one node has the same code. Each used to compile its own copy into the
@@ -29614,21 +29619,23 @@ test "closures over one function node share its compiled code" {
         });
         defer ctx.destroy();
         _ = try ctx.evaluate(case.make);
+        // The script's own arena records what is shared, next to its nodes.
+        const source_code = ownedCodeOf(ctx.global_object.getOwn("make").?);
         // The first closure owns the only copy: a node that runs once pins
         // nothing. The second compiles the copy every later closure reuses.
         const first = chunkOf(case.kind, try ctx.evaluate("globalThis.first = make()")).?;
         const second = chunkOf(case.kind, try ctx.evaluate("globalThis.second = make()")).?;
         try std.testing.expect(first != second);
-        try std.testing.expectEqual(case.records, ctx.shared_function_code.entries.items.len);
+        try std.testing.expectEqual(case.records, source_code.shared_codes.items.len);
         const third = chunkOf(case.kind, try ctx.evaluate("globalThis.third = make()")).?;
         try std.testing.expectEqual(second, third);
 
         // Sixty-four more closures compile nothing and publish nothing.
         _ = try ctx.evaluate("for (var i = 0; i < 64; i++) globalThis.third = make();");
         try std.testing.expectEqual(second, chunkOf(case.kind, ctx.global_object.getOwn("third").?).?);
-        try std.testing.expectEqual(case.records, ctx.shared_function_code.entries.items.len);
+        try std.testing.expectEqual(case.records, source_code.shared_codes.items.len);
 
-        // With every closure gone the registry alone keeps the chunk's
+        // With every closure gone the record alone keeps the chunk's
         // constants alive for the closures still to come.
         _ = try ctx.evaluate("first = second = third = undefined;");
         for (0..3) |_| ctx.collectGarbage();
@@ -29685,6 +29692,65 @@ test "a class node desugars to one constructor unless the evaluation contributes
         \\function named(key) { return { [key]: class {} }[key]; }
         \\[named("a"), named("b"), named("a")].map(c => c.name).join()
     )).asStr());
+}
+
+test "what one class evaluation makes ends with it" {
+    // Private names, auto-accessors and computed fields give every evaluation
+    // functions of its own. Their code belongs in that evaluation's arena, not
+    // in the script's, which lives as long as any function of the script.
+    const classes = [_][]const u8{
+        "class { #p = 1; get() { const inner = () => this.#p + 'text'; return inner() + inner(); } }",
+        "class { accessor a = 1; get() { const inner = () => this.a + 'text'; return inner() + inner(); } }",
+        "class { ['k' + n] = 1; get() { const inner = () => this.k1 + 'text'; return inner() + inner(); } }",
+        "class extends Object { constructor() { super(); this.v = 1; } get() { return this.v + 'text1text'; } }",
+        "({ ['Name' + n]: class { v = 1; get() { return this.v + 'text1text'; } } })['Name' + n]",
+    };
+    for ([_]interp.BytecodeExecutionMode{ .tree_walker, .automatic, .required }) |mode| {
+        for (classes) |class| {
+            errdefer std.debug.print("class evaluation: {s} ({s})\n", .{ class, @tagName(mode) });
+            const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+                .enable_gc = true,
+                .enable_jit = false,
+                .bytecode_execution_mode = mode,
+            });
+            defer ctx.destroy();
+            const source = try std.fmt.allocPrint(std.testing.allocator, "function run(count) {{ var out, n = 1; for (var i = 0; i < count; i++) out = new ({s})().get(); return out; }}", .{class});
+            defer std.testing.allocator.free(source);
+            _ = try ctx.evaluate(source);
+            try std.testing.expectEqualStrings("1text1text", (try ctx.evaluate("run(8)")).asStr());
+            const source_code = ownedCodeOf(ctx.global_object.getOwn("run").?);
+            const capacity = source_code.arena_state.queryCapacity();
+            const records = source_code.shared_codes.items.len;
+            try std.testing.expectEqualStrings("1text1text", (try ctx.evaluate("run(400)")).asStr());
+            try std.testing.expectEqual(capacity, source_code.arena_state.queryCapacity());
+            try std.testing.expectEqual(records, source_code.shared_codes.items.len);
+            ctx.collectGarbage();
+            try std.testing.expect(ctx.gc_owned_code_arenas_live <= 4);
+        }
+    }
+}
+
+test "a class evaluation reads no literal of one that is gone" {
+    // Literals are cached by the address of their node. A class with private
+    // names evaluates copies of its nodes, and the next copy can get the
+    // address of one that was collected.
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{
+        .enable_gc = true,
+        .enable_jit = false,
+        .bytecode_execution_mode = .tree_walker,
+    });
+    defer ctx.destroy();
+    _ = try ctx.evaluate(
+        \\var tag = strings => strings[0];
+        \\function first() { return new (class { #p = 1; get() { return 'one' + tag`uno`; } })().get(); }
+        \\function second() { return new (class { #p = 1; get() { return 'two' + tag`dos`; } })().get(); }
+    );
+    for (0..40) |_| {
+        try std.testing.expectEqualStrings("oneuno", (try ctx.evaluate("first()")).asStr());
+        ctx.collectGarbage();
+        try std.testing.expectEqualStrings("twodos", (try ctx.evaluate("second()")).asStr());
+        ctx.collectGarbage();
+    }
 }
 
 test "code that misses the heap limit collects without waiting for itself" {
@@ -30052,11 +30118,13 @@ test "a Context that shares its heap stops publishing function code" {
         .bytecode_execution_mode = .tree_walker,
     });
     defer primary.destroy();
-    _ = try primary.evaluate(
-        \\function before() { return function* () { yield 1; }; }
-        \\function after() { return function* () { yield 2; }; }
+    // A module's nodes stay in the Context's arena. A script's are in an arena
+    // of their own, which its functions keep, whichever realm uses them.
+    try evaluateModuleWithFixturesInContext(primary,
+        \\globalThis.before = function () { return function* () { yield 1; }; };
+        \\globalThis.after = function () { return function* () { yield 2; }; };
         \\before(); before(); before();
-    );
+    , &.{});
     try std.testing.expectEqual(@as(usize, 1), primary.shared_function_code.entries.items.len);
 
     const sibling = try Context.createSharedPreciseRealm(primary);
