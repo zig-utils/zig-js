@@ -16496,7 +16496,9 @@ const light_calls = struct {
         const stack = attempt.stack;
         const func = jsChunkFn(stack.items[callee]) orelse return .refused;
         const chunk = func.compiledChunk().?;
-        if (attempt.depth > 0 and !eligible(vm, chunk)) return .refused;
+        // `call` has admitted the first one. A tail call takes that one's place, so
+        // the depth alone does not tell them apart.
+        if ((attempt.depth > 0 or attempt.tail_calls > 0) and !eligible(vm, chunk)) return .refused;
         if (func.params.len != chunk.param_count) return .refused;
         // An arrow function has no `arguments` of its own, so the parser leaves
         // its flag at the conservative default. Reading its owner's is reading a
@@ -28030,6 +28032,33 @@ test "vm: light calls suspended inside each other keep every effect and frame" {
         result.asStr(),
     );
     try std.testing.expect(light_call_suspensions.load(.monotonic) > before + 10);
+}
+
+test "vm: a tail call to a function that needs an activation does not start light" {
+    const threads_ran = LightCallHost.runAlone();
+    defer bc.ic_seqlock_enabled.store(threads_ran, .monotonic);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const end = try LightCallHost.compare(arena.allocator(),
+        \\"use strict";
+        \\const log = [];
+        \\const rest = function (first, ...others) { return Array.isArray(others) ? others.join("+") : "not an array"; };
+        \\const defaults = function (a, b = a + 1) { return a + ":" + b; };
+        \\const pattern = function ({ a }, [b]) { return a + "/" + b; };
+        \\const all = function () { return arguments.length; };
+        \\const evaluated = function (x) { return eval("x + 1"); };
+        \\const calls = {
+        \\  rest: () => rest(1, 2, 3), none: () => rest(), defaults: () => defaults(4),
+        \\  pattern: () => pattern({ a: 5 }, [6]), all: () => all(7, 8), evaluated: () => evaluated(9),
+        \\  method: () => calls.held(1, 2, 3), held: rest,
+        \\};
+        \\const twice = f => f(), run = f => twice(f);
+        \\for (let i = 0; i < 3; i++)
+        \\  for (const name of ["rest", "none", "defaults", "pattern", "all", "evaluated", "method"]) log.push(calls[name](), run(calls[name]));
+        \\log.slice(-14).join()
+    , .{});
+    try std.testing.expect(end.light > 0);
+    try std.testing.expectEqualStrings("2+3,2+3,,,4:5,4:5,5/6,5/6,2,2,10,10,2+3,2+3", end.text);
 }
 
 test "vm: errors in suspended light calls leave the caller usable at every allocation" {
