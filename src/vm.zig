@@ -8591,7 +8591,7 @@ fn optimizerArtifactProfitable(chunk: *const Chunk, compiled: *const jit.Compile
 
 fn trackReclaimableJitChunk(vm: *Interpreter, owner: *jit.Owner, chunk: *Chunk) bool {
     if (!chunk.reclaimable) return true;
-    const code_owner = vm.call_state.current_code_owner orelse return false;
+    const code_owner = Interpreter.codeOwnerOf(vm.call_state.current_code_owner, chunk) orelse return false;
     return Interpreter.ownedCodeArenaOf(code_owner).trackJitChunk(owner, chunk);
 }
 

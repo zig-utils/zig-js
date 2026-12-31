@@ -1,0 +1,42 @@
+name: Try
+on:
+  push:
+    branches: [try/code-owner]
+permissions:
+  contents: read
+jobs:
+  unit:
+    name: ${{ matrix.args }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        args:
+          - '"-Dtest-filter=what one class evaluation makes"'
+          - '"-Dtest-filter=a class evaluation reads no literal"'
+          - '"-Dtest-filter=code that misses the heap limit"'
+          - '"-Dtest-filter=closures over one function node"'
+          - '"-Dtest-filter=a class node desugars"'
+          - '"-Dtest-filter=a Context that shares its heap"'
+          - '"-Dtest-filter=class definitions keep nothing"'
+          - '"-Dtest-filter=#114"'
+          - -Dunit-shard-index=0 -Dunit-shard-count=8
+          - -Dunit-shard-index=1 -Dunit-shard-count=8
+          - -Dunit-shard-index=2 -Dunit-shard-count=8
+          - -Dunit-shard-index=3 -Dunit-shard-count=8
+          - -Dunit-shard-index=4 -Dunit-shard-count=8
+          - -Dunit-shard-index=5 -Dunit-shard-count=8
+          - -Dunit-shard-index=6 -Dunit-shard-count=8
+          - -Dunit-shard-index=7 -Dunit-shard-count=8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { path: zig-js }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-regex, path: zig-regex, ref: fdd9c2e333ea6ac2fd06d080d939ef7f11d61b1b }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-gc, path: zig-gc, ref: 73c802e05768a729614e9c4296abb118aa06faf9 }
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with: { packages: "zig@0.18.0-dev.146+35accc06e" }
+      - run: zig build test ${{ matrix.args }}
+        working-directory: zig-js
