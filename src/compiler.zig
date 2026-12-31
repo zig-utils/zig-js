@@ -667,7 +667,8 @@ fn compilePlainBody(
 ) PlainBodyError!*Chunk {
     const arena = context.arena;
     const compiled = try arena.create(Chunk);
-    compiled.* = Chunk.init(arena);
+    compiled.* = Chunk.initDraft(arena);
+    errdefer compiled.discard();
     admission.* = .plain_parameter_prologue;
     const parameter_layout = configurePlainParameters(arena, scope, fnode, context.stack_floor) catch |err| return rejectUnsupported(err);
     const arguments_slot = try addArgumentsSlot(arena, scope, fnode, context.stack_floor);
@@ -2799,7 +2800,8 @@ pub const Compiler = struct {
 
     fn compileProgramInner(arena: std.mem.Allocator, program: *Node, rejection: *?ProgramRejection, lazy_functions: bool) CompileError!*Chunk {
         const chunk = try arena.create(Chunk);
-        chunk.* = Chunk.init(arena);
+        chunk.* = Chunk.initDraft(arena);
+        errdefer chunk.discard();
         // Deferred function bodies compile after this call returns, against
         // the scopes and keyed maps built here: keep the hash state with them.
         const hash_state = try arena.create(CompileHashState);
@@ -2879,7 +2881,8 @@ pub const Compiler = struct {
             return error.Unsupported; // generators always have a block body
         }
         const chunk = try arena.create(Chunk);
-        chunk.* = Chunk.init(arena);
+        chunk.* = Chunk.initDraft(arena);
+        errdefer chunk.discard();
         // An async generator body may also `await` (in_async enables await_op).
         var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .function, .hash_state = hash_state, .stack_floor = stack_floor, .scope = null, .in_generator = true, .in_async = fnode.is_async, .is_strict = fnode.is_strict, .debug_checkpoints = debug_checkpoints };
         c.environment_function_body = fnode.body;
@@ -2929,7 +2932,8 @@ pub const Compiler = struct {
             return error.Unsupported; // async generators not lowered yet
         }
         const chunk = try arena.create(Chunk);
-        chunk.* = Chunk.init(arena);
+        chunk.* = Chunk.initDraft(arena);
+        errdefer chunk.discard();
         var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .function, .hash_state = hash_state, .stack_floor = stack_floor, .scope = null, .in_async = true, .is_strict = fnode.is_strict, .debug_checkpoints = debug_checkpoints };
         if (fnode.is_expr_body) {
             try c.compileExpr(fnode.body);
@@ -3532,7 +3536,8 @@ pub const Compiler = struct {
         );
 
         const chunk = try arena.create(Chunk);
-        chunk.* = Chunk.init(arena);
+        chunk.* = Chunk.initDraft(arena);
+        errdefer chunk.discard();
         chunk.param_count = @intCast(fnode.params.len);
         chunk.parameter_slots = parameter_layout.slots;
         chunk.destructuring_parameter_indices = parameter_layout.destructuring_indices;

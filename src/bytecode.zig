@@ -921,6 +921,8 @@ pub const Chunk = struct {
     const DebugSite = struct { instruction: usize, node: *const ast.Node };
 
     arena: std.mem.Allocator,
+    /// Where the lists grow while the compiler fills them, see `initDraft`.
+    draft: ?std.mem.Allocator = null,
     /// Frame layout owned by this chunk. Program and environment-mode chunks
     /// leave both at zero; plain function chunks record parameters first,
     /// followed by every function-scoped local. Native tiers use this metadata
@@ -1083,6 +1085,47 @@ pub const Chunk = struct {
         return .{ .arena = arena };
     }
 
+    /// A chunk that the compiler fills one entry at a time. An arena keeps
+    /// every size a list ever had, so until `finalize` the lists grow outside
+    /// it. A compilation that gives up has to call `discard`.
+    pub fn initDraft(arena: std.mem.Allocator) Chunk {
+        return .{ .arena = arena, .draft = if (@import("builtin").link_libc) std.heap.c_allocator else std.heap.smp_allocator };
+    }
+
+    fn listAllocator(self: *const Chunk) std.mem.Allocator {
+        return self.draft orelse self.arena;
+    }
+
+    const draft_lists = .{
+        "code",       "consts",           "names",       "fns",      "patterns",                "classes",
+        "call_sites", "evaluation_sites", "debug_sites", "templates", "binding_reference_plans", "direct_eval_plans",
+    };
+
+    /// Drop the lists of a draft that will not be finalized.
+    pub fn discard(self: *Chunk) void {
+        const allocator = self.draft orelse return;
+        inline for (draft_lists) |name| {
+            @field(self, name).deinit(allocator);
+            @field(self, name) = .empty;
+        }
+        self.draft = null;
+    }
+
+    /// Move a draft's lists into the arena at the size they ended up with.
+    fn settle(self: *Chunk) std.mem.Allocator.Error!void {
+        const allocator = self.draft orelse return;
+        var settled: Chunk = .{ .arena = self.arena };
+        inline for (draft_lists) |name| {
+            const items = @field(self, name).items;
+            if (items.len != 0) @field(settled, name) = .fromOwnedSlice(try self.arena.dupe(@TypeOf(items[0]), items));
+        }
+        inline for (draft_lists) |name| {
+            @field(self, name).deinit(allocator);
+            @field(self, name) = @field(settled, name);
+        }
+        self.draft = null;
+    }
+
     pub fn isTailCall(op: Op) bool {
         return switch (op) {
             .tail_call,
@@ -1120,6 +1163,7 @@ pub const Chunk = struct {
 
     /// Allocate the inline-cache table. Call once after emitting all code.
     pub fn finalize(self: *Chunk) std.mem.Allocator.Error!void {
+        try self.settle();
         self.inline_calls_safe = self.allowsInlineCalls();
         var ic_count: usize = 0;
         for (self.code.items) |inst| {
@@ -1158,7 +1202,7 @@ pub const Chunk = struct {
     pub const CallSiteEntry = struct { instruction: u32, span: CallSiteSpan };
 
     pub fn recordCallSite(self: *Chunk, instruction: usize, span: CallSiteSpan) std.mem.Allocator.Error!void {
-        try self.call_sites.append(self.arena, .{ .instruction = @intCast(instruction), .span = span });
+        try self.call_sites.append(self.listAllocator(), .{ .instruction = @intCast(instruction), .span = span });
     }
 
     /// The CallExpression span bound to `instruction`, or null when the call was
@@ -1180,7 +1224,7 @@ pub const Chunk = struct {
     pub const EvaluationSiteEntry = struct { instruction: u32, span: EvaluationSiteSpan };
 
     pub fn recordEvaluationSite(self: *Chunk, instruction: usize, span: EvaluationSiteSpan) std.mem.Allocator.Error!void {
-        try self.evaluation_sites.append(self.arena, .{ .instruction = @intCast(instruction), .span = span });
+        try self.evaluation_sites.append(self.listAllocator(), .{ .instruction = @intCast(instruction), .span = span });
     }
 
     pub fn evaluationSiteAt(self: *const Chunk, instruction: u32) ?EvaluationSiteSpan {
@@ -1196,7 +1240,7 @@ pub const Chunk = struct {
     }
 
     pub fn markDebugStatement(self: *Chunk, node: *const ast.Node) std.mem.Allocator.Error!void {
-        try self.debug_sites.append(self.arena, .{ .instruction = self.code.items.len, .node = node });
+        try self.debug_sites.append(self.listAllocator(), .{ .instruction = self.code.items.len, .node = node });
     }
 
     pub fn observeOptimizerBinary(
@@ -1221,7 +1265,7 @@ pub const Chunk = struct {
     /// Emit an instruction, returning its index (for later jump back-patching).
     pub fn emit(self: *Chunk, op: Op, a: u32) std.mem.Allocator.Error!usize {
         const idx = self.code.items.len;
-        try self.code.append(self.arena, .{ .op = op, .a = a });
+        try self.code.append(self.listAllocator(), .{ .op = op, .a = a });
         if (isTailCall(op)) self.inline_calls_safe = false;
         return idx;
     }
@@ -1229,7 +1273,7 @@ pub const Chunk = struct {
     /// Emit an instruction with both operands.
     pub fn emitAB(self: *Chunk, op: Op, a: u32, b: u32) std.mem.Allocator.Error!usize {
         const idx = self.code.items.len;
-        try self.code.append(self.arena, .{ .op = op, .a = a, .b = b });
+        try self.code.append(self.listAllocator(), .{ .op = op, .a = a, .b = b });
         if (isTailCall(op)) self.inline_calls_safe = false;
         return idx;
     }
@@ -1244,7 +1288,7 @@ pub const Chunk = struct {
             }
         }
         const idx: u32 = @intCast(items.len);
-        try self.consts.append(self.arena, v);
+        try self.consts.append(self.listAllocator(), v);
         return idx;
     }
 
@@ -1255,43 +1299,43 @@ pub const Chunk = struct {
             if (std.mem.eql(u8, existing, name)) return @intCast(i);
         }
         const idx: u32 = @intCast(items.len);
-        try self.names.append(self.arena, name);
+        try self.names.append(self.listAllocator(), name);
         return idx;
     }
 
     pub fn addFn(self: *Chunk, tmpl: *FnTemplate) std.mem.Allocator.Error!u32 {
         const idx: u32 = @intCast(self.fns.items.len);
-        try self.fns.append(self.arena, tmpl);
+        try self.fns.append(self.listAllocator(), tmpl);
         return idx;
     }
 
     pub fn addPattern(self: *Chunk, node: *ast.Node) std.mem.Allocator.Error!u32 {
         const idx: u32 = @intCast(self.patterns.items.len);
-        try self.patterns.append(self.arena, node);
+        try self.patterns.append(self.listAllocator(), node);
         return idx;
     }
 
     pub fn addBindingReferencePlan(self: *Chunk, plan: BindingReferencePlan) std.mem.Allocator.Error!u32 {
         const idx: u32 = @intCast(self.binding_reference_plans.items.len);
-        try self.binding_reference_plans.append(self.arena, plan);
+        try self.binding_reference_plans.append(self.listAllocator(), plan);
         return idx;
     }
 
     pub fn addDirectEvalPlan(self: *Chunk, plan: DirectEvalPlan) std.mem.Allocator.Error!u32 {
         const idx: u32 = @intCast(self.direct_eval_plans.items.len);
-        try self.direct_eval_plans.append(self.arena, plan);
+        try self.direct_eval_plans.append(self.listAllocator(), plan);
         return idx;
     }
 
     pub fn addTemplate(self: *Chunk, node: *ast.Node) std.mem.Allocator.Error!u32 {
         const idx: u32 = @intCast(self.templates.items.len);
-        try self.templates.append(self.arena, node);
+        try self.templates.append(self.listAllocator(), node);
         return idx;
     }
 
     pub fn addClass(self: *Chunk, node: *ast.Node, capture_environment: ?*const DirectEvalPlan) std.mem.Allocator.Error!u32 {
         const idx: u32 = @intCast(self.classes.items.len);
-        try self.classes.append(self.arena, .{ .node = node, .capture_environment = capture_environment });
+        try self.classes.append(self.listAllocator(), .{ .node = node, .capture_environment = capture_environment });
         return idx;
     }
 
@@ -1539,4 +1583,30 @@ test "InlineCache seqlock: concurrent writers never tear shape-slot pairs" {
     r1.join();
 
     try std.testing.expect(!shared.torn.load(.acquire)); // no shape↔slot mispairing
+}
+
+test "a drafted chunk keeps only the final size of its lists in the arena" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const count = 10_000;
+    var chunk = Chunk.initDraft(arena.allocator());
+    errdefer chunk.discard();
+    for (0..count) |index| _ = try chunk.emit(.load_const, @intCast(index));
+    _ = try chunk.addConst(Value.num(7));
+    _ = try chunk.addName("kept");
+    // Nothing reaches the arena while the lists still grow.
+    try std.testing.expectEqual(@as(usize, 0), arena.queryCapacity());
+    try chunk.finalize();
+    try std.testing.expectEqual(@as(?std.mem.Allocator, null), chunk.draft);
+    try std.testing.expectEqual(@as(usize, count), chunk.code.items.len);
+    try std.testing.expectEqual(@as(usize, count), chunk.code.capacity);
+    for (chunk.code.items, 0..) |inst, index| try std.testing.expectEqual(@as(u32, @intCast(index)), inst.a);
+    try std.testing.expectEqual(@as(f64, 7), chunk.consts.items[0].asNum());
+    try std.testing.expectEqualStrings("kept", chunk.names.items[0]);
+
+    var abandoned = Chunk.initDraft(arena.allocator());
+    _ = try abandoned.emit(.load_undefined, 0);
+    abandoned.discard();
+    abandoned.discard();
+    try std.testing.expectEqual(@as(usize, 0), abandoned.code.items.len);
 }
