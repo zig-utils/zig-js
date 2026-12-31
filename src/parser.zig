@@ -1130,6 +1130,8 @@ pub const Parser = struct {
         self.continue_labels = .empty;
         self.node_scratch.deinit(a);
         self.node_scratch = .empty;
+        self.statement_locations.deinit(a);
+        self.statement_locations = .empty;
         if (self.hash_offsets) |offsets| {
             a.free(offsets);
             self.hash_offsets = null;
@@ -3030,7 +3032,7 @@ pub const Parser = struct {
             const cls = try self.parseClassExprWithDecorators(decorators);
             if (cls.class_expr.name.len == 0) return self.failWithTokenReason(.expected_token);
             const decl = try self.alloc(.{ .var_decl = .{ .kind = .let, .name = cls.class_expr.name, .init = cls } });
-            try self.statement_locations.append(self.arena, .{
+            try self.statement_locations.append(self.token_allocator, .{
                 .node = decl,
                 .location = start_location,
                 .debugger_statement = false,
@@ -3304,7 +3306,7 @@ pub const Parser = struct {
             },
             else => return self.failWithToken(.unexpected_token, t),
         } else return self.failWithToken(.unexpected_token, t);
-        try self.statement_locations.append(self.arena, .{
+        try self.statement_locations.append(self.token_allocator, .{
             .node = decl,
             .location = decl_location,
             .debugger_statement = false,
@@ -3347,7 +3349,7 @@ pub const Parser = struct {
         // offsets are monotonic even when a production speculatively rewinds.
         const location = try self.statementLocationAt(token.pos);
         const node = try self.parseStatementInner();
-        try self.statement_locations.append(self.arena, .{
+        try self.statement_locations.append(self.token_allocator, .{
             .node = node,
             .location = location,
             .debugger_statement = is_debugger,

@@ -188,11 +188,13 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
     // out to end-of-line, so without the newline it would swallow the `)`.
     const param_source = try std.fmt.allocPrint(tmp, "({s}\n)", .{params.items});
     var param_lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var param_parser = Parser.initWithScratchDiagnostic(tmp, self.scratch_allocator orelse tmp, param_source, &param_lex_diagnostic) catch |err|
+    var param_parser = Parser.initForScript(tmp, self.scratch_allocator orelse tmp, param_source, &param_lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(param_lex_diagnostic orelse parser_mod.sourceLocationAt(param_source, 0), err);
+    defer param_parser.deinit();
     param_parser.useRealmHashKeys(self.root_shape);
     param_parser.parseDynamicFunctionParams(false, false) catch |err|
         return self.throwParserSyntaxError(&param_parser, err);
+    param_parser.deinit();
     const fn_code_owner: ?*value.Object = if (gc_mod.allocationsAreManaged())
         try self.allocDynamicSourceCodeArena(null)
     else
@@ -201,8 +203,9 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
     const code_alloc: std.mem.Allocator = if (fn_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
     const source = try std.fmt.allocPrint(code_alloc, "(function({s}\n) {{\n{s}\n}})", .{ params.items, body });
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     const synthetic_suffix_start = source.len - 3;
     const prog = parser.parseProgram() catch |err| {
@@ -218,6 +221,7 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
     else
         null;
     try self.registerParsedDynamicDebugScript(live_code_owner, source, "Function", 1, &parser);
+    parser.deinit();
     self.call_state.current_code_owner = live_code_owner;
     // Create the function in the Function constructor's own realm (so its
     // closure — and thus [[Realm]] — is that realm).

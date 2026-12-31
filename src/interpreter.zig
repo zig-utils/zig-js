@@ -8012,11 +8012,13 @@ pub const Interpreter = struct {
         // ownership boundary instead of borrowing the debugger transport buffer.
         const owned_source = try self.arena.dupe(u8, source);
         var lex_diagnostic: ?parser_mod.SourceLocation = null;
-        var parser = Parser.initWithScratchDiagnostic(self.arena, self.scratch_allocator orelse self.arena, owned_source, &lex_diagnostic) catch |err|
+        var parser = Parser.initForScript(self.arena, self.scratch_allocator orelse self.arena, owned_source, &lex_diagnostic) catch |err|
             return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(owned_source, 0), err);
+        defer parser.deinit();
         parser.useRealmHashKeys(self.root_shape);
         parser.strict = strict;
         const program = parser.parseProgram() catch |err| return self.throwParserSyntaxError(&parser, err);
+        parser.deinit();
 
         const saved_env = self.env;
         const saved_env_root = try self.pushTempEnvRoot(saved_env);
@@ -10310,7 +10312,8 @@ pub const Interpreter = struct {
         literal_hash_context: ?SecureIdentityHashContext = null,
         strings: RealmLiteralCaches.Index = .empty,
         templates: RealmLiteralCaches.Index = .empty,
-        debug_locations: DebugStatementLocationIndex = .{},
+        debug_source_url: []const u8 = "",
+        debug_locations: []const CompactDebugLocation = &.{},
         /// JIT owner and chunks compiled from this reclaimable arena so
         /// `finalizeNativePrivateData` unregisters and reclaims their native
         /// code before freeing the arena (#1143).
@@ -10320,6 +10323,18 @@ pub const Interpreter = struct {
         /// arena (`owns_source_nodes == true`), traced and relocated while this
         /// arena stays alive (#1149).
         shared_codes: std.ArrayListUnmanaged(*const compiler_mod.SharedFunctionCode) = .empty,
+
+        const CompactDebugLocation = struct {
+            node: *const Node,
+            byte_offset: u32,
+            line: u32,
+            column: u32,
+            debugger_statement: bool,
+
+            fn lessThan(_: void, a: @This(), b: @This()) bool {
+                return @intFromPtr(a.node) < @intFromPtr(b.node);
+            }
+        };
 
         pub fn publishSharedFunctionCode(
             self: *OwnedCodeArena,
@@ -10419,34 +10434,66 @@ pub const Interpreter = struct {
             locations: []const parser_mod.StatementLocation,
             root_shape: *Shape,
         ) EvalError!void {
+            _ = root_shape;
             if (locations.len == 0) return;
             self.acquire();
             defer self.release();
             const alloc = self.arena_state.allocator();
             const owned_url = try alloc.dupe(u8, source_url);
             const effective_start_line = @max(start_line, 1);
-            const additional = std.math.cast(u32, locations.len) orelse return error.OutOfMemory;
-            try self.debug_locations.ensureUnusedCapacity(alloc, additional, root_shape);
-            for (locations) |entry| {
-                self.debug_locations.putAssumeCapacity(entry.node, .{
-                    .script_id = 0,
-                    .location = .{
-                        .byte_offset = entry.location.byte_offset,
-                        .line = entry.location.line + effective_start_line - 1,
-                        .column = entry.location.column,
-                    },
-                    .source_url = owned_url,
-                    .debugger_statement = entry.debugger_statement,
-                });
+            const total = self.debug_locations.len + locations.len;
+            const buf = try alloc.alloc(CompactDebugLocation, total);
+            if (self.debug_locations.len > 0) {
+                @memcpy(buf[0..self.debug_locations.len], self.debug_locations);
             }
+            for (locations, self.debug_locations.len..) |entry, i| {
+                const line_val = entry.location.line + effective_start_line - 1;
+                buf[i] = .{
+                    .node = entry.node,
+                    .byte_offset = @intCast(@min(entry.location.byte_offset, std.math.maxInt(u32))),
+                    .line = @intCast(@min(line_val, std.math.maxInt(u32))),
+                    .column = @intCast(@min(entry.location.column, std.math.maxInt(u32))),
+                    .debugger_statement = entry.debugger_statement,
+                };
+            }
+            std.mem.sort(CompactDebugLocation, buf, {}, CompactDebugLocation.lessThan);
+            self.debug_source_url = owned_url;
+            self.debug_locations = buf;
         }
 
         fn lookupDebugLocation(self: *OwnedCodeArena, node: *const Node) ?DebugStatementLocation {
+            const target = @intFromPtr(node);
             var cur: ?*OwnedCodeArena = self;
             while (cur) |arena_state| {
                 arena_state.acquire();
-                const found = arena_state.debug_locations.get(node);
+                const locs = arena_state.debug_locations;
+                const url = arena_state.debug_source_url;
                 const parent_obj = arena_state.parent;
+                var lo: usize = 0;
+                var hi: usize = locs.len;
+                var found: ?DebugStatementLocation = null;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    const mid_ptr = @intFromPtr(locs[mid].node);
+                    if (mid_ptr == target) {
+                        const entry = locs[mid];
+                        found = .{
+                            .script_id = 0,
+                            .location = .{
+                                .byte_offset = entry.byte_offset,
+                                .line = entry.line,
+                                .column = entry.column,
+                            },
+                            .source_url = url,
+                            .debugger_statement = entry.debugger_statement,
+                        };
+                        break;
+                    } else if (mid_ptr < target) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
                 arena_state.release();
                 if (found) |loc| return loc;
                 cur = if (parent_obj) |p| ownedCodeArenaOf(p) else null;
@@ -28874,8 +28921,9 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     defer self.call_state.direct_eval_new_target_allowed = saved_eval_new_target;
     if (!is_direct) self.call_state.direct_eval_new_target_allowed = false;
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     // Direct eval inherits the caller's strictness for early errors; indirect
     // eval is global code in the eval function's realm and only becomes strict
@@ -28940,6 +28988,10 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
                 return self.throwError("SyntaxError", "eval: cannot declare 'arguments' in a parameter expression");
         }
     }
+    const prog_strict = parser.strict;
+    // Release token and scratch tables before executing evaluated code so nested
+    // eval/module loads do not stack live parser buffers on the heap.
+    parser.deinit();
 
     if (is_direct) if (self.direct_eval_environment_hook) |hook| {
         const hook_ctx = self.direct_eval_environment_hook_ctx orelse
@@ -29032,20 +29084,20 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     // the caller / realm global) and the Annex B B.3.3 analysis runs. *Strict*
     // eval has its OWN variable environment (declarations stay local), so it is
     // a real variable scope (`fn_scope`).
-    self.initEnvironment(eval_env, self.env, parser.strict);
-    eval_env.fn_body = !parser.strict;
+    self.initEnvironment(eval_env, self.env, prog_strict);
+    eval_env.fn_body = !prog_strict;
     self.env = eval_env;
     // Non-strict eval's var/function declarations target the surrounding
     // variable scope and, when that is the global object, must be deletable.
     // (Strict eval keeps them local in `eval_env`, so the flag is moot there.)
     const saved_deletable = self.eval_decl_deletable;
-    self.eval_decl_deletable = !parser.strict;
+    self.eval_decl_deletable = !prog_strict;
     // The eval'd code is strict if the call is a direct eval in strict code OR the
-    // code's own Directive Prologue has a Use Strict directive (`parser.strict`
-    // captured both). Run the body under that strictness — e.g. `eval('"use
+    // code's own Directive Prologue has a Use Strict directive (`prog_strict`
+    // captured both). Run the body under that strictness: e.g. `eval('"use
     // strict"; x = 1')` from sloppy code is a ReferenceError on the undeclared `x`.
     const saved_strict = self.strict;
-    self.strict = parser.strict;
+    self.strict = prog_strict;
     defer {
         self.env = self.tempEnvRoot(saved_env_root, saved_env);
         self.this_value = self.tempRoot(saved_values_root, saved_this);
@@ -31995,7 +32047,7 @@ fn host262EvalScriptFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     const code_alloc: std.mem.Allocator = if (eval_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
     const src = try self.tempRoot(src_arg_root, args[0]).asWtf8Owned(code_alloc);
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
     defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
@@ -32006,6 +32058,7 @@ fn host262EvalScriptFn(ctx: *anyopaque, this: Value, args: []const Value) value.
     else
         null;
     try self.registerParsedDynamicDebugScript(live_eval_code_owner, src, "evalScript", 1, &parser);
+    parser.deinit();
     const gobj = functionRealmGlobal(self.tempEnvRoot(target_env_root, genv), null);
     const s_env = self.env;
     const saved_env_root = try self.pushTempEnvRoot(s_env);
@@ -32373,11 +32426,13 @@ fn shadowRealmEvaluateFn(ctx: *anyopaque, this: Value, args: []const Value) valu
     const code_alloc: std.mem.Allocator = if (sr_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
     const source = try self.tempRoot(src_root, src).asWtf8Owned(code_alloc);
     var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse code_alloc, source, &lex_diagnostic) catch |err|
+    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse code_alloc, source, &lex_diagnostic) catch |err|
         return self.throwParserSyntaxErrorAtInRealm(caller_env, lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
+    defer parser.deinit();
     parser.useRealmHashKeys(self.root_shape);
     const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxErrorInRealm(caller_env, &parser, err);
     const prog_strict = parser.strict;
+    parser.deinit();
     const gobj = functionRealmGlobal(self.tempEnvRoot(genv_root, genv), null);
     const s_env = self.env;
     const saved_env_root = try self.pushTempEnvRoot(s_env);
@@ -35385,11 +35440,13 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             // trailing Annex B HTML-open-comment param doesn't comment out the `)`.
             const param_source = try std.fmt.allocPrint(tmp, "({s}\n)", .{params.items});
             var param_lex_diagnostic: ?parser_mod.SourceLocation = null;
-            var param_parser = Parser.initWithScratchDiagnostic(tmp, self.scratch_allocator orelse tmp, param_source, &param_lex_diagnostic) catch |err|
+            var param_parser = Parser.initForScript(tmp, self.scratch_allocator orelse tmp, param_source, &param_lex_diagnostic) catch |err|
                 return self.throwParserSyntaxErrorAt(param_lex_diagnostic orelse parser_mod.sourceLocationAt(param_source, 0), err);
+            defer param_parser.deinit();
             param_parser.useRealmHashKeys(self.root_shape);
             param_parser.parseDynamicFunctionParams(kind == .generator or kind == .async_generator, kind == .async_fn or kind == .async_generator) catch |err|
                 return self.throwParserSyntaxError(&param_parser, err);
+            param_parser.deinit();
             const prefix = switch (kind) {
                 .generator => "function* anonymous",
                 .async_fn => "async function anonymous",
@@ -35403,8 +35460,9 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             const code_alloc: std.mem.Allocator = if (fn_code_owner) |owner| Interpreter.ownedCodeArenaOf(owner).allocator() else self.arena;
             const source = try std.fmt.allocPrint(code_alloc, "({s}({s}\n) {{\n{s}\n}})", .{ prefix, params.items, body });
             var lex_diagnostic: ?parser_mod.SourceLocation = null;
-            var parser = Parser.initWithScratchDiagnostic(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
+            var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse tmp, source, &lex_diagnostic) catch |err|
                 return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(source, 0), err);
+            defer parser.deinit();
             parser.useRealmHashKeys(self.root_shape);
             const synthetic_suffix_start = source.len - 3;
             const prog = parser.parseProgram() catch |err| {
@@ -35425,6 +35483,7 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
             else
                 null;
             try self.registerParsedDynamicDebugScript(live_code_owner, source, fallback_url, 1, &parser);
+            parser.deinit();
             self.call_state.current_code_owner = live_code_owner;
             var fnval = try self.eval(prog);
             const function_root = try self.pushTempRoot(fnval);
@@ -77664,4 +77723,43 @@ test "RegExp budget exhaustion throws without resetting lastIndex" {
     try std.testing.expectEqual(@as(f64, 0), expression.getOwn("lastIndex").?.asNum());
     try machine.setRegExpLastIndex(expression, input.len - 1);
     try std.testing.expect(try machine.regexpTestBuiltin(expression, Value.str(input)));
+}
+
+test "OwnedCodeArena compact debug locations resolve exact entries and release parser scratch" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = "let a = 1;\nlet b = 2;\ndebugger;\nfunction f() { return a + b; }\n";
+    var diagnostic: ?parser_mod.SourceLocation = null;
+    var parser = try Parser.initForScript(a, gpa, source, &diagnostic);
+    defer parser.deinit();
+    _ = try parser.parseProgram();
+    try std.testing.expect(parser.statement_locations.items.len >= 4);
+
+    var owned = Interpreter.OwnedCodeArena{
+        .arena_state = std.heap.ArenaAllocator.init(gpa),
+        .owns_source_nodes = true,
+    };
+    defer owned.arena_state.deinit();
+    const root_shape = try Shape.createRoot(a);
+    try owned.registerDebugLocations("eval-compact.js", 10, parser.statement_locations.items, root_shape);
+
+    // Copy expected nodes before deinit releases parser.statement_locations.
+    const expected = try gpa.dupe(parser_mod.StatementLocation, parser.statement_locations.items);
+    defer gpa.free(expected);
+    parser.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parser.statement_locations.items.len);
+
+    for (expected) |entry| {
+        const resolved = owned.lookupDebugLocation(entry.node) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings("eval-compact.js", resolved.source_url);
+        try std.testing.expectEqual(entry.location.byte_offset, resolved.location.byte_offset);
+        try std.testing.expectEqual(entry.location.line + 9, resolved.location.line);
+        try std.testing.expectEqual(entry.location.column, resolved.location.column);
+        try std.testing.expectEqual(entry.debugger_statement, resolved.debugger_statement);
+    }
+    var missing: Node = .null_lit;
+    try std.testing.expect(owned.lookupDebugLocation(&missing) == null);
 }
