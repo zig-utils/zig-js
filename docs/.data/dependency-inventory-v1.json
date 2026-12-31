@@ -29,8 +29,8 @@
       "class": "owner_maintained_pinned_source",
       "status": "allowed",
       "scope": "production",
-      "locator": "https://codeload.github.com/zig-utils/zig-regex/tar.gz/7deeca6c24f7f152a2dc3883f8795a13f8de053a",
-      "pin": "zig_regex-0.5.5-omky0SH3LADa642f5HpF0CYH3GuDdEPXFVudy60dWM3r",
+      "locator": "https://codeload.github.com/zig-utils/zig-regex/tar.gz/811c885157bb864d66bc80bd5218b36bd4fa209f",
+      "pin": "zig_regex-0.5.6-omky0bD9LACA8QIIVHDZAsmdxr8x9LGFAFAW-DZKSYAt",
       "license": "MIT",
       "affects_runtime_semantics": true,
       "runtime_semantics": "Implements JavaScript RegExp semantics."
@@ -214,7 +214,7 @@
   ],
   "boundaries": {
     "production_zig_packages": [
-      {"name": "zig_regex", "repository": "zig-utils/zig-regex", "revision": "7deeca6c24f7f152a2dc3883f8795a13f8de053a", "hash": "zig_regex-0.5.5-omky0SH3LADa642f5HpF0CYH3GuDdEPXFVudy60dWM3r", "edge": "zig-regex"},
+      {"name": "zig_regex", "repository": "zig-utils/zig-regex", "revision": "811c885157bb864d66bc80bd5218b36bd4fa209f", "hash": "zig_regex-0.5.6-omky0bD9LACA8QIIVHDZAsmdxr8x9LGFAFAW-DZKSYAt", "edge": "zig-regex"},
       {"name": "zig_gc", "repository": "zig-utils/zig-gc", "revision": "9bdb139cb4c6cdaa37b6fa2abebcf549cfe43762", "hash": "zig_gc-0.0.1-e4SVf1WzBAA0WpyH09Vg97LmvYYKPjZ9n8LBvrwGxh-V", "edge": "zig-gc"}
     ],
     "owned_sibling_checkouts": [
