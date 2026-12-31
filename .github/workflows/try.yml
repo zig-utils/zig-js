@@ -1,0 +1,37 @@
+name: Try
+on:
+  push:
+    branches: [try/hang]
+permissions:
+  contents: read
+jobs:
+  hang:
+    name: hang ${{ matrix.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: { ref: [mine, main], args: [''] }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { path: zig-js, ref: '${{ matrix.ref == ''main'' && ''1ba67dfe068ffbc627ac4942eb7781174a6f35c2'' || github.sha }}' }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-regex, path: zig-regex, ref: fdd9c2e333ea6ac2fd06d080d939ef7f11d61b1b }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-gc, path: zig-gc, ref: 73c802e05768a729614e9c4296abb118aa06faf9 }
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with: { packages: "zig@0.18.0-dev.146+35accc06e" }
+      - working-directory: zig-js
+        run: |
+          sudo apt-get update -q > /dev/null; sudo apt-get install -y -q gdb > /dev/null; which gdb
+          (time timeout 900 zig build test "-Dtest-filter=class definitions keep nothing" ${{ matrix.args }}) > out.log 2>&1 &
+          seen=0
+          for i in $(seq 1 170); do
+            sleep 5
+            kill -0 %1 2>/dev/null || break
+            pid=$(pgrep -x test | head -1); [ -z "$pid" ] && continue
+            seen=$((seen + 1))
+            case $seen in 12|24|36) echo "== sample $seen"; ps -o pid,etime,time,rss,nlwp,comm -p $pid; sudo gdb -p $pid -batch -ex 'thread apply all bt 40' 2>/dev/null | grep -E '^(#|Thread)' | cut -c1-200 | head -90;; esac
+            [ $seen -ge 37 ] && { sudo kill -9 $pid; break; }
+          done
+          wait; tail -40 out.log | cut -c1-240
