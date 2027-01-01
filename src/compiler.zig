@@ -3248,11 +3248,17 @@ pub const Compiler = struct {
     /// bindings some read can reach before their initialization, and only
     /// those get checked slots.
     fn functionTdzChecks(arena: std.mem.Allocator, hash_state: *CompileHashState, fnode: *const ast.FunctionNode, floor: usize) CompileError!TdzChecks {
-        const binding_inventory = try functionBindingInventory(arena, hash_state, fnode, floor);
+        // The analysis of a large function fills tables many times the size of
+        // what it finds, and `arena` lives as long as the program.
+        var scratch_arena = std.heap.ArenaAllocator.init(gc_mod.temporaryAllocator(arena));
+        defer scratch_arena.deinit();
+        const scratch = scratch_arena.allocator();
+        const binding_inventory = try functionBindingInventory(scratch, hash_state, fnode, floor);
         if (binding_inventory.has_shadowing or (binding_inventory.has_lexical and fnode.uses_direct_eval)) return .all;
         if (!binding_inventory.has_lexical or fnode.is_expr_body) return .none;
         var analysis = TdzHazards{
-            .arena = arena,
+            .arena = scratch,
+            .program_arena = arena,
             .floor = floor,
             .state = hash_state,
             .bindings = &binding_inventory.bindings,
@@ -3266,7 +3272,9 @@ pub const Compiler = struct {
         if (analysis.all) return .all;
         if (analysis.hazards.count() == 0) return .none;
         const set = try arena.create(SecureStringMapUnmanaged(void));
-        set.* = analysis.hazards;
+        set.* = .{ .state = hash_state };
+        var hazards = analysis.hazards.iterator();
+        while (hazards.next()) |hazard| try set.put(arena, hazard.key_ptr.*, {});
         return .{ .some = set };
     }
 
@@ -3280,7 +3288,10 @@ pub const Compiler = struct {
     /// That keeps a bundle's module-level bindings, initialized before the
     /// functions reading them are first named, on unchecked slots.
     const TdzHazards = struct {
+        /// Holds what only this analysis needs.
         arena: std.mem.Allocator,
+        /// Holds the identifiers `state` remembers between analyses.
+        program_arena: std.mem.Allocator,
         floor: usize,
         state: *CompileHashState,
         bindings: *const SecureStringMapUnmanaged(ShadowBind),
@@ -3318,7 +3329,7 @@ pub const Compiler = struct {
             if (T == Node) {
                 switch (item) {
                     .identifier => |name| try self.keep(name),
-                    .function, .func_decl => |function| for (try functionIdentifiers(self.arena, self.state, function, self.floor)) |name| try self.keep(name),
+                    .function, .func_decl => |function| for (try functionIdentifiers(self.program_arena, self.arena, self.state, function, self.floor)) |name| try self.keep(name),
                     inline else => |payload| try self.gather(@TypeOf(payload), payload),
                 }
                 return;
@@ -3345,17 +3356,19 @@ pub const Compiler = struct {
 
         /// Every identifier `function` reads (parameters' defaults and body,
         /// nested functions included), deduplicated and memoized.
-        fn functionIdentifiers(arena: std.mem.Allocator, state: *CompileHashState, function: *const ast.FunctionNode, floor: usize) CompileError![]const []const u8 {
+        fn functionIdentifiers(program_arena: std.mem.Allocator, scratch: std.mem.Allocator, state: *CompileHashState, function: *const ast.FunctionNode, floor: usize) CompileError![]const []const u8 {
             if (state.function_identifiers.get(function)) |known| return known;
-            var collector = Collector{ .arena = arena, .state = state, .floor = floor };
+            var collector = Collector{ .arena = scratch, .program_arena = program_arena, .state = state, .floor = floor };
+            defer collector.names.deinit(scratch);
             try gatherChildren(ast.FunctionNode, function.*, &collector);
-            const names = try arena.dupe([]const u8, collector.names.keys());
-            try state.function_identifiers.put(arena, function, names);
+            const names = try program_arena.dupe([]const u8, collector.names.keys());
+            try state.function_identifiers.put(program_arena, function, names);
             return names;
         }
 
         const Collector = struct {
             arena: std.mem.Allocator,
+            program_arena: std.mem.Allocator,
             state: *CompileHashState,
             floor: usize,
             names: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -3364,7 +3377,7 @@ pub const Compiler = struct {
                 if (stack_scan.stackAddress() <= self.floor) return error.StackExhausted;
                 switch (item) {
                     .identifier => |name| try self.names.put(self.arena, name, {}),
-                    .function, .func_decl => |function| for (try functionIdentifiers(self.arena, self.state, function, self.floor)) |name| try self.names.put(self.arena, name, {}),
+                    .function, .func_decl => |function| for (try functionIdentifiers(self.program_arena, self.arena, self.state, function, self.floor)) |name| try self.names.put(self.arena, name, {}),
                     inline else => |payload| try gatherChildren(@TypeOf(payload), payload, self),
                 }
             }
@@ -3392,7 +3405,7 @@ pub const Compiler = struct {
                 const entry = try self.invocable.getOrPut(self.arena, function);
                 if (entry.found_existing) continue;
                 self.names_buffer.clearRetainingCapacity();
-                for (try functionIdentifiers(self.arena, self.state, function, self.floor)) |name| try self.keep(name);
+                for (try functionIdentifiers(self.program_arena, self.arena, self.state, function, self.floor)) |name| try self.keep(name);
                 for (try self.arena.dupe([]const u8, self.names_buffer.items)) |name| {
                     if (std.mem.eql(u8, name, "eval")) self.all = true;
                     try self.invocable_refs.put(self.arena, name, {});
