@@ -9792,6 +9792,7 @@ pub const Interpreter = struct {
                 .compiled => |chunk| {
                     if (owned_code != null or source_owner != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
                     func.gen_chunk = chunk;
+                    gc_mod.rememberFunctionCode(func, chunk);
                     admission_reason = .generator_compiled;
                 },
                 .rejected => |reason| admission_reason = generatorRejectionAdmission(reason),
@@ -9814,6 +9815,7 @@ pub const Interpreter = struct {
                 .compiled => |chunk| {
                     if (owned_code != null or source_owner != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
                     func.async_chunk = chunk;
+                    gc_mod.rememberFunctionCode(func, chunk);
                     admission_reason = .async_compiled;
                 },
                 .rejected => |reason| admission_reason = asyncRejectionAdmission(reason),
@@ -9934,7 +9936,7 @@ pub const Interpreter = struct {
             if (source_owner != null) {
                 if (compiler_mod.SharedFunctionCode.of(fnode)) |shared| {
                     const admission = shared.plain;
-                    if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+                    if (admission == .compiled) installPlainChunk(func, admission.compiled.chunk);
                     return admission;
                 }
             }
@@ -9943,7 +9945,7 @@ pub const Interpreter = struct {
             const admission = Compiler.admitPlainFunctionLazy(owned.allocator(), fnode) catch |err| return self.compileAdmissionFailed(err);
             if (admission == .compiled) {
                 compiler_mod.LazyFunction.markChunkReclaimable(admission.compiled.chunk);
-                @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+                installPlainChunk(func, admission.compiled.chunk);
             }
             if (source_owner) |src_owner| {
                 owned.publishSharedFunctionCode(src_owner, fnode, .{ .plain = admission });
@@ -9952,16 +9954,21 @@ pub const Interpreter = struct {
         }
         if (compiler_mod.SharedFunctionCode.of(fnode)) |shared| {
             const admission = shared.plain;
-            if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+            if (admission == .compiled) installPlainChunk(func, admission.compiled.chunk);
             return admission;
         }
         // Without a Context nothing says the syntax tree outlives this call,
         // and a deferred body would be compiled from it later.
         const admitted = if (self.function_code_sharing == .off) Compiler.admitPlainFunction(self.arena, fnode) else Compiler.admitPlainFunctionLazy(self.arena, fnode);
         const admission = admitted catch |err| return self.compileAdmissionFailed(err);
-        if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
+        if (admission == .compiled) installPlainChunk(func, admission.compiled.chunk);
         self.publishFunctionCode(fnode, .{ .plain = admission });
         return admission;
+    }
+
+    fn installPlainChunk(func: *Function, chunk: *bc.Chunk) void {
+        @atomicStore(?*bc.Chunk, &func.chunk, chunk, .release);
+        gc_mod.rememberFunctionCode(func, chunk);
     }
 
     fn installPlainFunctionBytecode(self: *Interpreter, func: *Function, fnode: *const ast.FunctionNode) EvalError!BytecodeAdmissionReason {

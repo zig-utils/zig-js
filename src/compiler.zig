@@ -27,6 +27,9 @@ const stack_scan = @import("stack_scan.zig");
 const Node = ast.Node;
 const Chunk = bc.Chunk;
 const value_mod = @import("value.zig");
+const gc_mod = @import("gc.zig");
+const Interpreter = @import("interpreter.zig").Interpreter;
+const OperandRoots = @import("interpreter.zig").OperandRoots;
 const Value = value_mod.Value;
 
 /// `StackExhausted`: the source nests deeper than this thread's stack allows
@@ -71,12 +74,54 @@ const CompileHashState = struct {
     /// compilation: TDZ analysis of each enclosing function reuses it instead
     /// of walking the nested body again.
     function_identifiers: std.AutoHashMapUnmanaged(*const ast.FunctionNode, []const []const u8) = .empty,
+    /// The running compile's string constants, when a collector may run.
+    constants: ?*ConstantRoots = null,
 
     fn candidate(state: *@This()) std.mem.Allocator.Error!SecureStringHashContext {
         if (state.context) |context| return context;
         var seed_bytes: [@sizeOf(u64)]u8 = undefined;
         agent.engineIo().randomSecure(&seed_bytes) catch return error.OutOfMemory;
         return .{ .seed = std.mem.readInt(u64, &seed_bytes, .little) };
+    }
+};
+
+/// The string constants of a compile that has not returned. They are managed
+/// cells that only an unpublished chunk names, and a compile that reaches the
+/// heap limit collects in the middle of an allocation: without these roots that
+/// collection frees the constants emitted so far.
+const ConstantRoots = struct {
+    state: *CompileHashState,
+    outer: ?*ConstantRoots,
+    machine: ?*Interpreter,
+    allocator: std.mem.Allocator,
+    list: std.ArrayListUnmanaged(value_mod.Value) = .empty,
+    operands: OperandRoots,
+
+    /// `self` must stay where it is until `leave`.
+    fn enter(self: *ConstantRoots, arena: std.mem.Allocator, state: *CompileHashState) void {
+        const machine = gc_mod.currentInterpreter();
+        self.* = .{
+            .state = state,
+            .outer = state.constants,
+            .machine = machine,
+            .allocator = gc_mod.temporaryAllocator(arena),
+            .operands = .{ .previous = if (machine) |active| active.gc_operand_roots else null, .values = &.{} },
+        };
+        if (machine) |active| active.gc_operand_roots = &self.operands;
+        state.constants = self;
+    }
+
+    /// Whoever called has until its next allocation to publish the chunk.
+    fn leave(self: *ConstantRoots) void {
+        self.state.constants = self.outer;
+        if (self.machine) |active| active.gc_operand_roots = self.operands.previous;
+        self.list.deinit(self.allocator);
+    }
+
+    fn append(self: *ConstantRoots, constant: value_mod.Value) std.mem.Allocator.Error!void {
+        if (self.machine == null) return;
+        try self.list.append(self.allocator, constant);
+        self.operands.values = self.list.items;
     }
 };
 
@@ -842,6 +887,10 @@ pub const LazyFunction = struct {
         }
         const arena = self.program.arena;
         const hash_state = self.program.hash_state;
+        // Until `publish` attaches the chunk to the template.
+        var roots: ConstantRoots = undefined;
+        roots.enter(arena, hash_state);
+        defer roots.leave();
         const stack_floor = stack_scan.nestingStackFloor();
         const fnode = self.fnode;
         if (fnode.is_generator or fnode.is_async) {
@@ -2848,6 +2897,12 @@ pub const Compiler = struct {
         return admitProgramWith(arena, program, true);
     }
 
+    fn addStringConst(self: *Compiler, text: []const u8) std.mem.Allocator.Error!u32 {
+        const constant = try Value.strAlloc(self.arena, text);
+        if (self.hash_state.constants) |roots| try roots.append(constant);
+        return self.chunk.addConst(constant);
+    }
+
     fn admitProgramWith(arena: std.mem.Allocator, program: *Node, lazy_functions: bool) error{ OutOfMemory, StackExhausted }!ProgramAdmission {
         var rejection: ?ProgramRejection = null;
         const chunk = compileProgramInner(arena, program, &rejection, lazy_functions) catch |err| switch (err) {
@@ -2881,6 +2936,9 @@ pub const Compiler = struct {
         // the scopes and keyed maps built here: keep the hash state with them.
         const hash_state = try arena.create(CompileHashState);
         hash_state.* = .{};
+        var roots: ConstantRoots = undefined;
+        roots.enter(arena, hash_state);
+        defer roots.leave();
         // Keep latent source-node checkpoints in every chunk. With no debugger
         // hook the VM performs no checkpoint work; retaining the metadata lets a
         // later attachment inspect already-compiled functions without rebuilding
@@ -2938,6 +2996,9 @@ pub const Compiler = struct {
 
     fn admitGeneratorWith(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool, hash_state: *CompileHashState, lazy_program: ?*LazyProgram) error{ OutOfMemory, StackExhausted }!GeneratorAdmission {
         var rejection: ?GeneratorRejection = null;
+        var roots: ConstantRoots = undefined;
+        roots.enter(arena, hash_state);
+        defer roots.leave();
         const chunk = compileGeneratorInner(arena, fnode, debug_checkpoints, hash_state, stack_scan.nestingStackFloor(), &rejection, lazy_program) catch |err| switch (err) {
             error.Unsupported => return .{ .rejected = rejection orelse .unsupported_lowering },
             error.OutOfMemory => return error.OutOfMemory,
@@ -3004,6 +3065,9 @@ pub const Compiler = struct {
 
     fn admitAsyncWith(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool, hash_state: *CompileHashState, lazy_program: ?*LazyProgram) error{ OutOfMemory, StackExhausted }!AsyncAdmission {
         var rejection: ?AsyncRejection = null;
+        var roots: ConstantRoots = undefined;
+        roots.enter(arena, hash_state);
+        defer roots.leave();
         const chunk = compileAsyncInner(arena, fnode, debug_checkpoints, hash_state, stack_scan.nestingStackFloor(), &rejection, lazy_program) catch |err| switch (err) {
             error.Unsupported => return .{ .rejected = rejection orelse .unsupported_lowering },
             error.OutOfMemory => return error.OutOfMemory,
@@ -3511,6 +3575,9 @@ pub const Compiler = struct {
 
     fn admitPlainFunctionWith(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, lazy_program: ?*LazyProgram) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
         var rejection: ?PlainFunctionRejection = null;
+        var roots: ConstantRoots = undefined;
+        roots.enter(arena, hash_state);
+        defer roots.leave();
         const compiled = compilePlainFunctionInner(arena, fnode, hash_state, &rejection, lazy_program) catch |err| switch (err) {
             error.Unsupported => return .{ .rejected = rejection orelse .unsupported_lowering },
             error.OutOfMemory => return error.OutOfMemory,
@@ -6216,7 +6283,7 @@ pub const Compiler = struct {
                 _ = try self.chunk.emit(.to_property_key, 0);
                 try self.emitDefineActivationTemp(key);
             } else {
-                const ci = try self.chunk.addConst(try Value.strAlloc(self.arena, try value_mod.encodeStringKey(self.arena, prop.key)));
+                const ci = try self.addStringConst(try value_mod.encodeStringKey(self.arena, prop.key));
                 _ = try self.chunk.emit(.load_const, ci);
                 try self.emitDefineActivationTemp(key);
             }
@@ -7012,11 +7079,11 @@ pub const Compiler = struct {
                 _ = try self.chunk.emit(.load_bigint, try self.chunk.addName(text));
             },
             .string => |s| {
-                const ci = try self.chunk.addConst(try Value.strAlloc(self.arena, s));
+                const ci = try self.addStringConst(s);
                 _ = try self.chunk.emit(.load_const, ci);
             },
             .directive => |d| {
-                const ci = try self.chunk.addConst(try Value.strAlloc(self.arena, d.text));
+                const ci = try self.addStringConst(d.text);
                 _ = try self.chunk.emit(.load_const, ci);
             },
             .boolean => |b| _ = try self.chunk.emit(if (b) .load_true else .load_false, 0),
@@ -7359,7 +7426,7 @@ pub const Compiler = struct {
                             try self.compileExpr(ke);
                             _ = try self.chunk.emit(.to_property_key, 0);
                         } else {
-                            const ci = try self.chunk.addConst(try Value.strAlloc(self.arena, p.key));
+                            const ci = try self.addStringConst(p.key);
                             _ = try self.chunk.emit(.load_const, ci);
                         }
                         const gi = try self.compileFunction(p.value, p.value.function, false);
@@ -8337,7 +8404,7 @@ pub const Compiler = struct {
         tmpl.* = .{
             .capture_environment = capture_environment,
             .name = fnode.name,
-            .name_const = if (fnode.name.len == 0) null else try self.chunk.addConst(try Value.strAlloc(self.arena, fnode.name)),
+            .name_const = if (fnode.name.len == 0) null else try self.addStringConst(fnode.name),
             .definition_node = definition_node,
             // A *named function expression* (not a declaration, not an inferred
             // name, not a method, not an arrow) self-binds its own name in an
@@ -8986,13 +9053,13 @@ test "compiler hash seeds preserve frame and nested chunk layout" {
     defer first_arena.deinit();
     var first_state = CompileHashState{ .context = .{ .seed = 0x4649_5253_545f_4b45 } };
     var first_rejection: ?Compiler.PlainFunctionRejection = null;
-    const first = try Compiler.compilePlainFunctionInner(first_arena.allocator(), function, &first_state, &first_rejection);
+    const first = try Compiler.compilePlainFunctionInner(first_arena.allocator(), function, &first_state, &first_rejection, null);
 
     var second_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer second_arena.deinit();
     var second_state = CompileHashState{ .context = .{ .seed = 0x5345_434f_4e44_4b45 } };
     var second_rejection: ?Compiler.PlainFunctionRejection = null;
-    const second = try Compiler.compilePlainFunctionInner(second_arena.allocator(), function, &second_state, &second_rejection);
+    const second = try Compiler.compilePlainFunctionInner(second_arena.allocator(), function, &second_state, &second_rejection, null);
 
     try std.testing.expectEqual(first.local_count, second.local_count);
     try expectChunkLayoutEqual(first.chunk, second.chunk);

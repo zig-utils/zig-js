@@ -15257,8 +15257,7 @@ fn publishLazyChunk(func: *Function, chunk: *bc.Chunk) void {
     const slot = if (func.is_generator) &func.gen_chunk else if (func.is_async) &func.async_chunk else &func.chunk;
     if (@cmpxchgStrong(?*bc.Chunk, slot, null, chunk, .acq_rel, .acquire)) |existing|
         std.debug.assert(existing == chunk);
-    gc_mod.rememberFunction(func);
-    gc_mod.barrierChunkConstants(chunk);
+    gc_mod.rememberFunctionCode(func, chunk);
 }
 
 /// Compile the deferred body of the generator or async function rooted at

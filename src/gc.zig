@@ -2294,6 +2294,13 @@ pub fn barrierChunkConstants(chunk: *const bytecode.Chunk) void {
             barrierChunkConstants(nested);
 }
 
+/// Code attached to a function that may already be old: one that was collected
+/// around while its body compiled.
+pub fn rememberFunctionCode(function: *interp.Function, chunk: *const bytecode.Chunk) void {
+    rememberFunction(function);
+    barrierChunkConstants(chunk);
+}
+
 pub fn barrierChunkConstantsFrom(owner: *Object, chunk: *const bytecode.Chunk) void {
     for (chunk.consts.items) |constant| barrierValueFrom(owner, constant);
     for (chunk.fns.items) |template|
