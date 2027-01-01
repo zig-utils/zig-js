@@ -12936,7 +12936,7 @@ pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val
     return vm.tempRoot(fn_roots + 3, Value.obj(result0));
 }
 
-fn resultPromise(g: *Generator) *promise.Promise {
+pub fn resultPromise(g: *Generator) *promise.Promise {
     return @ptrCast(@alignCast(g.result.?.promiseData().?));
 }
 
@@ -13321,9 +13321,9 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, init_kind: ResumeKind, init_val: 
         g.started = true;
         g.suspended = false;
 
-        const saved_async_promise = vm.current_async_promise;
-        vm.current_async_promise = resultPromise(g);
-        defer vm.current_async_promise = saved_async_promise;
+        const saved_async_activation = vm.current_async_activation;
+        vm.current_async_activation = g;
+        defer vm.current_async_activation = saved_async_activation;
 
         vm.env = g.env;
         vm.this_cell = g.this_cell;

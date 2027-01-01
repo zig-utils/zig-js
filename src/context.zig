@@ -42613,6 +42613,25 @@ test "block functions and suspendable activations survive actual moving GC acros
     try std.testing.expect(heap.accounting().moving_minor_collections >= async_moving_before + 2);
     try std.testing.expect(async_holder_before != ctx.global_object.getOwn("asyncMovingHolder").?.asObj());
 
+    // The stack of an error made after the running function's result promise
+    // moved, and its old place was given to another, still names the functions
+    // that wait for it.
+    heap.nursery_threshold_bytes = std.math.maxInt(usize);
+    _ = try ctx.evaluate(
+        \\async function movingStackInner() {
+        \\  await 0;
+        \\  requestBlockFunctionMove(); blockMovingLoop(20000);
+        \\  for (let i = 0; i < 20000; i++) new Promise(function () {});
+        \\  return new Error('moved').stack;
+        \\}
+        \\async function movingStackOuter() { return await movingStackInner(); }
+        \\movingStackOuter().then(function (stack) { globalThis.asyncMovingStack = stack; });
+    );
+    const async_stack_moving_before = heap.accounting().moving_minor_collections;
+    _ = try ctx.evaluate("drainMicrotasks();");
+    try std.testing.expect(heap.accounting().moving_minor_collections > async_stack_moving_before);
+    try std.testing.expect(std.mem.indexOf(u8, (try ctx.evaluate("asyncMovingStack")).asStr(), "async movingStackOuter") != null);
+
     // Async-disposal completion records are arena-owned native side records.
     // The second disposer runs in the body-completion tail and suspends; move
     // the queued record's entire graph before its native callback resumes the

@@ -4501,10 +4501,11 @@ pub const Interpreter = struct {
     debug_current_location_node: ?*const Node = null,
     debug_call_frame: ?*DebugCallFrame = null,
     stack_trace_call_frame: ?*StackTraceCallFrame = null,
-    /// Active async function's result promise while `vm.asyncDrive` executes a
-    /// resumed async body, allowing `captureErrorStack` to append outer
-    /// awaiting async frames (`at async ...`).
-    current_async_promise: ?*promise.Promise = null,
+    /// The async function whose body `vm.asyncDrive` is running, allowing
+    /// `captureErrorStack` to append outer awaiting async frames (`at async
+    /// ...`). The drive keeps the activation at its address; its result promise
+    /// may move at any collection, so read that from the activation when needed.
+    current_async_activation: ?*vm.Generator = null,
     debug_top_level_location: ?DebugStatementLocation = null,
     debug_top_level_environment: ?*Environment = null,
     debug_top_level_strict: bool = false,
@@ -6940,8 +6941,8 @@ pub const Interpreter = struct {
             try frames.append(scratch, captured);
             if (frames.items.len == std.math.maxInt(u8)) break;
         }
-        if (self.current_async_promise) |async_p| {
-            try self.appendAsyncChainFrames(scratch, &frames, async_p);
+        if (self.current_async_activation) |activation| {
+            try self.appendAsyncChainFrames(scratch, &frames, vm.resultPromise(activation));
         }
         if (frames.items.len == 0) {
             var global_frame = StackTraceCallFrame{
