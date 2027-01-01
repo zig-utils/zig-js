@@ -12175,7 +12175,7 @@ fn paramsBodyVarEnv(vm: *Interpreter, func: *Function, param_env: *Environment) 
 /// Build the generator object produced by calling a `function*`. The body is
 /// not run yet; it runs lazily on the first `.next()`.
 pub fn makeGenerator(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.gen_chunk orelse
+    const chunk = func.generatorChunk() orelse
         return vm.throwError("TypeError", "generator body uses syntax not yet supported by the VM");
 
     // Capture caller state precisely with ResumeCallerRoots and root `func`,
@@ -12806,7 +12806,7 @@ fn injectThrowAt(vm: *Interpreter, g: *Generator, e: Value) EvalError!bool {
 /// Call a VM-compiled async function: build the activation, start it, and
 /// return its result promise.
 pub fn runAsync(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.async_chunk.?;
+    const chunk = func.asyncChunk().?;
     const caller_roots = try ResumeCallerRoots.capture(vm);
     defer caller_roots.restore(vm);
     const saved_strict = vm.strict;
@@ -13431,7 +13431,7 @@ fn asyncOnReject(ctx: *anyopaque, this: Value, args: []const Value) value.HostEr
 
 /// Build the async-generator object produced by calling an `async function*`.
 pub fn makeAsyncGenerator(vm: *Interpreter, func: *Function, args: []const Value, this_val: Value) EvalError!Value {
-    const chunk = func.gen_chunk orelse
+    const chunk = func.generatorChunk() orelse
         return vm.throwError("TypeError", "async generator body uses syntax not yet supported by the VM");
     const caller_roots = try ResumeCallerRoots.capture(vm);
     defer caller_roots.restore(vm);
@@ -15149,6 +15149,8 @@ fn makeClosure(vm: *Interpreter, chunk: *const bc.Chunk, tmpl: *bc.FnTemplate, f
         .plain_unsupported_lowering => .template_plain_rejected_unsupported_lowering,
         .generator_compiled => .template_generator_compiled,
         .async_compiled => .template_async_compiled,
+        .generator_unsupported_lowering => .template_generator_fallback,
+        .async_unsupported_lowering => .template_async_fallback,
     };
     // A named function expression binds its own name as an immutable binding in
     // a fresh scope enclosing the body, so the body can recurse via that name and
@@ -15161,8 +15163,6 @@ fn makeClosure(vm: *Interpreter, chunk: *const bc.Chunk, tmpl: *bc.FnTemplate, f
     } else vm.env;
     const closure_env_root = try vm.pushTempEnvRoot(closure_env0);
     defer vm.restoreTempEnvRoots(closure_env_root);
-    // A deferred template's body, once some closure of it has compiled it.
-    const plain_chunk = template.chunk;
     // The function object and its Function share one cell; the Function is
     // initialized here, before the next allocation can collect.
     const closure = try gc_mod.allocClosure(vm.arena);
@@ -15190,8 +15190,8 @@ fn makeClosure(vm: *Interpreter, chunk: *const bc.Chunk, tmpl: *bc.FnTemplate, f
         .module_referrer = vm.call_state.cur_module,
         .private_map = vm.call_state.current_private_map,
         .code_owner = vm.call_state.current_code_owner,
-        .chunk = if (tmpl.is_generator or tmpl.is_async) null else plain_chunk,
-        .lazy_template = if (tmpl.lazy != null and plain_chunk == null) tmpl else null,
+        .chunk = if (tmpl.is_generator or tmpl.is_async) null else template.chunk,
+        .lazy_template = if (tmpl.lazy != null and template.chunk == null) tmpl else null,
         .gen_chunk = if (tmpl.is_generator) template.chunk else null,
         .async_chunk = if (tmpl.is_async and !tmpl.is_generator) template.chunk else null,
         .frame = frame,
@@ -15254,10 +15254,22 @@ pub const ResolvedPlainFunction = struct {
 fn publishLazyChunk(func: *Function, chunk: *bc.Chunk) void {
     // The only Function mutation on compiled resolution is this idempotent
     // pointer publication. Derived execution metadata belongs to the Chunk.
-    if (@cmpxchgStrong(?*bc.Chunk, &func.chunk, null, chunk, .acq_rel, .acquire)) |existing|
+    const slot = if (func.is_generator) &func.gen_chunk else if (func.is_async) &func.async_chunk else &func.chunk;
+    if (@cmpxchgStrong(?*bc.Chunk, slot, null, chunk, .acq_rel, .acquire)) |existing|
         std.debug.assert(existing == chunk);
     gc_mod.rememberFunction(func);
     gc_mod.barrierChunkConstants(chunk);
+}
+
+/// Compile the deferred body of the generator or async function rooted at
+/// `callee_root`. A rejected one leaves the function without a chunk.
+pub fn compileDeferredSuspendable(vm: *Interpreter, callee_root: usize, object: *value.Object, template: *bc.FnTemplate) EvalError!void {
+    const compiled = LazyFunction.of(template).?.ensureCompiled(template) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StackExhausted => return vm.throwUncatchableError("RangeError", "Maximum call stack size exceeded."),
+    };
+    const chunk = compiled orelse return;
+    publishLazyChunk(Interpreter.funcOf(vm.tempRoot(callee_root, Value.obj(object))).?, chunk);
 }
 
 /// For hosts that act on a function's bytecode before it has run (tier-up
@@ -15265,6 +15277,7 @@ fn publishLazyChunk(func: *Function, chunk: *bc.Chunk) void {
 /// rejected body is left for its first call to move to the tree-walker.
 pub fn compileDeferredForHost(vm: *Interpreter, original: *Function) (EvalError || error{StackExhausted})!?*bc.Chunk {
     if (original.compiledChunk()) |chunk| return chunk;
+    if (original.is_generator or original.is_async) return null;
     const template = original.lazy_template orelse return null;
     const object = original.obj orelse return null;
     const root = try vm.pushTempRoot(Value.obj(object));

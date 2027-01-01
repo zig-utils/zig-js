@@ -2394,8 +2394,8 @@ pub fn traceFunction(f: *interp.Function, v: anytype) void {
     for (f.with_stack) |object| v.mark(object);
     traceCapturedFrame(f.frame, v);
     if (f.compiledChunk()) |chunk| traceChunk(chunk, v);
-    if (f.gen_chunk) |chunk| traceChunk(chunk, v);
-    if (f.async_chunk) |chunk| traceChunk(chunk, v);
+    if (f.generatorChunk()) |chunk| traceChunk(chunk, v);
+    if (f.asyncChunk()) |chunk| traceChunk(chunk, v);
     // `params`/`body`/`source` and the chunk containers are arena/AST-owned;
     // only the managed Values held by chunk constant pools need tracing.
 }
@@ -2427,8 +2427,8 @@ pub fn relocateFunction(f: *interp.Function, v: anytype) void {
         gc_relocation.rewriteRequiredSlot(v, Object, object);
     relocateCapturedFrame(f.frame, v);
     if (f.compiledChunk()) |chunk| relocateChunk(chunk, v);
-    if (f.gen_chunk) |chunk| relocateChunk(chunk, v);
-    if (f.async_chunk) |chunk| relocateChunk(chunk, v);
+    if (f.generatorChunk()) |chunk| relocateChunk(chunk, v);
+    if (f.asyncChunk()) |chunk| relocateChunk(chunk, v);
 }
 
 test "lexical slot lifetimes: active owners and captured views trace and relocate matching edges" {

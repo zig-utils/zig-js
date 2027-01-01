@@ -790,6 +790,8 @@ pub const FnTemplateAdmission = enum {
     plain_unsupported_lowering,
     generator_compiled,
     async_compiled,
+    generator_unsupported_lowering,
+    async_unsupported_lowering,
 };
 
 /// ClassDefinitionEvaluation captures the defining lexical environment for

@@ -52130,6 +52130,82 @@ test "a rejected deferred body runs on the tree-walker over its defining frame" 
     try std.testing.expectEqualStrings("[6,6,12,12]", result.asStr());
 }
 
+test "generator and async bodies wait for their first call" {
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    const result = try ctx.evaluate(
+        \\function make(seed) {
+        \\  let count = seed;
+        \\  return {
+        \\    *each(...steps) { for (const step of steps) yield count += step; },
+        \\    async wait(by, label = 'sum') { const more = await by; count += more; return label + ':' + count + ':' + this.tag; },
+        \\    async *stream(first) { yield first + count; yield await first; },
+        \\    named: async function again(left) { return left ? again(left - 1) : typeof again; },
+        \\    arrow: async (value) => { await null; return [value, count]; },
+        \\    never: async () => { throw new Error('not called'); },
+        \\    tag: 'box',
+        \\  };
+        \\}
+        \\var box = make(10), other = make(100), seen = {};
+        \\box
+    );
+    const Functions = struct {
+        fn of(box: Value, name: []const u8) *interp.Function {
+            return interp.Interpreter.funcOf(box.asObj().getOwn(name).?).?;
+        }
+    };
+    for ([_][]const u8{ "each", "wait", "stream", "named", "arrow", "never" }) |name| {
+        const function = Functions.of(result, name);
+        try std.testing.expect(function.lazy_template != null);
+        try std.testing.expect(function.generatorChunk() == null and function.asyncChunk() == null);
+    }
+    _ = try ctx.evaluate(
+        \\seen.each = [...box.each(1, 2, 3)];
+        \\box.wait(Promise.resolve(4)).then(v => { seen.wait = v; });
+        \\(async () => { seen.stream = []; for await (const v of box.stream(5)) seen.stream.push(v); })();
+        \\box.named(3).then(v => { seen.named = v; });
+        \\box.arrow('x').then(v => { seen.arrow = v; });
+        \\other.wait(1, 'other').then(v => { seen.other = v; });
+        \\undefined
+    );
+    const seen = try ctx.evaluate("JSON.stringify([seen.each, seen.wait, seen.stream[1], seen.named, seen.arrow[0], seen.other])");
+    try std.testing.expectEqualStrings("[[11,13,16],\"sum:20:box\",5,\"function\",\"x\",\"other:101:box\"]", seen.asStr());
+
+    // Two closures of one template run one body; one never called has none.
+    const box = try ctx.evaluate("box");
+    const other = try ctx.evaluate("other");
+    try std.testing.expect(Functions.of(box, "wait").asyncChunk() != null);
+    try std.testing.expectEqual(Functions.of(box, "wait").asyncChunk(), Functions.of(other, "wait").asyncChunk());
+    try std.testing.expect(Functions.of(box, "each").generatorChunk() != null);
+    try std.testing.expect(Functions.of(box, "never").asyncChunk() == null);
+    // A closure made after the body compiled has it from the start.
+    const later = try ctx.evaluate("make(1)");
+    try std.testing.expectEqual(Functions.of(box, "wait").asyncChunk(), Functions.of(later, "wait").asyncChunk());
+}
+
+test "a rejected deferred async body runs on the tree-walker, and a generator throws" {
+    const compiler_mod = @import("compiler.zig");
+    compiler_mod.LazyFunction.testing_reject_suspendable = true;
+    defer compiler_mod.LazyFunction.testing_reject_suspendable = false;
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    _ = try ctx.evaluate(
+        \\function outer(seed) {
+        \\  let count = seed;
+        \\  const add = async (by) => { count += await by; return count; };
+        \\  function* numbers() { yield count; }
+        \\  let thrown;
+        \\  try { numbers().next(); } catch (error) { thrown = error.name; }
+        \\  return { add, thrown, read: () => count };
+        \\}
+        \\var held = outer(3), sum;
+        \\held.add(4).then(v => held.add(v)).then(v => { sum = v; });
+        \\undefined
+    );
+    const result = try ctx.evaluate("JSON.stringify([held.thrown, sum, held.read()])");
+    try std.testing.expectEqualStrings("[\"TypeError\",14,14]", result.asStr());
+}
+
 test "driver-owned calls keep baseline leaves on the direct native path" {
     if (!jit.supported or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
     const ctx = try Context.create(std.testing.allocator);

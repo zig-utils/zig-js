@@ -778,10 +778,16 @@ pub const LazyProgram = struct {
 /// once that parent runs; a rejected deferred body therefore runs on the
 /// tree-walker over a live Environment view of its defining frames,
 /// exactly as a generator body sees them (`fallback_plan`).
+///
+/// A generator or async body resolves every name against the Environment its
+/// closure captured at the definition, so it waits for its first call wherever
+/// it is defined and needs no `parent`. A rejected one is what it is when the
+/// tree-walker defines it: an async body runs there, a generator's call throws.
 pub const LazyFunction = struct {
     program: *LazyProgram,
     fnode: *const ast.FunctionNode,
-    /// Null for a function defined directly in program code.
+    /// Null for a function defined directly in program code, and for a
+    /// generator or async one.
     parent: ?*FnScope,
     parent_binding_phase: FunctionBindingPhase,
     environment_depth: u32,
@@ -797,6 +803,8 @@ pub const LazyFunction = struct {
     /// Tests only: reject every deferred body that has a defining frame, to
     /// exercise the tree-walker fallback over the frame view.
     pub var testing_reject_nested = false;
+    /// Tests only: reject every deferred generator and async body.
+    pub var testing_reject_suspendable = false;
 
     pub fn of(tmpl: *const bc.FnTemplate) ?*LazyFunction {
         const raw = tmpl.lazy orelse return null;
@@ -822,6 +830,21 @@ pub const LazyFunction = struct {
         const hash_state = self.program.hash_state;
         const stack_floor = stack_scan.nestingStackFloor();
         const fnode = self.fnode;
+        if (fnode.is_generator or fnode.is_async) {
+            const rejected: bc.FnTemplateAdmission = if (fnode.is_generator) .generator_unsupported_lowering else .async_unsupported_lowering;
+            if (@import("builtin").is_test and testing_reject_suspendable) return self.reject(tmpl, rejected);
+            var generator_rejection: ?Compiler.GeneratorRejection = null;
+            var async_rejection: ?Compiler.AsyncRejection = null;
+            const outcome = if (fnode.is_generator)
+                Compiler.compileGeneratorInner(arena, fnode, self.debug_checkpoints, hash_state, stack_floor, &generator_rejection)
+            else
+                Compiler.compileAsyncInner(arena, fnode, self.debug_checkpoints, hash_state, stack_floor, &async_rejection);
+            const compiled = outcome catch |err| switch (err) {
+                error.Unsupported => return self.reject(tmpl, rejected),
+                else => |e| return e,
+            };
+            return self.publish(tmpl, compiled, if (fnode.is_generator) .generator_compiled else .async_compiled);
+        }
         var admission: bc.FnTemplateAdmission = .plain_unsupported_lowering;
         const tdz = Compiler.functionTdzChecks(arena, hash_state, fnode, stack_floor) catch |err| switch (err) {
             error.Unsupported => return self.reject(tmpl, admission),
@@ -861,11 +884,23 @@ pub const LazyFunction = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.StackExhausted => return error.StackExhausted,
         };
-        if (self.program.reclaimable) markChunkReclaimable(compiled);
         tmpl.local_count = scope.count;
+        return self.publish(tmpl, compiled, .plain_compiled);
+    }
+
+    /// Called with the program lock held.
+    fn publish(self: *LazyFunction, tmpl: *bc.FnTemplate, compiled: *Chunk, admission: bc.FnTemplateAdmission) *Chunk {
+        if (self.program.reclaimable) markChunkReclaimable(compiled);
+        tmpl.admission = admission;
         tmpl.chunk = compiled;
         self.state.store(.compiled, .release);
         return compiled;
+    }
+
+    /// What a template is counted as before its body compiles.
+    fn pendingAdmission(self: *const LazyFunction) bc.FnTemplateAdmission {
+        if (self.fnode.is_generator) return .generator_compiled;
+        return if (self.fnode.is_async) .async_compiled else .plain_compiled;
     }
 
     /// Mark a chunk (and every nested template or lazy program it reaches) as
@@ -908,7 +943,7 @@ pub const TemplateSnapshot = struct {
 
 pub fn templateSnapshot(template: *const bc.FnTemplate) TemplateSnapshot {
     if (LazyFunction.of(template)) |lazy| switch (lazy.state.load(.acquire)) {
-        .pending => return .{ .chunk = null, .local_count = 0, .admission = .plain_compiled },
+        .pending => return .{ .chunk = null, .local_count = 0, .admission = lazy.pendingAdmission() },
         .compiled, .rejected => {},
     };
     return .{ .chunk = template.chunk, .local_count = template.local_count, .admission = template.admission };
@@ -8186,7 +8221,22 @@ pub const Compiler = struct {
 
         var template_admission: bc.FnTemplateAdmission = undefined;
         var lazy: ?*LazyFunction = null;
-        const sub: ?*Chunk = if (fnode.is_generator) blk: {
+        const suspendable = fnode.is_generator or fnode.is_async;
+        const sub: ?*Chunk = if (suspendable and self.lazy_program != null) blk: {
+            lazy = try self.arena.create(LazyFunction);
+            lazy.?.* = .{
+                .program = self.lazy_program.?,
+                .fnode = fnode,
+                .parent = null,
+                .parent_binding_phase = self.function_binding_phase,
+                .environment_depth = self.environment_depth,
+                .with_depth = self.with_depth,
+                .named_expr = named_expr,
+                .debug_checkpoints = self.debug_checkpoints,
+            };
+            template_admission = lazy.?.pendingAdmission();
+            break :blk null;
+        } else if (fnode.is_generator) blk: {
             var rejection: ?GeneratorRejection = null;
             const compiled = try compileGeneratorInner(self.arena, fnode, self.debug_checkpoints, self.hash_state, self.stack_floor, &rejection);
             template_admission = .generator_compiled;

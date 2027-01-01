@@ -3740,6 +3740,25 @@ pub const Function = struct {
         return @atomicLoad(?*bc.Chunk, &self.chunk, .acquire);
     }
 
+    /// `gen_chunk` and `async_chunk` are published the same way.
+    pub fn generatorChunk(self: *const Function) ?*bc.Chunk {
+        return @atomicLoad(?*bc.Chunk, &self.gen_chunk, .acquire);
+    }
+
+    pub fn asyncChunk(self: *const Function) ?*bc.Chunk {
+        return @atomicLoad(?*bc.Chunk, &self.async_chunk, .acquire);
+    }
+
+    /// The template of a generator or async function whose body this closure
+    /// still has to compile, or to take from a closure that already did.
+    fn deferredSuspendable(self: *const Function) ?*bc.FnTemplate {
+        const template = self.lazy_template orelse return null;
+        if (!self.is_generator and !self.is_async) return null;
+        if (self.generatorChunk() != null or self.asyncChunk() != null) return null;
+        if (compiler_mod.LazyFunction.of(template).?.state.load(.acquire) == .rejected) return null;
+        return template;
+    }
+
     pub fn closureEnvironment(self: *const Function) *Environment {
         return self.fallback_closure.load(.acquire) orelse self.closure;
     }
@@ -3748,6 +3767,8 @@ pub const Function = struct {
         if (self.lazy_template) |template| switch (@import("compiler.zig").templateSnapshot(template).admission) {
             .plain_parameter_prologue => return .template_plain_rejected_parameter_prologue,
             .plain_unsupported_lowering => return .template_plain_rejected_unsupported_lowering,
+            .generator_unsupported_lowering => return .template_generator_fallback,
+            .async_unsupported_lowering => return .template_async_fallback,
             else => {},
         };
         return @atomicLoad(BytecodeAdmissionReason, &self.bytecode_admission_reason, .acquire);
@@ -13360,6 +13381,7 @@ pub const Interpreter = struct {
     /// `callFunction` with an explicit `new.target` (set by `construct`; a plain
     /// call passes undefined). Arrow functions inherit the enclosing new.target.
     fn callFunctionNT(self: *Interpreter, func: *Function, args: []const Value, this_val: Value, new_target: Value) EvalError!Value {
+        if (func.deferredSuspendable()) |template| return self.callDeferredSuspendable(func, template, args, this_val, new_target);
         const saved_bytecode_execution_mode = self.call_state.bytecode_execution_mode;
         self.call_state.bytecode_execution_mode = func.bytecode_execution_mode;
         defer self.call_state.bytecode_execution_mode = saved_bytecode_execution_mode;
@@ -13392,7 +13414,7 @@ pub const Interpreter = struct {
             // A body the VM could lower runs as a suspendable activation driven
             // by promise settlement (spec-correct await ordering). Otherwise fall
             // back to the synchronous-settling tree-walk model below.
-            if (func.async_chunk) |_| return vm.runAsync(self, func, args, this_val);
+            if (func.asyncChunk()) |_| return vm.runAsync(self, func, args, this_val);
             if (func.bytecode_execution_mode == .required)
                 return self.throwMissingRequiredChunk(func, "async");
             const result = try promise.newPromise(self);
@@ -13522,6 +13544,26 @@ pub const Interpreter = struct {
         return self.callPlain(current, forwarded, receiver, target);
     }
 
+    /// The first call of a generator or async function whose body was left for
+    /// it: compile the body with all call inputs rooted, then make the call.
+    fn callDeferredSuspendable(self: *Interpreter, func: *Function, template: *bc.FnTemplate, args: []const Value, this_val: Value, new_target: Value) EvalError!Value {
+        const object = func.obj orelse return self.throwError("InternalError", "deferred function has no function object");
+        const mark = self.gc_temp_roots.items.len;
+        defer self.restoreTempRoots(mark);
+        const callee_root = try self.pushTempRoot(Value.obj(object));
+        const receiver_root = try self.pushTempRoot(this_val);
+        const target_root = try self.pushTempRoot(new_target);
+        const arguments_root = try self.pushTempRootSlice(args);
+        try vm.compileDeferredSuspendable(self, callee_root, object, template);
+        const scratch = self.scratch_allocator orelse gc_mod.temporaryAllocator(self.arena);
+        const forwarded = try scratch.alloc(Value, args.len);
+        defer scratch.free(forwarded);
+        for (args, forwarded, 0..) |argument, *output, index|
+            output.* = self.tempRoot(arguments_root + index, argument);
+        const current = Interpreter.funcOf(self.tempRoot(callee_root, Value.obj(object))).?;
+        return self.callFunctionNT(current, forwarded, self.tempRoot(receiver_root, this_val), self.tempRoot(target_root, new_target));
+    }
+
     /// The body of a plain (sync) function call: scope setup, param binding, and
     /// evaluation. Async functions route through `callFunctionNT`, which wraps
     /// this in a Promise.
@@ -13537,7 +13579,7 @@ pub const Interpreter = struct {
         if (func.is_generator and !func.is_async) return vm.makeGenerator(self, func, args, this_val);
         // An async generator whose body the VM lowered runs as a real async
         // generator; an unlowerable body falls through to the inert stub below.
-        if (func.is_generator and func.is_async and func.gen_chunk != null)
+        if (func.is_generator and func.is_async and func.generatorChunk() != null)
             return vm.makeAsyncGenerator(self, func, args, this_val);
         self.recordExecutionTier(.tree_walker_entries);
         try self.stackGuard();
