@@ -2175,7 +2175,7 @@ fn traceCapturedFrame(raw: ?*anyopaque, v: anytype) void {
         var frame: ?*vm.Frame = first;
         while (frame) |current| : (frame = current.parent) {
             current.gc_function_traced.store(true, .monotonic);
-            traceCapturedFrameContents(current, v, lock_slots);
+            if (!frameTracesItself(current, lock_slots)) traceCapturedFrameContents(current, v, lock_slots);
         }
         return;
     }
@@ -2212,6 +2212,16 @@ fn traceCapturedFrame(raw: ?*anyopaque, v: anytype) void {
         if (own_young) remaining -= 1;
     }
     setVisitorYoungEdge(v, outer_young or young_frames > 0 or tail_young);
+}
+
+/// Whether marking `frame` is enough for what it holds to be marked too, by
+/// `traceFrame`, once in a full cycle. Every closure of an activation reaches
+/// the same chain, so visiting the slots from each of them costs the closures
+/// of a module times its variables. A frame the collector does not own has
+/// nobody else to visit it, and `traceFrame` leaves a private one alone while
+/// other threads run.
+inline fn frameTracesItself(frame: *const vm.Frame, concurrent: bool) bool {
+    return frame.gc_managed and (!concurrent or frame.escaped.load(.acquire));
 }
 
 fn traceCapturedFrameContents(current: *vm.Frame, v: anytype, lock_slots: bool) void {
@@ -2628,6 +2638,65 @@ test "Function marking and relocation cover every managed field" {
     try std.testing.expect(!Binding.traceOldOnMinor(.function));
     try std.testing.expect(captured_frame.gc_function_traced.load(.monotonic));
     try std.testing.expect(parent_frame.gc_function_traced.load(.monotonic));
+}
+
+test "closures sharing a managed frame leave its slots to the frame's own trace" {
+    var objects: [2]Object = undefined;
+    var outer_slots = [_]Value{Value.obj(&objects[0])};
+    var inner_slots = [_]Value{Value.obj(&objects[1])};
+    var outer = vm.Frame{ .slots = &outer_slots, .parent = null, .gc_managed = true };
+    var inner = vm.Frame{ .slots = &inner_slots, .parent = &outer, .gc_managed = true };
+    outer.escaped.store(true, .release);
+    inner.escaped.store(true, .release);
+    const Visitor = struct {
+        frames: [2]*vm.Frame,
+        objects: *[2]Object,
+        frame_marks: [2]usize = @splat(0),
+        object_marks: [2]usize = @splat(0),
+        other_threads: bool = false,
+
+        fn concurrent(self: *const @This()) bool {
+            return self.other_threads;
+        }
+        fn mark(self: *@This(), maybe_cell: anytype) void {
+            const cell: *anyopaque = switch (@typeInfo(@TypeOf(maybe_cell))) {
+                .optional => @ptrCast(maybe_cell orelse return),
+                else => @ptrCast(maybe_cell),
+            };
+            for (self.frames, &self.frame_marks) |frame, *marks| {
+                if (cell == @as(*anyopaque, @ptrCast(frame))) marks.* += 1;
+            }
+            for (self.objects, &self.object_marks) |*object, *marks| {
+                if (cell == @as(*anyopaque, @ptrCast(object))) marks.* += 1;
+            }
+        }
+    };
+    const fresh = Visitor{ .frames = .{ &outer, &inner }, .objects = &objects };
+
+    // Two closures, then the two frames they led to.
+    var visitor = fresh;
+    traceCapturedFrame(&inner, &visitor);
+    traceCapturedFrame(&inner, &visitor);
+    try std.testing.expectEqual([2]usize{ 2, 2 }, visitor.frame_marks);
+    try std.testing.expectEqual([2]usize{ 0, 0 }, visitor.object_marks);
+    traceFrame(&inner, &visitor);
+    traceFrame(&outer, &visitor);
+    try std.testing.expectEqual([2]usize{ 1, 1 }, visitor.object_marks);
+
+    // `traceFrame` skips a private frame while other threads run.
+    outer.escaped.store(false, .release);
+    visitor = fresh;
+    visitor.other_threads = true;
+    traceCapturedFrame(&inner, &visitor);
+    try std.testing.expectEqual([2]usize{ 1, 0 }, visitor.object_marks);
+
+    // Nobody else visits a frame the collector does not own.
+    outer.gc_managed = false;
+    inner.gc_managed = false;
+    visitor = fresh;
+    traceCapturedFrame(&inner, &visitor);
+    try std.testing.expectEqual([2]usize{ 0, 0 }, visitor.frame_marks);
+    try std.testing.expectEqual([2]usize{ 1, 1 }, visitor.object_marks);
 }
 
 pub fn traceBoundFn(b: *interp.Interpreter.BoundFn, v: anytype) void {
