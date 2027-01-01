@@ -758,6 +758,20 @@ pub const LazyProgram = struct {
     lock: std.atomic.Mutex = .unlocked,
     reclaimable: bool = false,
 
+    fn create(arena: std.mem.Allocator, hash_state: *CompileHashState) error{OutOfMemory}!*LazyProgram {
+        const program = try arena.create(LazyProgram);
+        program.* = .{ .arena = arena, .hash_state = hash_state };
+        return program;
+    }
+
+    /// For a function compiled by itself, whose nested functions may outlive
+    /// the call that compiles it.
+    fn createWithHashState(arena: std.mem.Allocator) error{OutOfMemory}!*LazyProgram {
+        const hash_state = try arena.create(CompileHashState);
+        hash_state.* = .{};
+        return create(arena, hash_state);
+    }
+
     fn acquire(self: *LazyProgram) void {
         var spins: usize = 0;
         while (!self.lock.tryLock()) : (spins += 1) {
@@ -836,9 +850,9 @@ pub const LazyFunction = struct {
             var generator_rejection: ?Compiler.GeneratorRejection = null;
             var async_rejection: ?Compiler.AsyncRejection = null;
             const outcome = if (fnode.is_generator)
-                Compiler.compileGeneratorInner(arena, fnode, self.debug_checkpoints, hash_state, stack_floor, &generator_rejection)
+                Compiler.compileGeneratorInner(arena, fnode, self.debug_checkpoints, hash_state, stack_floor, &generator_rejection, self.program)
             else
-                Compiler.compileAsyncInner(arena, fnode, self.debug_checkpoints, hash_state, stack_floor, &async_rejection);
+                Compiler.compileAsyncInner(arena, fnode, self.debug_checkpoints, hash_state, stack_floor, &async_rejection, self.program);
             const compiled = outcome catch |err| switch (err) {
                 error.Unsupported => return self.reject(tmpl, rejected),
                 else => |e| return e,
@@ -2803,9 +2817,9 @@ pub const Compiler = struct {
     /// publish it on their Chunk so each execution allocates an Exec-owned,
     /// GC-rooted scratch array of exactly that size.
     scratch_count: u32 = 0,
-    /// Non-null when plain nested function bodies compile on their first
-    /// call (see `LazyFunction`). Set for script evaluation; direct compiler
-    /// callers keep eager templates.
+    /// Non-null when nested function bodies compile on their first call (see
+    /// `LazyFunction`). Set for script evaluation and for the functions an
+    /// interpreter defines; direct compiler callers keep eager templates.
     lazy_program: ?*LazyProgram = null,
     /// Program block bindings currently in scope that live in scratch slots,
     /// innermost last. A name maps to at most one entry: eligibility rules
@@ -2871,11 +2885,7 @@ pub const Compiler = struct {
         // hook the VM performs no checkpoint work; retaining the metadata lets a
         // later attachment inspect already-compiled functions without rebuilding
         // their frame/upvalue layout.
-        const lazy_program: ?*LazyProgram = if (lazy_functions) blk: {
-            const program_state = try arena.create(LazyProgram);
-            program_state.* = .{ .arena = arena, .hash_state = hash_state };
-            break :blk program_state;
-        } else null;
+        const lazy_program: ?*LazyProgram = if (lazy_functions) try LazyProgram.create(arena, hash_state) else null;
         var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .program, .hash_state = hash_state, .stack_floor = stack_scan.nestingStackFloor(), .debug_checkpoints = true, .lazy_program = lazy_program };
         if (program.* != .program) {
             rejection.* = .invalid_root;
@@ -2915,9 +2925,20 @@ pub const Compiler = struct {
     };
 
     pub fn admitGenerator(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool) error{ OutOfMemory, StackExhausted }!GeneratorAdmission {
-        var rejection: ?GeneratorRejection = null;
         var hash_state: CompileHashState = .{};
-        const chunk = compileGeneratorInner(arena, fnode, debug_checkpoints, &hash_state, stack_scan.nestingStackFloor(), &rejection) catch |err| switch (err) {
+        return admitGeneratorWith(arena, fnode, debug_checkpoints, &hash_state, null);
+    }
+
+    /// `admitGenerator`, with the functions in the body left to compile on their
+    /// first call. They need the syntax tree and `arena` until then.
+    pub fn admitGeneratorLazy(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool) error{ OutOfMemory, StackExhausted }!GeneratorAdmission {
+        const lazy_program = try LazyProgram.createWithHashState(arena);
+        return admitGeneratorWith(arena, fnode, debug_checkpoints, lazy_program.hash_state, lazy_program);
+    }
+
+    fn admitGeneratorWith(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool, hash_state: *CompileHashState, lazy_program: ?*LazyProgram) error{ OutOfMemory, StackExhausted }!GeneratorAdmission {
+        var rejection: ?GeneratorRejection = null;
+        const chunk = compileGeneratorInner(arena, fnode, debug_checkpoints, hash_state, stack_scan.nestingStackFloor(), &rejection, lazy_program) catch |err| switch (err) {
             error.Unsupported => return .{ .rejected = rejection orelse .unsupported_lowering },
             error.OutOfMemory => return error.OutOfMemory,
             error.StackExhausted => return error.StackExhausted,
@@ -2932,7 +2953,7 @@ pub const Compiler = struct {
         };
     }
 
-    fn compileGeneratorInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool, hash_state: *CompileHashState, stack_floor: usize, rejection: *?GeneratorRejection) CompileError!*Chunk {
+    fn compileGeneratorInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool, hash_state: *CompileHashState, stack_floor: usize, rejection: *?GeneratorRejection, lazy_program: ?*LazyProgram) CompileError!*Chunk {
         // Parameters (including default/rest/destructuring) are bound at runtime
         // by `makeGenerator` into the generator's environment — env-mode name
         // resolution means the body's references resolve there — so the param
@@ -2945,7 +2966,7 @@ pub const Compiler = struct {
         chunk.* = Chunk.initDraft(arena);
         errdefer chunk.discard();
         // An async generator body may also `await` (in_async enables await_op).
-        var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .function, .hash_state = hash_state, .stack_floor = stack_floor, .scope = null, .in_generator = true, .in_async = fnode.is_async, .is_strict = fnode.is_strict, .debug_checkpoints = debug_checkpoints };
+        var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .function, .hash_state = hash_state, .stack_floor = stack_floor, .scope = null, .in_generator = true, .in_async = fnode.is_async, .is_strict = fnode.is_strict, .debug_checkpoints = debug_checkpoints, .lazy_program = lazy_program };
         c.environment_function_body = fnode.body;
         try c.planEnvironmentDeclarations(fnode.body.block, fnode.params, !fnode.is_arrow);
         try c.compileStmt(fnode.body); // body is a block
@@ -2970,9 +2991,20 @@ pub const Compiler = struct {
     };
 
     pub fn admitAsync(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool) error{ OutOfMemory, StackExhausted }!AsyncAdmission {
-        var rejection: ?AsyncRejection = null;
         var hash_state: CompileHashState = .{};
-        const chunk = compileAsyncInner(arena, fnode, debug_checkpoints, &hash_state, stack_scan.nestingStackFloor(), &rejection) catch |err| switch (err) {
+        return admitAsyncWith(arena, fnode, debug_checkpoints, &hash_state, null);
+    }
+
+    /// `admitAsync`, with the functions in the body left to compile on their
+    /// first call. They need the syntax tree and `arena` until then.
+    pub fn admitAsyncLazy(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool) error{ OutOfMemory, StackExhausted }!AsyncAdmission {
+        const lazy_program = try LazyProgram.createWithHashState(arena);
+        return admitAsyncWith(arena, fnode, debug_checkpoints, lazy_program.hash_state, lazy_program);
+    }
+
+    fn admitAsyncWith(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool, hash_state: *CompileHashState, lazy_program: ?*LazyProgram) error{ OutOfMemory, StackExhausted }!AsyncAdmission {
+        var rejection: ?AsyncRejection = null;
+        const chunk = compileAsyncInner(arena, fnode, debug_checkpoints, hash_state, stack_scan.nestingStackFloor(), &rejection, lazy_program) catch |err| switch (err) {
             error.Unsupported => return .{ .rejected = rejection orelse .unsupported_lowering },
             error.OutOfMemory => return error.OutOfMemory,
             error.StackExhausted => return error.StackExhausted,
@@ -2987,7 +3019,7 @@ pub const Compiler = struct {
         };
     }
 
-    fn compileAsyncInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool, hash_state: *CompileHashState, stack_floor: usize, rejection: *?AsyncRejection) CompileError!*Chunk {
+    fn compileAsyncInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, debug_checkpoints: bool, hash_state: *CompileHashState, stack_floor: usize, rejection: *?AsyncRejection, lazy_program: ?*LazyProgram) CompileError!*Chunk {
         if (fnode.is_generator) {
             rejection.* = .async_generator;
             return error.Unsupported; // async generators not lowered yet
@@ -2995,7 +3027,7 @@ pub const Compiler = struct {
         const chunk = try arena.create(Chunk);
         chunk.* = Chunk.initDraft(arena);
         errdefer chunk.discard();
-        var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .function, .hash_state = hash_state, .stack_floor = stack_floor, .scope = null, .in_async = true, .is_strict = fnode.is_strict, .debug_checkpoints = debug_checkpoints };
+        var c = Compiler{ .arena = arena, .chunk = chunk, .mode = .function, .hash_state = hash_state, .stack_floor = stack_floor, .scope = null, .in_async = true, .is_strict = fnode.is_strict, .debug_checkpoints = debug_checkpoints, .lazy_program = lazy_program };
         if (fnode.is_expr_body) {
             try c.compileExpr(fnode.body);
             _ = try chunk.emit(.ret, 0);
@@ -3465,9 +3497,21 @@ pub const Compiler = struct {
     /// `error.Unsupported`. The legacy compile API below deliberately retains its
     /// error contract while tier inventories consume this stable result.
     pub fn admitPlainFunction(arena: std.mem.Allocator, fnode: *const ast.FunctionNode) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
-        var rejection: ?PlainFunctionRejection = null;
         var hash_state: CompileHashState = .{};
-        const compiled = compilePlainFunctionInner(arena, fnode, &hash_state, &rejection) catch |err| switch (err) {
+        return admitPlainFunctionWith(arena, fnode, &hash_state, null);
+    }
+
+    /// `admitPlainFunction`, with the functions in the body left to compile on
+    /// their first call, as those of a script are. They need the syntax tree
+    /// and `arena` until then.
+    pub fn admitPlainFunctionLazy(arena: std.mem.Allocator, fnode: *const ast.FunctionNode) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
+        const lazy_program = try LazyProgram.createWithHashState(arena);
+        return admitPlainFunctionWith(arena, fnode, lazy_program.hash_state, lazy_program);
+    }
+
+    fn admitPlainFunctionWith(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, lazy_program: ?*LazyProgram) error{ OutOfMemory, StackExhausted }!PlainFunctionAdmission {
+        var rejection: ?PlainFunctionRejection = null;
+        const compiled = compilePlainFunctionInner(arena, fnode, hash_state, &rejection, lazy_program) catch |err| switch (err) {
             error.Unsupported => return .{ .rejected = rejection orelse .unsupported_lowering },
             error.OutOfMemory => return error.OutOfMemory,
             error.StackExhausted => return error.StackExhausted,
@@ -3571,7 +3615,7 @@ pub const Compiler = struct {
         _ = try self.chunk.emit(.exit_field_initializers, 0);
     }
 
-    fn compilePlainFunctionInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, rejection: *?PlainFunctionRejection) CompileError!PlainFunctionCode {
+    fn compilePlainFunctionInner(arena: std.mem.Allocator, fnode: *const ast.FunctionNode, hash_state: *CompileHashState, rejection: *?PlainFunctionRejection, lazy_program: ?*LazyProgram) CompileError!PlainFunctionCode {
         const stack_floor = stack_scan.nestingStackFloor();
         if (fnode.is_generator or fnode.is_async)
             return rejectPlainFunction(rejection, .generator_or_async);
@@ -3620,6 +3664,7 @@ pub const Compiler = struct {
             .is_default_constructor = fnode.is_default_class_constructor,
             .derived_instance_initializers = if (fnode.is_derived_class_constructor) fnode.class_instance_initializers else &.{},
             .debug_checkpoints = true,
+            .lazy_program = lazy_program,
         };
         if (!fnode.is_derived_class_constructor) try c.compileClassInitializers(fnode.class_instance_initializers);
         // FunctionDeclarationInstantiation uses the same expression and pattern
@@ -8151,11 +8196,13 @@ pub const Compiler = struct {
     /// keeps the function eager. If the deferred body is later rejected,
     /// its closures run on the tree-walker over a live view of the defining
     /// frame (`LazyFunction.fallback_plan`), which needs the body record of
-    /// every frame in the chain.
+    /// every frame in the chain. A generator or async body has no frame: a
+    /// function in one resolves names against its closure's Environment, as
+    /// one defined directly in program code does.
     fn lazyEligible(self: *Compiler, fnode: *const ast.FunctionNode) bool {
         if (self.lazy_program == null) return false;
         if (self.function_binding_phase == .parameters) return false;
-        if (self.in_field_initializer or self.in_generator or self.in_async) return false;
+        if (self.in_field_initializer) return false;
         if (fnode.is_arrow and self.derived_instance_initializers.len != 0) return false;
         if (fnode.uses_direct_eval) return false;
         var scope = self.scope;
@@ -8238,12 +8285,12 @@ pub const Compiler = struct {
             break :blk null;
         } else if (fnode.is_generator) blk: {
             var rejection: ?GeneratorRejection = null;
-            const compiled = try compileGeneratorInner(self.arena, fnode, self.debug_checkpoints, self.hash_state, self.stack_floor, &rejection);
+            const compiled = try compileGeneratorInner(self.arena, fnode, self.debug_checkpoints, self.hash_state, self.stack_floor, &rejection, self.lazy_program);
             template_admission = .generator_compiled;
             break :blk compiled;
         } else if (fnode.is_async) blk: {
             var rejection: ?AsyncRejection = null;
-            const compiled = try compileAsyncInner(self.arena, fnode, self.debug_checkpoints, self.hash_state, self.stack_floor, &rejection);
+            const compiled = try compileAsyncInner(self.arena, fnode, self.debug_checkpoints, self.hash_state, self.stack_floor, &rejection, self.lazy_program);
             template_admission = .async_compiled;
             break :blk compiled;
         } else if (self.lazyEligible(fnode)) blk: {
@@ -11758,6 +11805,62 @@ test "deferred function bodies compile to the chunks an eager compile emits" {
         var pending: usize = 0;
         for (deferred.fns.items) |template| pending += @intFromBool(template.lazy != null and template.chunk == null);
         try std.testing.expect(pending != 0);
+        try compileDeferredBodies(deferred);
+        try expectChunkLayoutEqual(eager, deferred);
+    }
+}
+
+test "functions compiled by themselves defer the ones inside them to the same chunks" {
+    const sources = [_][]const u8{
+        \\function owner(a, { b } = {}, ...rest) {
+        \\  let count = a;
+        \\  const step = (by = 1) => (count += by) + arguments.length;
+        \\  function named(n) { return n ? named(n - 1) : () => count + b; }
+        \\  { let count = 10; rest.push(() => count); }
+        \\  class Box { value = () => count; static make() { return () => new Box(); } get deep() { return () => this.value; } }
+        \\  async function later() { const own = () => count; await own(); return () => own; }
+        \\  return { step, named, rest, Box, later, *items() { yield () => count; } };
+        \\}
+        ,
+        \\async function owner(a, b = () => a) {
+        \\  const own = (x) => x + a;
+        \\  for (const item of [1, 2]) { let kept = item; await own(item); var last = () => kept + item; }
+        \\  try { await b(); } catch (e) { last = function named() { return [named, e, own]; }; }
+        \\  function hoisted() { return () => last; }
+        \\  return [hoisted, last, class { m() { return () => own; } }];
+        \\}
+        ,
+        \\function* owner(a) {
+        \\  let sent = a;
+        \\  const read = () => sent;
+        \\  while (sent) { let now = sent; sent = yield () => now + read(); }
+        \\  return function () { return () => sent; };
+        \\}
+        ,
+        \\async function* owner(a) { for await (const x of a) yield () => x; return (() => () => a)(); }
+        ,
+    };
+    for (sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var parser = try @import("parser.zig").Parser.init(allocator, source);
+        const fnode = (try parser.parseProgram()).program[0].func_decl;
+        var chunks: [2]*Chunk = undefined;
+        for (&chunks, [_]bool{ false, true }) |*chunk, lazy| {
+            chunk.* = if (fnode.is_generator)
+                (if (lazy) try Compiler.admitGeneratorLazy(allocator, fnode, true) else try Compiler.admitGenerator(allocator, fnode, true)).compiled
+            else if (fnode.is_async)
+                (if (lazy) try Compiler.admitAsyncLazy(allocator, fnode, true) else try Compiler.admitAsync(allocator, fnode, true)).compiled
+            else
+                (if (lazy) try Compiler.admitPlainFunctionLazy(allocator, fnode) else try Compiler.admitPlainFunction(allocator, fnode)).compiled.chunk;
+        }
+        const eager, const deferred = chunks;
+        try std.testing.expect(deferred.fns.items.len != 0);
+        for (eager.fns.items, deferred.fns.items) |compiled, pending| {
+            try std.testing.expect(compiled.lazy == null and compiled.chunk != null);
+            try std.testing.expect(pending.lazy != null and pending.chunk == null);
+        }
         try compileDeferredBodies(deferred);
         try expectChunkLayoutEqual(eager, deferred);
     }

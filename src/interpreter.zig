@@ -9781,11 +9781,13 @@ pub const Interpreter = struct {
             owned.allocator()
         else
             self.arena;
+        // As in `admitPlainFunctionInto`.
+        const defers_nested = owned_code != null or self.function_code_sharing != .off;
         if (fnode.is_generator) {
             const admission = if (shared_code) |shared|
                 shared.generator
             else
-                Compiler.admitGenerator(compile_arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
+                (if (defers_nested) Compiler.admitGeneratorLazy(compile_arena, fnode, true) else Compiler.admitGenerator(compile_arena, fnode, true)) catch |err| return self.compileAdmissionFailed(err);
             switch (admission) {
                 .compiled => |chunk| {
                     if (owned_code != null or source_owner != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
@@ -9807,7 +9809,7 @@ pub const Interpreter = struct {
             const admission = if (shared_code) |shared|
                 shared.async_function
             else
-                Compiler.admitAsync(compile_arena, fnode, true) catch |err| return self.compileAdmissionFailed(err);
+                (if (defers_nested) Compiler.admitAsyncLazy(compile_arena, fnode, true) else Compiler.admitAsync(compile_arena, fnode, true)) catch |err| return self.compileAdmissionFailed(err);
             switch (admission) {
                 .compiled => |chunk| {
                     if (owned_code != null or source_owner != null) compiler_mod.LazyFunction.markChunkReclaimable(chunk);
@@ -9938,7 +9940,7 @@ pub const Interpreter = struct {
             }
             const compile_owner = source_owner orelse owner;
             const owned = ownedCodeArenaOf(compile_owner);
-            const admission = Compiler.admitPlainFunction(owned.allocator(), fnode) catch |err| return self.compileAdmissionFailed(err);
+            const admission = Compiler.admitPlainFunctionLazy(owned.allocator(), fnode) catch |err| return self.compileAdmissionFailed(err);
             if (admission == .compiled) {
                 compiler_mod.LazyFunction.markChunkReclaimable(admission.compiled.chunk);
                 @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
@@ -9953,7 +9955,10 @@ pub const Interpreter = struct {
             if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
             return admission;
         }
-        const admission = Compiler.admitPlainFunction(self.arena, fnode) catch |err| return self.compileAdmissionFailed(err);
+        // Without a Context nothing says the syntax tree outlives this call,
+        // and a deferred body would be compiled from it later.
+        const admitted = if (self.function_code_sharing == .off) Compiler.admitPlainFunction(self.arena, fnode) else Compiler.admitPlainFunctionLazy(self.arena, fnode);
+        const admission = admitted catch |err| return self.compileAdmissionFailed(err);
         if (admission == .compiled) @atomicStore(?*bc.Chunk, &func.chunk, admission.compiled.chunk, .release);
         self.publishFunctionCode(fnode, .{ .plain = admission });
         return admission;
