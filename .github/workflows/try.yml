@@ -1,0 +1,54 @@
+name: Try
+on:
+  push:
+    branches: [try/lazy-async]
+permissions:
+  contents: read
+jobs:
+  unit:
+    name: ${{ matrix.args }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        args:
+          - '"-Dtest-filter=keeps its constants"'
+          - '"-Dtest-filter=their plans list"'
+          - '"-Dtest-filter=first call"'
+          - '"-Dtest-filter=legacy RegExp statics"'
+          - -Dunit-shard-index=0 -Dunit-shard-count=8
+          - -Dunit-shard-index=1 -Dunit-shard-count=8
+          - -Dunit-shard-index=2 -Dunit-shard-count=8
+          - -Dunit-shard-index=3 -Dunit-shard-count=8
+          - -Dunit-shard-index=4 -Dunit-shard-count=8
+          - -Dunit-shard-index=5 -Dunit-shard-count=8
+          - -Dunit-shard-index=6 -Dunit-shard-count=8
+          - -Dunit-shard-index=7 -Dunit-shard-count=8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { path: zig-js }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-regex, path: zig-regex, ref: 811c885157bb864d66bc80bd5218b36bd4fa209f }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-gc, path: zig-gc, ref: 9bdb139cb4c6cdaa37b6fa2abebcf549cfe43762 }
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with: { packages: "zig@0.18.0-dev.146+35accc06e" }
+      - run: zig build test ${{ matrix.args }}
+        working-directory: zig-js
+  unfixed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { path: zig-js }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-regex, path: zig-regex, ref: 811c885157bb864d66bc80bd5218b36bd4fa209f }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-gc, path: zig-gc, ref: 9bdb139cb4c6cdaa37b6fa2abebcf549cfe43762 }
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with: { packages: "zig@0.18.0-dev.146+35accc06e" }
+      - run: sed -i 's/if (self.hash_state.constants) |roots| try roots.append(constant);//' src/compiler.zig && git diff --stat && ! grep -n 'try roots.append(constant)' src/compiler.zig
+        working-directory: zig-js
+      - run: zig build test "-Dtest-filter=keeps its constants"
+        working-directory: zig-js
