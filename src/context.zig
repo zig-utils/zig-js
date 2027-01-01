@@ -25063,6 +25063,14 @@ test "String positions agree with code units in long text" {
         \\    if (text.indexOf(part, from) !== find(part, from) || text.includes(part, from) !== (find(part, from) >= 0)) wrong++;
         \\  }
         \\}
+        \\for (var part of ["needle", "ab", "c", "zz", low, high, astral, "\u2019", "\u00E9\u2019", "\u2019c", "b\u2019" + high]) {
+        \\  var pieces = [], at = 0;
+        \\  for (var next; (next = find(part, at)) >= 0; at = next + part.length) pieces.push(join(at, next));
+        \\  pieces.push(join(at, units.length));
+        \\  var split = text.split(part);
+        \\  if (split.length !== pieces.length || split.some(function (piece, i) { return piece !== pieces[i]; })) wrong++;
+        \\  if (text.replaceAll(part, "-") !== pieces.join("-") || text.split(part, 3).length !== Math.min(3, pieces.length)) wrong++;
+        \\}
         \\wrong === 0
     )).asBool());
 }

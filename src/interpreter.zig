@@ -18010,6 +18010,18 @@ pub const Interpreter = struct {
         return true;
     }
 
+    /// Whether `needle` occurs in a string exactly where its bytes do. A byte
+    /// that starts a character is never part of another one, so only surrogates
+    /// differ: one of them may match half of a character past U+FFFF, and such
+    /// a character may be stored as its two halves.
+    fn stringBytesMatchAsUnits(needle: []const u8) bool {
+        for (needle, 0..) |byte, index| {
+            if (byte >= 0xF0) return false;
+            if (byte == 0xED and index + 1 < needle.len and needle[index + 1] >= 0xA0) return false;
+        }
+        return true;
+    }
+
     const Utf16KmpPattern = struct {
         scratch: std.mem.Allocator,
         units: []u16,
@@ -18089,9 +18101,7 @@ pub const Interpreter = struct {
             return std.mem.indexOfPos(u8, haystack, @min(start, haystack.len), needle);
         }
 
-        // An ASCII byte is never part of another character here, so the bytes
-        // can be searched as they are.
-        if (needle_ascii) {
+        if (needle_ascii or stringBytesMatchAsUnits(needle)) {
             var byte = from.byte;
             var unit = from.unit;
             while (unit < start and byte < haystack.len) {
@@ -18210,6 +18220,19 @@ pub const Interpreter = struct {
 
         const needle_len = utf16LenOfString(needle);
         if (needle_len == 0 or needle_len > haystack_len) return positions;
+        if (stringBytesMatchAsUnits(needle)) {
+            var byte: usize = 0;
+            var unit: usize = 0;
+            while (positions.items.len < limit) {
+                const found = std.mem.indexOfPos(u8, haystack, byte, needle) orelse break;
+                unit += utf16LenOfString(haystack[byte..found]);
+                if (unit > std.math.maxInt(u32)) return error.OutOfMemory;
+                try positions.append(scratch, @intCast(unit));
+                unit += needle_len;
+                byte = found + needle.len;
+            }
+            return positions;
+        }
         var pattern = try Utf16KmpPattern.init(scratch, needle, needle_len);
         defer pattern.deinit();
 
