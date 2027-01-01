@@ -191,7 +191,11 @@ const gc_auto_compaction_min_reclaimable_bytes: usize = 512 * 1024;
 /// this never needs the collection. Contexts with a heap limit keep the small
 /// threshold, as do those that collect while JavaScript runs, which pays off
 /// from the start.
-const runtime_gc_first_full_bytes: usize = 16 * 1024 * 1024;
+const runtime_gc_first_full_bytes: usize = 32 * 1024 * 1024;
+/// Evaluated scripts whose code is still held that ask for a full collection.
+/// Each module a host evaluates is one of them and stays alive, so the floor
+/// is above what an application loads while it starts.
+const owned_code_gc_minimum_arenas: usize = 256;
 
 /// Serializes calls into an embedder allocator that may not itself be safe for
 /// concurrent use. Under no-GIL execution, otherwise-independent engine locks
@@ -4981,7 +4985,7 @@ pub const Context = struct {
     /// frees backing storage before context teardown.
     gc_array_buffer_bytes_live: usize = 0,
     gc_owned_code_arenas_live: usize = 0,
-    gc_owned_code_arenas_threshold: usize = 64,
+    gc_owned_code_arenas_threshold: usize = owned_code_gc_minimum_arenas,
     /// Bytes owned by heap-managed runtime StringCells. Static literals,
     /// arena-only strings, and intern-table storage are intentionally excluded.
     gc_string_bytes_live: usize = 0,
@@ -9963,7 +9967,7 @@ pub const Context = struct {
     fn updateOwnedCodeThresholdAfterFullGc(self: *Context) void {
         const owner = if (self.gc_state) |state| state.realms.owner else self;
         const live = @atomicLoad(usize, &owner.gc_owned_code_arenas_live, .monotonic);
-        @atomicStore(usize, &owner.gc_owned_code_arenas_threshold, @max(@as(usize, 64), live *| 2), .monotonic);
+        @atomicStore(usize, &owner.gc_owned_code_arenas_threshold, @max(owned_code_gc_minimum_arenas, live *| 2), .monotonic);
     }
 
     fn externalBytesLive(self: *const Context) usize {
@@ -32344,6 +32348,18 @@ test "enable_gc nursery: closures sharing a captured frame keep its young slot v
         const read = try std.fmt.bufPrint(&source_buf, "(() => {{ const v = sharedFrameClosures[{d}].get(); return v.round === {d} && v.text === 'young-{d}'; }})()", .{ 15 - round % 16, round, round });
         try std.testing.expect((try ctx.evaluate(read)).asBool());
     }
+}
+
+test "enable_gc: evaluating the modules of an application asks for no full collection" {
+    const ctx = try Context.createWithTestingOptions(std.testing.allocator, .{ .enable_gc = true });
+    defer ctx.destroy();
+    const before = ctx.gc.?.full_collections;
+    _ = try ctx.evaluate("globalThis.held = []; for (let i = 0; i < 128; i++) held.push((0, eval)(`(function () { return ${i}; })`)); 0");
+    try std.testing.expect(ctx.gc_owned_code_arenas_live >= 128);
+    try std.testing.expectEqual(before, ctx.gc.?.full_collections);
+    // Evaluated code nobody holds is still collected while a script runs.
+    _ = try ctx.evaluate("held = null; for (let i = 0; i < 2000; i++) (0, eval)(`(function () { return ${i}; })`)(); 0");
+    try std.testing.expect(ctx.gc_owned_code_arenas_live <= 2 * owned_code_gc_minimum_arenas);
 }
 
 test "enable_gc: a Context without a heap limit starts with room for its first live size" {
