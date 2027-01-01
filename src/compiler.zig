@@ -427,11 +427,24 @@ const FnScope = struct {
     /// function and class in a scope has a plan of it, and a bundle has
     /// thousands of both in scopes of thousands of names.
     eval_bindings: [2]?EvalBindings = .{ null, null },
+    /// The same for the open `lexical_scopes`, one list each.
+    lexical_eval_bindings: [2]?LexicalEvalBindings = .{ null, null },
     /// The latest snapshot of this live scope and the `version` it froze.
     snapshot: ?*FnScope = null,
     snapshot_version: u32 = 0,
 
     const EvalBindings = struct { version: u32, bindings: []const bc.DirectEvalBinding };
+    const LexicalEvalBindings = struct {
+        version: u32,
+        records: []const Record,
+
+        const Record = struct {
+            names: *const SecureStringMapUnmanaged(SlotBinding),
+            /// How many names the record had. It only ever gains them.
+            size: usize,
+            bindings: []const bc.DirectEvalBinding,
+        };
+    };
 
     fn visible(self: *const FnScope, binding: SlotBinding) bool {
         return binding.environment or binding.slot < self.visible_slot_limit;
@@ -449,6 +462,25 @@ const FnScope = struct {
         const bindings = try directEvalBindings(arena, self.bodyNames(), self.visible_slot_limit, capture_only);
         kept.* = .{ .version = self.names_version, .bindings = bindings };
         return bindings;
+    }
+
+    /// The bindings of each open lexical record for a direct-eval plan. A
+    /// frozen scope starts with the lists its original had, and keeps them.
+    fn lexicalEvalBindings(self: *FnScope, arena: std.mem.Allocator, capture_only: bool) CompileError![]const LexicalEvalBindings.Record {
+        const kept = &self.lexical_eval_bindings[@intFromBool(capture_only)];
+        const known: []const LexicalEvalBindings.Record = if (kept.*) |lists| lists.records else &.{};
+        if (kept.*) |lists| if (lists.version == self.version) return lists.records;
+        const records = try arena.alloc(LexicalEvalBindings.Record, self.lexical_scopes.items.len);
+        for (records, self.lexical_scopes.items, 0..) |*record, names, index| {
+            const unchanged = !self.frozen and index < known.len and known[index].names == names and known[index].size == names.count();
+            record.* = if (unchanged) known[index] else .{
+                .names = names,
+                .size = names.count(),
+                .bindings = try directEvalBindings(arena, names, self.visible_slot_limit, capture_only),
+            };
+        }
+        kept.* = .{ .version = self.version, .records = records };
+        return records;
     }
 
     /// This scope chain as a deferred nested function must see it later:
@@ -1061,16 +1093,6 @@ fn directEvalBindings(
     return retained;
 }
 
-fn directEvalFrameBindingCount(bindings: *const SecureStringMapUnmanaged(SlotBinding), slot_limit: u32, capture_only: bool) usize {
-    var count: usize = 0;
-    var it = bindings.iterator();
-    while (it.next()) |entry|
-        count += @intFromBool(
-            isUserVisibleBindingName(entry.key_ptr.*) and !entry.value_ptr.environment and entry.value_ptr.slot < slot_limit and (!capture_only or entry.value_ptr.capturable),
-        );
-    return count;
-}
-
 /// Freeze the active slot-backed scope stack without copying activation values.
 /// The current declaration target is retained even when empty; functions with
 /// parameter expressions additionally retain their outer parameter record.
@@ -1100,8 +1122,8 @@ fn buildDirectEvalPlan(
         } else {
             scope_count += 1;
             scope_count += @intFromBool(frame_scope.parameter_names != null);
-            for (frame_scope.lexical_scopes.items) |lexical|
-                scope_count += @intFromBool(directEvalFrameBindingCount(lexical, frame_scope.visible_slot_limit, capture_current or frame_count > 1) != 0);
+            for (try frame_scope.lexicalEvalBindings(arena, capture_current or frame_count > 1)) |lexical|
+                scope_count += @intFromBool(lexical.bindings.len != 0);
         }
         cursor_phase = frame_scope.parent_binding_phase;
     }
@@ -1147,13 +1169,13 @@ fn buildDirectEvalPlan(
             };
             scope_index += 1;
             for (
-                frame_scope.lexical_scopes.items,
+                try frame_scope.lexicalEvalBindings(arena, capture_current or frame_depth != 0),
                 frame_scope.lexical_scope_is_catch_param.items,
                 frame_scope.lexical_scope_environment_depth.items,
             ) |lexical, is_catch_param, environment_depth| {
-                if (directEvalFrameBindingCount(lexical, frame_scope.visible_slot_limit, capture_current or frame_depth != 0) == 0) continue;
+                if (lexical.bindings.len == 0) continue;
                 scopes[scope_index] = .{
-                    .bindings = try directEvalBindings(arena, lexical, frame_scope.visible_slot_limit, capture_current or frame_depth != 0),
+                    .bindings = lexical.bindings,
                     .kind = .lexical,
                     .is_catch_param = is_catch_param,
                     .frame_depth = frame_depth,
@@ -8768,6 +8790,38 @@ test "functions of a scope share the names their plans list" {
     try std.testing.expectEqual(@as(usize, 2), (try scope.bodyEvalBindings(arena.allocator(), true)).len);
     try std.testing.expectEqual(@as(usize, 1), (try frozen.bodyEvalBindings(arena.allocator(), true)).len);
     try std.testing.expectEqual(@as(usize, 1), before.len);
+}
+
+test "functions of a block share the names their plans list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var hash_state: CompileHashState = .{};
+    var scope = FnScope{ .parent = null, .hash_state = &hash_state, .names = .{ .state = &hash_state } };
+    try scope.pushLexicalScope(allocator);
+    _ = try scope.addLexical(allocator, "outer", false);
+    const first = try buildDirectEvalPlan(allocator, &scope, .variable, 0, true);
+    const second = try buildDirectEvalPlan(allocator, &scope, .variable, 0, true);
+    const frozen = try scope.freeze(allocator);
+    try std.testing.expectEqual(@as(usize, 2), first.scopes.len);
+    try std.testing.expectEqual(first.scopes[1].bindings.ptr, second.scopes[1].bindings.ptr);
+
+    // An inner block, or a name in it, leaves the outer block's list alone.
+    try scope.pushLexicalScope(allocator);
+    _ = try scope.addLexical(allocator, "inner", false);
+    const nested = try buildDirectEvalPlan(allocator, &scope, .variable, 0, true);
+    try std.testing.expectEqual(@as(usize, 3), nested.scopes.len);
+    try std.testing.expectEqual(first.scopes[1].bindings.ptr, nested.scopes[1].bindings.ptr);
+    try std.testing.expectEqualStrings("inner", nested.scopes[2].bindings[0].name);
+    scope.popLexicalScope();
+
+    // A name added later is in the lists made from then on, and no earlier one.
+    _ = try scope.addLexical(allocator, "later", false);
+    const grown = try buildDirectEvalPlan(allocator, &scope, .variable, 0, true);
+    try std.testing.expectEqual(@as(usize, 2), grown.scopes[1].bindings.len);
+    const earlier = try buildDirectEvalPlan(allocator, frozen, .variable, 0, true);
+    try std.testing.expectEqual(@as(usize, 1), first.scopes[1].bindings.len);
+    try std.testing.expectEqual(@as(usize, 1), earlier.scopes[1].bindings.len);
 }
 
 test "compiler binding indexes share one lazy failure-atomic secure context" {
