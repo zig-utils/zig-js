@@ -374,10 +374,19 @@ const FnScope = struct {
     visible_slot_limit: u32 = std.math.maxInt(u32),
     /// A frozen scope's live original. Its body bindings are read through
     /// it: the live map keeps growing (and may rehash) after the freeze.
-    live: ?*const FnScope = null,
+    live: ?*FnScope = null,
+    /// Bumped by every change to a nameable binding of `names`.
+    names_version: u32 = 0,
+    /// `names` as direct-eval plans list it, last made for a plan that leaves
+    /// out invocation-only bindings and for one that does not. Each async
+    /// function and class in a scope has a plan of it, and a bundle has
+    /// thousands of both in scopes of thousands of names.
+    eval_bindings: [2]?EvalBindings = .{ null, null },
     /// The latest snapshot of this live scope and the `version` it froze.
     snapshot: ?*FnScope = null,
     snapshot_version: u32 = 0,
+
+    const EvalBindings = struct { version: u32, bindings: []const bc.DirectEvalBinding };
 
     fn visible(self: *const FnScope, binding: SlotBinding) bool {
         return binding.environment or binding.slot < self.visible_slot_limit;
@@ -385,6 +394,16 @@ const FnScope = struct {
 
     fn bodyNames(self: *const FnScope) *const SecureStringMapUnmanaged(SlotBinding) {
         return if (self.live) |live| &live.names else &self.names;
+    }
+
+    /// The body record's bindings for a direct-eval plan. A frozen scope sees
+    /// the names its original had at the same version, so they share a list.
+    fn bodyEvalBindings(self: *FnScope, arena: std.mem.Allocator, capture_only: bool) CompileError![]const bc.DirectEvalBinding {
+        const kept = &(self.live orelse self).eval_bindings[@intFromBool(capture_only)];
+        if (kept.*) |list| if (list.version == self.names_version) return list.bindings;
+        const bindings = try directEvalBindings(arena, self.bodyNames(), self.visible_slot_limit, capture_only);
+        kept.* = .{ .version = self.names_version, .bindings = bindings };
+        return bindings;
     }
 
     /// This scope chain as a deferred nested function must see it later:
@@ -399,6 +418,7 @@ const FnScope = struct {
         copy.frozen = true;
         copy.live = self;
         copy.snapshot = null;
+        copy.eval_bindings = .{ null, null };
         copy.names = .{ .state = self.hash_state };
         copy.annex_b_variables = .{};
         copy.visible_slot_limit = self.count;
@@ -468,7 +488,10 @@ const FnScope = struct {
         self.count += 1;
         // Activation temps are unnameable, so a snapshot that predates one
         // still describes everything a nested function can resolve.
-        if (isUserVisibleBindingName(name)) self.version +%= 1;
+        if (isUserVisibleBindingName(name)) {
+            self.version +%= 1;
+            if (bindings == &self.names) self.names_version +%= 1;
+        }
         return slot;
     }
 
@@ -540,6 +563,7 @@ const FnScope = struct {
         const binding = bindings.getPtr(name).?;
         if (!binding.tdz_checked) {
             binding.tdz_checked = true;
+            if (bindings == &self.names) self.names_version +%= 1;
             try self.lexical_slots.append(arena, slot);
         }
         return slot;
@@ -558,6 +582,7 @@ const FnScope = struct {
             .environment = true,
         });
         self.version +%= 1;
+        if (bindings == &self.names) self.names_version +%= 1;
     }
 
     fn get(self: *const FnScope, name: []const u8) ?SlotBinding {
@@ -959,7 +984,7 @@ fn directEvalFrameBindingCount(bindings: *const SecureStringMapUnmanaged(SlotBin
 /// the activation's live runtime chain.
 fn buildDirectEvalPlan(
     arena: std.mem.Allocator,
-    scope: *const FnScope,
+    scope: *FnScope,
     current_target: bc.DirectEvalScopeKind,
     current_environment_depth: u32,
     capture_current: bool,
@@ -967,7 +992,7 @@ fn buildDirectEvalPlan(
     if (current_target == .parameter and scope.parameter_names == null) return error.Unsupported;
     var frame_count: usize = 0;
     var scope_count: usize = 0;
-    var cursor: ?*const FnScope = scope;
+    var cursor: ?*FnScope = scope;
     var cursor_phase: FunctionBindingPhase = if (current_target == .parameter) .parameters else .body;
     while (cursor) |frame_scope| : (cursor = frame_scope.parent) {
         frame_count += 1;
@@ -985,7 +1010,7 @@ fn buildDirectEvalPlan(
 
     const scopes = try arena.alloc(bc.DirectEvalScope, scope_count);
     const frame_boundaries = try arena.alloc(bc.DirectEvalFrameBoundary, frame_count - 1);
-    const FrameScope = struct { scope: *const FnScope, phase: FunctionBindingPhase };
+    const FrameScope = struct { scope: *FnScope, phase: FunctionBindingPhase };
     const frames = try arena.alloc(FrameScope, frame_count);
     cursor = scope;
     cursor_phase = if (current_target == .parameter) .parameters else .body;
@@ -1017,7 +1042,7 @@ fn buildDirectEvalPlan(
         }
         if (frame.phase == .body) {
             scopes[scope_index] = .{
-                .bindings = try directEvalBindings(arena, frame_scope.bodyNames(), frame_scope.visible_slot_limit, capture_current or frame_depth != 0),
+                .bindings = try frame_scope.bodyEvalBindings(arena, capture_current or frame_depth != 0),
                 .kind = .variable,
                 .declaration_target = frame_depth == 0 and current_target == .variable,
                 .frame_depth = frame_depth,
@@ -1216,6 +1241,7 @@ fn configureMappedParameters(
         try seen.put(arena, param.name, {});
         const binding = scope.names.getPtr(param.name) orelse return error.Unsupported;
         binding.mapped_parameter = emit_mapped_access;
+        scope.names_version +%= 1;
         indices[binding.slot] = @intCast(index);
     }
     return indices;
@@ -8532,6 +8558,52 @@ fn expectChunkLayoutEqual(left: *const Chunk, right: *const Chunk) !void {
         if (left_template.chunk) |left_nested|
             try expectChunkLayoutEqual(left_nested, right_template.chunk.?);
     }
+}
+
+test "functions of a scope share the names their plans list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\function f(seed) {
+        \\  var one = 1;
+        \\  async function a() { return seed; }
+        \\  async function b() { return one; }
+        \\  class Box { read() { return seed; } }
+        \\  class Other { read() { return one; } }
+        \\  return [a, b, Box, Other];
+        \\}
+    ;
+    var parser = try @import("parser.zig").Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    const compiled = switch (try Compiler.admitPlainFunction(arena.allocator(), program.program[0].func_decl)) {
+        .compiled => |compiled| compiled,
+        .rejected => return error.TestUnexpectedResult,
+    };
+    var lists: std.ArrayListUnmanaged([]const bc.DirectEvalBinding) = .empty;
+    for (compiled.chunk.fns.items) |template| if (template.capture_environment) |plan|
+        for (plan.scopes) |scope| if (scope.kind == .variable) try lists.append(arena.allocator(), scope.bindings);
+    for (compiled.chunk.classes.items) |class| if (class.capture_environment) |plan|
+        for (plan.scopes) |scope| if (scope.kind == .variable) try lists.append(arena.allocator(), scope.bindings);
+    try std.testing.expectEqual(@as(usize, 4), lists.items.len);
+    for (lists.items) |list| {
+        try std.testing.expectEqual(lists.items[0].ptr, list.ptr);
+        var found: usize = 0;
+        for (list) |binding| for ([_][]const u8{ "seed", "one", "a", "b" }) |name| {
+            found += @intFromBool(std.mem.eql(u8, binding.name, name));
+        };
+        try std.testing.expectEqual(@as(usize, 4), found);
+    }
+
+    // A name added later is in the lists made from then on, and no earlier one.
+    var hash_state: CompileHashState = .{};
+    var scope = FnScope{ .parent = null, .hash_state = &hash_state, .names = .{ .state = &hash_state } };
+    _ = try scope.addLocal(arena.allocator(), "first", false, false);
+    const frozen = try scope.freeze(arena.allocator());
+    const before = try scope.bodyEvalBindings(arena.allocator(), true);
+    _ = try scope.addLocal(arena.allocator(), "second", false, false);
+    try std.testing.expectEqual(@as(usize, 2), (try scope.bodyEvalBindings(arena.allocator(), true)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try frozen.bodyEvalBindings(arena.allocator(), true)).len);
+    try std.testing.expectEqual(@as(usize, 1), before.len);
 }
 
 test "compiler binding indexes share one lazy failure-atomic secure context" {
