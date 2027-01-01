@@ -218,7 +218,7 @@ pub fn functionConstructor(ctx: *anyopaque, this: Value, args: []const Value) Ho
         self.tempRoot(root, Value.obj(fn_code_owner.?)).asObj()
     else
         null;
-    try self.registerParsedDynamicDebugScript(live_code_owner, source, "Function", 1, &parser);
+    try self.registerParsedDynamicDebugScript(live_code_owner, source, "Function", 1, parser.statement_locations.items);
     self.call_state.current_code_owner = live_code_owner;
     const caller_locations = self.saveStatementLocations();
     defer self.restoreStatementLocations(caller_locations);

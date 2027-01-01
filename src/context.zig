@@ -6553,6 +6553,8 @@ pub const Context = struct {
             .debug_script_ctx = self,
             .debug_script_hook = registerInterpreterDebugScript,
             .retain_dynamic_debug_scripts = self.c_api_inspectable or self.debug_script_notify_hook != null,
+            .script_cache_dir = self.script_cache_dir,
+            .script_cache_hits = &self.script_cache_hits,
             .debug_exception_ctx = self.debug_statement_ctx,
             .debug_exception_hook = self.debug_exception_hook,
             .global_object = self.global_object,
@@ -33439,6 +33441,51 @@ test "script cache reuses a parsed tree across contexts and replaces a damaged e
     try ctx.setScriptCacheDirectory(dir);
     _ = try ctx.evaluate(source.items);
     try std.testing.expectEqual(@as(u64, 1), ctx.script_cache_hits);
+}
+
+test "script cache serves indirect evals, and no direct one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/scripts", .{&tmp.sub_path});
+
+    // `code` is over the size worth caching. Its value shows the scope it ran
+    // in, its strictness, and that its functions still have their source.
+    const prelude =
+        \\var where = "global";
+        \\var filler = ""; for (let i = 0; i < 1000; i++) filler += `function f${i}(x) { return x + ${i}; }\n`;
+        \\var code = filler + "`${where}:${(function () { return this === undefined; })()}:${f2.toString()}:${typeof f3(1)}`";
+        \\var attempt = run => { try { return run(); } catch (error) { return error.name; } };
+    ;
+    const indirect = "(() => { let where = 'local'; return (0, eval)(code); })()";
+    const strict = "(0, eval)('\"use strict\";' + code)";
+    const expected = "global:false:function f2(x) { return x + 2; }:number";
+
+    var round: u64 = 0;
+    while (round < 2) : (round += 1) {
+        const ctx = try Context.create(std.testing.allocator);
+        defer ctx.destroy();
+        try ctx.setScriptCacheDirectory(dir);
+        _ = try ctx.evaluate(prelude);
+        try std.testing.expectEqualStrings(expected, (try ctx.evaluate(indirect)).asStr());
+        try std.testing.expectEqual(round, ctx.script_cache_hits);
+        // The tree of an eval that ran is not the one that was stored.
+        try std.testing.expectEqualStrings(expected, (try ctx.evaluate(indirect)).asStr());
+        try std.testing.expectEqual(round + 1, ctx.script_cache_hits);
+        try std.testing.expectEqualStrings("global:true:function f2(x) { return x + 2; }:number", (try ctx.evaluate(strict)).asStr());
+
+        // A direct eval of the same source is parsed for the place it is in.
+        const before = ctx.script_cache_hits;
+        try std.testing.expectEqualStrings("local", (try ctx.evaluate("(() => { let where = 'local'; return eval(code).split(':')[0]; })()")).asStr());
+        try std.testing.expectEqual(before, ctx.script_cache_hits);
+
+        // What global code may not contain is refused each time, never stored.
+        for (0..2) |_| {
+            try std.testing.expectEqualStrings("SyntaxError", (try ctx.evaluate("attempt(() => (0, eval)(filler + 'super.x'))")).asStr());
+            try std.testing.expectEqualStrings("SyntaxError", (try ctx.evaluate("attempt(() => (0, eval)(filler + 'new.target'))")).asStr());
+        }
+        try std.testing.expectEqual(before, ctx.script_cache_hits);
+    }
 }
 
 test "scripts run on the VM unless a loop of their own repeats an Environment Record" {

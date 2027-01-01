@@ -24,6 +24,7 @@ const runtime_threads = @import("runtime_threads.zig");
 const jit = @import("jit.zig");
 const jsthread = @import("jsthread.zig");
 const parser_mod = @import("parser.zig");
+const script_cache = @import("script_cache.zig");
 const iana_zones = @import("iana_zones.zig");
 const iana_offsets = @import("iana_offsets.zig");
 const host_time_zone = @import("host_time_zone.zig");
@@ -4466,6 +4467,9 @@ pub const Interpreter = struct {
     /// `debug_scripts` registry. Otherwise their statement locations live on
     /// their GC-owned `OwnedCodeArena` and are reclaimed with it (#1143).
     retain_dynamic_debug_scripts: bool = false,
+    /// The Context's directory of parsed trees, for large indirect evals.
+    script_cache_dir: ?[]const u8 = null,
+    script_cache_hits: ?*u64 = null,
     debug_dynamic_url_override: ?[]const u8 = null,
     debug_dynamic_start_line: usize = 1,
     debug_exception_ctx: ?*anyopaque = null,
@@ -8067,14 +8071,14 @@ pub const Interpreter = struct {
         }
     }
 
-    pub fn registerParsedDebugScript(self: *Interpreter, source: []const u8, url: []const u8, start_line: usize, parser: *const Parser) EvalError!void {
+    pub fn registerParsedDebugScript(self: *Interpreter, source: []const u8, url: []const u8, start_line: usize, locations: []const parser_mod.StatementLocation) EvalError!void {
         const hook = self.debug_script_hook orelse return;
         _ = try hook(
             self.debug_script_ctx.?,
             source,
             url,
             start_line,
-            parser.statement_locations.items,
+            locations,
         );
     }
 
@@ -8084,7 +8088,7 @@ pub const Interpreter = struct {
         source: []const u8,
         fallback_url: []const u8,
         start_line: usize,
-        parser: *const Parser,
+        locations: []const parser_mod.StatementLocation,
     ) EvalError!void {
         const url = self.debug_dynamic_url_override orelse dynamicDebugSourceUrl(source, fallback_url);
         const effective_start_line = if (self.debug_dynamic_url_override != null) self.debug_dynamic_start_line else start_line;
@@ -8093,17 +8097,17 @@ pub const Interpreter = struct {
             self.profile_statement_hook != null or
             self.debug_dynamic_url_override != null)
         {
-            return self.registerParsedDebugScript(source, url, effective_start_line, parser);
+            return self.registerParsedDebugScript(source, url, effective_start_line, locations);
         }
         if (code_owner) |owner| {
             try ownedCodeArenaOf(owner).registerDebugLocations(
                 url,
                 effective_start_line,
-                parser.statement_locations.items,
+                locations,
             );
             return;
         }
-        return self.registerParsedDebugScript(source, url, effective_start_line, parser);
+        return self.registerParsedDebugScript(source, url, effective_start_line, locations);
     }
 
     /// Evaluate debugger-authored source in a paused frame's live lexical
@@ -29459,78 +29463,103 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     const saved_eval_new_target = self.call_state.direct_eval_new_target_allowed;
     defer self.call_state.direct_eval_new_target_allowed = saved_eval_new_target;
     if (!is_direct) self.call_state.direct_eval_new_target_allowed = false;
-    var lex_diagnostic: ?parser_mod.SourceLocation = null;
-    var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
-        return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
-    // Released before the code runs, below. This covers the ways out until then.
-    defer parser.deinit();
-    parser.useRealmHashKeys(self.root_shape);
-    // Direct eval inherits the caller's strictness for early errors; indirect
-    // eval is global code in the eval function's realm and only becomes strict
-    // from its own directive prologue.
-    if (is_direct and self.strict) parser.strict = true;
-    if (is_direct and self.call_state.direct_eval_new_target_allowed) parser.new_target_depth = 1;
-    // A direct eval inside a class element may reference the class's private names
-    // (`eval("this.#x")`): validate against that exact private environment before
-    // executing any code, then rewrite them below to the class's storage keys.
-    if (is_direct and self.call_state.current_private_map != null) {
-        parser.in_class = true;
-        parser.eval_private_names = self.call_state.current_private_map;
-    }
-    const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxError(&parser, err);
-    const live_eval_code_owner: ?*value.Object = if (eval_code_owner_root) |root|
-        self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj()
+    // An indirect eval is global code whatever its caller, so one tree serves
+    // every evaluation of its source, as it does for a script. A direct eval
+    // is checked against, and rewritten for, the place that calls it.
+    const cache_gpa = self.scratch_allocator orelse code_alloc;
+    const cache_dir: ?[]const u8 = if (!is_direct and self.scratch_allocator != null and src.len >= script_cache.min_source_len) self.script_cache_dir else null;
+    const source_digest: script_cache.Digest = if (cache_dir != null) script_cache.digestSource(src) else undefined;
+    const cached: ?script_cache.Parsed = if (cache_dir) |dir|
+        try script_cache.load(code_alloc, cache_gpa, agent.engineIo(), dir, src, &source_digest)
     else
         null;
-    try self.registerParsedDynamicDebugScript(
-        live_eval_code_owner,
-        src,
-        if (is_direct) "direct-eval" else "indirect-eval",
-        1,
-        &parser,
-    );
-    if (is_direct) if (self.call_state.current_private_map) |pm|
-        try self.rewritePrivateNamesInNode(prog, @constCast(pm));
-
-    // Eval inherits the caller's syntactic restrictions as *early errors* — they
-    // must reject the code before any of it runs. Indirect eval is global code:
-    // a top-level SuperCall or SuperProperty is a SyntaxError. Direct eval outside
-    // methods has the same `super` restriction, while a direct eval inside a
-    // method but outside a derived constructor permits SuperProperty and rejects
-    // only SuperCall. A class field initializer also forbids `arguments`. These
-    // scans only cover the eval program's top level (descending into arrows but
-    // not nested ordinary functions/classes), so `super` legitimately inside a
-    // nested class/method is unaffected.
-    if (prog.* == .program) {
-        if (!is_direct) {
-            parser.scanEvalContext(prog.program, true, true) catch |err|
-                return self.evalScanFailed(err, "eval: 'super' is only valid inside a method", &parser);
-        } else if (self.call_state.in_field_initializer) {
-            parser.scanEvalFieldContext(prog.program) catch |err|
-                return self.evalScanFailed(err, "eval: 'super()'/'arguments' not allowed in a field initializer", &parser);
-        } else if (self.call_state.home_object == null) {
-            parser.scanEvalContext(prog.program, true, true) catch |err|
-                return self.evalScanFailed(err, "eval: 'super' is only valid inside a method", &parser);
-        } else if (!self.call_state.in_derived_ctor) {
-            parser.scanEvalContext(prog.program, true, false) catch |err|
-                return self.evalScanFailed(err, "eval: 'super()' is only valid inside a derived constructor", &parser);
-        }
-        // A direct eval in a non-arrow function's parameter scope may not declare
-        // `arguments` (the parameter environment already binds the arguments
-        // object) — an early error before any eval'd code runs.
-        if (is_direct and self.call_state.in_param_expr) {
-            const declares_arguments = parser.evalDeclaresArguments(prog.program) catch |err| switch (err) {
-                error.StackExhausted => return self.throwUncatchableError("RangeError", "Maximum call stack size exceeded."),
-                error.OutOfMemory => return error.OutOfMemory,
-                else => false,
-            };
-            if (declares_arguments)
-                return self.throwError("SyntaxError", "eval: cannot declare 'arguments' in a parameter expression");
-        }
+    if (cached) |hit| {
+        if (self.script_cache_hits) |hits| hits.* += 1;
+        try self.registerParsedDynamicDebugScript(
+            if (eval_code_owner_root) |root| self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj() else null,
+            src,
+            "indirect-eval",
+            1,
+            hit.statement_locations,
+        );
     }
-    // The program can run for as long as the process does, and its tokens are
-    // several times the size of its tree.
-    parser.deinit();
+    const parsed: script_cache.Parsed = cached orelse parse: {
+        var lex_diagnostic: ?parser_mod.SourceLocation = null;
+        var parser = Parser.initForScript(code_alloc, self.scratch_allocator orelse code_alloc, src, &lex_diagnostic) catch |err|
+            return self.throwParserSyntaxErrorAt(lex_diagnostic orelse parser_mod.sourceLocationAt(src, 0), err);
+        // Released before the code runs: a program can run for as long as the
+        // process does, and its tokens are several times the size of its tree.
+        defer parser.deinit();
+        parser.useRealmHashKeys(self.root_shape);
+        // Direct eval inherits the caller's strictness for early errors; indirect
+        // eval is global code in the eval function's realm and only becomes strict
+        // from its own directive prologue.
+        if (is_direct and self.strict) parser.strict = true;
+        if (is_direct and self.call_state.direct_eval_new_target_allowed) parser.new_target_depth = 1;
+        // A direct eval inside a class element may reference the class's private names
+        // (`eval("this.#x")`): validate against that exact private environment before
+        // executing any code, then rewrite them below to the class's storage keys.
+        if (is_direct and self.call_state.current_private_map != null) {
+            parser.in_class = true;
+            parser.eval_private_names = self.call_state.current_private_map;
+        }
+        const prog = parser.parseProgram() catch |err| return self.throwParserSyntaxError(&parser, err);
+        try self.registerParsedDynamicDebugScript(
+            if (eval_code_owner_root) |root| self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj() else null,
+            src,
+            if (is_direct) "direct-eval" else "indirect-eval",
+            1,
+            parser.statement_locations.items,
+        );
+        if (is_direct) if (self.call_state.current_private_map) |pm|
+            try self.rewritePrivateNamesInNode(prog, @constCast(pm));
+
+        // Eval inherits the caller's syntactic restrictions as *early errors* — they
+        // must reject the code before any of it runs. Indirect eval is global code:
+        // a top-level SuperCall or SuperProperty is a SyntaxError. Direct eval outside
+        // methods has the same `super` restriction, while a direct eval inside a
+        // method but outside a derived constructor permits SuperProperty and rejects
+        // only SuperCall. A class field initializer also forbids `arguments`. These
+        // scans only cover the eval program's top level (descending into arrows but
+        // not nested ordinary functions/classes), so `super` legitimately inside a
+        // nested class/method is unaffected.
+        if (prog.* == .program) {
+            if (!is_direct) {
+                parser.scanEvalContext(prog.program, true, true) catch |err|
+                    return self.evalScanFailed(err, "eval: 'super' is only valid inside a method", &parser);
+            } else if (self.call_state.in_field_initializer) {
+                parser.scanEvalFieldContext(prog.program) catch |err|
+                    return self.evalScanFailed(err, "eval: 'super()'/'arguments' not allowed in a field initializer", &parser);
+            } else if (self.call_state.home_object == null) {
+                parser.scanEvalContext(prog.program, true, true) catch |err|
+                    return self.evalScanFailed(err, "eval: 'super' is only valid inside a method", &parser);
+            } else if (!self.call_state.in_derived_ctor) {
+                parser.scanEvalContext(prog.program, true, false) catch |err|
+                    return self.evalScanFailed(err, "eval: 'super()' is only valid inside a derived constructor", &parser);
+            }
+            // A direct eval in a non-arrow function's parameter scope may not declare
+            // `arguments` (the parameter environment already binds the arguments
+            // object) — an early error before any eval'd code runs.
+            if (is_direct and self.call_state.in_param_expr) {
+                const declares_arguments = parser.evalDeclaresArguments(prog.program) catch |err| switch (err) {
+                    error.StackExhausted => return self.throwUncatchableError("RangeError", "Maximum call stack size exceeded."),
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => false,
+                };
+                if (declares_arguments)
+                    return self.throwError("SyntaxError", "eval: cannot declare 'arguments' in a parameter expression");
+            }
+        }
+        const fresh: script_cache.Parsed = .{
+            .program = prog,
+            .statement_locations = parser.statement_locations.items,
+            .strict = parser.strict,
+        };
+        // Stored before the code runs, which may bake values into the tree.
+        if (cache_dir) |dir| script_cache.store(cache_gpa, agent.engineIo(), dir, src, &source_digest, fresh);
+        break :parse fresh;
+    };
+    const prog = parsed.program;
 
     if (is_direct) if (self.direct_eval_environment_hook) |hook| {
         const hook_ctx = self.direct_eval_environment_hook_ctx orelse
@@ -29625,20 +29654,20 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
     // the caller / realm global) and the Annex B B.3.3 analysis runs. *Strict*
     // eval has its OWN variable environment (declarations stay local), so it is
     // a real variable scope (`fn_scope`).
-    self.initEnvironment(eval_env, self.env, parser.strict);
-    eval_env.fn_body = !parser.strict;
+    self.initEnvironment(eval_env, self.env, parsed.strict);
+    eval_env.fn_body = !parsed.strict;
     self.env = eval_env;
     // Non-strict eval's var/function declarations target the surrounding
     // variable scope and, when that is the global object, must be deletable.
     // (Strict eval keeps them local in `eval_env`, so the flag is moot there.)
     const saved_deletable = self.eval_decl_deletable;
-    self.eval_decl_deletable = !parser.strict;
+    self.eval_decl_deletable = !parsed.strict;
     // The eval'd code is strict if the call is a direct eval in strict code OR the
-    // code's own Directive Prologue has a Use Strict directive (`parser.strict`
+    // code's own Directive Prologue has a Use Strict directive (`parsed.strict`
     // captured both). Run the body under that strictness — e.g. `eval('"use
     // strict"; x = 1')` from sloppy code is a ReferenceError on the undeclared `x`.
     const saved_strict = self.strict;
-    self.strict = parser.strict;
+    self.strict = parsed.strict;
     defer {
         self.env = self.tempEnvRoot(saved_env_root, saved_env);
         self.this_value = self.tempRoot(saved_values_root, saved_this);
@@ -29655,7 +29684,7 @@ fn evalFn(ctx: *anyopaque, this: Value, args: []const Value) value.HostError!Val
         // EvalDeclarationInstantiation: reject undeclarable global var/function
         // bindings and var/lexical conflicts up front, before any declaration runs.
         try self.checkGlobalEvalDeclarable(prog.program);
-        if (!parser.strict) try self.checkEvalLexicalConflicts(prog.program);
+        if (!parsed.strict) try self.checkEvalLexicalConflicts(prog.program);
         try self.hoistVarNames(prog.program);
     }
     const eval_result = self.eval(prog);
@@ -32598,7 +32627,7 @@ fn host262EvalScriptFn(ctx: *anyopaque, this: Value, args: []const Value) value.
         self.tempRoot(root, Value.obj(eval_code_owner.?)).asObj()
     else
         null;
-    try self.registerParsedDynamicDebugScript(live_eval_code_owner, src, "evalScript", 1, &parser);
+    try self.registerParsedDynamicDebugScript(live_eval_code_owner, src, "evalScript", 1, parser.statement_locations.items);
     const gobj = functionRealmGlobal(self.tempEnvRoot(target_env_root, genv), null);
     const caller_locations = self.saveStatementLocations();
     defer self.restoreStatementLocations(caller_locations);
@@ -36023,7 +36052,7 @@ fn dynamicFunctionFn(comptime kind: DynFnKind) value.NativeFn {
                 self.tempRoot(root, Value.obj(fn_code_owner.?)).asObj()
             else
                 null;
-            try self.registerParsedDynamicDebugScript(live_code_owner, source, fallback_url, 1, &parser);
+            try self.registerParsedDynamicDebugScript(live_code_owner, source, fallback_url, 1, parser.statement_locations.items);
             self.call_state.current_code_owner = live_code_owner;
             const caller_locations = self.saveStatementLocations();
             defer self.restoreStatementLocations(caller_locations);
