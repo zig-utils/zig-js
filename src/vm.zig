@@ -13321,9 +13321,12 @@ fn asyncDrive(vm: *Interpreter, g: *Generator, init_kind: ResumeKind, init_val: 
         g.started = true;
         g.suspended = false;
 
-        const saved_async_promise = vm.current_async_promise;
-        vm.current_async_promise = resultPromise(g);
-        defer vm.current_async_promise = saved_async_promise;
+        var async_promise_frame = interp.AsyncPromiseFrame{
+            .promise = resultPromise(g),
+            .prev = vm.current_async_promise_frame,
+        };
+        vm.current_async_promise_frame = &async_promise_frame;
+        defer vm.current_async_promise_frame = async_promise_frame.prev;
 
         vm.env = g.env;
         vm.this_cell = g.this_cell;
