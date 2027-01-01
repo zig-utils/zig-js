@@ -1,0 +1,38 @@
+name: Try
+on:
+  push:
+    branches: [try/repeat]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    name: ${{ matrix.ref }} ${{ matrix.copy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [993d2062, 07b82aca, 083d2eaa, 17f92f4a]
+        copy: [1, 2]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { path: zig-js, fetch-depth: 0 }
+      - run: git checkout -q ${{ matrix.ref }}
+        working-directory: zig-js
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-regex, path: zig-regex, ref: fdd9c2e333ea6ac2fd06d080d939ef7f11d61b1b }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { repository: zig-utils/zig-gc, path: zig-gc, ref: 73c802e05768a729614e9c4296abb118aa06faf9 }
+      - uses: pantry-pm/pantry/packages/action@4ad0cc7b728ba6dc295fcccf9b88240f9fe610c9
+        with: { packages: "zig@0.18.0-dev.146+35accc06e" }
+      - run: zig build test "-Dtest-filter=legacy RegExp statics keep their subject" 2>&1 | tail -n 5
+        working-directory: zig-js
+      - name: repeat
+        working-directory: zig-js
+        run: |
+          bin=$(ls -t .zig-cache/o/*/test | head -1); fail=0; n=0; end=$((SECONDS + 900))
+          while [ $SECONDS -lt $end ]; do
+            for k in 1 2 3 4; do ( TZ=UTC UNIT_TEST_FILTER="legacy RegExp statics keep their subject" timeout 120 $bin > out.$k 2>&1 || cp out.$k bad.$n.$k ) & done; wait; n=$((n + 4))
+          done
+          ls bad.* 2>/dev/null | wc -l; echo "RESULT ${{ matrix.ref }} runs $n failures $(ls bad.* 2>/dev/null | wc -l)"
+          for f in $(ls bad.* 2>/dev/null | head -3); do grep -aE "panic|error:|expected|actual" $f | head -4; done
