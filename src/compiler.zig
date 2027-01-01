@@ -2919,10 +2919,15 @@ pub const Compiler = struct {
         return admitProgramWith(arena, program, true);
     }
 
+    /// Runs after each string constant a compile makes.
+    pub var testing_after_constant: ?*const fn () void = null;
+
     fn addStringConst(self: *Compiler, text: []const u8) std.mem.Allocator.Error!u32 {
         const constant = try Value.strAlloc(self.arena, text);
         if (self.hash_state.constants) |roots| try roots.append(constant);
-        return self.chunk.addConst(constant);
+        const index = try self.chunk.addConst(constant);
+        if (@import("builtin").is_test) if (testing_after_constant) |step| step();
+        return index;
     }
 
     fn admitProgramWith(arena: std.mem.Allocator, program: *Node, lazy_functions: bool) error{ OutOfMemory, StackExhausted }!ProgramAdmission {

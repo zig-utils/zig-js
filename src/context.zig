@@ -52600,11 +52600,17 @@ test "a compile interrupted by the heap limit keeps its constants" {
 }
 
 fn interruptedCompileKeepsConstants(allocator: std.mem.Allocator) anyerror!void {
-    // Each function first compiles with a little more room under the limit than
-    // the one before, so the recovery collection lands on another constant each
-    // time. The constants emitted before it were named by nothing but the
-    // unfinished chunk, and came back empty.
-    const rounds = 48;
+    // What a compile allocates after a constant may find the heap at its limit,
+    // and collect to make room. Here it does after every one of them: until the
+    // code is published, nothing else names the constants made so far.
+    const Interruption = struct {
+        var budget: *BudgetAllocator = undefined;
+        var recovered: usize = 0;
+
+        fn collect() void {
+            recovered += @intFromBool(budget.tryRecover());
+        }
+    };
     const Form = struct { head: []const u8, exit: []const u8, run: []const u8 };
     // The first three are defined by a script and compile on their first call,
     // the last two by an eval and compile as it defines or first calls them.
@@ -52625,32 +52631,25 @@ fn interruptedCompileKeepsConstants(allocator: std.mem.Allocator) anyerror!void 
         defer ctx.destroy();
         const setup = try std.fmt.allocPrint(allocator,
             \\var out, texts = [];
-            \\for (var i = 0; i < 120; i++) texts.push("constant number " + i);
+            \\for (var i = 0; i < 24; i++) texts.push("constant number " + i);
             \\var expected = texts.join();
             \\var code = "{s} f() {{ {s} [" + texts.map(text => JSON.stringify(text)).join() + "].join(); }}";
-            \\function litter() {{ for (var i = 0; i < 64; i++) ("litter " + i).repeat(4096); }}
         , .{ form.head, form.exit });
         defer allocator.free(setup);
         _ = try ctx.evaluate(setup);
         const code = try allocator.dupe(u8, (try ctx.evaluate("code")).asStr());
         defer allocator.free(code);
-        const budget = ctx.budget_allocator.?;
-        const limit = budget.limit;
-        defer budget.limit = limit;
-        var recovered: usize = 0;
-        for (0..rounds) |round| {
-            if (form_index < scripts) _ = try ctx.evaluate(code);
-            _ = try ctx.evaluate("out = undefined; litter()");
-            const before = budget.used.load(.monotonic);
-            budget.limit = before + round * 384;
-            const outcome = ctx.evaluate(form.run);
-            budget.limit = limit;
-            // Some requests cannot collect, and report the limit instead.
-            _ = outcome catch continue;
-            if (budget.used.load(.monotonic) + 128 * 1024 < before) recovered += 1;
-            try std.testing.expect((try ctx.evaluate("out === expected")).asBool());
+        if (form_index < scripts) _ = try ctx.evaluate(code);
+
+        Interruption.budget = ctx.budget_allocator.?;
+        Interruption.recovered = 0;
+        {
+            compiler.Compiler.testing_after_constant = Interruption.collect;
+            defer compiler.Compiler.testing_after_constant = null;
+            _ = try ctx.evaluate(form.run);
         }
-        try std.testing.expect(recovered != 0);
+        try std.testing.expect(Interruption.recovered >= 24);
+        try std.testing.expect((try ctx.evaluate("out === expected")).asBool());
     }
 }
 
