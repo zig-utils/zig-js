@@ -1314,6 +1314,14 @@ pub const StackTraceCallFrame = struct {
     caller: ?*StackTraceCallFrame = null,
 };
 
+/// Stack-linked frame rooting the active `vm.asyncDrive` result promise across
+/// nested async activations so moving GC marks and relocates both the current
+/// promise and every caller frame saved on the C stack.
+pub const AsyncPromiseFrame = struct {
+    promise: *promise.Promise,
+    prev: ?*AsyncPromiseFrame = null,
+};
+
 /// A lexical scope with a parent chain. Function calls push a fresh scope whose
 /// `parent` is the function's closure environment, which gives real closures.
 /// Variable names are duplicated into `arena` on first definition so they
@@ -4476,10 +4484,10 @@ pub const Interpreter = struct {
     debug_current_location_node: ?*const Node = null,
     debug_call_frame: ?*DebugCallFrame = null,
     stack_trace_call_frame: ?*StackTraceCallFrame = null,
-    /// Active async function's result promise while `vm.asyncDrive` executes a
-    /// resumed async body, allowing `captureErrorStack` to append outer
-    /// awaiting async frames (`at async ...`).
-    current_async_promise: ?*promise.Promise = null,
+    /// Active async function's result promise stack while `vm.asyncDrive`
+    /// executes resumed async bodies, allowing `captureErrorStack` to append
+    /// outer awaiting async frames (`at async ...`) safely across moving GC.
+    current_async_promise_frame: ?*AsyncPromiseFrame = null,
     debug_top_level_location: ?DebugStatementLocation = null,
     debug_top_level_environment: ?*Environment = null,
     debug_top_level_strict: bool = false,
@@ -6915,8 +6923,8 @@ pub const Interpreter = struct {
             try frames.append(scratch, captured);
             if (frames.items.len == std.math.maxInt(u8)) break;
         }
-        if (self.current_async_promise) |async_p| {
-            try self.appendAsyncChainFrames(scratch, &frames, async_p);
+        if (self.current_async_promise_frame) |frame| {
+            try self.appendAsyncChainFrames(scratch, &frames, frame.promise);
         }
         if (frames.items.len == 0) {
             var global_frame = StackTraceCallFrame{
@@ -29091,30 +29099,13 @@ pub const Interpreter = struct {
             return makeBigIntFromManaged(self, &out);
         }
         // Right shift = floor(a / 2^mag). When 2^mag exceeds |a|, the floor is 0
-        // for a ≥ 0 and −1 for a < 0.
+        // for a >= 0 and -1 for a < 0. Otherwise `std.math.big.int.Managed.shiftRight`
+        // already implements arithmetic floor shift toward -Infinity for negative
+        // values (decrementing by 1 when any shifted-out bit is non-zero).
         if (mag > ac.bitCountAbs()) {
             return self.makeBigInt(if (!ac.positive) -1 else 0);
         }
         try out.shiftRight(&a, mag);
-        if (!ac.positive) {
-            // `shiftRight` truncates toward zero; decrement by 1 when any
-            // shifted-out bit of |a| was set so negative values floor toward -∞.
-            const limb_bits = @bitSizeOf(std.math.big.Limb);
-            const full_limbs = mag / limb_bits;
-            const rem_bits: std.math.Log2Int(std.math.big.Limb) = @intCast(mag % limb_bits);
-            var has_discarded = false;
-            for (ac.limbs[0..@min(full_limbs, ac.limbs.len)]) |limb| {
-                if (limb != 0) {
-                    has_discarded = true;
-                    break;
-                }
-            }
-            if (!has_discarded and rem_bits != 0 and full_limbs < ac.limbs.len) {
-                const mask = (@as(std.math.big.Limb, 1) << rem_bits) - 1;
-                has_discarded = (ac.limbs[full_limbs] & mask) != 0;
-            }
-            if (has_discarded) try out.addScalar(&out, -1);
-        }
         return makeBigIntFromManaged(self, &out);
     }
 
@@ -78256,4 +78247,40 @@ test "RegExp budget exhaustion throws without resetting lastIndex" {
     try std.testing.expectEqual(@as(f64, 0), expression.getOwn("lastIndex").?.asNum());
     try machine.setRegExpLastIndex(expression, input.len - 1);
     try std.testing.expect(try machine.regexpTestBuiltin(expression, Value.str(input)));
+}
+
+test "BigInt arithmetic right shift floors negative values once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = Environment{ .arena = a };
+    const root_shape = try Shape.createRoot(a);
+    try installGlobals(&env, root_shape);
+    var machine = Interpreter{ .arena = a, .env = &env, .root_shape = root_shape, .scratch_allocator = std.testing.allocator };
+    defer machine.deinit();
+    const tdz = try a.create(value.Object);
+    tdz.* = .{};
+    machine.tdz_marker = tdz;
+
+    const checks = .{
+        "(-1n >> 1n) === -1n",
+        "(-2n >> 1n) === -1n",
+        "(-3n >> 1n) === -2n",
+        "(-5n >> 1n) === -3n",
+        "(-4294967297n >> 32n) === -2n",
+        "(-4294967296n >> 32n) === -1n",
+        "(-4294967295n >> 32n) === -1n",
+        "(-1n << -1n) === -1n",
+        "(-3n << -1n) === -2n",
+        "(-((1n << 130n) + 1n) >> 65n) === -((1n << 65n) + 1n)",
+        "(-(1n << 130n) >> 65n) === -(1n << 65n)",
+        "(4294967297n >> 32n) === 1n",
+    };
+    inline for (checks) |source| {
+        machine.exception = Value.undef();
+        var parser = try Parser.init(a, source);
+        const script = try parser.parseProgram();
+        const result = try machine.eval(script);
+        try std.testing.expect(result.isBoolean() and result.asBool());
+    }
 }

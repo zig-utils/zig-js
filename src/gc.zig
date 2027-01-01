@@ -3685,6 +3685,10 @@ pub fn traceInterpreterRoots(machine: *interp.Interpreter, v: anytype) void {
     while (stf_trace) |frame| : (stf_trace = frame.caller) {
         if (frame.code_owner) |owner| v.mark(owner);
     }
+    var apf_trace = machine.current_async_promise_frame;
+    while (apf_trace) |frame| : (apf_trace = frame.prev) {
+        markManaged(v, frame.promise);
+    }
     jsthread.tracePropAsyncRoots(machine.current_prop_async_roots, v);
     // NOTE: the shared realm `finalization_cleanup_jobs` is intentionally NOT
     // traced here. Unlike the per-thread lists above, every interpreter's
@@ -3859,6 +3863,10 @@ fn relocateInterpreterRootsWithContext(machine: *interp.Interpreter, v: anytype,
     var stf_reloc = machine.stack_trace_call_frame;
     while (stf_reloc) |frame| : (stf_reloc = frame.caller) {
         gc_relocation.rewriteOptionalSlot(v, value.Object, &frame.code_owner);
+    }
+    var apf_reloc = machine.current_async_promise_frame;
+    while (apf_reloc) |frame| : (apf_reloc = frame.prev) {
+        gc_relocation.rewriteRequiredSlot(v, promise.Promise, &frame.promise);
     }
     jsthread.relocatePropAsyncRoots(machine.current_prop_async_roots, v);
     for (machine.gc_env_roots.items) |*environment| {
@@ -4152,6 +4160,9 @@ test "realm root relocation rewrites active interpreter containers" {
     machine.call_state.import_meta_slot = &import_meta;
     try machine.gc_temp_roots.append(machine.arena, Value.obj(&old_objects[11]));
     try machine.gc_temp_promise_roots.append(machine.arena, &old_promise);
+    var outer_async_promise_frame = interp.AsyncPromiseFrame{ .promise = &old_promise };
+    var inner_async_promise_frame = interp.AsyncPromiseFrame{ .promise = &old_promise, .prev = &outer_async_promise_frame };
+    machine.current_async_promise_frame = &inner_async_promise_frame;
     try machine.gc_object_reserve.append(machine.arena, &old_objects[12]);
     try machine.gc_string_reserve.append(machine.arena, &old_string);
     try machine.with_stack.append(machine.arena, &old_objects[13]);
@@ -4309,6 +4320,8 @@ test "realm root relocation rewrites active interpreter containers" {
     try std.testing.expectEqual(&new_objects[10], import_meta.load().?);
     try std.testing.expectEqual(&new_objects[11], machine.gc_temp_roots.items[0].asObj());
     try std.testing.expectEqual(&new_promise, machine.gc_temp_promise_roots.items[0]);
+    try std.testing.expectEqual(&new_promise, inner_async_promise_frame.promise);
+    try std.testing.expectEqual(&new_promise, outer_async_promise_frame.promise);
     try std.testing.expectEqual(&new_objects[12], machine.gc_object_reserve.items[0]);
     try std.testing.expectEqual(&new_string, machine.gc_string_reserve.items[0]);
     try std.testing.expectEqual(&new_objects[13], machine.with_stack.items[0]);
